@@ -1,0 +1,22 @@
+[package]
+name = "libth"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal history library: scrollback that reflows, and a terminal recording that plays forward and backward. SPEC.md is the contract."
+license = "Apache-2.0" # the repository's licence
+publish = false
+
+[lib]
+name = "th"
+# rlib for Rust callers and the tests; staticlib is what the C backmux links.
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+# RFC 8878 Zstandard (SPEC.md section 11). The C library is built into this
+# crate, so the static library the C backmux links carries it. The default
+# features (reading pre-1.0 frames, training dictionaries) are not used.
+zstd-safe = { version = "7.2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The tests forge a frame with bytes after it, to see it refused.
+zstd-safe = { version = "7.2", default-features = false, features = ["std"] }
