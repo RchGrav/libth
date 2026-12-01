@@ -200,3 +200,20 @@ pub unsafe extern "C" fn th_get_state(r: *const th_reader, state_out: *mut *cons
         Ok(())
     })())
 }
+
+/// Takes ownership of the output descriptor and writes a standalone archive
+/// for a selected range into the empty, seekable file it refers to.
+#[no_mangle]
+pub unsafe extern "C" fn th_reader_export_range(
+    r: *mut th_reader, fd: c_int, start: u64, end: u64,
+    progress: Option<extern "C" fn(*mut std::ffi::c_void, u64)>, context: *mut std::ffi::c_void,
+) -> c_int {
+    use std::os::fd::FromRawFd;
+    code((|| {
+        if fd < 0 { return Err(Error::InvalidArg); }
+        let file = std::fs::File::from_raw_fd(fd);
+        crate::clip::export(&mut unique(r)?.r, file, start, end, |at| {
+            if let Some(call) = progress { call(context, at); }
+        })
+    })())
+}

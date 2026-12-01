@@ -16,6 +16,11 @@ use crate::record::{read_record, RecordWriter, FILE_HEADER_LEN, KIND_INDEX_NODE}
 use crate::wire::{put_u16, put_u32, put_u64, Reader};
 use crate::{Error, Result};
 
+// Catalog object kinds (§13.2).
+pub const OBJECT_RUN: u64 = 1;
+pub const OBJECT_SPAN: u64 = 2;
+pub const OBJECT_HYPERLINK: u64 = 3;
+
 pub const TREE_CATALOG: u8 = 1;
 pub const TREE_SPATIAL_TIMELINE: u8 = 2;
 pub const TREE_LOGICAL_LINES: u8 = 3;

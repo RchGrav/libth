@@ -80,6 +80,7 @@ impl SpanRecorder {
         Ok(SpanRecorder { start_ns, delay_ns, last_ns: start_ns, live: initial, base, next_gop: 0, skip_idle: false, pending: BTreeMap::new() })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn skip_idle(mut self) -> Self {
         self.skip_idle = true;
         self
@@ -95,6 +96,7 @@ impl SpanRecorder {
         &self.live
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }

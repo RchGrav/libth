@@ -8,16 +8,22 @@
 //! Older patches and journals can use two captures as a compression prefix.
 //! New ones compress independently so decoding a patch needs only its pages.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zstd_safe::{CCtx, CParameter, DCtx, DParameter, ResetDirective};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::zstd_native::{compress, decompress};
+#[cfg(target_arch = "wasm32")]
+use crate::zstd_web::decompress;
 
 use crate::crc::crc32c;
 use crate::io::Storage;
-use crate::record::{read_record, RecordWriter, FILE_HEADER_LEN, KIND_COMPONENT, KIND_PAGE};
-use crate::wire::{put_u16, put_u32, put_u64, Reader};
+use crate::record::{read_record, FILE_HEADER_LEN, KIND_COMPONENT, KIND_PAGE};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::record::RecordWriter;
+use crate::wire::Reader;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::wire::{put_u16, put_u32, put_u64};
 use crate::{Error, Result};
 
 pub const STATE_ANCHOR: u16 = 1;
@@ -56,6 +62,7 @@ fn takes_anchors(kind: u16) -> bool {
     kind == BEAT_PATCH || kind == BEAT_JOURNAL
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn page_payload(index: u32, codec: u16, uncompressed: &[u8], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + data.len());
     put_u32(&mut out, index);
@@ -67,6 +74,7 @@ pub fn page_payload(index: u32, codec: u16, uncompressed: &[u8], data: &[u8]) ->
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn component_payload(kind: u16, length: u64, left: u64, right: u64, pages: &[u64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + 8 * pages.len());
     put_u16(&mut out, kind);
@@ -79,67 +87,10 @@ pub fn component_payload(kind: u16, length: u64, left: u64, right: u64, pages: &
     out
 }
 
-thread_local! {
-    static TLS_CCTX: RefCell<CCtx<'static>> = RefCell::new(CCtx::create());
-    static TLS_DCTX: RefCell<DCtx<'static>> = RefCell::new(DCtx::create());
-}
-
-/// One page as a zstd frame, or `None` when the frame would be no smaller:
-/// §11.1 says such a page MUST be stored as it is.
-fn compress(page: &[u8], prefix: &[u8], level: i32) -> Result<Option<Vec<u8>>> {
-    if prefix.is_empty() {
-        TLS_CCTX.with(|cell| compress_page(&mut cell.borrow_mut(), page, &[], level))
-    } else {
-        // The context borrows the prefix and must be dropped before it.
-        compress_page(&mut CCtx::create(), page, prefix, level)
-    }
-}
-
-fn compress_page<'a>(ctx: &mut CCtx<'a>, page: &[u8], prefix: &'a [u8], level: i32) -> Result<Option<Vec<u8>>> {
-    let io = |_| Error::Io;
-    ctx.reset(ResetDirective::SessionAndParameters).map_err(io)?;
-    ctx.set_parameter(CParameter::CompressionLevel(level)).map_err(io)?;
-    ctx.set_parameter(CParameter::ContentSizeFlag(true)).map_err(io)?;
-    ctx.set_parameter(CParameter::ChecksumFlag(false)).map_err(io)?;
-    if !prefix.is_empty() {
-        let need = (prefix.len() + page.len()).next_power_of_two().trailing_zeros();
-        ctx.set_parameter(CParameter::WindowLog(need.clamp(10, WINDOW_LOG_MAX))).map_err(io)?;
-        ctx.ref_prefix(prefix).map_err(io)?;
-    }
-    let mut out = Vec::with_capacity(zstd_safe::compress_bound(page.len()));
-    ctx.compress2(&mut out, page).map_err(io)?;
-    Ok((out.len() < page.len()).then_some(out))
-}
-
-/// §16.5: one frame, a window of at most 8 MiB, and exactly `length` bytes.
-fn decompress(frame: &[u8], prefix: &[u8], length: usize) -> Result<Vec<u8>> {
-    if zstd_safe::find_frame_compressed_size(frame).map_err(|_| Error::Corrupt)? != frame.len() {
-        return Err(Error::Corrupt);
-    }
-    if prefix.is_empty() {
-        TLS_DCTX.with(|cell| decompress_page(&mut cell.borrow_mut(), frame, &[], length))
-    } else {
-        decompress_page(&mut DCtx::create(), frame, prefix, length)
-    }
-}
-
-fn decompress_page<'a>(ctx: &mut DCtx<'a>, frame: &[u8], prefix: &'a [u8], length: usize) -> Result<Vec<u8>> {
-    let bad = |_| Error::Corrupt;
-    ctx.reset(ResetDirective::SessionAndParameters).map_err(bad)?;
-    ctx.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX)).map_err(bad)?;
-    if !prefix.is_empty() {
-        ctx.ref_prefix(prefix).map_err(bad)?;
-    }
-    let mut out = Vec::with_capacity(length);
-    if ctx.decompress(&mut out, frame).map_err(bad)? != length {
-        return Err(Error::Corrupt);
-    }
-    Ok(out)
-}
-
 /// Writes `payload` as pages and a component record; returns the
 /// component's offset, which is how everything else names it. `level` is the
 /// zstd level, 1 to 22.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_component(io: &mut dyn Storage, records: &mut RecordWriter, kind: u16, payload: &[u8], anchors: Option<&Anchors>, level: i32) -> Result<u64> {
     if anchors.is_some() != takes_anchors(kind) {
         return Err(Error::InvalidArg);
@@ -147,6 +98,7 @@ pub fn write_component(io: &mut dyn Storage, records: &mut RecordWriter, kind: u
     write_component_pages(io, records, kind, payload, anchors, level)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_beat_component(io: &mut dyn Storage, records: &mut RecordWriter, kind: u16, payload: &[u8], level: i32) -> Result<u64> {
     if !takes_anchors(kind) {
         return Err(Error::InvalidArg);
@@ -154,6 +106,7 @@ pub(crate) fn write_beat_component(io: &mut dyn Storage, records: &mut RecordWri
     write_component_pages(io, records, kind, payload, None, level)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_component_pages(io: &mut dyn Storage, records: &mut RecordWriter, kind: u16, payload: &[u8], anchors: Option<&Anchors>, level: i32) -> Result<u64> {
     let one_page = kind == THEME || kind == SIDECAR_SLAB;
     if !(STATE_ANCHOR..=SIDECAR_SLAB).contains(&kind) || (one_page && payload.len() > PAGE_SIZE) {

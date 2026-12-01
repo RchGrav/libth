@@ -16,9 +16,7 @@ use crate::state::State;
 use crate::txn::{Transaction, EVENT_RESIZE};
 use crate::{Error, Result, BEATS_PER_GOP, BEAT_NS, SECOND_NS};
 
-/// The catalog's kinds of object (§13.2).
-pub const OBJECT_RUN: u64 = 1;
-pub const OBJECT_SPAN: u64 = 2;
+pub use crate::btree::{OBJECT_RUN, OBJECT_SPAN};
 
 pub struct WriterConfig {
     /// Names a new archive. An archive that exists keeps the one it has.
@@ -305,7 +303,7 @@ impl<S: Storage> Writer<S> {
         Ok(wrote)
     }
 
-    fn write_gop_part(&mut self, gop_index: u64, start_ns: u64, end_ns: u64,
+    pub(crate) fn write_gop_part(&mut self, gop_index: u64, start_ns: u64, end_ns: u64,
                       sealed: Vec<SealedBeat>, checkpoint: Option<&State>) -> Result<bool> {
         if sealed.iter().all(|b| b.journal.is_empty()) {
             return Ok(false);

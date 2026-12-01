@@ -103,6 +103,7 @@ impl SlabRef {
         { *self.0.lock().unwrap() }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn store(&self, offset: u64) {
         #[cfg(target_has_atomic = "64")]
         self.0.store(offset, Ordering::Relaxed);

@@ -289,6 +289,11 @@ typedef struct {
 th_status th_reader_open(th_reader **out, const th_io *io);
 /* Looks again for what a writer in another process has committed since. */
 th_status th_reader_refresh(th_reader *r);
+/* Writes a selected range as a standalone archive. Takes ownership of fd,
+ * which must refer to an empty, seekable file. */
+th_status th_reader_export_range(th_reader *r, int fd, uint64_t start_ns, uint64_t end_ns,
+                                 void (*progress)(void *, uint64_t), void *context);
+
 th_status th_reader_committed_end(const th_reader *r, uint64_t *offset_out);
 void      th_reader_close(th_reader *r);
 

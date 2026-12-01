@@ -19,7 +19,7 @@ use crate::text::{decode_entry, edit, encode_hyperlink, encode_leaf, encode_node
 use crate::writer::{Writer, OBJECT_SPAN};
 use crate::{Error, Result};
 
-pub const OBJECT_HYPERLINK: u64 = 3;
+pub use crate::btree::OBJECT_HYPERLINK;
 pub const OBJECT_THEME: u64 = 4;
 pub const THEME_LEN: usize = 777;
 

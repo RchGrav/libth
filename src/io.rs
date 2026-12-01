@@ -2,8 +2,11 @@
 //! offsets and knows nothing else about the place, so the same code works on
 //! a file, in memory, or wherever the host keeps its records.
 
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::{Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
 use crate::{Error, Result};
@@ -66,16 +69,19 @@ impl Storage for MemStorage {
 }
 
 /// An archive in one file.
+#[cfg(unix)]
 pub struct FileStorage {
     file: File,
 }
 
+#[cfg(unix)]
 impl FileStorage {
     pub fn new(file: File) -> FileStorage {
         FileStorage { file }
     }
 }
 
+#[cfg(unix)]
 impl Storage for FileStorage {
     fn append(&mut self, data: &[u8]) -> Result<u64> {
         let at = self.file.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;

@@ -285,6 +285,13 @@ impl GopRecord {
         (self.end_ns - self.start_ns).div_ceil(crate::BEAT_NS) as u32
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn event_time(&self, beat: u32, event: usize, total: usize) -> u64 {
+        let start = self.start_ns + u64::from(beat) * crate::BEAT_NS;
+        let duration = (self.end_ns - start).min(crate::BEAT_NS) as u128;
+        start + (((2 * event as u128 + 1) * duration) / (2 * total as u128)) as u64
+    }
+
     pub(crate) fn beat_in_second(&self, span_start: u64, beat: u32) -> u32 {
         ((self.start_ns - span_start) % crate::SECOND_NS / crate::BEAT_NS) as u32 + beat
     }

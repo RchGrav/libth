@@ -37,7 +37,7 @@ impl<S: Storage> Reader<S> {
 
     /// The sidecar entry `slab_ref` names; `bound` is where the record that
     /// named it is (§16.1).
-    fn entry(&mut self, slab_ref: u64, bound: u64) -> Result<Entry> {
+    pub(crate) fn entry(&mut self, slab_ref: u64, bound: u64) -> Result<Entry> {
         let at = slab_ref >> 16;
         if !(FILE_HEADER_LEN..bound).contains(&at) {
             return Err(Error::Corrupt);
@@ -323,7 +323,7 @@ impl<S: Storage> Reader<S> {
                         continue; // clipped (§8.2)
                     }
                     if g.style.hyperlink_id != 0 && state.get(&crate::key::Key::hyperlink(g.style.hyperlink_id)).is_none() {
-                        if let Some(e) = self.catalog_entry(crate::lines::OBJECT_HYPERLINK, g.style.hyperlink_id as u64)? {
+                        if let Some(e) = self.catalog_entry(crate::btree::OBJECT_HYPERLINK, g.style.hyperlink_id as u64)? {
                             if let Entry::Hyperlink { id_param, uri, .. } = self.entry(e.target, self.end)? {
                                 state.set_hyperlink(g.style.hyperlink_id, &id_param, &uri)?;
                             }

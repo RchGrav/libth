@@ -16,18 +16,25 @@ pub mod anchor;
 pub mod beats;
 pub mod btree;
 pub mod cell;
+#[cfg(not(target_arch = "wasm32"))]
+mod clip;
 pub mod change;
 pub mod commit;
 pub mod component;
 pub mod crc;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
+#[cfg(not(target_arch = "wasm32"))]
 mod ffi_reader;
+#[cfg(not(target_arch = "wasm32"))]
 mod ffi_output;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ffi_lines;
 pub mod gop;
 pub mod io;
 pub mod key;
 pub mod layout;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod lines;
 pub mod reader;
 mod reader_checkpoint;
@@ -39,8 +46,13 @@ pub mod style;
 pub mod sweep;
 pub mod text;
 pub mod txn;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod writer;
 pub mod wire;
+#[cfg(not(target_arch = "wasm32"))]
+mod zstd_native;
+#[cfg(target_arch = "wasm32")]
+mod zstd_web;
 
 /// The spatial timeline has sixteen beats per second.
 pub const SECOND_NS: u64 = 1_000_000_000;

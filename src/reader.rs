@@ -10,7 +10,7 @@ use crate::io::Storage;
 use crate::record::{read_file_header, read_record, FILE_HEADER_LEN, KIND_GOP, KIND_RUN, KIND_SPAN};
 use crate::reader_playhead::Playhead;
 use crate::state::State;
-use crate::writer::{OBJECT_RUN, OBJECT_SPAN};
+use crate::btree::{OBJECT_RUN, OBJECT_SPAN};
 use crate::{Error, Result};
 
 /// Where a seek landed.
@@ -198,6 +198,18 @@ impl<S: Storage> Reader<S> {
             }
             _ => Err(Error::Corrupt),
         }
+    }
+
+    /// The spatial screen or the reflowed logical viewport at a moment.
+    pub fn playback_viewport(&mut self, time_ns: u64, cols: u32, rows: u32) -> Result<State> {
+        self.seek_with_recovery(time_ns, |reader, at| {
+            let span = reader.span_at_or_before(at)?;
+            if span.representation == REPR_SPATIAL {
+                Ok(reader.seek_tier_once(at.min(span.end_ns), SeekTier::Journal)?.state)
+            } else {
+                reader.layout_viewport(0, 0, cols, rows, Some(at))
+            }
+        })
     }
 
     /// The screen at `time_ns` (§13.3, then §10.1 and §10.2).
