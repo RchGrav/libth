@@ -1148,9 +1148,9 @@ above disagree, the amendment holds. Each says whether it is decided; lines
 marked **(filled in)** are details chosen so the rule gives one answer, and
 are not confirmed.
 
-### A1. A blank that is drawn over at once is not recorded
+### A1. A cleared screen that is drawn over at once is not recorded
 
-Decided, 2026-11-28. Amends §2 (the fidelity table) and §6.3. Built in
+Decided, 2026-11-28. Limited to cleared screens, 2026-12-02. Amends §2 (the fidelity table) and §6.3. Built in
 `sweep.rs`, and applied when a second is sealed (`beats.rs`).
 
 Why: a program that clears the screen and draws it again shows a blank for
@@ -1158,7 +1158,15 @@ about a millisecond. When the clear and the redraw fall on two sides of a
 beat, the blank is recorded as a change, and when a full capture lands on it
 the capture is a blank screen. Neither was seen by anyone.
 
-On a beat, for each cell that the beat left blank:
+The rule applies only to a cleared screen: a buffer in which no cell shows
+anything. A cell that goes blank while other cells still show something is
+content, like any other character, and is recorded as it is. Why: text that
+scrolls or is rewritten in place puts blanks where letters were. Leaving
+those blanks out keeps a letter of one frame between the words of another,
+and the recorded screen is a mixture of frames that was never shown.
+
+On a beat, for each cell that a transaction left blank when that transaction
+left the screen cleared:
 
 1. Look at the next beat. If it writes nothing to that cell, the blank is
    real and stays.
@@ -1169,12 +1177,12 @@ On a beat, for each cell that the beat left blank:
    earlier content stays where it is. If it is different, keep what was
    taken: one change from the old content to the new.
 
-On a full capture, for each blank cell: steps 1 and 2 only. There is no look
+On a full capture of a cleared screen, for each cell: steps 1 and 2 only. There is no look
 back, because a capture stores every cell whether it changed or not, so there
 is nothing to decide.
 
-The same holds inside one beat: a cell that goes blank and is written again
-within the beat loses the blank.
+The same holds inside one beat: a cell of a cleared screen that is written
+again within the beat loses the blank.
 
 Worked example: the screen is full of 3s; the program clears it and
 fills it with 4s; the capture lands on the blank. The capture takes the 4s
@@ -1192,8 +1200,8 @@ that change would be 3 to 3, which the filter of §6.3 already drops.
   is kept. So a blank is dropped only when it lasted less than two beats
   (125 ms). Text that blinks, or a line cleared for a moment before the same
   message returns, was seen and stays.
-- Because a capture does not look back, a cell that is blank in a capture
-  and written in the next beat is shown filled in the capture whenever it
+- Because a capture does not look back, a cell of a cleared screen in a
+  capture that is written in the next beat is shown filled in the capture whenever it
   went blank, even long before. What the capture took is recorded as the
   last transaction before it, so that replaying the second lands exactly on
   its capture.

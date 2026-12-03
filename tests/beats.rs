@@ -152,22 +152,49 @@ fn a_blank_that_lasts_is_kept() {
     assert_eq!(text(&boundaries[6]), "4444/4444");
 }
 
-/// The capture rule has no look back: a cell that was empty all along and is
+/// The capture rule has no look back: a cell of a cleared screen that is
 /// written in the first beat of a second is in that second's capture.
 #[test]
-fn a_capture_takes_what_the_next_beat_writes_into_a_blank() {
-    let mut s = spatial(COLS, ROWS);
-    s.set_cell(0, 0, 0, &glyph("a")).unwrap();
-    let mut rec = SpanRecorder::new(0, s, DEFAULT_SEAL_DELAY_NS).unwrap();
+fn a_capture_of_a_cleared_screen_takes_what_the_next_beat_writes() {
+    let mut rec = SpanRecorder::new(0, spatial(COLS, ROWS), DEFAULT_SEAL_DELAY_NS).unwrap();
     put(&mut rec, SECOND_NS + 10 * MS, &[(0, 1, glyph("b"))]); // first beat of second 1
     put(&mut rec, SECOND_NS + BEAT_NS + MS, &[(0, 2, glyph("c"))]); // second beat: too late
     let gops = rec.advance(4 * SECOND_NS).unwrap();
-    assert_eq!(text(&gops[0].right), "ab../....");
+    assert_eq!(text(&gops[0].right), ".b../....");
     assert_eq!(journal_sizes(&gops[0])[15], 1, "recorded as the last thing before the capture");
     assert_eq!(journal_sizes(&gops[1])[..2], [0, 1]);
     gops.iter().for_each(|g| {
         replay(g);
     });
+}
+
+/// A screen that shows something is not a cleared screen: its capture holds
+/// its blanks as they were, and what the next beat writes stays there.
+#[test]
+fn a_capture_of_a_screen_with_content_keeps_its_blanks() {
+    let mut s = spatial(COLS, ROWS);
+    s.set_cell(0, 0, 0, &glyph("a")).unwrap();
+    let mut rec = SpanRecorder::new(0, s, DEFAULT_SEAL_DELAY_NS).unwrap();
+    put(&mut rec, SECOND_NS + 10 * MS, &[(0, 1, glyph("b"))]);
+    let gops = rec.advance(4 * SECOND_NS).unwrap();
+    assert_eq!(text(&gops[0].right), "a.../....");
+    assert_eq!(journal_sizes(&gops[1])[0], 1);
+}
+
+/// A blank among cells that still show something is content, like any other
+/// character: text rewritten in place keeps its spaces, even when the cell
+/// is written again at once.
+#[test]
+fn a_blank_on_a_screen_with_content_is_kept() {
+    let mut rec = showing("3");
+    put(&mut rec, 2 * BEAT_NS + MS, &[(0, 1, Cell::empty())]);
+    put(&mut rec, 3 * BEAT_NS + MS, &[(0, 1, glyph("4"))]);
+    let gops = rec.advance(3 * SECOND_NS).unwrap();
+    let sizes = journal_sizes(&gops[0]);
+    assert_eq!((sizes[2], sizes[3]), (1, 1));
+    let boundaries = replay(&gops[0]);
+    assert_eq!(text(&boundaries[3]), "3.33/3333");
+    assert_eq!(text(&boundaries[4]), "3433/3333");
 }
 
 /// After a scroll the same key names another cell: nothing is carried over.

@@ -1,22 +1,28 @@
-//! SPEC.md, amendment A1: a blank that is drawn over at once is not
-//! recorded.
+//! SPEC.md, amendment A1: a cleared screen that is drawn over at once is
+//! not recorded.
 //!
 //! Why: a program that clears the screen and draws it again shows a blank
 //! for about a millisecond. When the clear and the redraw fall on two sides
 //! of a beat, the blank would be recorded as a change that nobody saw, and a
 //! full capture that landed on it would be a blank screen.
 //!
+//! Only a cleared screen: a buffer in which no cell shows anything. A cell
+//! that goes blank while others still show something is recorded as it is,
+//! like any other character. Why: text that scrolls or is rewritten puts
+//! blanks where letters were, and a blank left out there mixes two frames.
+//!
 //! The sweep works on changes that are still in memory, written out as plain
 //! "this cell went from A to B" steps.
 //!
-//! On a beat: for a step that makes a visible cell blank, it looks for the
+//! On a beat: for a step that makes a visible cell blank, in a transaction
+//! that leaves the screen cleared, it looks for the
 //! next write of something visible to that cell, in the rest of that beat or
 //! in the next beat. When there is one, the blank step takes that value and
 //! the later write is removed: moved, not copied. A step that then goes from
 //! A to A is dropped by the caller. That is the look back: when the cell is
 //! drawn the same as before, the earlier content simply stays where it was.
 //!
-//! On a full capture: a cell that is blank in the capture and is filled in
+//! On a full capture of a cleared screen: a cell that is filled in
 //! the next beat takes the fill. There is no look back, because a capture
 //! stores every cell whether it changed or not.
 
@@ -25,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use crate::cell::{Cell, ROLE_EMPTY, ROLE_LEADING};
 use crate::key::{Key, KIND_CELL};
 use crate::shift::RowShift;
+use crate::state::State;
 
 /// One change with both sides written out, or a scroll.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -37,6 +44,36 @@ pub enum Step {
 /// background colour (§5.7).
 pub fn is_blank(value: &Option<Vec<u8>>) -> bool {
     value.as_deref().and_then(|v| Cell::decode(v).ok()).is_some_and(|c| c.role == ROLE_EMPTY)
+}
+
+/// Whether each buffer is cleared (no cell in it shows anything): at
+/// `base`, and after each transaction of `window` that follows it. The
+/// result is one longer than the window; entry 0 is `base`.
+pub fn cleared(base: &State, window: &[Vec<Step>]) -> Vec<[bool; 2]> {
+    let shows = |key: &Key, value: Option<&[u8]>| -> i64 {
+        let cell = key.kind == KIND_CELL && key.buffer <= 1;
+        (cell && value.is_some_and(|v| !is_blank(&Some(v.to_vec())))) as i64
+    };
+    let mut visible = [0i64; 2];
+    for (key, value) in base.iter() {
+        visible[(key.buffer & 1) as usize] += shows(key, Some(value));
+    }
+    let mut out = vec![[visible[0] == 0, visible[1] == 0]];
+    for steps in window {
+        for step in steps {
+            match step {
+                Step::Set { key, before, after } => {
+                    visible[(key.buffer & 1) as usize] += shows(key, after.as_deref()) - shows(key, before.as_deref());
+                }
+                Step::Shift(shift) => {
+                    let count = |entries: &crate::shift::Entries| entries.iter().map(|(k, v)| shows(k, Some(v))).sum::<i64>();
+                    visible[(shift.buffer & 1) as usize] += count(&shift.inserted) - count(&shift.evicted);
+                }
+            }
+        }
+        out.push([visible[0] == 0, visible[1] == 0]);
+    }
+    out
 }
 
 /// Whether a non-blank cell can move safely on its own without splitting a
@@ -92,9 +129,12 @@ fn after_of(window: &[Vec<Step>], (t, i): At) -> Option<Vec<u8>> {
 /// window runs on to the end of the next beat, which is as far as a fill is
 /// looked for: a cell still blank after that was seen blank.
 ///
+/// `cleared` is from [`cleared`], for the same window: only a blank made by
+/// a transaction that left its buffer cleared is swept.
+///
 /// A step the sweep empties stays in place with both sides equal, so the
 /// places of later steps do not move; the caller drops such steps.
-pub fn sweep_beat(window: &mut [Vec<Step>], beat: std::ops::Range<usize>) {
+pub fn sweep_beat(window: &mut [Vec<Step>], beat: std::ops::Range<usize>, cleared: &[[bool; 2]]) {
     // Where each cell is written, in order, and where the scrolls are. Built
     // once: a cleared screen is thousands of blank steps, and each must find
     // its fill without reading the window again.
@@ -115,6 +155,9 @@ pub fn sweep_beat(window: &mut [Vec<Step>], beat: std::ops::Range<usize>) {
             // A step that makes a visible cell blank, and nothing else.
             if key.kind != KIND_CELL || before.is_none() || is_blank(before) || !is_blank(after) {
                 continue;
+            }
+            if !cleared[t + 1][(key.buffer & 1) as usize] {
+                continue; // other cells still show: this blank is content
             }
             let key = *key;
             let later = &writes[&key];
@@ -147,10 +190,11 @@ pub fn sweep_beat(window: &mut [Vec<Step>], beat: std::ops::Range<usize>) {
 }
 
 /// The capture rule. `ahead` holds the transactions of the beat after a full
-/// capture. Each cell that is blank in the capture and that this beat fills
+/// capture, and `cleared` says which buffers the capture shows cleared.
+/// Each cell of a cleared buffer that this beat fills
 /// gives up its fill: the fill is taken out of the beat and returned, to be
 /// recorded at the capture.
-pub fn take_for_capture(ahead: &mut [Vec<Step>]) -> Vec<Step> {
+pub fn take_for_capture(ahead: &mut [Vec<Step>], cleared: [bool; 2]) -> Vec<Step> {
     // A cell's value in the capture is the "before" of the first step that
     // touches it in the next beat. One pass over the beat finds every cell
     // that was blank there, with no need to look at the capture itself.
@@ -175,7 +219,8 @@ pub fn take_for_capture(ahead: &mut [Vec<Step>]) -> Vec<Step> {
             }
             let first_sight = !blank_so_far.contains_key(key);
             if first_sight {
-                let blank_in_capture = before.is_some() && is_blank(before) && !scrolls.iter().any(|s| s.moves(key));
+                let blank_in_capture = cleared[(key.buffer & 1) as usize] && before.is_some() && is_blank(before)
+                    && !scrolls.iter().any(|s| s.moves(key));
                 if !blank_in_capture {
                     settled.insert(*key);
                     continue;

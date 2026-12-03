@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::change::{diff, Change};
 use crate::state::State;
-use crate::sweep::{sweep_beat, take_for_capture, Step};
+use crate::sweep::{cleared, sweep_beat, take_for_capture, Step};
 use crate::txn::{record_steps, to_changes, Transaction, EVENT_UPDATE};
 use crate::{Error, Result, BEATS_PER_GOP, BEAT_NS, SECOND_NS};
 
@@ -200,10 +200,13 @@ impl SpanRecorder {
             ranges.push(from..window.len());
         }
         let b = beat_count as usize;
+        // Which screens are cleared, from the steps as recorded: the sweep
+        // moves fills between steps and must not change what counts.
+        let clear = cleared(&self.base, &window);
         for beat in 0..b {
-            sweep_beat(&mut window[..ranges[beat + 1].end], ranges[beat].clone());
+            sweep_beat(&mut window[..ranges[beat + 1].end], ranges[beat].clone(), &clear);
         }
-        let taken = take_for_capture(&mut window[ranges[b].clone()]);
+        let taken = take_for_capture(&mut window[ranges[b].clone()], clear[ranges[b].start]);
         let mut steps = window.into_iter();
         for pending in beats.iter_mut().chain([&mut ahead]).flatten() {
             pending.steps = steps.next().unwrap();
