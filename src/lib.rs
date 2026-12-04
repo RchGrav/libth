@@ -19,6 +19,7 @@ pub mod cell;
 #[cfg(not(target_arch = "wasm32"))]
 mod clip;
 pub mod change;
+mod checked;
 pub mod commit;
 pub mod component;
 pub mod crc;
@@ -31,11 +32,13 @@ mod ffi_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi_lines;
 pub mod gop;
+pub mod journal;
 pub mod io;
 pub mod key;
 pub mod layout;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lines;
+mod motion;
 pub mod reader;
 mod reader_checkpoint;
 mod reader_playhead;
@@ -48,6 +51,8 @@ pub mod text;
 pub mod txn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod writer;
+#[cfg(not(target_arch = "wasm32"))]
+mod writer_gop;
 pub mod wire;
 #[cfg(not(target_arch = "wasm32"))]
 mod zstd_native;

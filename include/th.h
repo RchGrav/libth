@@ -191,6 +191,10 @@ th_status th_state_get_cell(const th_state *s, uint8_t buf, uint32_t row, uint32
 
 th_status th_state_get_row_meta(const th_state *s, uint8_t buf, uint32_t row, th_row_meta *out);
 
+/* On a TH_ROW_SPATIAL row a blank (an empty cell, or a plain space, with no
+ * visible style but perhaps a background) is kept in its normal form, the
+ * erased cell (§5.7), as the writer records it. A row marked spatial puts
+ * the blanks it already holds in that form. */
 th_status th_state_set_cell(th_state *s, uint8_t buf, uint32_t row, uint32_t col, const th_cell *cell);
 th_status th_state_set_row_meta(th_state *s, uint8_t buf, uint32_t row, const th_row_meta *meta);
 th_status th_state_set_cursor(th_state *s, uint8_t buf, const th_cursor *cursor);
@@ -202,7 +206,9 @@ th_status th_state_resize(th_state *s, uint32_t cols, uint32_t rows);
 /* --- the writer --- */
 
 th_status th_writer_open(th_writer **out, const th_io *io, const th_writer_cfg *cfg /* may be null */);
-/* Set the checkpoint interval to 1, 2, 4, 8, or 16 seconds before opening a span. */
+/* Set the checkpoint interval to 1, 2, 4, 8, or 16 seconds before opening a
+ * span. A checkpoint comes sooner once the journals since the last one take
+ * 32 times its capture's bytes (SPEC.md A13). */
 th_status th_set_keyframe_seconds(th_writer *w, uint32_t seconds);
 th_status th_begin_run(th_writer *w, uint64_t time_ns, th_transport transport,
                        const char *term_model, size_t term_model_len, uint64_t *run_id_out /* may be null */);
@@ -210,11 +216,15 @@ th_status th_begin_spatial_span(th_writer *w, uint64_t time_ns,
                                 const th_state *initial, uint64_t *span_id_out /* may be null */);
 
 /* Records what differs between `before` and `after` as one transaction, and
- * nothing when nothing differs. A null `before` is the screen the writer has. */
+ * nothing when nothing differs. A null `before` is the screen the writer has.
+ * The transaction begins with a scroll when motion search finds rows drawn
+ * again a few rows higher or lower and the scroll saves cells (SPEC.md A15). */
 th_status th_diff_states(const th_state *before, const th_state *after,
                          uint8_t event_kind, th_writer *w, uint64_t time_ns);
-/* Record a whole-row move observed by the terminal emulator. Use ordinary
- * changes when the final state also modified a retained row. */
+/* As th_diff_states from the writer's screen, when the terminal emulator
+ * moved `count` rows from row `source` to row `dest`: that move is weighed
+ * with the one motion search finds, and the rows it moved may have changed
+ * since (SPEC.md A15). */
 th_status th_record_scroll(th_writer *w, const th_state *after, uint64_t time_ns,
                            uint32_t source, uint32_t destination, uint32_t count);
 /* Tells the writer the time. Call it while the screen is still, too: a
@@ -308,14 +318,15 @@ th_status th_reader_run_range(const th_reader *r, uint64_t run, uint64_t *first_
  * out may be null. */
 th_status th_seek_time(th_reader *r, uint64_t target_ns, th_seek_result *out);
 
-typedef enum { TH_SEEK_JOURNAL = 0, TH_SEEK_PATCH = 1, TH_SEEK_ANCHOR = 2 } th_seek_tier;
+typedef enum { TH_SEEK_JOURNAL = 0, TH_SEEK_BEAT = 1, TH_SEEK_ANCHOR = 2 } th_seek_tier;
 /* Reconstruct the event, beat, or group start at the target time. */
 th_status th_seek_time_tier(th_reader *r, uint64_t target_ns, th_seek_tier tier, th_seek_result *out);
 /* Advance elapsed wall time at a signed rate, clamped to the recording. */
 th_status th_advance_playhead(th_reader *r, uint64_t wall_delta_ns, double rate,
                              bool *defer_presentation_out, th_seek_result *out);
-/* The screen the last seek landed on. Borrowed: good until the next seek on
- * `r`, or until `r` is closed. */
+/* The screen the last seek landed on: the reader's own working screen, lent,
+ * not copied (SPEC.md A16). Good until the next call that changes `r` (a
+ * seek, a refresh, a layout or an export), or until `r` is closed. */
 th_status th_get_state(const th_reader *r, const th_state **state_out);
 
 typedef struct {

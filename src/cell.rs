@@ -116,16 +116,16 @@ impl Cell {
 ///
 /// Returns the normal form when `value` is such a blank and is not yet in it.
 pub fn normalized_blank(value: &[u8]) -> Result<Option<Vec<u8>>> {
-    let c = Cell::decode(value)?;
+    blank_normal_form(&Cell::decode(value)?).map(|c| c.encode()).transpose()
+}
+
+/// `normalized_blank` for a cell not yet encoded.
+pub fn blank_normal_form(c: &Cell) -> Option<Cell> {
     let shows_nothing = c.role == ROLE_EMPTY || (c.role == ROLE_LEADING && c.text == b" ");
-    if !shows_nothing || !c.style.plain_but_background() {
-        return Ok(None);
+    if !shows_nothing || !c.style.plain_but_background() || (c.role == ROLE_EMPTY && !c.meaningful) {
+        return None;
     }
-    if c.role == ROLE_EMPTY && !c.meaningful {
-        return Ok(None);
-    }
-    let erased = Cell { style: c.style, ..Cell::empty() };
-    Ok(Some(erased.encode()?))
+    Some(Cell { style: c.style, ..Cell::empty() })
 }
 
 pub const ROW_OPEN: u8 = 0;

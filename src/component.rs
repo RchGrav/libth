@@ -1,12 +1,11 @@
-//! §11 and §12.3: a component is one piece of content (a full capture, a
-//! beat's patch or journal, text, a slab of metadata), cut into pages of at
-//! most 64 KiB, each compressed on its own.
+//! §11 and §12.3: a component is one piece of content (a full capture, the
+//! journals of a group of seconds, text, a slab of metadata), cut into
+//! pages, each compressed on its own.
 //!
 //! Why pages: a reader takes one page without the rest, and a damaged page
-//! costs that page.
-//!
-//! Older patches and journals can use two captures as a compression prefix.
-//! New ones compress independently so decoding a patch needs only its pages.
+//! costs that page. Pages are 64 KiB, except a journal group's, which are
+//! 4 MiB: journals are read a group at a time, and seconds of journals
+//! compressed together take a fraction of the bytes they take apart.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,40 +26,19 @@ use crate::wire::{put_u16, put_u32, put_u64};
 use crate::{Error, Result};
 
 pub const STATE_ANCHOR: u16 = 1;
-pub const BEAT_PATCH: u16 = 2;
-pub const BEAT_JOURNAL: u16 = 3;
+/// Kind 2 is retired: version 2 stored a patch for each beat.
+pub const BEAT_GROUP: u16 = 3;
 pub const TEXT_BYTES: u16 = 4;
 pub const THEME: u16 = 5;
 pub const SIDECAR_SLAB: u16 = 6;
 
 pub const PAGE_SIZE: usize = 65_536;
+/// §11.1: the page size of a `BEAT_GROUP` component.
+pub const GROUP_PAGE_SIZE: usize = 4 << 20;
 pub const CODEC_STORED: u16 = 0;
 pub const CODEC_ZSTD: u16 = 1;
-const INDEPENDENT_BEAT: u16 = 1;
-/// §11.2: each capture gives at most this much to the reference.
-pub const PREFIX_CLAMP: usize = 2 * 1024 * 1024;
 /// §11.2 and §16.5: no frame may ask for a window above 8 MiB.
 pub const WINDOW_LOG_MAX: u32 = 23;
-
-/// The two captures a patch or journal is compressed against: where each is
-/// in the file, and its bytes.
-pub struct Anchors<'a> {
-    pub left_offset: u64,
-    pub left: &'a [u8],
-    pub right_offset: u64,
-    pub right: &'a [u8],
-}
-
-/// §11.2: the first 2 MiB of the left capture, then of the right.
-fn prefix(left: &[u8], right: &[u8]) -> Vec<u8> {
-    let (l, r) = (&left[..left.len().min(PREFIX_CLAMP)], &right[..right.len().min(PREFIX_CLAMP)]);
-    [l, r].concat()
-}
-
-/// Which kinds are compressed against captures, and which may not be.
-fn takes_anchors(kind: u16) -> bool {
-    kind == BEAT_PATCH || kind == BEAT_JOURNAL
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn page_payload(index: u32, codec: u16, uncompressed: &[u8], data: &[u8]) -> Vec<u8> {
@@ -91,45 +69,32 @@ pub fn component_payload(kind: u16, length: u64, left: u64, right: u64, pages: &
 /// component's offset, which is how everything else names it. `level` is the
 /// zstd level, 1 to 22.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn write_component(io: &mut dyn Storage, records: &mut RecordWriter, kind: u16, payload: &[u8], anchors: Option<&Anchors>, level: i32) -> Result<u64> {
-    if anchors.is_some() != takes_anchors(kind) {
-        return Err(Error::InvalidArg);
-    }
-    write_component_pages(io, records, kind, payload, anchors, level)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_beat_component(io: &mut dyn Storage, records: &mut RecordWriter, kind: u16, payload: &[u8], level: i32) -> Result<u64> {
-    if !takes_anchors(kind) {
-        return Err(Error::InvalidArg);
-    }
-    write_component_pages(io, records, kind, payload, None, level)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write_component_pages(io: &mut dyn Storage, records: &mut RecordWriter, kind: u16, payload: &[u8], anchors: Option<&Anchors>, level: i32) -> Result<u64> {
+pub fn write_component(io: &mut dyn Storage, records: &mut RecordWriter, kind: u16, payload: &[u8], level: i32) -> Result<u64> {
     let one_page = kind == THEME || kind == SIDECAR_SLAB;
-    if !(STATE_ANCHOR..=SIDECAR_SLAB).contains(&kind) || (one_page && payload.len() > PAGE_SIZE) {
+    if !known_kind(kind) || (one_page && payload.len() > PAGE_SIZE) {
         return Err(Error::InvalidArg);
     }
-    let reference = anchors.map(|a| prefix(a.left, a.right)).unwrap_or_default();
     let mut pages = Vec::new();
-    for (index, page) in payload.chunks(PAGE_SIZE).enumerate() {
-        let body = match compress(page, &reference, level)? {
+    for (index, page) in payload.chunks(page_size(kind)).enumerate() {
+        let body = match compress(page, level)? {
             Some(frame) => page_payload(index as u32, CODEC_ZSTD, page, &frame),
             None => page_payload(index as u32, CODEC_STORED, page, page),
         };
         pages.push(records.append(io, KIND_PAGE, &body)?);
     }
-    let (left, right) = anchors.map(|a| (a.left_offset, a.right_offset)).unwrap_or((0, 0));
-    let mut body = component_payload(kind, payload.len() as u64, left, right, &pages);
-    if takes_anchors(kind) && anchors.is_none() {
-        body[2..4].copy_from_slice(&INDEPENDENT_BEAT.to_le_bytes());
-    }
-    records.append(io, KIND_COMPONENT, &body)
+    records.append(io, KIND_COMPONENT, &component_payload(kind, payload.len() as u64, 0, 0, &pages))
 }
 
-/// One page of a component with no prefix (§11.1), checked.
+fn known_kind(kind: u16) -> bool {
+    matches!(kind, STATE_ANCHOR | BEAT_GROUP | TEXT_BYTES | THEME | SIDECAR_SLAB)
+}
+
+/// §11.1: the most uncompressed bytes a page of `kind` holds.
+pub fn page_size(kind: u16) -> usize {
+    if kind == BEAT_GROUP { GROUP_PAGE_SIZE } else { PAGE_SIZE }
+}
+
+/// One page of a component (§11.1), checked.
 fn decode_page(io: &dyn Storage, at: u64, named_by: u64, index: u32) -> Result<Vec<u8>> {
     let (page_header, page) = read_record(io, at, named_by)?;
     let mut p = Reader::new(&page);
@@ -140,7 +105,7 @@ fn decode_page(io: &dyn Storage, at: u64, named_by: u64, index: u32) -> Result<V
     }
     let bytes = match codec {
         CODEC_STORED if data.len() == size => data.to_vec(),
-        CODEC_ZSTD => decompress(data, &[], size)?,
+        CODEC_ZSTD => decompress(data, size)?,
         _ => return Err(Error::Corrupt),
     };
     if crc32c(&bytes) != crc {
@@ -149,11 +114,13 @@ fn decode_page(io: &dyn Storage, at: u64, named_by: u64, index: u32) -> Result<V
     Ok(bytes)
 }
 
-/// Reads components, keeping the captures it has decoded: every patch and
-/// journal of a second needs the same two.
+/// Reads components, keeping the captures and journal groups it has
+/// decoded: seeking near a checkpoint reads its capture again and again, and
+/// playing a group of seconds reads its journals beat by beat.
 #[derive(Default)]
 pub struct ComponentReader {
     anchors: HashMap<u64, Arc<Vec<u8>>>,
+    groups: HashMap<u64, Arc<Vec<u8>>>,
     /// Slabs and pages of text decoded lately. Why: a screen of lines reads
     /// the same few slabs and pages again and again while it scrolls.
     recent: HashMap<u64, Arc<Vec<u8>>>,
@@ -163,6 +130,9 @@ pub struct ComponentReader {
 const RECENT_MAX: usize = 512;
 /// How many full captures are kept decoded at once so long playback stays bounded.
 const ANCHORS_MAX: usize = 16;
+/// How many journal groups are kept decoded: up to 4 MiB each, and playback
+/// moves between neighbors.
+const GROUPS_MAX: usize = 4;
 
 impl ComponentReader {
     /// The component at `offset`, which must be of kind `want`. `end` is
@@ -177,6 +147,11 @@ impl ComponentReader {
                 return Ok(known.clone());
             }
         }
+        if want == BEAT_GROUP {
+            if let Some(known) = self.groups.get(&offset) {
+                return Ok(known.clone());
+            }
+        }
         if want == SIDECAR_SLAB {
             if let Some(known) = self.recent.get(&offset) {
                 return Ok(known.clone());
@@ -188,21 +163,12 @@ impl ComponentReader {
         let one_page = kind == THEME || kind == SIDECAR_SLAB;
         // §16.1: everything a record names lies before it.
         let behind = |o: u64| (FILE_HEADER_LEN..offset).contains(&o);
-        let anchors_ok = match (flags, takes_anchors(kind)) {
-            (0, true) => behind(left) && behind(right),
-            (0, false) | (INDEPENDENT_BEAT, true) => left == 0 && right == 0,
-            _ => false,
-        };
-        let known = (STATE_ANCHOR..=SIDECAR_SLAB).contains(&kind);
-        if header.kind != KIND_COMPONENT || !known || kind != want || !anchors_ok || r.remaining() != 8 * page_count as usize || (one_page && page_count != 1) {
+        // §11.2: every page is compressed on its own; no component names a
+        // capture to be read with.
+        if header.kind != KIND_COMPONENT || !known_kind(kind) || kind != want || flags != 0 || left != 0 || right != 0
+            || r.remaining() != 8 * page_count as usize || (one_page && page_count != 1) {
             return Err(Error::Corrupt);
         }
-        let reference = if left != 0 {
-            let (l, r) = (self.read(io, left, offset, STATE_ANCHOR)?, self.read(io, right, offset, STATE_ANCHOR)?);
-            prefix(&l, &r)
-        } else {
-            Vec::new()
-        };
         // Grown page by page: the length the record claims is not trusted
         // with an allocation until the pages have borne it out.
         let mut out = Vec::new();
@@ -215,12 +181,12 @@ impl ComponentReader {
             let mut p = Reader::new(&page);
             let (page_index, codec, reserved, size, crc) = (p.u32()?, p.u16()?, p.u16()?, p.u32()? as usize, p.u32()?);
             let data = p.bytes(p.remaining())?;
-            if page_header.kind != KIND_PAGE || page_index != index || reserved != 0 || !(1..=PAGE_SIZE).contains(&size) {
+            if page_header.kind != KIND_PAGE || page_index != index || reserved != 0 || !(1..=page_size(kind)).contains(&size) {
                 return Err(Error::Corrupt);
             }
             let bytes = match codec {
                 CODEC_STORED if data.len() == size => data.to_vec(),
-                CODEC_ZSTD => decompress(data, &reference, size)?,
+                CODEC_ZSTD => decompress(data, size)?,
                 _ => return Err(Error::Corrupt),
             };
             if crc32c(&bytes) != crc {
@@ -240,6 +206,12 @@ impl ComponentReader {
         }
         if kind == SIDECAR_SLAB {
             self.remember(offset, out.clone());
+        }
+        if kind == BEAT_GROUP {
+            if self.groups.len() >= GROUPS_MAX {
+                self.groups.clear();
+            }
+            self.groups.insert(offset, out.clone());
         }
         Ok(out)
     }
@@ -299,6 +271,7 @@ impl ComponentReader {
     /// Lets go of the captures kept, when the reader has moved on.
     pub fn forget(&mut self) {
         self.anchors.clear();
+        self.groups.clear();
         self.recent.clear();
     }
 }

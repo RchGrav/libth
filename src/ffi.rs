@@ -14,7 +14,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use crate::cell::{Cell, Cursor, RowMeta};
-use crate::change::{diff, diff_after_scroll};
+use crate::change::{diff_after_scroll, diff_with_scrolls};
 use crate::io::Storage;
 use crate::key::Key;
 use crate::state::State;
@@ -160,7 +160,9 @@ pub struct th_writer_cfg {
     pub zstd_level: c_int,
 }
 
-/// The screen state owns the bytes lent by `th_state_get_cell`.
+/// The screen state owns the bytes lent by `th_state_get_cell`. Laid out as
+/// a `State`, so a reader can lend its own screen as one (`th_get_state`).
+#[repr(transparent)]
 pub struct th_state {
     pub(crate) state: State,
 }
@@ -393,7 +395,7 @@ pub unsafe extern "C" fn th_begin_spatial_span(w: *mut th_writer, time_ns: u64, 
 /// `before` may be null, and then it is the screen the writer has: what the
 /// open span holds after everything recorded so far. Why (filled in; §17
 /// takes two states): a host that hands over both must copy the whole screen
-/// for every read from its terminal. With the writer's own state as the
+/// for every recording. With the writer's own state as the
 /// before, the host keeps one state and changes only the cells that changed.
 #[no_mangle]
 pub unsafe extern "C" fn th_diff_states(before: *const th_state, after: *const th_state, event_kind: u8, w: *mut th_writer, time_ns: u64) -> c_int {
@@ -403,8 +405,8 @@ pub unsafe extern "C" fn th_diff_states(before: *const th_state, after: *const t
             return Err(Error::InvalidArg);
         }
         let changes = match before.as_ref() {
-            Some(b) => diff(&b.state, &after.state),
-            None => diff(w.w.state().ok_or(Error::InvalidArg)?, &after.state),
+            Some(b) => diff_with_scrolls(&b.state, &after.state),
+            None => diff_with_scrolls(w.w.state().ok_or(Error::InvalidArg)?, &after.state),
         };
         if changes.is_empty() {
             return Ok(());

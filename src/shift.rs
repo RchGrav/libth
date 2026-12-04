@@ -8,7 +8,6 @@
 use crate::cell::{normalized_blank, RowMeta, ROW_SPATIAL};
 use crate::key::{Key, KIND_CELL, KIND_ROW};
 use crate::state::State;
-use crate::wire::{put_blob, put_i32, put_u32, Reader};
 use crate::{Error, Result};
 
 pub type Entries = Vec<(Key, Vec<u8>)>;
@@ -28,53 +27,29 @@ pub struct RowShift {
 }
 
 impl RowShift {
-    /// An observed whole-row move can be encoded as one change when the
-    /// retained rows are identical at their new positions.
-    pub(crate) fn observed(before: &State, after: &State, source: u32, dest: u32, count: u32) -> Option<Self> {
+    /// The scroll that moves `count` rows of the active buffer from row
+    /// `source` to row `dest`: the rows it uncovers come from `after`, and
+    /// the rows it pushes out are kept from `before` so it can be undone.
+    /// The moved rows need not be the same in both: the caller records what
+    /// differs after the scroll. None when the move does not fit the screen
+    /// or the two states differ in size or active buffer.
+    pub(crate) fn between(before: &State, after: &State, source: u32, dest: u32, count: u32) -> Option<Self> {
         let (cols, rows) = before.dims();
         let buffer = before.active_buffer();
         let distance = source.abs_diff(dest);
-        let source_end = source.checked_add(count)?;
-        let dest_end = dest.checked_add(count)?;
-        if distance == 0 || count < distance.saturating_mul(2) || source_end.max(dest_end) > rows
-            || after.dims() != (cols, rows) || after.active_buffer() != buffer
-        {
-            return None;
-        }
-        let same_metas = before.map.range(Key::row(buffer, source)..Key::row(buffer, source_end))
-            .map(|(_, value)| value)
-            .eq(after.map.range(Key::row(buffer, dest)..Key::row(buffer, dest_end)).map(|(_, value)| value));
-        let same_cells = before.map.range(Key::cell(buffer, source, 0)..Key::cell(buffer, source_end, 0))
-            .map(|(_, value)| value)
-            .eq(after.map.range(Key::cell(buffer, dest, 0)..Key::cell(buffer, dest_end, 0)).map(|(_, value)| value));
-        if !same_metas || !same_cells {
+        let end = source.max(dest).checked_add(count)?;
+        if distance == 0 || count == 0 || end > rows || after.dims() != (cols, rows) || after.active_buffer() != buffer {
             return None;
         }
         let top = source.min(dest);
-        let bottom = source_end.max(dest_end);
-        let region = Key::cell(buffer, top, 0)..Key::cell(buffer, bottom, 0);
-        let metas = Key::row(buffer, top)..Key::row(buffer, bottom);
-        if before.map.range(region.clone()).eq(after.map.range(region))
-            && before.map.range(metas.clone()).eq(after.map.range(metas))
-        {
-            return None;
-        }
-        let (evicted, inserted) = if dest < source {
-            (top, bottom - distance)
-        } else {
-            (bottom - distance, top)
-        };
-        let entries = |state: &State, first: u32| {
-            let end = first + distance;
-            state.map.range(Key::row(buffer, first)..Key::row(buffer, end))
-                .chain(state.map.range(Key::cell(buffer, first, 0)..Key::cell(buffer, end, 0)))
-                .map(|(key, value)| (*key, value.clone()))
-                .collect()
+        let (out, inn) = moved_rows(top, end - 1, dest as i32 - source as i32, distance);
+        let entries = |state: &State, rows: (u32, u32)| -> Option<Entries> {
+            row_keys(buffer, rows, cols).map(|key| state.get(&key).map(|v| (key, v.to_vec()))).collect()
         };
         Some(Self {
-            buffer, top_row: top, bottom_row: bottom - 1,
+            buffer, top_row: top, bottom_row: end - 1,
             delta_rows: dest as i32 - source as i32,
-            evicted: entries(before, evicted), inserted: entries(after, inserted),
+            evicted: entries(before, out)?, inserted: entries(after, inn)?,
         })
     }
 
@@ -114,12 +89,8 @@ impl RowShift {
     fn run(&self, s: &mut State, d: i32, leaving: &Entries, arriving: &Entries) -> Result<()> {
         let (cols, k) = self.check(s)?;
         let (top, bottom) = (self.top_row, self.bottom_row);
-        // Moving up, rows leave at the top and arrive at the bottom.
-        let (out, inn, kept) = if d < 0 {
-            ((top, top + k - 1), (bottom + 1 - k, bottom), top + k..bottom + 1)
-        } else {
-            ((bottom + 1 - k, bottom), (top, top + k - 1), top..bottom + 1 - k)
-        };
+        let (out, inn) = moved_rows(top, bottom, d, k);
+        let kept = if d < 0 { top + k..bottom + 1 } else { top..bottom + 1 - k };
         whole_rows(leaving, self.buffer, out, cols)?;
         whole_rows(arriving, self.buffer, inn, cols)?;
         // Every check comes before the first write, so a refused scroll
@@ -177,40 +148,24 @@ impl RowShift {
         }
         Ok(())
     }
+}
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(crate::change::OP_ROW_SHIFT);
-        out.push(self.buffer);
-        put_u32(out, self.top_row);
-        put_u32(out, self.bottom_row);
-        put_i32(out, self.delta_rows);
-        for list in [&self.evicted, &self.inserted] {
-            put_u32(out, list.len() as u32);
-            for (key, value) in list {
-                key.put(out);
-                put_blob(out, value);
-            }
-        }
+/// The rows a scroll of `d` rows inside `top..=bottom` pushes out and the
+/// rows it uncovers, first and last of each, `k` being `|d|`. Moving up,
+/// rows leave at the top and arrive at the bottom.
+pub(crate) fn moved_rows(top: u32, bottom: u32, d: i32, k: u32) -> ((u32, u32), (u32, u32)) {
+    if d < 0 {
+        ((top, top + k - 1), (bottom + 1 - k, bottom))
+    } else {
+        ((bottom + 1 - k, bottom), (top, top + k - 1))
     }
+}
 
-    /// Reads what follows the op byte.
-    pub fn decode(r: &mut Reader) -> Result<RowShift> {
-        let (buffer, top_row, bottom_row, delta_rows) = (r.u8()?, r.u32()?, r.u32()?, r.i32()?);
-        let mut lists = [Vec::new(), Vec::new()];
-        for list in &mut lists {
-            let count = r.u32()? as usize;
-            // An entry is at least a key and a length: a count the bytes
-            // cannot hold is refused before anything is allocated for it.
-            if count > r.remaining() / (Key::LEN + 4) {
-                return Err(Error::Corrupt);
-            }
-            for _ in 0..count {
-                list.push((Key::get(r)?, r.blob()?.to_vec()));
-            }
-        }
-        let [evicted, inserted] = lists;
-        Ok(RowShift { buffer, top_row, bottom_row, delta_rows, evicted, inserted })
-    }
+/// The keys of rows `first..=last` of `buffer`, in key order: each row's
+/// metadata, then every cell, row by row (§6.1).
+pub(crate) fn row_keys(buffer: u8, (first, last): (u32, u32), cols: u32) -> impl Iterator<Item = Key> {
+    let metas = (first..=last).map(move |row| Key::row(buffer, row));
+    metas.chain((first..=last).flat_map(move |row| (0..cols).map(move |col| Key::cell(buffer, row, col))))
 }
 
 /// `entries` is exactly the rows `first..=last` of `buffer`: each row's
@@ -221,9 +176,7 @@ fn whole_rows(entries: &Entries, buffer: u8, (first, last): (u32, u32), cols: u3
     if entries.len() != rows * (cols as usize + 1) {
         return Err(Error::Corrupt);
     }
-    let metas = (first..=last).map(|row| Key::row(buffer, row));
-    let cells = (first..=last).flat_map(|row| (0..cols).map(move |col| Key::cell(buffer, row, col)));
-    if metas.chain(cells).zip(entries).all(|(want, (have, _))| want == *have) {
+    if row_keys(buffer, (first, last), cols).zip(entries).all(|(want, (have, _))| want == *have) {
         Ok(())
     } else {
         Err(Error::Corrupt)

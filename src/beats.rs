@@ -3,9 +3,11 @@
 //!
 //! This is the part of the writer that needs no file. It takes transactions
 //! as they happen and gives back whole seconds: the full capture at each
-//! end, and for each of the sixteen beats its journal (every step, in order,
-//! for slow motion and reverse) and its patch (the net change, for seeking).
-//! Writing them to an archive is the container's work (phase 3).
+//! end, and for each of the sixteen beats its journal (every step, in order)
+//! and its patch (the net change). The archive stores the journals; the
+//! writer uses the patches to build the capture at a checkpoint, and does
+//! not store them (§6.4). Writing them to an archive is the container's
+//! work (phase 3).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,7 +26,7 @@ pub const DEFAULT_SEAL_DELAY_NS: u64 = 2 * SECOND_NS;
 
 pub struct SealedBeat {
     /// §6.4: the net change across the beat, one change per key, in key
-    /// order. Empty when the beat changed nothing.
+    /// order. Empty when the beat changed nothing. Kept in memory only.
     pub patch: Vec<Change>,
     /// §6.2: every transaction of the beat, in order.
     pub journal: Vec<Transaction>,

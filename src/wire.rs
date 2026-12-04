@@ -63,6 +63,23 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// An unsigned LEB128 number (`put_varint`). More than ten bytes, or a
+    /// tenth byte past the 64th bit, is damage.
+    pub fn varint(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        for i in 0..10 {
+            let b = self.u8()?;
+            if i == 9 && b > 1 {
+                return Err(Error::Corrupt);
+            }
+            value |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(Error::Corrupt)
+    }
+
     /// A record that is read must be read to its end: bytes left over mean
     /// the record is not what its length said.
     pub fn finish(&self) -> Result<()> {
@@ -72,6 +89,16 @@ impl<'a> Reader<'a> {
             Err(Error::Corrupt)
         }
     }
+}
+
+/// An unsigned LEB128 number: seven bits a byte, low bits first, the high
+/// bit set on every byte but the last.
+pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
 }
 
 pub fn put_u16(out: &mut Vec<u8>, v: u16) {

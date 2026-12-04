@@ -152,7 +152,7 @@ impl Packer<'_> {
         if self.slab.buf.is_empty() {
             return Ok(());
         }
-        let at = write_component(self.io, self.records, SIDECAR_SLAB, &self.slab.buf, None, self.level)?;
+        let at = write_component(self.io, self.records, SIDECAR_SLAB, &self.slab.buf, self.level)?;
         if at >= 1 << 48 {
             return Err(Error::BudgetExceeded); // a slab_ref holds 48 bits of offset
         }
@@ -223,7 +223,7 @@ impl<S: Storage> Writer<S> {
             return Ok(*id);
         }
         let id = self.book.next_theme;
-        let at = write_component(&mut self.io, &mut self.records, THEME, theme, None, self.cfg.zstd_level)?;
+        let at = write_component(&mut self.io, &mut self.records, THEME, theme, self.cfg.zstd_level)?;
         self.catalog.insert(&self.io, self.committed_end, Entry { key: (OBJECT_THEME, id as u64), target: at, aux: 0 })?;
         self.book.themes.insert(theme.to_vec(), id);
         self.book.next_theme += 1;
@@ -384,7 +384,7 @@ impl<S: Storage> Writer<S> {
             starts.push(bytes.len() as u64);
             bytes.extend_from_slice(&l.text);
         }
-        let text_at = if bytes.is_empty() { 0 } else { write_component(&mut self.io, &mut self.records, TEXT_BYTES, &bytes, None, level)? };
+        let text_at = if bytes.is_empty() { 0 } else { write_component(&mut self.io, &mut self.records, TEXT_BYTES, &bytes, level)? };
         let mut p = Packer { io: &mut self.io, records: &mut self.records, level, slab: Slab::default(), version_refs: vec![0; pending.len()], link_refs: Vec::new() };
         for (id, id_param, uri) in std::mem::take(&mut self.book.pending_links) {
             let mut e = Vec::new();

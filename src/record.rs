@@ -27,10 +27,16 @@ pub const KIND_COMMIT: u16 = 7;
 /// archive has no right to (§16).
 pub const MAX_PAYLOAD: u64 = 64 * 1024 * 1024;
 
+/// §12.1. Version 4 writes each transaction's changes in planes (§6.2,
+/// A15). Version 3 wrote anchors with their cells in planes (§5.2) and the
+/// journals of a second, or of the seconds between two checkpoints, as one
+/// group (§12.3). Earlier versions are not read.
+pub const FILE_VERSION: u16 = 4;
+
 pub fn write_file_header(io: &mut dyn Storage, session_id: &[u8; 16]) -> Result<()> {
     let mut h = Vec::with_capacity(FILE_HEADER_LEN as usize);
     h.extend_from_slice(FILE_MAGIC);
-    h.extend_from_slice(&1u16.to_le_bytes()); // version
+    h.extend_from_slice(&FILE_VERSION.to_le_bytes());
     h.extend_from_slice(&(FILE_HEADER_LEN as u16).to_le_bytes());
     h.extend_from_slice(&0u32.to_le_bytes()); // flags
     h.extend_from_slice(session_id);
@@ -47,7 +53,7 @@ pub fn read_file_header(io: &dyn Storage) -> Result<[u8; 16]> {
         return Err(Error::Corrupt);
     }
     // A later version is not damage: it is a file this reader cannot read.
-    if u16::from_le_bytes([h[8], h[9]]) != 1 || u16::from_le_bytes([h[10], h[11]]) != FILE_HEADER_LEN as u16 || h[12..16] != [0; 4] {
+    if u16::from_le_bytes([h[8], h[9]]) != FILE_VERSION || u16::from_le_bytes([h[10], h[11]]) != FILE_HEADER_LEN as u16 || h[12..16] != [0; 4] {
         return Err(Error::Unsupported);
     }
     Ok(h[16..32].try_into().unwrap())

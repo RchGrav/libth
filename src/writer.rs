@@ -4,17 +4,18 @@
 //!
 //! Logical text (§7) is in `lines.rs`: a span is spatial or logical.
 
-use crate::beats::{SealedBeat, SealedGop, SpanRecorder, DEFAULT_SEAL_DELAY_NS};
+use crate::beats::{SpanRecorder, DEFAULT_SEAL_DELAY_NS};
 use crate::btree::{Entry, Tree, TreeWriter, TREE_CATALOG, TREE_SPATIAL_TIMELINE};
 use crate::commit::{recover, write_commit, Commit};
-use crate::component::{write_beat_component, write_component, BEAT_JOURNAL, BEAT_PATCH, STATE_ANCHOR};
-use crate::gop::{encode_journal, encode_patch, BeatRef, GopRecord, Numbered, RunRecord, SpanRecord, REPR_SPATIAL, STILL_OPEN};
+use crate::component::{write_component, STATE_ANCHOR};
+use crate::gop::{RunRecord, SpanRecord, REPR_SPATIAL, STILL_OPEN};
 use crate::io::Storage;
 use crate::lines::LineBook;
-use crate::record::{read_file_header, write_file_header, RecordWriter, FILE_HEADER_LEN, KIND_GOP, KIND_RUN, KIND_SPAN};
+use crate::record::{read_file_header, write_file_header, RecordWriter, FILE_HEADER_LEN, KIND_RUN, KIND_SPAN};
 use crate::state::State;
-use crate::txn::{Transaction, EVENT_RESIZE};
-use crate::{Error, Result, BEATS_PER_GOP, BEAT_NS, SECOND_NS};
+use crate::txn::Transaction;
+
+use crate::{Error, Result, SECOND_NS};
 
 pub use crate::btree::{OBJECT_RUN, OBJECT_SPAN};
 
@@ -27,12 +28,16 @@ pub struct WriterConfig {
     pub seal_delay_ns: u64,
     /// Minimum seconds between checkpoints triggered by screen changes.
     pub keyframe_seconds: u32,
+    /// Hold the seconds between checkpoints and compress their journals as
+    /// one group (an export). Off, each portion of a second gets a group of
+    /// its own, so a live recording loses nothing it has sealed.
+    pub grouped: bool,
 }
 
 impl Default for WriterConfig {
     fn default() -> Self {
         // Level 3 is zstd's own default: quick, and most of the gain.
-        WriterConfig { session_id: [0; 16], zstd_level: 3, seal_delay_ns: DEFAULT_SEAL_DELAY_NS, keyframe_seconds: 1 }
+        WriterConfig { session_id: [0; 16], zstd_level: 3, seal_delay_ns: DEFAULT_SEAL_DELAY_NS, keyframe_seconds: 16, grouped: false }
     }
 }
 
@@ -56,9 +61,16 @@ pub struct Writer<S: Storage> {
     /// The open span, its recorder, and its most recent checkpoint.
     pub(crate) span: Option<SpanRecord>,
     pub(crate) recorder: Option<SpanRecorder>,
-    anchor: u64,
-    checkpoint_beat: u64,
-    previous_patch_group: u64,
+    pub(crate) anchor: u64,
+    pub(crate) checkpoint_beat: u64,
+    /// Journal bytes written since the latest checkpoint, and the bytes of
+    /// that checkpoint's capture (§9.1, A12).
+    pub(crate) journal_bytes: u64,
+    pub(crate) capture_bytes: u64,
+    pub(crate) previous_group: u64,
+    /// Portions of seconds sealed but not yet written, and their journals.
+    pub(crate) pending: Vec<crate::writer_gop::PendingPart>,
+    pub(crate) group: Vec<u8>,
     pub(crate) last_ns: u64,
     /// Logical lines (§7): those still held, and the versions to write.
     pub(crate) book: LineBook,
@@ -111,7 +123,11 @@ impl<S: Storage> Writer<S> {
             recorder: None,
             anchor: 0,
             checkpoint_beat: 0,
-            previous_patch_group: 0,
+            journal_bytes: 0,
+            capture_bytes: 0,
+            previous_group: 0,
+            pending: Vec::new(),
+            group: Vec::new(),
             io,
             cfg,
         };
@@ -200,7 +216,7 @@ impl<S: Storage> Writer<S> {
         self.at(time_ns)?;
         let recorder = SpanRecorder::new(time_ns, initial, self.cfg.seal_delay_ns)?.skip_idle();
         let bytes = recorder.state().encode_anchor();
-        let anchor = write_component(&mut self.io, &mut self.records, STATE_ANCHOR, &bytes, None, self.cfg.zstd_level)?;
+        let anchor = write_component(&mut self.io, &mut self.records, STATE_ANCHOR, &bytes, self.cfg.zstd_level)?;
         let record = SpanRecord { span_id: self.next_span, run_id, start_ns: time_ns, end_ns: STILL_OPEN, representation: REPR_SPATIAL, initial_state_offset: anchor };
         let sequence = self.records.next_sequence;
         let at = self.records.append(&mut self.io, KIND_SPAN, &record.encode())?;
@@ -210,7 +226,8 @@ impl<S: Storage> Writer<S> {
         self.next_span += 1;
         (self.span, self.recorder, self.anchor) = (Some(record), Some(recorder), anchor);
         self.checkpoint_beat = 0;
-        self.previous_patch_group = 0;
+        (self.journal_bytes, self.capture_bytes) = (0, bytes.len() as u64);
+        self.previous_group = 0;
         Ok(record.span_id)
     }
 
@@ -251,104 +268,6 @@ impl<S: Storage> Writer<S> {
         Ok(())
     }
 
-    fn seal_due(&mut self, time_ns: u64) -> Result<()> {
-        let Some(recorder) = self.recorder.as_mut() else { return Ok(()) };
-        let sealed = recorder.advance(time_ns)?;
-        let mut wrote = false;
-        for gop in sealed {
-            wrote |= self.write_gop(gop)?;
-        }
-        // A commit at each second written (filled in; the review of
-        // 2026-11-27, finding 4): a reader in another process sees a second
-        // as soon as it is whole, and a crash costs no second already sealed.
-        if wrote {
-            self.commit()?;
-        }
-        Ok(())
-    }
-
-    fn write_gop(&mut self, mut gop: SealedGop) -> Result<bool> {
-        self.through_ns = gop.end_ns;
-        let interval = u64::from(self.cfg.keyframe_seconds * BEATS_PER_GOP);
-        let mut first_beat = 0;
-        let mut checkpoint_state = None;
-        let mut wrote = false;
-        while !gop.beats.is_empty() {
-            let absolute = gop.gop_index * u64::from(BEATS_PER_GOP) + first_beat;
-            let checkpoint = gop.beats.iter().enumerate().position(|(i, beat)| {
-                beat.journal.iter().any(|tx| tx.event_kind == EVENT_RESIZE)
-                    || (!beat.patch.is_empty() && absolute + i as u64 + 1 - self.checkpoint_beat >= interval)
-            });
-            let count = checkpoint.map_or(gop.beats.len(), |i| i + 1);
-            let beats: Vec<_> = gop.beats.drain(..count).collect();
-            let anchor = if checkpoint.is_none() {
-                None
-            } else if gop.beats.is_empty() {
-                Some(gop.right.as_ref())
-            } else {
-                let state = checkpoint_state.get_or_insert_with(|| (*gop.left).clone());
-                for change in beats.iter().flat_map(|beat| &beat.patch) {
-                    change.apply(state).map_err(|_| Error::Corrupt)?;
-                }
-                Some(&*state)
-            };
-            let start = gop.start_ns + first_beat * BEAT_NS;
-            let end = (start + count as u64 * BEAT_NS).min(gop.end_ns);
-            wrote |= self.write_gop_part(gop.gop_index, start, end, beats, anchor)?;
-            if checkpoint.is_some() {
-                self.checkpoint_beat = absolute + count as u64;
-            }
-            first_beat += count as u64;
-        }
-        Ok(wrote)
-    }
-
-    pub(crate) fn write_gop_part(&mut self, gop_index: u64, start_ns: u64, end_ns: u64,
-                      sealed: Vec<SealedBeat>, checkpoint: Option<&State>) -> Result<bool> {
-        if sealed.iter().all(|b| b.journal.is_empty()) {
-            return Ok(false);
-        }
-        let span_id = self.span.as_ref().ok_or(Error::InvalidArg)?.span_id;
-        let level = self.cfg.zstd_level;
-        let right_offset = if let Some(state) = checkpoint {
-            write_component(&mut self.io, &mut self.records, STATE_ANCHOR, &state.encode_anchor(), None, level)?
-        } else { 0 };
-        let mut beats = [BeatRef::default(); BEATS_PER_GOP as usize];
-        for (slot, beat) in beats.iter_mut().zip(sealed) {
-            if beat.journal.is_empty() {
-                continue;
-            }
-            // A transaction gets its number when it is written, after the
-            // sweep: one the sweep emptied never takes a number.
-            let journal: Vec<Numbered> = beat
-                .journal
-                .into_iter()
-                .map(|tx| {
-                    self.ordinal += 1;
-                    (self.ordinal, tx)
-                })
-                .collect();
-            slot.event_count = journal.len() as u64;
-            slot.journal_offset = write_beat_component(&mut self.io, &mut self.records, BEAT_JOURNAL, &encode_journal(&journal), level)?;
-            if !beat.patch.is_empty() {
-                slot.patch_offset = write_beat_component(&mut self.io, &mut self.records, BEAT_PATCH, &encode_patch(&beat.patch), level)?;
-            }
-        }
-        let record = GopRecord { span_id, gop_index, start_ns, end_ns, left_anchor_offset: self.anchor,
-                                 right_anchor_offset: right_offset,
-                                 previous_patch_group: self.previous_patch_group, beats };
-        let sequence = self.records.next_sequence;
-        let at = self.records.append(&mut self.io, KIND_GOP, &record.encode())?;
-        self.timeline.insert(&self.io, self.committed_end, Entry { key: (start_ns, sequence), target: at, aux: record.span_id })?;
-        if checkpoint.is_some() {
-            self.anchor = right_offset;
-            self.previous_patch_group = 0;
-        } else if beats.iter().any(|beat| beat.patch_offset != 0) {
-            self.previous_patch_group = at;
-        }
-        Ok(true)
-    }
-
     /// The span ends: its open seconds are sealed and written, the last one
     /// cut to the span (§9.3), and its record gets its end.
     pub fn end_span(&mut self, time_ns: u64) -> Result<()> {
@@ -362,6 +281,7 @@ impl<S: Storage> Writer<S> {
                 self.write_gop(gop)?;
             }
         }
+        self.flush_group(None)?;
         let mut record = self.span.take().ok_or(Error::InvalidArg)?;
         record.end_ns = time_ns;
         // §12.4: the ended record goes in the catalog only. The timeline
@@ -387,6 +307,7 @@ impl<S: Storage> Writer<S> {
 
     /// §14: makes everything written so far reachable. Nothing is, before.
     pub fn commit(&mut self) -> Result<()> {
+        self.flush_group(None)?;
         self.flush_lines()?;
         // In a logical span every line is written by now: the archive is
         // whole up to the last moment the writer was told.

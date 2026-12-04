@@ -1,12 +1,16 @@
-//! Repack a selected range with the archive writer. Each spatial group
-//! retains its native patches and journals except at the cut boundaries.
+//! Repack a selected range with the archive writer. Each spatial portion
+//! keeps its journals, cut at the ends of the range. The export places its
+//! own checkpoints and compresses the journals between two of them as one
+//! group, at a higher level than a live recording can afford.
 use crate::beats::SealedBeat;
 use crate::btree::{Tree, TREE_TEXT_TIMELINE};
-use crate::change::diff;
 use crate::gop::{GopRecord, SpanRecord, REPR_LOGICAL};
+use crate::journal::journal_size;
 use crate::io::{FileStorage, Storage};
 use crate::reader::{Reader, SeekTier};
+use crate::state::State;
 use crate::text::{Entry, Glyph, LineVersion, ENDING_OPEN};
+use crate::txn::EVENT_RESIZE;
 use crate::writer::{Writer, WriterConfig};
 use crate::{Error, Result, BEAT_NS, SECOND_NS};
 use std::collections::BTreeMap;
@@ -14,6 +18,23 @@ use std::fs::File;
 
 const VIEWPORT_COLS: u32 = 80;
 const VIEWPORT_ROWS: u32 = 24;
+/// zstd level of an export. Measured on a 64-minute recording: level 19
+/// stores its journals in 1.16 MB against 1.50 MB at level 9, and takes
+/// about 12 seconds longer.
+const EXPORT_LEVEL: i32 = 19;
+/// An export checkpoints once this long has passed since the last one, at
+/// the end of the next portion with changes: portions are at most a second,
+/// so checkpoints are at most 16 seconds of changes apart.
+const CHECKPOINT_AFTER_NS: u64 = 15 * SECOND_NS;
+
+impl<S: Storage> Reader<S> {
+    /// Writes the moments `start..=end` as a standalone archive into `file`,
+    /// which must be empty, readable and writable. `progress` hears how far
+    /// the export has got.
+    pub fn export(&mut self, file: File, start: u64, end: u64, progress: impl FnMut(u64)) -> Result<()> {
+        export(self, file, start, end, progress)
+    }
+}
 
 pub(crate) fn export<S: Storage>(
     source: &mut Reader<S>,
@@ -25,7 +46,7 @@ pub(crate) fn export<S: Storage>(
     if end < start || end > source.committed_through_ns() {
         return Err(Error::InvalidArg);
     }
-    let cfg = WriterConfig::default();
+    let cfg = WriterConfig { zstd_level: EXPORT_LEVEL, grouped: true, ..WriterConfig::default() };
     let mut writer = Writer::open(FileStorage::new(file), cfg)?;
     let first = source.span_at_or_before(start)?;
     let run = source.run(first.run_id)?;
@@ -92,6 +113,7 @@ fn spatial<S: Storage>(
     } else {
         source.seek_tier_once(from, SeekTier::Journal)?.state
     };
+    let mut track = Track { state: initial.clone(), checkpoint_ns: from };
     writer.begin_spatial_span(from, initial)?;
     for entry in groups {
         let (header, payload) = crate::record::read_record(&source.io, entry.target, source.end)?;
@@ -105,15 +127,23 @@ fn spatial<S: Storage>(
         if gop.span_id != span.span_id || gop.start_ns != entry.key.0 {
             return Err(Error::Corrupt);
         }
-        write_group(source, writer, gop, entry.target, from, to)?;
+        write_group(source, writer, &mut track, gop, entry.target, from, to)?;
         progress(gop.end_ns.min(to));
     }
     writer.end_span(to)
 }
 
+/// The screen at the end of what the export has written, and when its last
+/// checkpoint was.
+struct Track {
+    state: State,
+    checkpoint_ns: u64,
+}
+
 fn write_group<S: Storage>(
     source: &mut Reader<S>,
     writer: &mut Writer<FileStorage>,
+    track: &mut Track,
     gop: GopRecord,
     offset: u64,
     from: u64,
@@ -121,6 +151,8 @@ fn write_group<S: Storage>(
 ) -> Result<()> {
     let mut beats = Vec::new();
     let mut group_start = from.max(gop.start_ns);
+    let mut resized = false;
+    let mut bytes = 0;
     for index in 0..gop.beat_count() {
         let start = gop.start_ns + u64::from(index) * BEAT_NS;
         let stop = (start + BEAT_NS).min(gop.end_ns);
@@ -130,16 +162,9 @@ fn write_group<S: Storage>(
         let cut_start = start.max(from);
         let cut_end = stop.min(to);
         let mut journal = source.journal(&gop, offset, index)?;
-        let slot = gop.beats[index as usize];
-        let patch = if cut_start != start
-            || cut_end != stop
-            || (cut_start == from && slot.event_count != 0)
-        {
-            let before = if cut_start == from {
-                source.seek_tier_once(cut_start, SeekTier::Journal)?.state
-            } else {
-                source.boundary(&gop, offset, index)?
-            };
+        if cut_start != start || cut_end != stop || cut_start == from {
+            // A cut beat keeps the events inside the range; the first beat
+            // only those after the moment the clip's first screen shows.
             let total = journal.len();
             let mut event = 0;
             journal.retain(|_| {
@@ -147,36 +172,30 @@ fn write_group<S: Storage>(
                 event += 1;
                 (cut_start != from || at > cut_start) && at <= cut_end
             });
-            let mut after = before.clone();
-            for (_, transaction) in &journal {
-                transaction.apply(&mut after).map_err(|_| Error::Corrupt)?;
-            }
-            diff(&before, &after)
-        } else if slot.patch_offset != 0 {
-            source.patch(slot.patch_offset, offset)?
-        } else {
-            Vec::new()
-        };
-        beats.push(SealedBeat {
-            patch,
-            journal: journal.into_iter().map(|(_, tx)| tx).collect(),
-        });
+        }
+        for (_, transaction) in &journal {
+            transaction.apply(&mut track.state).map_err(|_| Error::Corrupt)?;
+            resized |= transaction.event_kind == EVENT_RESIZE;
+        }
+        let journal: Vec<_> = journal.into_iter().map(|(_, tx)| tx).collect();
+        bytes += journal_size(&journal);
+        beats.push(SealedBeat { patch: Vec::new(), journal });
         let gop_index = (group_start - from) / SECOND_NS;
         let next_second = cut_end - from == (gop_index + 1) * SECOND_NS;
-        if next_second || cut_end == gop.end_ns || cut_end == to {
-            let anchor = if cut_end == gop.end_ns && gop.right_anchor_offset != 0 {
-                Some(source.capture(gop.right_anchor_offset, offset)?)
-            } else {
-                None
-            };
-            writer.write_gop_part(
-                gop_index,
-                group_start,
-                cut_end,
-                std::mem::take(&mut beats),
-                anchor.as_ref(),
-            )?;
+        // Journals that outgrow their checkpoint end the portion at once.
+        let full = writer.checkpoint_due(bytes);
+        if next_second || cut_end == gop.end_ns || cut_end == to || full {
+            // A resize checkpoints at once, as in a live recording.
+            let changed = beats.iter().any(|beat: &SealedBeat| !beat.journal.is_empty());
+            let due = resized || full || cut_end - track.checkpoint_ns >= CHECKPOINT_AFTER_NS;
+            let anchor = (changed && due).then(|| track.state.clone());
+            if anchor.is_some() {
+                track.checkpoint_ns = cut_end;
+            }
+            writer.write_gop_part(gop_index, group_start, cut_end, std::mem::take(&mut beats), anchor.as_ref())?;
             group_start = cut_end;
+            resized = false;
+            bytes = 0;
         }
     }
     Ok(())

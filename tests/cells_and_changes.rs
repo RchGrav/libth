@@ -5,10 +5,12 @@ use common::*;
 
 use th::cell::{Cell, Cursor, RowMeta};
 use th::change::{diff, diff_after_scroll, Change};
-use th::key::Key;
+use th::journal::{decode_journal, encode_journal};
+use th::txn::Transaction;
+use th::key::{Key, KIND_CELL};
 use th::state::State;
 use th::style::{Color, Style, FLAG_BOLD};
-use th::wire::{put_blob, put_u32, Reader};
+use th::wire::{put_blob, put_u16, put_u32};
 use th::Error;
 
 const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"; // one glyph, 18 bytes
@@ -116,8 +118,14 @@ fn an_observed_scroll_keeps_rows_in_both_directions() {
     changes[0].undo(&mut replay).unwrap();
     assert_eq!(replay, before);
     assert!(diff_after_scroll(&after, &after, 1, 0, 4).is_empty());
+    // A moved row that also changed is recorded after the scroll, at its
+    // new place.
     after.set_cell(0, 2, 0, &glyph("z")).unwrap();
-    assert_eq!(diff_after_scroll(&before, &after, 1, 0, 4), diff(&before, &after));
+    let changes = diff_after_scroll(&before, &after, 1, 0, 4);
+    assert!(matches!(changes.as_slice(), [Change::RowShift(_), Change::Xor { key, .. }] if *key == Key::cell(0, 2, 0)));
+    let mut replay = before.clone();
+    changes.iter().for_each(|c| c.apply(&mut replay).unwrap());
+    assert_eq!(replay, after);
 }
 
 #[test]
@@ -160,30 +168,52 @@ fn a_scroll_that_does_not_fit_is_refused_and_changes_nothing() {
     }
 }
 
+/// A journal stores each transaction's changes in planes (§6.2, A15); every
+/// kind of change, keys in any order, comes back as it went in.
 #[test]
 fn changes_round_trip_as_bytes() {
     let s0 = lettered(3, 4);
     let key = Key::cell(0, 1, 1);
-    let changes = [
+    let changes = vec![
         Change::Xor { key, delta: vec![0, 7, 0] },
-        Change::Replace { key, before: None, after: Some(vec![1, 2]) },
-        Change::Replace { key, before: Some(vec![]), after: None },
+        Change::Replace { key: Key::cell(0, 2, 0), before: None, after: Some(vec![1, 2]) },
         Change::RowShift(scroll(&s0, 0, 0, 3, -2)),
+        Change::Replace { key: Key::cursor(0), before: Some(vec![]), after: None },
+        Change::Xor { key: Key::cell(0, 0, 3), delta: vec![9] },
     ];
-    for change in &changes {
-        let mut bytes = Vec::new();
-        change.encode(&mut bytes);
-        let mut r = Reader::new(&bytes);
-        assert_eq!(&Change::decode(&mut r, true).unwrap(), change);
-        r.finish().unwrap();
+    let journal = vec![
+        (1, Transaction { event_kind: 0, changes: changes.clone(), effects: vec![0] }),
+        (2, Transaction { event_kind: 1, changes: changes[..1].to_vec(), effects: Vec::new() }),
+    ];
+    assert_eq!(decode_journal(&encode_journal(&journal)).unwrap(), journal);
+    // An XOR that changes nothing is no record, and a journal cut short or
+    // with a count its bytes cannot hold is damage.
+    let zero = vec![(1, Transaction { changes: vec![Change::Xor { key, delta: vec![0; 33] }], ..Transaction::default() })];
+    assert_eq!(decode_journal(&encode_journal(&zero)), Err(Error::Corrupt));
+    let bytes = encode_journal(&journal);
+    assert_eq!(decode_journal(&bytes[..bytes.len() - 1]), Err(Error::Corrupt));
+    let mut forged = bytes.clone();
+    forged[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(decode_journal(&forged), Err(Error::Corrupt));
+}
+
+/// An anchor laid out by hand (§5.2): the entries, then each cell's shape
+/// byte, the style of each cell marked styled, and the text of each cell
+/// marked as having text.
+fn anchor(entries: &[(Key, Vec<u8>)], cells: &[(u8, Style, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_u32(&mut out, entries.len() as u32);
+    for (key, value) in entries {
+        key.put(&mut out);
+        put_blob(&mut out, value);
     }
-    // A patch holds no scrolls, and an XOR that changes nothing is no record.
-    let mut bytes = Vec::new();
-    changes[3].encode(&mut bytes);
-    assert_eq!(Change::decode(&mut Reader::new(&bytes), false), Err(Error::Corrupt));
-    let mut bytes = Vec::new();
-    Change::Xor { key, delta: vec![0; 33] }.encode(&mut bytes);
-    assert_eq!(Change::decode(&mut Reader::new(&bytes), true), Err(Error::Corrupt));
+    out.extend(cells.iter().map(|(shape, _, _)| *shape));
+    cells.iter().filter(|(shape, _, _)| shape & 0x20 != 0).for_each(|(_, style, _)| style.put(&mut out));
+    for (_, _, text) in cells.iter().filter(|(shape, _, _)| shape & 0x40 != 0) {
+        put_u16(&mut out, text.len() as u16);
+        out.extend_from_slice(text);
+    }
+    out
 }
 
 #[test]
@@ -196,24 +226,53 @@ fn a_full_capture_round_trips_and_must_be_whole() {
     let bytes = s.encode_anchor();
     assert_eq!(State::decode_anchor(&bytes).unwrap(), s);
 
-    let entries: Vec<(Key, Vec<u8>)> = s.iter().map(|(k, v)| (*k, v.to_vec())).collect();
-    let write = |entries: &[(Key, Vec<u8>)]| {
-        let mut out = Vec::new();
-        put_u32(&mut out, entries.len() as u32);
-        for (key, value) in entries {
-            key.put(&mut out);
-            put_blob(&mut out, value);
-        }
-        out
+    // Every entry but the cells, in key order; then the cells, row by row,
+    // the primary screen before the alternate one.
+    let entries: Vec<(Key, Vec<u8>)> = s.iter().filter(|(k, _)| k.kind != KIND_CELL).map(|(k, v)| (*k, v.to_vec())).collect();
+    let cells: Vec<(u8, Style, Vec<u8>)> = s
+        .iter()
+        .filter(|(k, _)| k.kind == KIND_CELL)
+        .map(|(_, v)| {
+            let c = Cell::decode(v).unwrap();
+            let styled = c.style != Style::default();
+            let shape = c.role | c.width << 2 | (c.meaningful as u8) << 4 | (styled as u8) << 5 | (!c.text.is_empty() as u8) << 6;
+            (shape, c.style, c.text)
+        })
+        .collect();
+    assert_eq!(cells.len(), 30);
+    assert_eq!(anchor(&entries, &cells), bytes);
+
+    // The first cell of the alternate screen is empty and plain: given an
+    // unused bit, the default style as a style, or empty text, it is not the
+    // one encoding of that cell.
+    let blank = 15;
+    assert_eq!(cells[blank], (1 << 2, Style::default(), Vec::new()));
+    let with = |shape: u8| {
+        let mut changed = cells.clone();
+        changed[blank].0 = shape;
+        anchor(&entries, &changed)
     };
-    assert_eq!(State::decode_anchor(&write(&entries)).unwrap(), s);
     let mut swapped = entries.clone();
     swapped.swap(10, 11);
-    let missing_cell: Vec<_> = entries.iter().filter(|(k, _)| *k != Key::cell(0, 1, 1)).cloned().collect();
     let missing_link: Vec<_> = entries.iter().filter(|(k, _)| *k != Key::hyperlink(7)).cloned().collect();
+    let mut cell_as_entry = entries.clone();
+    cell_as_entry.push((Key::cell(0, 0, 0), Cell::empty().encode().unwrap()));
+    cell_as_entry.sort_by_key(|(k, _)| *k);
+    // Version 1: every cell an entry of the map.
+    let all: Vec<(Key, Vec<u8>)> = s.iter().map(|(k, v)| (*k, v.to_vec())).collect();
     let mut trailing = bytes.clone();
     trailing.push(0);
-    for bad in [write(&swapped), write(&missing_cell), write(&missing_link), trailing, bytes[..bytes.len() - 1].to_vec()] {
+    for bad in [
+        with(1 << 2 | 0x80),
+        with(1 << 2 | 0x20),
+        with(1 << 2 | 0x40),
+        anchor(&swapped, &cells),
+        anchor(&missing_link, &cells),
+        anchor(&cell_as_entry, &cells),
+        anchor(&all, &[]),
+        trailing,
+        bytes[..bytes.len() - 1].to_vec(),
+    ] {
         assert_eq!(State::decode_anchor(&bad), Err(Error::Corrupt));
     }
 }

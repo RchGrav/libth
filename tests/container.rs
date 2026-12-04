@@ -27,10 +27,15 @@ fn the_file_header_names_the_format() {
     let mut other = io.clone();
     other.bytes[0] = b'X';
     assert_eq!(read_file_header(&other), Err(Error::Corrupt));
-    // A later version is a file this reader cannot read, not a damaged one.
-    let mut later = io.clone();
-    later.bytes[8] = 2;
-    assert_eq!(read_file_header(&later), Err(Error::Unsupported));
+    // Another version is a file this reader cannot read, not a damaged one:
+    // version 1 kept every cell of an anchor as an entry of its map,
+    // version 2 stored a patch and a journal for each beat, and version 3
+    // stored each change whole, one after another.
+    for version in [1, 2, 3, 5] {
+        let mut other = io.clone();
+        other.bytes[8] = version;
+        assert_eq!(read_file_header(&other), Err(Error::Unsupported));
+    }
     let mut again = io.clone();
     assert_eq!(write_file_header(&mut again, &ID), Err(Error::InvalidArg));
 }

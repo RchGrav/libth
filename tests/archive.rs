@@ -204,9 +204,9 @@ fn transactions_inside_a_beat_are_spread_over_it() {
     assert_eq!((text(&seek.state).as_str(), seek.beat, seek.events_applied), ("ab33/3333", 0, 2));
     let seek = r.seek_time(quarter).unwrap();
     assert_eq!((text(&seek.state).as_str(), seek.events_applied), ("a333/3333", 1));
-    let seek = r.seek_tier(quarter, SeekTier::Patch).unwrap();
+    let seek = r.seek_tier(quarter, SeekTier::Beat).unwrap();
     assert_eq!((text(&seek.state).as_str(), seek.events_applied), ("3333/3333", 0));
-    let seek = r.seek_tier(2 * BEAT_NS, SeekTier::Patch).unwrap();
+    let seek = r.seek_tier(2 * BEAT_NS, SeekTier::Beat).unwrap();
     assert_eq!((text(&seek.state).as_str(), seek.beat), ("ab33/3333", 2));
     let seek = r.seek_tier(2 * BEAT_NS, SeekTier::Anchor).unwrap();
     assert_eq!((text(&seek.state).as_str(), seek.beat), ("3333/3333", 0));

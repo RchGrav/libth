@@ -1,92 +1,13 @@
-//! §6.2, §6.4 and §12.3: the bytes of a beat's journal and patch, and of the
-//! run, span and second ("GOP") records.
+//! §12.3: the bytes of the run, span and second ("GOP") records. A beat's
+//! journal is in `journal.rs`.
 
-use crate::change::Change;
-use crate::key::Key;
-use crate::txn::{Transaction, EFFECT_SYNC_RELEASE, EVENT_VIEWPORT_RECONSTRUCT};
-use crate::wire::{put_blob, put_i32, put_u16, put_u32, put_u64, Reader};
+use crate::txn::Transaction;
+use crate::wire::{put_blob, put_i32, put_u32, put_u64, Reader};
 use crate::{Error, Result, BEATS_PER_GOP};
 
 /// A transaction with the number that orders it among everything the
 /// session recorded (§3.4).
 pub type Numbered = (u64, Transaction);
-
-/// §6.2. The journal of one beat: every transaction, in order.
-pub fn encode_journal(journal: &[Numbered]) -> Vec<u8> {
-    let mut out = Vec::new();
-    put_u32(&mut out, journal.len() as u32);
-    for (ordinal, tx) in journal {
-        put_u64(&mut out, *ordinal);
-        out.push(tx.event_kind);
-        put_u32(&mut out, tx.changes.len() as u32);
-        tx.changes.iter().for_each(|c| c.encode(&mut out));
-        put_u16(&mut out, tx.effects.len() as u16);
-        out.extend_from_slice(&tx.effects);
-    }
-    out
-}
-
-pub fn decode_journal(bytes: &[u8]) -> Result<Vec<Numbered>> {
-    let mut r = Reader::new(bytes);
-    let count = r.u32()? as usize;
-    // A transaction is at least 15 bytes: a count the bytes cannot hold is
-    // refused before anything is allocated for it (§16).
-    if count == 0 || count > r.remaining() / 15 {
-        return Err(Error::Corrupt);
-    }
-    let mut out = Vec::with_capacity(count);
-    let mut prev_ord: Option<u64> = None;
-    for _ in 0..count {
-        let (ordinal, event_kind, changes) = (r.u64()?, r.u8()?, r.u32()? as usize);
-        if prev_ord.is_some_and(|p| ordinal <= p) || event_kind > EVENT_VIEWPORT_RECONSTRUCT || changes > r.remaining() {
-            return Err(Error::Corrupt);
-        }
-        prev_ord = Some(ordinal);
-        let changes = (0..changes).map(|_| Change::decode(&mut r, true)).collect::<Result<Vec<_>>>()?;
-        let effects = r.u16()? as usize;
-        let effects = r.bytes(effects)?.to_vec();
-        if effects.iter().any(|e| *e > EFFECT_SYNC_RELEASE) {
-            return Err(Error::Corrupt);
-        }
-        out.push((ordinal, Transaction { event_kind, changes, effects }));
-    }
-    r.finish()?;
-    Ok(out)
-}
-
-/// §6.4. The patch of one beat: its net change, one change per key.
-pub fn encode_patch(patch: &[Change]) -> Vec<u8> {
-    let mut out = Vec::new();
-    put_u32(&mut out, patch.len() as u32);
-    patch.iter().for_each(|c| c.encode(&mut out));
-    out
-}
-
-pub fn decode_patch(bytes: &[u8]) -> Result<Vec<Change>> {
-    let mut r = Reader::new(bytes);
-    let count = r.u32()? as usize;
-    if count == 0 || count > r.remaining() {
-        return Err(Error::Corrupt);
-    }
-    let mut out: Vec<Change> = Vec::with_capacity(count);
-    let key_of = |c: &Change| match c {
-        Change::Xor { key, .. } | Change::Replace { key, .. } => Some(*key),
-        Change::RowShift(_) => None,
-    };
-    let mut last: Option<Key> = None;
-    for _ in 0..count {
-        let change = Change::decode(&mut r, false)?;
-        let key = key_of(&change);
-        // §16.4: strictly increasing keys.
-        if key <= last {
-            return Err(Error::Corrupt);
-        }
-        last = key;
-        out.push(change);
-    }
-    r.finish()?;
-    Ok(out)
-}
 
 pub const TRANSPORT_PIPE: u8 = 0;
 pub const TRANSPORT_PTY: u8 = 1;
@@ -191,16 +112,16 @@ impl SpanRecord {
     }
 }
 
-/// What a second's record says of one beat. All zero for a beat in which
-/// nothing happened.
+/// What a second's record says of one beat: how many transactions its
+/// journal holds, 0 for a beat in which nothing happened.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct BeatRef {
-    pub patch_offset: u64,
-    pub journal_offset: u64,
     pub event_count: u64,
 }
 
 /// A sealed portion of a second, ending early at a checkpoint when needed.
+/// Its beats' journals are in a `BEAT_GROUP` component, which may hold the
+/// journals of the seconds before it too (§12.3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GopRecord {
     pub span_id: u64,
@@ -209,75 +130,79 @@ pub struct GopRecord {
     pub end_ns: u64,
     pub left_anchor_offset: u64,
     pub right_anchor_offset: u64,
-    pub previous_patch_group: u64,
+    /// The record of the portion before this one since the left checkpoint,
+    /// or 0 when this one follows the checkpoint directly.
+    pub previous_group: u64,
+    /// The `BEAT_GROUP` component, and where in its bytes this portion's
+    /// journals begin.
+    pub group_offset: u64,
+    pub group_at: u64,
     pub beats: [BeatRef; BEATS_PER_GOP as usize],
 }
 
 impl GopRecord {
-    const LEGACY_LEN: usize = 432;
-    const HEADER_LEN: usize = 56;
-    const SLOT_LEN: usize = 25;
+    const HEADER_LEN: usize = 72;
+    const SLOT_LEN: usize = 5;
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let head = [self.span_id, self.gop_index, self.start_ns, self.end_ns, self.left_anchor_offset,
-                    self.right_anchor_offset, self.previous_patch_group];
+                    self.right_anchor_offset, self.previous_group, self.group_offset, self.group_at];
         head.iter().for_each(|v| put_u64(&mut out, *v));
         for (index, b) in self.beats.iter().enumerate() {
-            if b.journal_offset == 0 {
-                continue;
+            if b.event_count != 0 {
+                out.push(index as u8);
+                put_u32(&mut out, b.event_count as u32);
             }
-            out.push(index as u8);
-            [b.patch_offset, b.journal_offset, b.event_count].iter().for_each(|v| put_u64(&mut out, *v));
         }
         out
     }
 
+    /// §12.3: the head, then a slot for each beat that has a journal.
     pub fn decode(bytes: &[u8]) -> Result<GopRecord> {
         let mut r = Reader::new(bytes);
-        let head = [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+        let mut head = [0u64; 9];
+        for value in &mut head {
+            *value = r.u64()?;
+        }
         let mut beats = [BeatRef::default(); BEATS_PER_GOP as usize];
-        let legacy = bytes.len() == Self::LEGACY_LEN;
-        let (previous_patch_group, count) = if legacy {
-            (0, beats.len())
-        } else {
-            let payload = bytes.len().checked_sub(Self::HEADER_LEN).ok_or(Error::Corrupt)?;
-            if payload == 0 || payload % Self::SLOT_LEN != 0 || payload / Self::SLOT_LEN > beats.len() {
-                return Err(Error::Corrupt);
-            }
-            (r.u64()?, payload / Self::SLOT_LEN)
-        };
+        let slots = bytes.len().checked_sub(Self::HEADER_LEN).ok_or(Error::Corrupt)?;
+        if slots == 0 || slots % Self::SLOT_LEN != 0 || slots / Self::SLOT_LEN > beats.len() {
+            return Err(Error::Corrupt);
+        }
         let mut next = 0;
-        for slot in 0..count {
-            let index = if legacy { slot } else { r.u8()? as usize };
+        for _ in 0..slots / Self::SLOT_LEN {
+            let index = r.u8()? as usize;
             if index < next || index >= beats.len() {
                 return Err(Error::Corrupt);
             }
             next = index + 1;
-            let b = BeatRef { patch_offset: r.u64()?, journal_offset: r.u64()?, event_count: r.u64()? };
-            // A journal and its count go together; a patch needs a journal.
-            if (b.journal_offset == 0) != (b.event_count == 0)
-                || (b.patch_offset != 0 && b.journal_offset == 0)
-                || b.event_count > u32::MAX as u64
-                || (!legacy && b.journal_offset == 0)
-            {
+            // A slot is a beat with a journal: an empty one has no slot.
+            let event_count = u64::from(r.u32()?);
+            if event_count == 0 {
                 return Err(Error::Corrupt);
             }
-            beats[index] = b;
+            beats[index] = BeatRef { event_count };
         }
         r.finish()?;
         let gop = GopRecord { span_id: head[0], gop_index: head[1], start_ns: head[2], end_ns: head[3],
-                              left_anchor_offset: head[4], right_anchor_offset: head[5], previous_patch_group, beats };
+                              left_anchor_offset: head[4], right_anchor_offset: head[5], previous_group: head[6],
+                              group_offset: head[7], group_at: head[8], beats };
         let length = gop.end_ns.checked_sub(gop.start_ns).ok_or(Error::Corrupt)?;
-        if gop.span_id == 0 || length == 0 || length > crate::SECOND_NS || gop.left_anchor_offset == 0
-            || (legacy && gop.right_anchor_offset == 0) {
+        if gop.span_id == 0 || length == 0 || length > crate::SECOND_NS || gop.left_anchor_offset == 0 || gop.group_offset == 0 {
             return Err(Error::Corrupt);
         }
         let active = gop.beat_count() as usize;
-        if gop.beats[active..].iter().any(|b| b.patch_offset != 0 || b.journal_offset != 0 || b.event_count != 0) {
+        if gop.beats[active..].iter().any(|b| b.event_count != 0) {
             return Err(Error::Corrupt);
         }
         Ok(gop)
+    }
+
+    /// The beats in `range` that have a journal.
+    pub(crate) fn active(&self, range: std::ops::Range<usize>) -> impl DoubleEndedIterator<Item = u32> + '_ {
+        let start = range.start;
+        self.beats[range].iter().enumerate().filter(|(_, b)| b.event_count != 0).map(move |(i, _)| (start + i) as u32)
     }
 
     /// §9.3: how many beats the second has; 16 unless it is a span's last.

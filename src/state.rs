@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cell::{normalized_blank, Cell, Cursor, RowMeta, ROW_SPATIAL};
+use crate::cell::{blank_normal_form, normalized_blank, Cell, Cursor, RowMeta, ROW_SPATIAL};
 use crate::key::{Key, G_ACTIVE, G_COLORS, G_DIMS, G_MODES, G_MOUSE, G_TITLE, KIND_CELL};
 use crate::wire::put_blob;
 use crate::{Error, Result};
@@ -133,19 +133,31 @@ impl State {
     // The setters. The host builds the state its terminal is in with these,
     // and the difference between two states is what it records (change.rs).
 
+    /// On a spatial row a blank is kept in its normal form (§5.7), as the
+    /// writer records it. Why: a host that diffs its state against the
+    /// writer's (`diff`) would otherwise find every such blank changed, on
+    /// every transaction.
     pub fn set_cell(&mut self, buffer: u8, row: u32, col: u32, cell: &Cell) -> Result<()> {
         self.in_bounds(buffer, row, col)?;
-        let bytes = cell.encode().map_err(|_| Error::InvalidArg)?;
-        self.map.insert(Key::cell(buffer, row, col), bytes);
+        let key = Key::cell(buffer, row, col);
+        let normal = if self.on_spatial_row(&key) { blank_normal_form(cell) } else { None };
+        let bytes = normal.as_ref().unwrap_or(cell).encode().map_err(|_| Error::InvalidArg)?;
+        self.map.insert(key, bytes);
         Ok(())
     }
 
+    /// A row that becomes spatial puts its blanks in their normal form.
     pub fn set_row_meta(&mut self, buffer: u8, row: u32, meta: &RowMeta) -> Result<()> {
         self.in_bounds(buffer, row, 0)?;
-        if meta.ending > ROW_SPATIAL || meta.used_columns > self.dims().0 {
+        let cols = self.dims().0;
+        if meta.ending > ROW_SPATIAL || meta.used_columns > cols {
             return Err(Error::InvalidArg);
         }
+        let was_spatial = self.row_meta(buffer, row).is_ok_and(|m| m.ending == ROW_SPATIAL);
         self.map.insert(Key::row(buffer, row), meta.encode());
+        if meta.ending == ROW_SPATIAL && !was_spatial {
+            self.normalize_row(buffer, row, cols)?;
+        }
         Ok(())
     }
 

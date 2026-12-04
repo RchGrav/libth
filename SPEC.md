@@ -1,6 +1,6 @@
 # Terminal History Library (`libth`) — Implementation Specification v1
 
-This document specifies a standalone library and portable binary archive format (`THST0001`) for unlimited persistent scrollback, width-independent logical text reflow, historical viewport backfill, fake-damage suppression, reversible terminal state recording, bidirectional variable-rate VCR playback, and anchor-conditioned Zstandard compression.
+This document specifies a standalone library and portable binary archive format (`THST0001`) for unlimited persistent scrollback, width-independent logical text reflow, historical viewport backfill, fake-damage suppression, reversible terminal state recording, bidirectional variable-rate VCR playback, and paged Zstandard compression.
 
 It is designed for deterministic, byte-compatible implementation in **C11 or Rust**, with zero dependency on any specific multiplexer, terminal emulator, or event loop.
 
@@ -14,10 +14,10 @@ It is designed for deterministic, byte-compatible implementation in **C11 or Rus
 
 - **Logical history:** Unlimited, persistent text scrollback with 24-bit styles, indexed color themes, OSC 8 hyperlinks, partial-line revisions, and nanosecond timestamps.
 - **Reflow and backfill:** Deterministic soft-wrap unwrapping, arbitrary-width reflow, and historical row backfill when a shell or console viewport grows.
-- **Spatial recording:** Sixteen beats per second, sparse beat patches, and configurable keyframes. See A10 for the group format and seek bounds.
+- **Spatial recording:** Sixteen beats per second, beat journals stored in groups, and configurable keyframes. See A10 and A12 for the group format and seek bounds.
 - **Fake-damage suppression:** Elimination of zero-effect/idempotent TUI redraws and transient blanking frames produced by modern CLI frameworks and AI coding agents.
 - **Reversible mutations:** Compact fixed-size 33-byte cell XOR deltas, arbitrary-length replacements, and $O(\text{columns})$ vertical scroll primitives supporting exact forward and reverse stepping.
-- **Compression:** Zstandard-compressed pages, with support for reading older beat components that use keyframe prefixes.
+- **Compression:** Zstandard-compressed pages, each compressed on its own.
 - **Atomic commits:** Append-only paged records protected by Castagnoli `CRC-32C` and copy-on-write B-tree indexes. See A11 for recovery and durability.
 - **Exports:** Plain text, regenerated ANSI SGR/OSC 8 streams, timestamped logs, and rendered spatial snapshots.
 
@@ -32,7 +32,7 @@ The host application owns process lifecycles, pipes/PTYs, and VT escape-sequence
 | Coalescing mutations per `read()` burst / `DECSET 2026` | Yes | |
 | Stripping no-op changes and empty transactions | | Yes |
 | Canonical state, piece-trees, and GOP construction | | Yes |
-| Anchor-prefixed Zstandard compression and paging | | Yes |
+| Paged Zstandard compression | | Yes |
 | Copy-on-write B-tree indexing and crash recovery | | Yes |
 | Historical reconstruction, reflow, and playback timing | | Yes |
 | Exporting plain text, ANSI text, and snapshots | | Yes |
@@ -48,7 +48,7 @@ Each process execution (`RUN`) records its I/O transport:
 Each recording interval (`SPAN`) independently selects its historical representation:
 
 - `0 = LOGICAL` (width-independent logical lines + formatting sidecars)
-- `1 = SPATIAL` (terminal grids, configurable keyframes, and reversible beat patches)
+- `1 = SPATIAL` (terminal grids, configurable keyframes, and reversible beat journals)
 
 Transport never dictates representation: a `PTY`-backed interactive shell may record in `LOGICAL` mode until an application enters the alternate screen (`?1049h`), at which point the host closes the `LOGICAL` span and opens a `SPATIAL` span within the same `RUN`. Conversely, a `PIPE`-backed process emitting ANSI cursor movements may be recorded in `SPATIAL` mode.
 
@@ -62,8 +62,9 @@ Transport never dictates representation: a `PTY`-backed interactive shell may re
 |---|---|
 | Logical text, styles, palettes, and OSC 8 hyperlinks | Exact |
 | Logical-line revisions and their observed order | Exact |
-| Net terminal state changes across each host capture flush | Exact |
+| Net terminal state change across each host sample (A14) | Exact |
 | Transaction order within each `62.5 ms` beat | Exact |
+| Changes between two host samples, and their order | Merged into one net change (A14) |
 | Canonical terminal state at all recorded beat boundaries | Exact |
 | Idempotent / zero-effect repaints ("fake damage") | Intentionally suppressed |
 | Sub-beat transaction timing inside a `62.5 ms` beat | Uniformly interpolated |
@@ -146,12 +147,12 @@ $$S_{g,16} = I_{g+1} = S_{g+1,0}$$
 
 Adjacent GOPs share their boundary `STATE_ANCHOR` component on disk (`gop[g].right_anchor_offset == gop[g+1].left_anchor_offset`).
 
-### 4.2 Dual Per-Beat Representations
+### 4.2 Per-Beat Representations
 
-Each occupied beat in a sealed GOP stores up to two components:
+Each occupied beat in a sealed GOP has two representations:
 
-1. **`BEAT_PATCH` (Aggregate Boundary Patch):** Net sorted key-value difference between $S_{g,b}$ and $S_{g,b+1}$. Enables coarse seeking to any beat boundary in $\le 8$ patch applications without decoding or replaying sub-beat journals. If a cell mutates $A \rightarrow B \rightarrow A$ within beat $b$, it is absent from `BEAT_PATCH`.
-2. **`BEAT_JOURNAL` (Ordered Transaction Log):** Exact sequence of atomic transactions within beat $b$, preserving transient sub-beat animations ($A \rightarrow B \rightarrow A$), scroll steps, and bell effects for $1\times$ playback, slow-motion, single-stepping, and reverse playback.
+1. **Beat patch (in memory only):** Net sorted key-value difference between $S_{g,b}$ and $S_{g,b+1}$ (§6.4). The writer uses it to build a checkpoint's capture. Version 3 does not store it (A12).
+2. **Beat journal (stored):** Exact sequence of atomic transactions within beat $b$, preserving transient sub-beat animations ($A \rightarrow B \rightarrow A$), scroll steps, and bell effects for $1\times$ playback, slow-motion, single-stepping, and reverse playback. Applying a beat's journal to $S_{g,b}$ gives $S_{g,b+1}$, and undoing it gives $S_{g,b}$ back, so the journals alone reach every beat boundary from a checkpoint (§10.1). The journals of a GOP, or of the GOPs between two checkpoints, are stored together in one `BEAT_GROUP` component (§6.2).
 
 ---
 
@@ -166,19 +167,43 @@ Unless explicitly noted otherwise:
 - UTF-8 strings carry no NUL terminator.
 - `blob`: `length:u32` followed by `length` raw bytes.
 - `optional_blob`: `present:u8` (`0` or `1`), followed by a `blob` iff `present == 1`.
+- `varint`: an unsigned LEB128 number, at most 10 bytes: seven bits a byte, low bits first, bit 7 set on every byte but the last. A reader MUST reject one longer than 10 bytes or past 64 bits (A15).
+- `zigzag(v)`: a signed number as an unsigned one, `(v << 1) ^ (v >> 63)`, so that small numbers of either sign stay small (A15).
 - File offsets are `u64`; `0` means absent.
 - `slab_ref`: a `u64` encoding `((component_file_offset << 16) | intra_page_offset)`, where `component_file_offset` ($32 \le \text{offset} < 2^{48}$) points to a single-page `SIDECAR_SLAB` `COMPONENT` record and `intra_page_offset` ($0 \le \text{offset} < 65{,}536$) is the byte offset inside that slab’s uncompressed payload. `0` means absent.
 
 ### 5.2 State Map (`STATE_ANCHOR` Payload)
 
-A canonical state image is a sorted map starting at byte `0` of a `STATE_ANCHOR` component:
+A canonical state image is a sorted map of the keys in §5.3. A `STATE_ANCHOR` component stores it starting at byte `0`: every entry but the cells (`kind = 3`) as a key-value list, then all the cells in three planes.
 
 ```text
 entry_count:u32
-entries[entry_count]:
-    key:Key             // 10 bytes
-    value:blob          // 4-byte length + payload bytes
+entries[entry_count]:       // every key but kind = 3, strictly increasing
+    key:Key                 // 10 bytes
+    value:blob              // 4-byte length + payload bytes
+shapes:u8[2 * rows * columns]
+styles:Style[...]           // one per cell whose shape has bit 5 set
+texts[...]:                 // one per cell whose shape has bit 6 set
+    text_len:u16            // 1..=4096
+    text:u8[text_len]
 ```
+
+`columns` and `rows` come from the dimensions entry (`kind = 0`, `index = 0`), which MUST be present. Cells follow key order: buffer `0`, then buffer `1`; within a buffer, row by row, left to right. Each plane lists its cells in that order.
+
+Shape byte of a cell (§5.7):
+
+| Bits | Field |
+|---:|---|
+| 0–1 | `role` |
+| 2–3 | `width` |
+| 4 | `meaningful` |
+| 5 | Styled: the cell's `Style` is not the default (all 24 bytes zero) and is in `styles` |
+| 6 | Has text: `text_len > 0`, and the text is in `texts` |
+| 7 | MUST be `0` |
+
+A cell has one encoding: bit 5 is set iff the style is not the default, and bit 6 iff the text is not empty. A reader MUST reject an anchor with a cell given as an entry, a set bit 7, a default style marked styled, empty text marked as text, or bytes left over. Readers rebuild each cell's §5.7 value from its shape, style, and text, and validate the resulting state (§5.9).
+
+Why planes: a screen is mostly blank cells and a few styles. Runs of alike shape and style bytes compress about ten times smaller than the same cells as 47-byte key-value entries, each with its own key.
 
 `Key` is exactly **10 bytes**:
 
@@ -288,15 +313,14 @@ A `STATE_ANCHOR` MUST contain: global keys `0..5` (`kind=0`), cursor states (`ki
 
 ### 6.1 Primitive Change Records
 
-Every change begins with `op:u8`:
+A change is one of three records, numbered by `op`. Each has the fields below. A journal stores the fields of a transaction's changes in planes, each field beside its own kind (§6.2, A15).
 
 #### `op = 0`: `KEY_XOR`
 Valid when `key` exists in both `before` and `after` states with equal serialized length `length > 0` and `delta` contains at least one nonzero byte:
 
 ```text
-op:u8 = 0
-key:Key                     // 10 bytes
-length:u32
+key:Key
+length                      // > 0
 delta:u8[length]            // before[i] XOR after[i]
 ```
 
@@ -306,32 +330,29 @@ Both `apply` and `undo` XOR the existing value in place with `delta`.
 Used when `key` is created (`before.present=0`), deleted (`after.present=0`), or changes byte length (`before != after`):
 
 ```text
-op:u8 = 1
-key:Key                     // 10 bytes
-before:optional_blob
-after:optional_blob
+key:Key
+before:optional bytes       // absent when the key is created
+after:optional bytes        // absent when the key is deleted
 ```
 
 `apply` writes `after` (or removes `key` if `after.present == 0`); `undo` restores `before` (or removes `key` if `before.present == 0`).
 
-#### `op = 2`: `ROW_SHIFT` (Valid in `BEAT_JOURNAL` only)
+#### `op = 2`: `ROW_SHIFT` (Valid in beat journals only)
 Encodes a vertical scroll inside `[top_row, bottom_row]` of `buffer` in $O(\text{columns})$ space:
 
 ```text
-op:u8 = 2
 buffer:u8                   // 0 or 1
 top_row:u32
 bottom_row:u32              // top_row <= bottom_row < rows
 delta_rows:i32              // nonzero; 1 <= abs(delta_rows) <= (bottom_row - top_row + 1)
-evicted_count:u32
-evicted_entries[evicted_count]:
-    key:Key
-    value:blob
-inserted_count:u32
-inserted_entries[inserted_count]:
-    key:Key
-    value:blob
+columns:u32                 // > 0; MUST equal the state's columns
+evicted_entries[k * (columns + 1)]:
+    value                   // the key is implied (below)
+inserted_entries[k * (columns + 1)]:
+    value
 ```
+
+Each list holds whole rows, so its keys are implied and not stored (A15): the metadata (`kind = 2`) of each of its rows in increasing row order, then the cells (`kind = 3`) of each row, row by row, left to right. `evicted_entries` are the rows `apply` removes and `inserted_entries` the rows it adds, below.
 
 Let $k = |\text{delta\_rows}|$. Key row extraction and re-indexing rules:
 - For `key.kind == 2`: `row = key.index`; shifted key has `index = new_row`.
@@ -345,22 +366,45 @@ Semantics:
   - *Forward (`apply`):* Remove `row in [bottom_row - k + 1, bottom_row]` (`evicted_entries`); re-index `row in [top_row, bottom_row - k]` to `new_row = row + k`; insert `inserted_entries` (in `[top_row, top_row + k - 1]`).
   - *Reverse (`undo`):* Remove `row in [top_row, top_row + k - 1]`; re-index `row in [top_row + k, bottom_row]` to `new_row = row - k`; insert `evicted_entries`.
 
-`evicted_entries` and `inserted_entries` MUST each be strictly sorted by `Key` and supply complete row metadata + `columns` cells for each inserted/evicted row.
+`evicted_entries` and `inserted_entries` each supply complete row metadata + `columns` cells for each evicted or inserted row, in key order.
 
-### 6.2 `BEAT_JOURNAL` and Atomic Transactions
+### 6.2 Beat Journals, `BEAT_GROUP`, and Atomic Transactions
 
-A `BEAT_JOURNAL` (`component_kind = 3`) payload starts at byte `0` with:
+A `BEAT_GROUP` (`component_kind = 3`) payload holds the journals of one or more consecutive `GOP` records of one span. Each `GOP` record's journals begin at its `group_at` byte: one `blob` (a `u32` length, then the bytes) for each of its beats that has a journal, in increasing beat order. Each journal is (version 4, A15):
 
 ```text
-event_count:u32             // > 0; MUST equal GOP.beats[b].event_count
+event_count:u32             // > 0; MUST equal the GOP slot's event_count
 transactions[event_count]:
     observation_ordinal:u64
     event_kind:u8           // 0=update, 1=resize, 2=buffer_switch, 3=viewport_reconstruct
     change_count:u32
-    changes[change_count]   // op in {0, 1, 2}
+    ops:u8[change_count]    // each 0 (KEY_XOR), 1 (KEY_REPLACE) or 2 (ROW_SHIFT)
+    keys[...]:              // one for each KEY_XOR and KEY_REPLACE, in change order
+        kind:u8
+        buffer:u8
+        index_step:varint   // zigzag(index - index of the key before it in
+                            // this transaction, or 0 for the first)
+    shifts[...]:            // for each op 2, in change order:
+        buffer:u8           //   the ROW_SHIFT's fields (§6.1) before its entries
+        top_row:u32
+        bottom_row:u32
+        delta_rows:i32
+        columns:u32
+    lengths[...]:           // in change order:
+                            //   KEY_XOR: length:varint (> 0)
+                            //   KEY_REPLACE: before:varint, after:varint
+                            //     (0 = absent, else the length plus 1)
+                            //   ROW_SHIFT: length:varint of each evicted
+                            //     entry, then of each inserted entry
+    values[...]:            // in change order: a KEY_XOR's delta; a
+                            // KEY_REPLACE's before bytes, then its after
+                            // bytes; a ROW_SHIFT's evicted values, then its
+                            // inserted values
     effect_count:u16
     effects[effect_count]:u8 // 0 = bell, 1 = sync_hold, 2 = sync_release
 ```
+
+A reader MUST reject a journal whose planes do not account for exactly its bytes, a `KEY_XOR` whose delta is all zero bytes, and a `KEY_REPLACE` whose `before` and `after` are the same.
 
 To undo a transaction, apply the inverse of `changes[i]` in reverse order (`i = change_count - 1` down to `0`).
 
@@ -368,25 +412,18 @@ To undo a transaction, apply the inverse of `changes[i]` in reverse order (`i = 
 
 To prevent storage bloat and blank-screen playback flicker when TUI frameworks clear and redraw identical content:
 
-1. **Host-Flush & Synchronized Output Coalescing:**
-   - When `DECSET 2026` is inactive, the host processes an entire single `read()` chunk from the PTY/pipe through its emulator and emits **one** net transaction representing the difference from pre-chunk state to post-chunk state (preserving any net `ROW_SHIFT` scrolls).
-   - When `CSI ? 2026 h` (Synchronized Output) is active, the host holds mutations across reads until `CSI ? 2026 l`. If a synchronized batch crosses a `62.5 ms` beat boundary (or hits a `100 ms` timeout), the host flushes the net changes accumulated in the ending beat with `effect = 1 (sync_hold)`, and emits `effect = 2 (sync_release)` on the transaction that closes the synchronized batch.
+1. **Host Sampling & Synchronized Output (A14):**
+   - The host keeps its own time. It records the screen at most once per sample interval, half a beat (`31.25 ms`) by default or one beat (`62.5 ms`). Output from the PTY/pipe marks the interval it arrives in; once that interval has passed, the host emits **one** net transaction from the state it last recorded to the state then. The transaction begins with a `ROW_SHIFT` when one saves cells: one the terminal performed, or one that motion search finds where a program drew its rows again a few rows higher or lower (A15). A resize is recorded when it happens.
+   - When `CSI ? 2026 h` (Synchronized Output) is active, the host waits for `CSI ? 2026 l`, or for `1 s`, before it records, so a half-drawn frame is not recorded. Backmux does not emit the `sync_hold` and `sync_release` effects.
 2. **Mandatory Library No-Op Filtering (`th_record_transaction`):**
    - Apply spatial blank normalization (§5.7) to all touched spatial cells.
    - Strip every `KEY_XOR` whose `delta` bytes are all `0x00` and every `KEY_REPLACE` where `before` and `after` are identical.
    - Collapse consecutive `KEY_XOR`/`KEY_REPLACE` edits to the same `Key` within a transaction (when not separated by a `ROW_SHIFT` affecting that key) into a single net change; if the net change equals the pre-transaction value, omit the key completely.
    - **Silent Drop Rule:** If `change_count == 0` and `effect_count == 0` after filtering, `th_record_transaction` MUST return `TH_OK` without allocating an `observation_ordinal`, appending to the journal, or incrementing `event_count`.
 
-### 6.4 `BEAT_PATCH` Payload
+### 6.4 Beat Patch (In Memory)
 
-A `BEAT_PATCH` (`component_kind = 2`) payload starts at byte `0` with:
-
-```text
-change_count:u32            // > 0
-changes[change_count]       // op in {0, 1} ONLY, strictly sorted by Key
-```
-
-Every key whose value at $S_{g,b+1}$ equals its value at $S_{g,b}$ MUST be omitted. If no keys differ across the beat, no `BEAT_PATCH` component is written (`GOP.beats[b].patch_offset = 0`).
+A beat patch is the net difference from $S_{g,b}$ to $S_{g,b+1}$: changes with `op` in `{0, 1}` only, strictly sorted by `Key`. Every key whose value at $S_{g,b+1}$ equals its value at $S_{g,b}$ is omitted. The writer applies the patches of a group's beats to its left capture to build the capture at a checkpoint. Version 3 stores no patches; component kind `2`, which version 2 used for them, is retired and readers reject it.
 
 ---
 
@@ -479,10 +516,10 @@ uri:blob                    // length <= 16384 bytes
 
 When recording time reaches or passes `(gop_index + 1) * SECOND_NS`:
 
-1. Materialize and write `right_anchor` as an independent `STATE_ANCHOR` component.
-2. Build sorted `BEAT_PATCH` payloads for all beats in `0..15` with net changes.
-3. Construct prefix $P = L' \,\|\, R'$ from `left_anchor` and `right_anchor` (§11.2), and compress all non-empty `BEAT_PATCH` and `BEAT_JOURNAL` components.
-4. Write the `GOP` record; retain `right_anchor` in RAM as the next GOP’s `left_anchor`.
+1. Append the journals of the beats that have one to the group being built (§6.2).
+2. A live writer writes the group as a `BEAT_GROUP` component at once. An export holds it until a checkpoint, or until it reaches one `BEAT_GROUP` page (§11.1), and then writes it.
+3. When the GOP ends at a checkpoint, write the capture as a `STATE_ANCHOR` component after the group. A checkpoint is due at the first beat with a journal once the keyframe interval has passed (A10), at a resize, or once the journals since the last checkpoint take `CHECKPOINT_CAPTURES` (32) times the bytes of its capture (A13).
+4. Write each held `GOP` record after the components it names; retain the capture in RAM as the next GOP’s `left_anchor`.
 
 ### 9.2 Memory Budget and Temporary Spool
 
@@ -509,7 +546,7 @@ Beats $0 \dots \text{beat\_count} - 2$ have duration $\text{BEAT\_NS}$. Beat $\t
 
 $$D_{\text{last}} = D_{\text{gop}} - (\text{beat\_count} - 1) \cdot \text{BEAT\_NS} \in [1,\; \text{BEAT\_NS}]$$
 
-Slots $\text{beat\_count} \dots 15$ in the `GOP` record MUST have `patch_offset = 0`, `journal_offset = 0`, and `event_count = 0`.
+Beats $\text{beat\_count} \dots 15$ MUST have no slot in the `GOP` record.
 
 ---
 
@@ -519,20 +556,9 @@ Slots $\text{beat\_count} \dots 15$ in the `GOP` record MUST have `patch_offset 
 
 Given a GOP with duration $D_{\text{gop}} = \text{gop.end\_ns} - \text{gop.start\_ns}$ and active `beat_count` $\in [1, 16]$ (§9.3), reconstructing boundary $b \in [0, \text{beat\_count}]$ ($S_{g,b}$):
 
-```text
-if b <= (beat_count / 2):
-    state = decode_anchor(gop.left_anchor_offset)
-    for i = 0 through b - 1:
-        if gop.beats[i].patch_offset != 0:
-            apply_patch_forward(state, gop.beats[i].patch_offset)
-else:
-    state = decode_anchor(gop.right_anchor_offset)
-    for i = beat_count - 1 down through b:
-        if gop.beats[i].patch_offset != 0:
-            apply_patch_reverse(state, gop.beats[i].patch_offset)
-```
+The reader starts from the left checkpoint of the GOP and applies the journals of every beat with a journal since that checkpoint, following `previous_group` back through the earlier GOP records of the interval. When a later committed checkpoint is fewer beats away, it starts from that capture and undoes the journals in between, last transaction first. At the 16-second setting a boundary is at most 255 journaled beats from a checkpoint (A10).
 
-Maximum patches applied is $\lfloor 16 / 2 \rfloor = 8$.
+During playback the reader keeps the screen it built. Inside a GOP it moves beat by beat. Moving into the GOP recorded directly after or before, it carries the screen across the boundary, because nothing is recorded between two neighboring GOPs. Only a jump to a GOP that is not a neighbor rebuilds the screen from a checkpoint. The reader changes the screen in place and lends it, and checks what the replayed transactions touched when the seek lands (A16).
 
 ### 10.2 Sub-Beat Timing and Symmetric Sync Hold
 
@@ -549,33 +575,20 @@ $$t_i = t_{\text{beat}} + \left\lfloor \frac{(2i + 1) \cdot D}{2N} \right\rfloor
 
 ---
 
-## 11. Compression Architecture (Zstandard + Bidirectional Prefix)
+## 11. Compression Architecture (Zstandard Pages)
 
 ### 11.1 Page Framing
 
-Every component’s uncompressed payload is split into consecutive pages of `1..=65,536` uncompressed bytes (`SIDECAR_SLAB` and `THEME` components MUST have `page_count == 1`). Each page is encoded independently:
+Every component’s uncompressed payload is split into consecutive pages of `1..=65,536` uncompressed bytes, or `1..=4,194,304` bytes for a `BEAT_GROUP` component (`SIDECAR_SLAB` and `THEME` components MUST have `page_count == 1`). Why a group's pages are larger: a reader decodes a group whole, and the journals of many seconds compressed as one frame take a fraction of the bytes they take apart (A12). Each page is encoded independently:
 
 - `codec = 0` (`STORED`): uncompressed bytes verbatim.
 - `codec = 1` (`ZSTD`): single RFC 8878 Zstandard frame decoding to `uncompressed_length` bytes. If compressed frame length $\ge$ `uncompressed_length`, the encoder MUST write `codec = 0` (`STORED`).
 
-### 11.2 Bidirectional Anchor Prefix Conditioning
+### 11.2 Independent Pages
 
-| `component_kind` | Name | `left_anchor`, `right_anchor` | Zstandard Raw Content Prefix |
-|---:|---|---|---|
-| `1` | `STATE_ANCHOR` | `0, 0` | None |
-| `2` | `BEAT_PATCH` | `nonzero, nonzero` | $P = L' \,\|\, R'$ |
-| `3` | `BEAT_JOURNAL` | `nonzero, nonzero` | $P = L' \,\|\, R'$ |
-| `4` | `TEXT_BYTES` | `0, 0` | None |
-| `5` | `THEME` | `0, 0` | None |
-| `6` | `SIDECAR_SLAB` | `0, 0` | None |
+Every page decodes on its own: no component is compressed against another. A `COMPONENT` record's `flags`, `left_anchor_offset`, and `right_anchor_offset` MUST be `0`, and readers MUST reject a component with any of them nonzero. (Version 1 compressed some beat components against the two anchors of their second. Version 3 readers do not read version 1, and compressing a group against its left capture made it larger, not smaller: see A12.)
 
-Exact prefix construction for `BEAT_PATCH` and `BEAT_JOURNAL`:
-
-1. Decode `left_anchor` into contiguous uncompressed byte slice $L$, and `right_anchor` into $R$. (Note: `left_anchor_offset` and `right_anchor_offset` MAY be equal if a static GOP shares identical anchor bytes, though ordinarily each GOP boundary writes or reuses distinct anchors; in all cases $P$ concatenates the two slices in order.)
-2. Clamp each slice to `2,097,152` bytes (`2 MiB`): $L' = L[0 \dots \min(|L|, 2{,}097{,}152))$, $R' = R[0 \dots \min(|R|, 2{,}097{,}152))$.
-3. Concatenate $P = L' \,\|\, R'$ ($\le 4\text{ MiB}$).
-4. For every `ZSTD` page of the component, bind $P$ as a **raw content prefix** (`ZSTD_CCtx_refPrefix_advanced(cctx, P, |P|, ZSTD_dct_rawContent)` before compressing the page; `ZSTD_DCtx_refPrefix_advanced(dctx, P, |P|, ZSTD_dct_rawContent)` before decompressing the page).
-5. **Window size invariant:** So Zstandard can match across the full prefix $P$ rather than clamping its window to the `64 KiB` page size, encoders SHOULD configure `windowLog` to cover $|P| + \text{uncompressed\_length}$ up to **maximum `windowLog = 23` (`8 MiB`)**, and decoders MUST configure `ZSTD_d_windowLogMax = 23` (`8 MiB`), rejecting any frame requesting $> 8\text{ MiB}$. Encoders SHOULD set `ZSTD_c_contentSizeFlag = 1` and `ZSTD_c_checksumFlag = 0` (outer `PAGE` CRC-32C already verifies both compressed and uncompressed bytes).
+Decoders MUST configure `ZSTD_d_windowLogMax = 23` (`8 MiB`), rejecting any frame that requests more. Encoders SHOULD set `ZSTD_c_contentSizeFlag = 1` and `ZSTD_c_checksumFlag = 0` (the outer `PAGE` CRC-32C already verifies both compressed and uncompressed bytes).
 
 ---
 
@@ -586,7 +599,7 @@ Exact prefix construction for `BEAT_PATCH` and `BEAT_JOURNAL`:
 | Offset | Field | Type / Value | Size |
 |---:|---|---|---:|
 | 0 | Magic | ASCII `"THST0001"` | 8 |
-| 8 | Version | `u16 = 1` | 2 |
+| 8 | Version | `u16 = 4` (versions 1 to 3 are rejected; see A12 and A15) | 2 |
 | 10 | Header bytes | `u16 = 32` | 2 |
 | 12 | Flags | `u32 = 0` | 4 |
 | 16 | `session_id` | `u8[16]` | 16 |
@@ -608,15 +621,15 @@ CRC-32C uses Castagnoli reflected polynomial `0x82f63b78`, init `0xffffffff`, fi
 ### 12.3 Record Payloads by `record_kind`
 
 - **`1 = PAGE` ($16 + \text{data\_len}$ B):**
-  `page_index:u32`, `codec:u16` (`0`=`STORED`, `1`=`ZSTD`), `reserved:u16=0`, `uncompressed_length:u32` (`1..=65536`), `uncompressed_crc32c:u32`, `data:u8[payload_length - 16]`.
+  `page_index:u32`, `codec:u16` (`0`=`STORED`, `1`=`ZSTD`), `reserved:u16=0`, `uncompressed_length:u32` (`1..=65536`, or `1..=4194304` in a `BEAT_GROUP`), `uncompressed_crc32c:u32`, `data:u8[payload_length - 16]`.
 - **`2 = COMPONENT` ($32 + 8 \times \text{page\_count}$ B):**
-  `component_kind:u16` (`1..=6`), `flags:u16=0`, `uncompressed_length:u64`, `left_anchor_offset:u64`, `right_anchor_offset:u64`, `page_count:u32`, `page_offsets:u64[page_count]`.
+  `component_kind:u16` (`1`, `3..=6`; `2` is retired), `flags:u16=0`, `uncompressed_length:u64`, `left_anchor_offset:u64=0`, `right_anchor_offset:u64=0` (§11.2), `page_count:u32`, `page_offsets:u64[page_count]`.
 - **`3 = RUN` ($34 + \text{model\_len}$ B):**
   `run_id:u64`, `start_ns:u64`, `end_ns:u64`, `transport:u8`, `exit_kind:u8`, `exit_value:i32`, `terminal_model:blob`.
 - **`4 = SPAN` (41 B):**
   `span_id:u64`, `run_id:u64`, `start_ns:u64`, `end_ns:u64`, `representation:u8`, `initial_state_offset:u64`.
-- **`5 = GOP` (432 B):**
-  `span_id:u64`, `gop_index:u64`, `start_ns:u64`, `end_ns:u64`, `left_anchor_offset:u64`, `right_anchor_offset:u64`, followed by `beats[16]` of `(patch_offset:u64, journal_offset:u64, event_count:u64)`.
+- **`5 = GOP` ($72 + 5 \times \text{slots}$ B):**
+  `span_id:u64`, `gop_index:u64`, `start_ns:u64`, `end_ns:u64`, `left_anchor_offset:u64`, `right_anchor_offset:u64` (`0` unless the GOP ends at a checkpoint), `previous_group:u64` (the previous `GOP` record since the left checkpoint, or `0` when this one follows it directly), `group_offset:u64` (the `BEAT_GROUP` component), `group_at:u64` (where this record's journals begin in the group's bytes), followed by one slot for each beat that has a journal, in increasing beat order: `(beat:u8, event_count:u32)`. `event_count` is nonzero in every slot.
 - **`6 = INDEX_NODE` ($8 + 32 \times \text{count}$ B):** See §13.1.
 - **`7 = COMMIT` (56 B payload; 88 B total record):** See §14.1.
 
@@ -723,7 +736,7 @@ Readers MUST treat all archive bytes as untrusted and reject (`TH_ERR_CORRUPT`) 
 1. **DAG acyclicity:** Every child/component/page/anchor offset MUST satisfy `32 <= target < parent_record_offset`; every `slab_ref` MUST satisfy `32 <= (ref >> 16) < parent_record_offset`.
 2. **Bounded trees:** `INDEX_NODE.level <= 16`, `1 <= count <= 128`, child level `== parent.level - 1`, keys strictly increasing.
 3. **Bounded geometry & blobs:** `columns` and `rows` in `1..=32768` and `columns * rows <= 16,777,216` (`16M` cells max per buffer) to prevent allocation bombs; `Cell.text_len <= 4096`; `HYPERLINK` `id_param <= 1024`, `uri <= 16384`.
-4. **Strict map sorting:** `STATE_ANCHOR`, `BEAT_PATCH`, and `ROW_SHIFT` entry lists MUST have strictly increasing `Key`s.
+4. **Strict map sorting:** `STATE_ANCHOR` and `ROW_SHIFT` entry lists MUST have strictly increasing `Key`s.
 5. **Bounded decompression:** `PAGE.uncompressed_length` in `1..=65536`; Zstandard `windowLog <= 23` (`8 MiB`); decoded byte count MUST equal `uncompressed_length` exactly (trailing unread frame bytes or truncated frames are errors); `uncompressed_crc32c` MUST match.
 6. **Piece-tree bounds:** `TEXT_NODE.height <= 16`; `subtree_glyphs` and `subtree_bytes` MUST equal the exact sum of children (no integer overflow).
 
@@ -1094,7 +1107,7 @@ A native Rust crate implementing this specification MUST observe:
 
 1. **Explicit little-endian wire encoding:** Use `to_le_bytes()` / `from_le_bytes()` for every integer; never cast `#[repr(C)]` struct pointers to byte slices.
 2. **Checked integer arithmetic:** Use `u128` for `(2 * i + 1) * D / (2 * N)` sub-beat interpolation and `checked_add` / `checked_mul` on all untrusted lengths, offsets, and piece-tree byte/glyph sums.
-3. **Zstandard bindings (`zstd-safe`):** Reuse thread-local or handle-owned `CCtx` and `DCtx` instances, invoking `ref_prefix_advanced(prefix, DictContentType::RawContent)` per page and setting `DParameter::WindowLogMax(23)`.
+3. **Zstandard bindings (`zstd-safe`):** Reuse thread-local or handle-owned `CCtx` and `DCtx` instances, setting `DParameter::WindowLogMax(23)`.
 4. **Thread safety:** `Reader` implements `Send` (owning its decoded working set and immutable `Arc`-shared read-only I/O backend); `Writer` implements `Send` with exclusive `&mut self` mutation methods.
 
 ---
@@ -1114,7 +1127,7 @@ A native Rust crate implementing this specification MUST observe:
 
 1. **Phase 1:** Canonical `th_state`, 33-byte `Cell`, spatial blank normalization, `KEY_XOR`/`KEY_REPLACE`/`ROW_SHIFT` apply/undo, and `th_record_transaction` no-op stripper.
 2. **Phase 2:** `SIDECAR_SLAB` packer, `TEXT_BYTES`, deduplicated `THEME`/`HYPERLINK`, immutable balanced piece-trees, and reflow/backfill engine.
-3. **Phase 3:** `THST0001` / `THR1` container I/O, `CRC-32C`, Zstandard codec with $L' \,\|\, R'$ raw prefix conditioning, copy-on-write B-trees, and `THEND001` crash recovery.
+3. **Phase 3:** `THST0001` / `THR1` container I/O, `CRC-32C`, Zstandard page codec, copy-on-write B-trees, and `THEND001` crash recovery.
 4. **Phase 4:** 16-beat GOP builder, boundary patch accumulator, `th_spool_io` spill path, and variable-rate bidirectional playback scheduler.
 5. **Phase 5:** Host integration adapter and real-workload corpus benchmarking.
 
@@ -1230,6 +1243,10 @@ a beat, which slow motion plays, would be lost. §6.3 stands: one transaction
 per read, and held across reads only while the program holds a synchronized
 update.
 
+Amended, 2026-12-04, by A14: the host records on its own clock, at most
+twice a beat, and a read no longer makes a transaction. A quiet gap is still
+not waited for.
+
 ### A4. What the host keeps beside the archive (backmux)
 
 The broker records compressed output beside the archive. `backmux logs`
@@ -1329,17 +1346,17 @@ are not confirmed.
 - The archive is `<id>.thst` beside the log. As first built every span was
   spatial and only a program on a PTY had one; A9 replaces that: the
   primary screen is recorded as lines, and programs on pipes are recorded.
-- One transaction for every read from the terminal (A3). The adapter keeps
-  one state, sets the cells that changed since the read before, and libth
-  records the difference from the writer's own screen.
+- As first built, one transaction for every read from the terminal (A3).
+  A14 replaces it: the adapter records at most twice a beat, on its own
+  clock. The adapter keeps one state, sets the cells that changed since it
+  last recorded, and libth records the difference from the writer's own
+  screen.
 - **(filled in)** `th_diff_states` takes a null `before`, meaning the
   writer's own screen. Why: with two states the host copies the whole screen
-  for every read.
-- **(filled in)** After 100,000 changed cells in one second, the rest of that
-  second is recorded once a beat and not once a read. Why: a second's changes
-  are held in memory for two more seconds (A2) and the spool is not built; a
-  program pouring text changes the whole screen on every read. What is given
-  up is the order of changes inside a beat, during a flood nobody can read.
+  for every recording.
+- As first built, after 100,000 changed cells in one second, the rest of
+  that second was recorded once a beat and not once a read, for the memory
+  of A2. A14 removes the budget: at most 32 transactions a second bound it.
 - **(filled in)** `th_reader_time_range` says when an archive's first run
   began and the moment up to which it is whole. §17 has no call that says
   how long a recording is.
@@ -1418,8 +1435,9 @@ The host adapter (backmux, `src/console/record.c` and `record_text.c`):
 - Item 2: libvterm's push-line and move-rect callbacks
   (`src/screen/screen_hooks.c`) tell the adapter when rows move and give
   each row that scrolls off with its last content, so a line that went by
-  within one read is recorded whole. Damage merging is not used: after
-  every read the adapter compares the screen with the one before.
+  within one read is recorded whole. Damage merging is not used: at each
+  sample (A14) the adapter compares the screen with the one it last
+  recorded.
 - Item 3: the switch is on the alternate screen only. Full-screen cursor
   addressing on the primary screen is not detected; such a program is
   recorded as lines. The primary buffer's rows in a spatial span are marked
@@ -1454,30 +1472,26 @@ The host adapter (backmux, `src/console/record.c` and `record_text.c`):
 
 This amendment replaces the fixed keyframe cadence and beat table in §§4,
 10, and 12.3. Spatial spans still use 16 beats per second. The writer
-accepts keyframe intervals of 1, 2, 4, 8, or 16 seconds. The default is 1.
+accepts keyframe intervals of 1, 2, 4, 8, or 16 seconds. The default is 16
+(A12).
 
-- The first changed beat after the interval elapses ends a group with a
-  keyframe. A resize ends a group with a keyframe on its recorded beat.
+- The first beat with a journal after the interval elapses ends a group
+  with a keyframe, or an earlier beat by the size rule of A13. A resize ends
+  a group with a keyframe on its recorded beat.
   Each keyframe resets the interval. Resizing keeps the span's beat clock.
 - The writer seals and commits groups on the existing second schedule.
   Groups may end within a second at a keyframe. A second without changes
   or effects has no group. Within a group, beats without a journal have
   no slot. A journal can preserve effects or changes whose net patch is
   empty. The terminal renders the cursor's blink phase from cursor metadata.
-- The sparse group payload uses the six `u64` header fields from §12.3.
-  A zero right anchor offset means the group ends without a keyframe.
-  A seventh `u64` points to the preceding group with patches since the
-  left keyframe, or is zero. Each slot contains an ascending `u8` beat
-  offset and the three `u64` fields from the old beat table. The reader
-  also accepts the original 432-byte payload.
+- The group payload is laid out in §12.3. A zero right anchor offset means
+  the group ends without a keyframe. `previous_group` points to the
+  preceding group since the left keyframe, or is zero.
 - A seek uses the spatial index to find the group at or before the time.
-  It can replay from the preceding keyframe or undo patches from a nearby
-  committed keyframe. A seek into an idle gap holds the last state. At the
-  16-second setting, the preceding keyframe is at most 255 patches away
-  from a beat boundary that needs reconstruction.
-- New patches and journals use independent components with component flag
-  `1` and both prefix offsets set to zero. Readers still support the older
-  anchor prefixes.
+  It can replay journals from the preceding keyframe or undo them from a
+  nearby committed keyframe. A seek into an idle gap holds the last state.
+  At the 16-second setting, the preceding keyframe is at most 255 journaled
+  beats away from a beat boundary that needs reconstruction.
 
 ### A11. Commit visibility and recovery
 
@@ -1492,6 +1506,202 @@ latest valid locator, so readers of an earlier commit keep their offsets.
 Publication does not call `fsync`. A host can request a durability barrier
 with `th_sync`. Recovery can find earlier intact data after a torn write.
 
+### A12. Version 3: smaller recordings
+
+Built, 2026-12-03. The file header's version is 3 (§12.1). Readers reject
+versions 1 and 2 as unsupported.
+
+Why: a 3,825-second session at 50 by 195 exported to 45,035,840 bytes of
+HTML. The same session, re-recorded with these changes, exports to
+2,189,483 bytes. The re-recording left out its 7 KB of logical text.
+
+- An anchor stores its cells in three planes, not as map entries (§5.2).
+  Measured on the session's 763 anchors (zstd level 3, 64 KiB pages):
+  25,527,008 bytes as map entries, 33,456 a capture; 3,062,809 bytes in
+  planes, 4,014 a capture. The pages were not the cause: the map entries of
+  an empty screen compressed as one frame were about as large as in fifteen
+  pages. Each cell's own 14 bytes of key and length were.
+- Beat patches are not stored (§6.4). The journals reach every beat
+  boundary from a checkpoint (§4.2), and the patches repeated them: on the
+  session, patches took 3,065,553 bytes beside 3,915,820 for the journals.
+- The journals of a GOP are one `BEAT_GROUP` component (§6.2), not one
+  component a beat. An export groups the journals between two checkpoints,
+  at zstd level 19, in pages of up to 4 MiB (§11.1). Measured on the
+  session's journals: 3,915,820 bytes one beat at a time; 1,163,899 bytes
+  grouped between checkpoints 16 seconds apart. Compressing each group
+  against its left capture, as version 1 compressed beats, gave 1,383,477
+  bytes, so groups are compressed on their own (§11.2).
+- An export places its own checkpoints, at the end of the first portion
+  with changes once 15 seconds have passed since the last one, and at a
+  resize, whatever the source's spacing. The live default interval is 16
+  seconds (A10).
+- Playback carries the screen into the neighboring GOP instead of
+  rebuilding it from a checkpoint (§10.1), so the interval costs only
+  jumps. Measured with the browser decoder in Node on the exported session:
+  a jump takes 19 ms on average and 44 ms at worst; a frame of continuous
+  playback takes 2 ms on average and 24 ms at worst.
+- `tests/size.rs` holds a size budget for a live recording and an export
+  of streaming text, so a change that brings the old sizes back fails.
+
+### A13. Checkpoints by size
+
+Built, 2026-12-04. Amends A10, A12 and §9.1. The archive format does not
+change: a reader finds checkpoints wherever the writer placed them.
+
+A checkpoint is also due once the journals written since the last one take
+`CHECKPOINT_CAPTURES` (32) times the bytes of that checkpoint's capture,
+uncompressed, whatever the keyframe interval. A live writer and an export
+both apply it (`writer_gop.rs`, `clip.rs`).
+
+Why: a seek replays the journals from the checkpoint before it. A screen
+that changes constantly writes journals many times the size of a capture
+in a few seconds, and a jump then replays all of them. Measured with the
+browser decoder in Node, 200 jumps into each export: on a 12.6-second
+recording of a stress test (full-screen truecolor, combining marks and
+emoji), the worst jump took 1,950 ms without the rule and 126 ms with it.
+The 64-minute session of A12 exported to 1,553,605 bytes without the rule
+and to 1,691,784 bytes with it, 9% more.
+
+- The factor is measured. At 16, 32 and 64 the stress test's worst jump
+  took 73, 126 and 174 ms, and the session's export grew by 18%, 9% and 2%.
+  At 16 the export in `tests/size.rs` grew past its budget, to 67,111
+  bytes against 62,000; at 32 it stays within it.
+- The rule bounds a jump's replay to about 32 captures of journals, and adds
+  at most about 1/32 of the uncompressed journals in captures.
+- A12's measurements were made before this rule.
+
+### A14. The recorder keeps its own time (backmux)
+
+Decided, 2026-12-04. Amends §2, §6.3, A3, A8 and A9.
+
+The host records the screen on its own clock, at most once per sample
+interval: half a beat (`31.25 ms`, 32 a second) by default, or one beat
+(`62.5 ms`, 16 a second) with `backmux config set recording-rate 16`.
+Output marks the interval it arrives in. Once that interval has passed,
+the host records the screen as it is then, as one transaction. A
+synchronized update is recorded once it ends, or after 1 second. A resize
+is recorded when it happens.
+
+Why: the per-read rule of §6.3 recorded each write of the program, and a
+program can write thousands of times a second. Measured on astroterm at
+195 by 52 columns and rows (`--speed 50000 --fps 64`): recording each read
+took 111% of one core, so the broker read the program's output slower than
+the program wrote it, and the program ran slowed. Recording at most 32
+times a second, the broker took 21% of one core, the program ran at its
+own speed, and the recording grew by 235 KB a second. At 16 times a
+second: 16% of one core and 126 KB a second.
+
+- What is given up: the order of changes within one interval, and a screen
+  shown for less than one interval.
+- A second holds at most 32 sampled transactions, besides resizes, so the
+  100,000-cell budget of A8 is removed.
+- Moves of one region's rows in one direction within one interval are
+  recorded as one `ROW_SHIFT` of their sum. Other repeated moves leave the
+  difference of the two screens, in which motion search can find a scroll
+  (A15).
+- `th_state_set_cell` and `th_state_set_row_meta` keep blanks on spatial
+  rows in their normal form (§5.7), as the writer records them. Before,
+  each comparison found every blank the host had set different from the
+  writer's, and the filter then dropped them.
+
+### A15. Version 4: changes in planes, and motion search
+
+Built, 2026-12-04. The file header's version is 4 (§12.1). Readers reject
+versions 1 to 3 as unsupported. Amends §5.1, §6.1, §6.2, §6.3 and A14.
+
+A journal stores each transaction's changes in planes: their operations,
+then their keys, their lengths, the fields of their scrolls, and their
+values (§6.2). A key's index is stored as its distance from the key before
+it, and lengths as `varint`s.
+
+Why: the same field of neighbouring changes is alike, and compresses far
+better beside its own kind. In version 3 each change was stored whole, one
+after another. Measured on version 3 journals before the change: keys took
+about 21% of the bytes, the framing of each change about 11%, and XOR
+deltas 61% to 69%. Each recording below was re-recorded in both versions
+from the same transactions; sizes are exports, in bytes.
+
+| Recording | Version 3 | Version 4 | Change |
+| --- | ---: | ---: | ---: |
+| The 64-minute session of A12 | 1,691,920 | 925,038 | -45% |
+| nyancat, 77 seconds | 162,014 | 110,642 | -32% |
+| The stress test of A13 | 6,478,452 | 4,447,466 | -31% |
+| astroterm, 13 seconds (A14) | 1,992,232 | 1,204,732 | -40% |
+
+- Jumps are faster. With the browser decoder in Node, 200 jumps into each
+  export: the session's mean and worst took 20.1 and 43.8 ms (24.7 and
+  51.5 ms in version 3), and the stress test's worst 106.8 ms (126 ms).
+  The journals are smaller uncompressed, so checkpoints by size (A13) come
+  further apart, but there is less to decode between them.
+- `tests/size.rs` measured 113,365 and 45,297 bytes, live and exported
+  (115,832 and 48,983 in version 3), and its budgets were lowered.
+- A `ROW_SHIFT` stores no keys (§6.1). Its rows are whole rows, so its
+  head gives every key, and each of its entries took 14 bytes of key and
+  length besides its value. Its values join the transaction's planes.
+- Motion search (`motion.rs`). Many programs scroll by drawing every row
+  again a few rows higher, not with the terminal's scroll, and compared in
+  place that is the whole region changed. When at least two rows' worth of
+  a buffer's metadata and cells differ, the writer's comparison
+  (`th_diff_states`, `th_record_scroll`) hashes each row of both screens.
+  Rows whose hash appears once on each screen, at different rows, vote for
+  the distance they moved; blank and repeated rows do not vote. The rows
+  beside the block that moved the same distance join it. The transaction
+  begins with that `ROW_SHIFT` when the scroll, at two whole rows for each
+  row of distance, with what still differs after it, takes fewer cells than
+  the changes in place. A scroll the terminal performed is weighed in the
+  same way. Measured by rebuilding each screen of the recordings above and
+  comparing them without the terminal's scrolls: the session's export went
+  from 925,038 to 793,759 bytes (-14%, 209 scrolls found), and the stress
+  test's from 4,447,466 to 3,228,329 (-27%, 63 scrolls); nyancat and
+  astroterm do not scroll and did not change. The search took about 57 us
+  a transaction more on the session.
+- `th::change::diff` stays the comparison in place: it is the beat patch
+  (§6.4), which holds no scrolls.
+- **Not adopted:** storing each byte position of the cells' deltas as its
+  own plane. On the same journals, compressed alone, it made the stress
+  test's 70% smaller where planes made it 37% smaller, but astroterm's only
+  19% smaller where planes made it 40% smaller.
+
+### A16. Playback changes one screen in place
+
+Built, 2026-12-04. Amends §10.1. The archive format does not change.
+
+A reader keeps one working screen. Playing on from one moment to the next
+applies the changes between them to that screen in place, and the reader
+lends it until its next call (`Reader::playback_frame`, `th_get_state`)
+with whether it changed since the last frame. `seek_time`, `seek_tier` and
+`playback_viewport` still return a copy.
+
+What the replayed transactions touched is checked once, when the seek
+lands (`checked.rs`): each changed row's metadata and cells well formed and
+all present, the links its cells name present, and its wide cells in pairs;
+each other changed key well formed. Rows touched before a scroll are
+checked where the scroll moved them. A seek whose transactions add or
+remove a key, or change the screen's size, checks the screen whole, as
+every seek did before.
+
+Why: a frame cost a whole-screen check, a copy of the screen, a comparison
+with the last frame, and the encoding of every cell for the page. Measured
+natively on a 195 by 52 screen (nyancat), the check took 1.8 ms and the
+copy 0.3 ms of a 2.6 ms seek. With the browser decoder in Node, playing at
+32 frames a second, on the exports of A15 with motion search:
+
+| Recording | Per frame before | Per frame after |
+| --- | ---: | ---: |
+| The 64-minute session | 3.66 ms | 0.81 ms |
+| The stress test | 10.68 ms | 5.91 ms |
+| astroterm | 10.01 ms | 6.42 ms |
+| nyancat | 9.19 ms | 3.25 ms |
+
+- A jump replays many transactions. Checking after each one made the
+  worst of 200 jumps into nyancat take 308 ms; checking once when the seek
+  lands, 41.8 ms (44.5 ms before the change, with one whole check).
+- `changed` can be true for a frame that ends as the last one did, when
+  changes and their undoing cancel out; it is never false for a frame
+  that differs.
+- `th_state` is laid out as a `State` so the C interface can lend the
+  working screen without copying it.
+
 ### Status of the build (§19.2)
 
 | Phase | What | State |
@@ -1499,10 +1709,10 @@ with `th_sync`. Recovery can find earlier intact data after a torn write.
 | 1 | State, 33-byte cell, blank normal form, the three changes, the filter | Built; tests in `tests/` |
 | 2 | Logical text, piece-trees, reflow | Built (`text.rs`, `lines.rs`, `layout.rs`); tests in `tests/lines.rs`; see A9. Backfill into a spatial span is not built |
 | 3 | File header, record frame, CRC-32C, commit and crash recovery | Built (`record.rs`, `commit.rs`, `crc.rs`, `io.rs`); tests in `tests/container.rs` |
-| 3 | Pages and components, including legacy anchor prefixes | Built (`component.rs`). See A10 and `tests/pages.rs`. |
+| 3 | Pages and components | Built (`component.rs`). See A12 and `tests/pages.rs`. |
 | 3 | The copy-on-write B-tree the four indexes are made of | Built (`btree.rs`); tests in `tests/indexes.rs` |
-| 4 | Beats and seconds in memory, patches, A1 and A2 | Built (`beats.rs`, `sweep.rs`); tests in `tests/beats.rs` |
-| 3, 4 | The writer and reader for spatial spans: runs, spans, seconds on disk, seeking to a moment | Built (`writer.rs`, `reader.rs`, `gop.rs`); tests in `tests/archive.rs` |
+| 4 | Beats and seconds in memory, patches (in memory only), A1 and A2 | Built (`beats.rs`, `sweep.rs`); tests in `tests/beats.rs` |
+| 3, 4 | The writer and reader for spatial spans: runs, spans, seconds on disk, journal groups, seeking to a moment, export | Built (`writer.rs`, `writer_gop.rs`, `reader.rs`, `reader_playhead.rs`, `checked.rs`, `gop.rs`, `journal.rs`, `motion.rs`, `clip.rs`); see A15 and A16. Tests in `tests/archive.rs`, `tests/playback.rs`, `tests/motion.rs`, `tests/size.rs` |
 | 4 | The spool for a second larger than its memory budget; the playback scheduler | Not built |
-| 5 | The host adapter in backmux | Built for screens and lines (`src/console/record.c`, `record_text.c`); see A8, A9. Resize backfill (Appendix A item 4) is not built. Tests in backmux's `tests/test_record.sh` |
+| 5 | The host adapter in backmux | Built for screens and lines (`src/console/record.c`, `record_text.c`); see A8, A9, A14. Resize backfill (Appendix A item 4) is not built. Tests in backmux's `tests/test_record.sh` |
 | | The C interface (`th.h`) | Built for what exists above (`src/ffi.rs`, `src/ffi_lines.rs`, `include/th.h`); tests in `tests/ffi.rs`. The header lists what §17 names that is not in it |

@@ -2,23 +2,24 @@
 //! gives the screen as it was at any moment.
 
 use crate::btree::{Tree, TREE_CATALOG, TREE_SPATIAL_TIMELINE};
-use crate::change::Change;
 use crate::commit::{recover, recover_earlier, Commit, Recovered};
-use crate::component::{ComponentReader, BEAT_JOURNAL, BEAT_PATCH, STATE_ANCHOR};
-use crate::gop::{decode_journal, decode_patch, GopRecord, Numbered, RunRecord, SpanRecord, REPR_SPATIAL};
+use crate::component::{ComponentReader, BEAT_GROUP, STATE_ANCHOR};
+use crate::gop::{GopRecord, Numbered, RunRecord, SpanRecord, REPR_SPATIAL};
+use crate::journal::decode_journal;
 use crate::io::Storage;
 use crate::record::{read_file_header, read_record, FILE_HEADER_LEN, KIND_GOP, KIND_RUN, KIND_SPAN};
-use crate::reader_playhead::Playhead;
+use crate::reader_playhead::{beat_at, Playhead};
 use crate::state::State;
 use crate::btree::{OBJECT_RUN, OBJECT_SPAN};
+use crate::checked::Touched;
 use crate::{Error, Result};
 
-/// Where a seek landed.
-/// Precision of a spatial seek during playback.
+/// Precision of a spatial seek during playback: the transaction at the
+/// moment, the start of its beat, or the start of its portion of a second.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SeekTier {
     Journal,
-    Patch,
+    Beat,
     Anchor,
 }
 
@@ -35,6 +36,24 @@ pub struct Seek {
     pub events_applied: u32,
 }
 
+/// A screen the reader lends during playback (`playback_frame`). The reader
+/// moves one working screen from moment to moment in place, and lends it
+/// until its next call.
+pub struct Frame<'a> {
+    pub state: &'a State,
+    /// False when this is the screen the previous frame lent, unchanged.
+    pub changed: bool,
+}
+
+/// Where a seek landed. The screen stays where the reader keeps it: in the
+/// playhead, or held when it is not played from a second.
+pub(crate) struct Landing {
+    pub span_id: u64,
+    pub gop_index: Option<u64>,
+    pub beat: u32,
+    pub events_applied: u32,
+}
+
 pub struct Reader<S: Storage> {
     pub(crate) io: S,
     /// Bytes past this were never committed, and are not read.
@@ -44,13 +63,22 @@ pub struct Reader<S: Storage> {
     latest_seen_end: u64,
     pub(crate) components: ComponentReader,
     playhead: Option<Playhead>,
+    /// A screen not played from a second: a span's first screen, or a
+    /// logical viewport. Its generation tells one held screen from another.
+    held: Option<(State, u64)>,
+    /// Where the last landing left its screen, and which screen the last
+    /// frame lent, as (generation, revision).
+    landed: Option<bool>,
+    lent: Option<(u64, u64)>,
+    generations: u64,
 }
 
 impl<S: Storage> Reader<S> {
     pub fn open(io: S) -> Result<Reader<S>> {
         read_file_header(&io)?;
         let mut reader = Reader { io, end: FILE_HEADER_LEN, commit: Commit::default(), commit_offset: 0,
-                                  latest_seen_end: FILE_HEADER_LEN, components: ComponentReader::default(), playhead: None };
+                                  latest_seen_end: FILE_HEADER_LEN, components: ComponentReader::default(), playhead: None,
+                                  held: None, landed: None, lent: None, generations: 0 };
         reader.refresh()?;
         Ok(reader)
     }
@@ -66,7 +94,7 @@ impl<S: Storage> Reader<S> {
     }
 
     fn use_commit(&mut self, found: Recovered) {
-        self.playhead = None;
+        (self.playhead, self.held, self.landed) = (None, None, None);
         (self.end, self.commit_offset, self.commit) = (found.committed_end, found.commit_offset, found.commit);
     }
 
@@ -143,22 +171,40 @@ impl<S: Storage> Reader<S> {
         State::decode_anchor(&self.components.read(&self.io, offset, named_by, STATE_ANCHOR)?)
     }
 
-    pub(crate) fn patch(&mut self, offset: u64, named_by: u64) -> Result<Vec<Change>> {
-        decode_patch(&self.components.read(&self.io, offset, named_by, BEAT_PATCH)?)
-    }
-
     /// The journal of one beat of a second: every transaction, in order.
     /// `gop_offset` is where the second's record is.
     pub fn journal(&mut self, gop: &GopRecord, gop_offset: u64, beat: u32) -> Result<Vec<Numbered>> {
         let slot = gop.beats.get(beat as usize).ok_or(Error::InvalidArg)?;
-        if slot.journal_offset == 0 {
+        if slot.event_count == 0 {
             return Ok(Vec::new());
         }
-        let journal = decode_journal(&self.components.read(&self.io, slot.journal_offset, gop_offset, BEAT_JOURNAL)?)?;
+        // §12.3: the portion's journals start at `group_at`, one blob for
+        // each beat that has one, in beat order.
+        let group = self.components.read(&self.io, gop.group_offset, gop_offset, BEAT_GROUP)?;
+        let mut r = crate::wire::Reader::new(group.get(gop.group_at as usize..).ok_or(Error::Corrupt)?);
+        for _ in gop.active(0..beat as usize) {
+            r.blob()?;
+        }
+        let journal = decode_journal(r.blob()?)?;
         if journal.len() as u64 != slot.event_count {
             return Err(Error::Corrupt);
         }
         Ok(journal)
+    }
+
+    /// Moves `state` across one beat: forward applies its journal, back
+    /// undoes it, last transaction first.
+    /// Plays one beat's journal forward or back, noting in `touched` what it
+    /// touched for the caller to check (A16).
+    pub(crate) fn step(&mut self, state: &mut State, touched: &mut Touched, gop: &GopRecord, gop_offset: u64, beat: u32,
+                       forward: bool) -> Result<()> {
+        let journal = self.journal(gop, gop_offset, beat)?;
+        let corrupt = |_| Error::Corrupt;
+        if forward {
+            journal.iter().try_for_each(|(_, tx)| touched.play(tx, state, true)).map_err(corrupt)
+        } else {
+            journal.iter().rev().try_for_each(|(_, tx)| touched.play(tx, state, false)).map_err(corrupt)
+        }
     }
 
     /// The second that holds `time_ns`, or the last one written before it,
@@ -200,16 +246,52 @@ impl<S: Storage> Reader<S> {
         }
     }
 
-    /// The spatial screen or the reflowed logical viewport at a moment.
+    /// The spatial screen or the reflowed logical viewport at a moment, as
+    /// a copy. `playback_frame` lends it instead.
     pub fn playback_viewport(&mut self, time_ns: u64, cols: u32, rows: u32) -> Result<State> {
+        Ok(self.playback_frame(time_ns, cols, rows)?.state.clone())
+    }
+
+    /// The spatial screen or the reflowed logical viewport at a moment,
+    /// lent until the next call (A16). Playing on from the last frame
+    /// changes the reader's working screen in place, so a frame costs the
+    /// changes between the two moments and copies nothing.
+    pub fn playback_frame(&mut self, time_ns: u64, cols: u32, rows: u32) -> Result<Frame<'_>> {
         self.seek_with_recovery(time_ns, |reader, at| {
             let span = reader.span_at_or_before(at)?;
             if span.representation == REPR_SPATIAL {
-                Ok(reader.seek_tier_once(at.min(span.end_ns), SeekTier::Journal)?.state)
+                reader.place(at.min(span.end_ns), SeekTier::Journal).map(drop)
             } else {
-                reader.layout_viewport(0, 0, cols, rows, Some(at))
+                let viewport = reader.layout_viewport(0, 0, cols, rows, Some(at))?;
+                reader.hold(viewport);
+                Ok(())
             }
-        })
+        })?;
+        let id = self.landed_screen().ok_or(Error::NotFound)?.1;
+        let changed = self.lent.replace(id) != Some(id);
+        Ok(Frame { state: self.landed_screen().ok_or(Error::NotFound)?.0, changed })
+    }
+
+    /// The screen the last seek landed on, and which one it is.
+    pub(crate) fn landed_screen(&self) -> Option<(&State, (u64, u64))> {
+        match self.landed? {
+            true => self.held.as_ref().map(|(state, generation)| (state, (*generation, 0))),
+            false => self.playhead.as_ref().map(Playhead::screen),
+        }
+    }
+
+    /// Keeps `state` as the landed screen, as the same screen as before when
+    /// nothing in it changed.
+    fn hold(&mut self, state: State) {
+        if self.held.as_ref().is_none_or(|(held, _)| *held != state) {
+            self.held = Some((state, self.next_generation()));
+        }
+        self.landed = Some(true);
+    }
+
+    pub(crate) fn next_generation(&mut self) -> u64 {
+        self.generations += 1;
+        self.generations
     }
 
     /// The screen at `time_ns` (§13.3, then §10.1 and §10.2).
@@ -222,11 +304,21 @@ impl<S: Storage> Reader<S> {
     }
 
     pub(crate) fn seek_tier_once(&mut self, time_ns: u64, tier: SeekTier) -> Result<Seek> {
-        if let Some(mut playhead) = self.playhead.take() {
+        let landing = self.place(time_ns, tier)?;
+        let state = self.landed_screen().ok_or(Error::NotFound)?.0.clone();
+        Ok(Seek { state, span_id: landing.span_id, gop_index: landing.gop_index, beat: landing.beat,
+                  events_applied: landing.events_applied })
+    }
+
+    /// Moves the reader's screen to `time_ns` and says where it landed.
+    pub(crate) fn place(&mut self, time_ns: u64, tier: SeekTier) -> Result<Landing> {
+        self.landed = None;
+        let mut kept = self.playhead.take();
+        if let Some(playhead) = kept.as_mut() {
             if playhead.contains(time_ns) {
-                let seek = playhead.seek(self, time_ns, tier)?;
-                self.playhead = Some(playhead);
-                return Ok(seek);
+                let landing = playhead.seek(self, time_ns, tier)?;
+                (self.playhead, self.landed) = (kept, Some(false));
+                return Ok(landing);
             }
         }
         let Some((gop, at, span)) = self.gop_at(time_ns)? else {
@@ -234,24 +326,34 @@ impl<S: Storage> Reader<S> {
             let span_id = self.timeline().floor(&self.io, self.end, (time_ns, u64::MAX))?.ok_or(Error::NotFound)?.aux;
             let span = self.span(span_id)?;
             let state = self.capture(span.initial_state_offset, self.end)?;
-            return Ok(Seek { state, span_id, gop_index: None, beat: 0, events_applied: 0 });
+            self.hold(state);
+            return Ok(Landing { span_id, gop_index: None, beat: 0, events_applied: 0 });
         };
         if time_ns == span.start_ns {
             let state = self.capture(span.initial_state_offset, self.end)?;
-            return Ok(Seek { state, span_id: span.span_id, gop_index: Some(0), beat: 0, events_applied: 0 });
+            self.hold(state);
+            return Ok(Landing { span_id: span.span_id, gop_index: Some(0), beat: 0, events_applied: 0 });
         }
-        let beats = gop.beat_count();
-        if time_ns >= gop.end_ns {
-            // After this second, with nothing written since: seconds in
-            // which nothing was recorded have no record (amendment A6), so
-            // the screen is as this second left it.
-            let state = self.boundary(&gop, at, beats)?;
-            return Ok(Seek { state, span_id: span.span_id, gop_index: Some(gop.gop_index),
-                             beat: gop.beat_in_second(span.start_ns, beats), events_applied: 0 });
-        }
-        let mut playhead = Playhead::open(self, gop, at, span.start_ns, time_ns, tier)?;
-        let seek = playhead.seek(self, time_ns, tier)?;
-        self.playhead = Some(playhead);
-        Ok(seek)
+        // The screen of the portion played last, carried into this one when
+        // it is the next or the one before; rebuilt from a checkpoint when not.
+        let carried = match kept {
+            Some(playhead) => playhead.carry(self, gop, at)?,
+            None => None,
+        };
+        let after = time_ns >= gop.end_ns;
+        let mut playhead = match carried {
+            Some(playhead) => playhead,
+            None => {
+                let beat = if after { gop.beat_count() } else { beat_at(&gop, time_ns, tier) };
+                Playhead::open(self, gop, at, span.start_ns, beat)?
+            }
+        };
+        debug_assert_eq!(playhead.offset(), at);
+        // After this portion, with nothing written since: seconds in which
+        // nothing was recorded have no record (amendment A6), so the screen
+        // is as this portion left it.
+        let landing = if after { playhead.at_end(self)? } else { playhead.seek(self, time_ns, tier)? };
+        (self.playhead, self.landed) = (Some(playhead), Some(false));
+        Ok(landing)
     }
 }

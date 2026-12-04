@@ -1,9 +1,8 @@
-//! SPEC.md §11, §12.3 and §16.5: pages, components, and compression against
-//! the two captures of a second.
+//! SPEC.md §11, §12.3 and §16.5: pages, components, and their compression.
 
 use th::component::{
-    component_payload, page_payload, write_component, Anchors, ComponentReader, BEAT_JOURNAL, BEAT_PATCH, CODEC_STORED,
-    CODEC_ZSTD, SIDECAR_SLAB, STATE_ANCHOR, TEXT_BYTES,
+    component_payload, page_payload, write_component, ComponentReader, BEAT_GROUP, CODEC_STORED, CODEC_ZSTD,
+    GROUP_PAGE_SIZE, PAGE_SIZE, SIDECAR_SLAB, STATE_ANCHOR, TEXT_BYTES,
 };
 use th::io::{MemStorage, Storage};
 use th::record::{read_record, write_file_header, RecordWriter, KIND_COMPONENT, KIND_PAGE};
@@ -45,54 +44,55 @@ fn codecs(io: &MemStorage, at: u64) -> Vec<u16> {
 fn a_component_round_trips_page_by_page() {
     let (mut io, mut records) = fresh();
     let text: Vec<u8> = b"the quick brown fox ".iter().copied().cycle().take(200_000).collect();
-    let at = write_component(&mut io, &mut records, TEXT_BYTES, &text, None, 3).unwrap();
+    let at = write_component(&mut io, &mut records, TEXT_BYTES, &text, 3).unwrap();
     assert_eq!(read(&io, at, TEXT_BYTES).unwrap(), text);
     assert_eq!(codecs(&io, at), [CODEC_ZSTD; 4], "200,000 bytes are four pages");
     assert!(io.bytes.len() < 4000, "repeated text compresses: {} bytes", io.bytes.len());
     // What does not compress is stored as it is (§11.1).
     let random = noise(70_000, 1);
-    let at = write_component(&mut io, &mut records, TEXT_BYTES, &random, None, 3).unwrap();
+    let at = write_component(&mut io, &mut records, TEXT_BYTES, &random, 3).unwrap();
     assert_eq!(read(&io, at, TEXT_BYTES).unwrap(), random);
     assert_eq!(codecs(&io, at), [CODEC_STORED; 2]);
+    // A journal group's pages are 4 MiB, so seconds of journals compress
+    // as one frame (§11.1).
+    let journals: Vec<u8> = (0..5u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 16) as u8).collect();
+    let at = write_component(&mut io, &mut records, BEAT_GROUP, &journals, 3).unwrap();
+    assert_eq!(read(&io, at, BEAT_GROUP).unwrap(), journals);
+    assert_eq!(codecs(&io, at), [CODEC_ZSTD; 2], "5 MiB is a 4 MiB page and the rest");
     // An empty payload is a component with no pages.
-    let at = write_component(&mut io, &mut records, TEXT_BYTES, b"", None, 3).unwrap();
+    let at = write_component(&mut io, &mut records, TEXT_BYTES, b"", 3).unwrap();
     assert_eq!(read(&io, at, TEXT_BYTES).unwrap(), b"");
     // It is read as the kind its reader expects, or not at all.
     assert_eq!(read(&io, at, STATE_ANCHOR), Err(Error::Corrupt));
 }
 
-/// A patch that repeats bytes of its captures costs almost nothing, and can
-/// only be read back with those captures: the reference is really used.
+/// Every page is compressed on its own (§11.2): a component that names a
+/// capture to be read with, or has a flag, is refused, whatever its kind.
 #[test]
-fn a_patch_is_compressed_against_its_two_captures() {
+fn a_component_names_no_capture() {
     let (mut io, mut records) = fresh();
-    let (left, right) = (noise(300_000, 2), noise(300_000, 3));
-    let l = write_component(&mut io, &mut records, STATE_ANCHOR, &left, None, 3).unwrap();
-    let r = write_component(&mut io, &mut records, STATE_ANCHOR, &right, None, 3).unwrap();
-    // Noise that occurs only in the captures: 20 KiB of each.
-    let patch = [&left[100_000..120_000], &right[250_000..270_000]].concat();
-    let anchors = Anchors { left_offset: l, left: &left, right_offset: r, right: &right };
-    let before = io.bytes.len();
-    let at = write_component(&mut io, &mut records, BEAT_PATCH, &patch, Some(&anchors), 3).unwrap();
-    let cost = io.bytes.len() - before;
-    assert!(cost < 400, "40,000 bytes of the captures cost {cost} bytes");
-    assert_eq!(read(&io, at, BEAT_PATCH).unwrap(), patch);
-
-    // The same bytes with no reference do not compress at all.
-    let alone = write_component(&mut io, &mut records, TEXT_BYTES, &patch, None, 3).unwrap();
-    assert_eq!(codecs(&io, alone), [CODEC_STORED]);
-
-    // A patch or journal has both captures; nothing else has any.
-    assert_eq!(write_component(&mut io, &mut records, BEAT_JOURNAL, &patch, None, 3), Err(Error::InvalidArg));
-    assert_eq!(write_component(&mut io, &mut records, TEXT_BYTES, &patch, Some(&anchors), 3), Err(Error::InvalidArg));
-    assert_eq!(write_component(&mut io, &mut records, SIDECAR_SLAB, &left[..70_000], None, 3), Err(Error::InvalidArg));
+    let anchor = write_component(&mut io, &mut records, STATE_ANCHOR, &noise(1000, 2), 3).unwrap();
+    let patch = noise(500, 3);
+    let at = write_component(&mut io, &mut records, BEAT_GROUP, &patch, 3).unwrap();
+    assert_eq!(read(&io, at, BEAT_GROUP).unwrap(), patch);
+    // The same pages under a record that names the capture, or has a flag.
+    let (_, payload) = read_record(&io, at, io.size().unwrap()).unwrap();
+    let pages: Vec<u64> = payload[32..].chunks(8).map(|o| u64::from_le_bytes(o.try_into().unwrap())).collect();
+    for (flags, left, right) in [(0u16, anchor, anchor), (1, 0, 0)] {
+        let mut body = component_payload(BEAT_GROUP, patch.len() as u64, left, right, &pages);
+        body[2..4].copy_from_slice(&flags.to_le_bytes());
+        let forged = records.append(&mut io, KIND_COMPONENT, &body).unwrap();
+        assert_eq!(read(&io, forged, BEAT_GROUP), Err(Error::Corrupt));
+    }
+    // A slab is one page.
+    assert_eq!(write_component(&mut io, &mut records, SIDECAR_SLAB, &noise(70_000, 4), 3), Err(Error::InvalidArg));
 }
 
 #[test]
 fn damage_and_forgery_are_refused() {
     let (mut io, mut records) = fresh();
     let text: Vec<u8> = b"abcdefgh".iter().copied().cycle().take(100_000).collect();
-    let at = write_component(&mut io, &mut records, TEXT_BYTES, &text, None, 3).unwrap();
+    let at = write_component(&mut io, &mut records, TEXT_BYTES, &text, 3).unwrap();
     let (_, payload) = read_record(&io, at, io.size().unwrap()).unwrap();
     let first_page = u64::from_le_bytes(payload[32..40].try_into().unwrap());
     // One flipped byte in a page's data: its checksum finds it.
@@ -112,8 +112,8 @@ fn damage_and_forgery_are_refused() {
         component_payload(TEXT_BYTES, 99, 0, 0, &[good]),                // the length is not what the pages hold
         component_payload(TEXT_BYTES, page.len() as u64, 0, 0, &[1 << 40]), // a page offset pointing forward
         component_payload(TEXT_BYTES, page.len() as u64, good, 0, &[good]), // captures where none belong
-        component_payload(BEAT_PATCH, page.len() as u64, 0, 0, &[good]),    // a patch with no captures
         component_payload(SIDECAR_SLAB, 20, 0, 0, &[good, good]),          // a slab is one page
+        component_payload(2, page.len() as u64, 0, 0, &[good]),            // kind 2, the retired patch
         component_payload(9, page.len() as u64, 0, 0, &[good]),            // no such kind
     ];
     for (i, body) in forged.iter().enumerate() {
@@ -135,4 +135,15 @@ fn damage_and_forgery_are_refused() {
     }
     let whole = put!(KIND_COMPONENT, &component_payload(TEXT_BYTES, page.len() as u64, 0, 0, &[good]));
     assert_eq!(read(&io, whole, TEXT_BYTES).unwrap(), page);
+    // A page past its kind's size: 64 KiB for text, 4 MiB for a journal group.
+    let big = vec![b'b'; PAGE_SIZE + 1];
+    let big_at = put!(KIND_PAGE, &page_payload(0, CODEC_STORED, &big, &big));
+    let text = put!(KIND_COMPONENT, &component_payload(TEXT_BYTES, big.len() as u64, 0, 0, &[big_at]));
+    assert_eq!(read(&io, text, TEXT_BYTES), Err(Error::Corrupt));
+    let group = put!(KIND_COMPONENT, &component_payload(BEAT_GROUP, big.len() as u64, 0, 0, &[big_at]));
+    assert_eq!(read(&io, group, BEAT_GROUP).unwrap(), big);
+    let huge = vec![b'c'; GROUP_PAGE_SIZE + 1];
+    let huge_at = put!(KIND_PAGE, &page_payload(0, CODEC_STORED, &huge, &huge));
+    let group = put!(KIND_COMPONENT, &component_payload(BEAT_GROUP, huge.len() as u64, 0, 0, &[huge_at]));
+    assert_eq!(read(&io, group, BEAT_GROUP), Err(Error::Corrupt));
 }

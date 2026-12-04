@@ -12,6 +12,9 @@
 //! `thst_text FILE --when TEXT [--size COLSxROWS]`: the first moment, to a
 //! beat (62.5 ms), at which the screen shows TEXT; exit status 1 if it
 //! never does.
+//!
+//! `thst_text FILE --most-per-second`: the most screen transactions recorded
+//! in one second of a screen span.
 use std::fs::File;
 
 use th::io::FileStorage;
@@ -59,6 +62,21 @@ fn main() {
     let mut reader = Reader::open(FileStorage::new(file)).expect("not an archive");
     let first = reader.run(1).expect("no run").start_ns;
     let through = reader.committed_through_ns();
+    if args.get(2).map(String::as_str) == Some("--most-per-second") {
+        // Each GOP record once, found from every beat: a second split at a
+        // checkpoint has a record for each portion.
+        let (mut seen, mut seconds) = (std::collections::BTreeSet::new(), std::collections::BTreeMap::new());
+        for at in (0..).map(|i| first + i * BEAT_NS).take_while(|at| *at < through) {
+            if let Ok(Some((gop, _, _))) = reader.gop_at(at) {
+                if seen.insert((gop.span_id, gop.start_ns)) {
+                    let events: u64 = gop.beats.iter().map(|b| b.event_count).sum();
+                    *seconds.entry((gop.span_id, gop.gop_index)).or_insert(0u64) += events;
+                }
+            }
+        }
+        println!("{}", seconds.values().max().unwrap_or(&0));
+        return;
+    }
     if args.get(2).map(String::as_str) == Some("--when") {
         let text = &args[3];
         // Each beat, and the archive's last moment: a change after the

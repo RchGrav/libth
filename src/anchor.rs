@@ -1,7 +1,8 @@
 //! §5.2, §5.9, §16: a full capture of the state ("anchor") as bytes, and the
 //! checks that make a state trustworthy.
 //!
-//! An anchor is the whole map written in key order. Nothing in it refers to
+//! An anchor holds the whole map: every entry but the cells in key order,
+//! then the cells in planes (`encode_anchor`). Nothing in it refers to
 //! anything outside it: a reader can start from any anchor without the
 //! history that led to it, which is what makes seeking to a second cheap.
 
@@ -13,7 +14,8 @@ use crate::key::{
     KIND_PALETTE, KIND_ROW,
 };
 use crate::state::{check_geometry, State};
-use crate::wire::{put_blob, put_u32, Reader};
+use crate::style::Style;
+use crate::wire::{put_blob, put_u16, put_u32, Reader};
 use crate::{Error, Result};
 
 /// Whether `value` is a well-formed value for `key` in a state of that size.
@@ -105,44 +107,98 @@ impl State {
         if !complete || links_used.iter().any(|id| !self.map.contains_key(&Key::hyperlink(*id))) {
             return Err(Error::Corrupt);
         }
-        // §5.7, invariant 2: a wide leading cell and its continuation always
-        // appear as an adjacent pair on the same row.
         for buf in 0..2u8 {
             for row in 0..rows {
-                let mut col = 0u32;
-                while col < cols {
-                    let c = self.cell(buf, row, col)?;
-                    if c.role == crate::cell::ROLE_CONTINUATION {
-                        return Err(Error::Corrupt);
-                    }
-                    if c.role == crate::cell::ROLE_LEADING && c.width == 2 {
-                        if col + 1 >= cols {
-                            return Err(Error::Corrupt);
-                        }
-                        let next = self.cell(buf, row, col + 1)?;
-                        if next.role != crate::cell::ROLE_CONTINUATION || next.width != 0 {
-                            return Err(Error::Corrupt);
-                        }
-                        col += 2;
-                    } else {
-                        col += 1;
-                    }
-                }
+                self.check_pairs(buf, row)?;
             }
         }
         Ok(())
     }
 
-    /// §5.2: the count of entries, then each key and its value as a blob, in
-    /// key order.
-    pub fn encode_anchor(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.len() * 48);
-        put_u32(&mut out, self.len() as u32);
-        for (key, value) in self.iter() {
-            key.put(&mut out);
-            put_blob(&mut out, value);
+    /// One row checked as `validate` checks it: its metadata and its cells
+    /// well formed and all there, each link a cell names present, and its
+    /// wide cells in pairs. For a state that was whole before a change
+    /// touched this row and kept every key (`checked.rs`).
+    pub(crate) fn check_row(&self, buf: u8, row: u32) -> Result<()> {
+        let (cols, rows) = self.dims();
+        let meta = Key::row(buf, row);
+        check_entry(&meta, self.get(&meta).ok_or(Error::Corrupt)?, cols, rows)?;
+        let mut count = 0;
+        for (key, value) in self.map.range(Key::cell(buf, row, 0)..Key::cell(buf, row + 1, 0)) {
+            check_entry(key, value, cols, rows)?;
+            let id = u32::from_le_bytes(value[23..27].try_into().unwrap());
+            if id != 0 && !self.map.contains_key(&Key::hyperlink(id)) {
+                return Err(Error::Corrupt);
+            }
+            count += 1;
         }
-        out
+        if count != cols {
+            return Err(Error::Corrupt);
+        }
+        self.check_pairs(buf, row)
+    }
+
+    /// §5.7, invariant 2: a wide leading cell and its continuation always
+    /// appear as an adjacent pair on the same row.
+    fn check_pairs(&self, buf: u8, row: u32) -> Result<()> {
+        let (cols, _) = self.dims();
+        let mut col = 0u32;
+        while col < cols {
+            let c = self.cell(buf, row, col)?;
+            if c.role == crate::cell::ROLE_CONTINUATION {
+                return Err(Error::Corrupt);
+            }
+            if c.role == crate::cell::ROLE_LEADING && c.width == 2 {
+                if col + 1 >= cols {
+                    return Err(Error::Corrupt);
+                }
+                let next = self.cell(buf, row, col + 1)?;
+                if next.role != crate::cell::ROLE_CONTINUATION || next.width != 0 {
+                    return Err(Error::Corrupt);
+                }
+                col += 2;
+            } else {
+                col += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// §5.2: every entry but the cells, in key order, then the cells in
+    /// three planes: one shape byte per cell, the styles that are not the
+    /// default, and the texts. The state must be whole (`validate`).
+    ///
+    /// Why planes: a screen is mostly blank or in a few styles, and runs of
+    /// alike bytes compress far better than the same cells as key-value
+    /// entries, each with its own key.
+    pub fn encode_anchor(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut shapes, mut styles, mut texts) = (Vec::new(), Vec::new(), Vec::new());
+        put_u32(&mut out, self.iter().filter(|(key, _)| key.kind != KIND_CELL).count() as u32);
+        for (key, value) in self.iter() {
+            if key.kind != KIND_CELL {
+                key.put(&mut out);
+                put_blob(&mut out, value);
+                continue;
+            }
+            // §5.7: role, width, meaningful, style (24 bytes), text_len,
+            // four inline text bytes, then the rest of the text.
+            let style = &value[3..27];
+            let length = u16::from_le_bytes([value[27], value[28]]);
+            let mut shape = value[0] | value[1] << 2 | value[2] << 4;
+            if style.iter().any(|b| *b != 0) {
+                shape |= SHAPE_STYLED;
+                styles.extend_from_slice(style);
+            }
+            if length > 0 {
+                shape |= SHAPE_TEXT;
+                put_u16(&mut texts, length);
+                texts.extend_from_slice(&value[29..29 + usize::from(length).min(4)]);
+                texts.extend_from_slice(&value[Cell::LEN..]);
+            }
+            shapes.push(shape);
+        }
+        [out, shapes, styles, texts].concat()
     }
 
     pub fn decode_anchor(bytes: &[u8]) -> Result<State> {
@@ -153,16 +209,57 @@ impl State {
         for _ in 0..count {
             let key = Key::get(&mut r)?;
             // §16.4: strictly increasing, so no key is given twice and no
-            // order but one is accepted.
-            if last.is_some_and(|l| key <= l) {
+            // order but one is accepted. Cells come after, in planes.
+            if key.kind == KIND_CELL || last.is_some_and(|l| key <= l) {
                 return Err(Error::Corrupt);
             }
             last = Some(key);
             map.insert(key, r.blob()?.to_vec());
         }
+        let dims = map.get(&Key::global(G_DIMS)).ok_or(Error::Corrupt)?;
+        check_entry(&Key::global(G_DIMS), dims, 0, 0)?;
+        let cols = u32::from_le_bytes(dims[0..4].try_into().unwrap());
+        let rows = u32::from_le_bytes(dims[4..8].try_into().unwrap());
+        // One shape byte per cell must be there before anything is built
+        // from the count: the dimensions alone are not trusted with memory.
+        let shapes = r.bytes(2 * cols as usize * rows as usize)?;
+        let styled = shapes.iter().filter(|shape| *shape & SHAPE_STYLED != 0).count();
+        let mut styles = Reader::new(r.bytes(24 * styled)?);
+        let mut shape = shapes.iter();
+        for buffer in 0..2u8 {
+            for row in 0..rows {
+                for col in 0..cols {
+                    let &bits = shape.next().ok_or(Error::Corrupt)?;
+                    // One cell, one encoding: no unused bit, no default
+                    // style given as a style, no empty text given as text.
+                    let style = if bits & SHAPE_STYLED != 0 { Style::get(&mut styles)? } else { Style::default() };
+                    let text = if bits & SHAPE_TEXT != 0 {
+                        let length = r.u16()?;
+                        r.bytes(length.into())?.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    if bits & SHAPE_UNUSED != 0
+                        || (bits & SHAPE_STYLED != 0 && style == Style::default())
+                        || (bits & SHAPE_TEXT != 0 && text.is_empty()) {
+                        return Err(Error::Corrupt);
+                    }
+                    let cell = Cell { role: bits & 3, width: bits >> 2 & 3, meaningful: bits & SHAPE_MEANINGFUL != 0, style, text };
+                    map.insert(Key::cell(buffer, row, col), cell.encode()?);
+                }
+            }
+        }
+        styles.finish()?;
         r.finish()?;
         let state = State { map };
         state.validate()?;
         Ok(state)
     }
 }
+
+/// A cell's shape byte in an anchor: bits 0-1 its role, 2-3 its width, then
+/// these.
+const SHAPE_MEANINGFUL: u8 = 1 << 4;
+const SHAPE_STYLED: u8 = 1 << 5;
+const SHAPE_TEXT: u8 = 1 << 6;
+const SHAPE_UNUSED: u8 = 1 << 7;

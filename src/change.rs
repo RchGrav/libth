@@ -4,7 +4,6 @@
 use crate::key::Key;
 use crate::shift::RowShift;
 use crate::state::State;
-use crate::wire::{put_optional_blob, put_u32, Reader};
 use crate::{Error, Result};
 
 pub const OP_KEY_XOR: u8 = 0;
@@ -52,52 +51,6 @@ impl Change {
             Change::RowShift(rs) => rs.undo(s),
         }
     }
-
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        match self {
-            Change::Xor { key, delta } => {
-                out.push(OP_KEY_XOR);
-                key.put(out);
-                put_u32(out, delta.len() as u32);
-                out.extend_from_slice(delta);
-            }
-            Change::Replace { key, before, after } => {
-                out.push(OP_KEY_REPLACE);
-                key.put(out);
-                put_optional_blob(out, before.as_deref());
-                put_optional_blob(out, after.as_deref());
-            }
-            Change::RowShift(rs) => rs.encode(out),
-        }
-    }
-
-    /// `allow_shift`: a journal may hold scrolls; a patch may not (§6.4),
-    /// because a patch is a net difference, sorted by key.
-    pub fn decode(r: &mut Reader, allow_shift: bool) -> Result<Change> {
-        match r.u8()? {
-            OP_KEY_XOR => {
-                let key = Key::get(r)?;
-                let len = r.u32()? as usize;
-                let delta = r.bytes(len)?.to_vec();
-                // §6.1: an XOR that changes nothing is not a valid record.
-                if delta.iter().all(|b| *b == 0) {
-                    return Err(Error::Corrupt);
-                }
-                Ok(Change::Xor { key, delta })
-            }
-            OP_KEY_REPLACE => {
-                let key = Key::get(r)?;
-                let before = r.optional_blob()?.map(<[u8]>::to_vec);
-                let after = r.optional_blob()?.map(<[u8]>::to_vec);
-                if before == after {
-                    return Err(Error::Corrupt);
-                }
-                Ok(Change::Replace { key, before, after })
-            }
-            OP_ROW_SHIFT if allow_shift => Ok(Change::RowShift(RowShift::decode(r)?)),
-            _ => Err(Error::Corrupt),
-        }
-    }
 }
 
 fn xor(s: &mut State, key: &Key, delta: &[u8]) -> Result<()> {
@@ -122,19 +75,28 @@ fn replace(s: &mut State, key: &Key, from: &Option<Vec<u8>>, to: &Option<Vec<u8>
 }
 
 /// The net difference from `before` to `after`, one change per key that
-/// differs, in key order. This is a beat's patch (§6.4), and it is how a
-/// host that keeps two states gets the changes to record (§17,
-/// `th_diff_states`).
+/// differs, in key order. This is a beat's patch (§6.4).
 pub fn diff(before: &State, after: &State) -> Vec<Change> {
-    diff_skipping(before, after, None)
+    diff_outside(before, after, None)
 }
 
+/// The changes a host records from `before` to `after` (§17,
+/// `th_diff_states`): a scroll when motion search finds one that saves
+/// cells, then what still differs (A15). Otherwise the same as `diff`.
+pub fn diff_with_scrolls(before: &State, after: &State) -> Vec<Change> {
+    crate::motion::diff(before, after, None)
+}
+
+/// As `diff_with_scrolls`, when the host saw `count` rows move from row
+/// `source` to row `dest`: that move is weighed with the one the search
+/// finds (`th_record_scroll`).
 pub fn diff_after_scroll(before: &State, after: &State, source: u32, dest: u32, count: u32) -> Vec<Change> {
-    diff_skipping(before, after, RowShift::observed(before, after, source, dest, count))
+    crate::motion::diff(before, after, Some(crate::motion::Move { source, dest, count }))
 }
 
-fn diff_skipping(before: &State, after: &State, shift: Option<RowShift>) -> Vec<Change> {
-    let outside = |&(key, _): &(&Key, &[u8])| shift.as_ref().is_none_or(|shift| !shift.affects(key));
+/// `diff`, leaving out every key `shift` moves or replaces.
+pub(crate) fn diff_outside(before: &State, after: &State, shift: Option<&RowShift>) -> Vec<Change> {
+    let outside = |&(key, _): &(&Key, &[u8])| shift.is_none_or(|shift| !shift.affects(key));
     let (mut b, mut a) = (before.iter().filter(outside).peekable(), after.iter().filter(outside).peekable());
     let mut out = Vec::new();
     loop {
@@ -160,9 +122,6 @@ fn diff_skipping(before: &State, after: &State, shift: Option<RowShift>) -> Vec<
                 }
             }
         }
-    }
-    if let Some(shift) = shift {
-        out.insert(0, Change::RowShift(shift));
     }
     out
 }
