@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Tests, Clippy and the WebAssembly build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Clippy and the Rust WebAssembly target
+        run: rustup component add clippy && rustup target add wasm32-unknown-unknown
+      - name: Conformance tests (SPEC.md, section 19.1)
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: WebAssembly build (reading only)
+        run: cargo build --locked --lib --target wasm32-unknown-unknown
+      - name: No file over 500 lines (AGENTS.md)
+        run: |
+          over=$(git ls-files '*.rs' '*.h' | xargs wc -l | awk '$2 != "total" && $1 > 500')
+          if [ -n "$over" ]; then echo "$over"; exit 1; fi

@@ -3,7 +3,8 @@ name = "libth"
 version = "0.1.0"
 edition = "2021"
 description = "Terminal history library: scrollback that reflows, and a terminal recording that plays forward and backward. SPEC.md is the contract."
-license = "Apache-2.0" # the repository's licence
+license = "Apache-2.0"
+repository = "https://github.com/RchGrav/libth"
 publish = false
 
 [lib]
