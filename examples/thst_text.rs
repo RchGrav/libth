@@ -13,12 +13,16 @@
 //! beat (62.5 ms), at which the screen shows TEXT; exit status 1 if it
 //! never does.
 //!
-//! `thst_text FILE --most-per-second`: the most screen transactions recorded
-//! in one second of a screen span.
+//! The archive FILE says which moments are a screen and which are lines of
+//! text. The screens are terminal moves in the file beside it, named as
+//! FILE with the extension `th5` (recording format 5).
 use std::fs::File;
 
 use th::io::FileStorage;
 use th::reader::Reader;
+use th::rec::file::Recording;
+use th::rec::frame::Frame;
+use th::rec::{L_ATTR, L_GLYPH};
 use th::state::State;
 use th::BEAT_NS;
 
@@ -41,13 +45,50 @@ fn rows_of(state: &State) -> Vec<String> {
         .collect()
 }
 
-/// The screen at `at`, and whether it was laid out from lines.
-fn screen_at(reader: &mut Reader<FileStorage>, at: u64, size: (u32, u32)) -> (State, bool) {
+/// A screen as text: its size, what it is, and its rows.
+struct Screen {
+    cols: u32,
+    rows: u32,
+    what: String,
+    text: Vec<String>,
+}
+
+/// The rows of a screen recorded as terminal moves (format 5).
+fn rows_of_moves(screens: &Recording, f: &Frame) -> Vec<String> {
+    let cells = &f.screens[usize::from(f.active)];
+    (0..f.rows)
+        .map(|row| {
+            let mut line = String::new();
+            for col in 0..f.cols {
+                let c = cells.cell(f.index(row, col));
+                let text = screens.text(c[L_GLYPH]).expect("a character of the code page");
+                let second_half = col > 0 && text.is_empty() && {
+                    let b = cells.cell(f.index(row, col - 1));
+                    b[L_GLYPH] != 0 && b[L_ATTR] >> 12 & 3 == 2
+                };
+                match (text.is_empty(), second_half) {
+                    (false, _) => line.push_str(&String::from_utf8_lossy(text)),
+                    (true, false) => line.push(' '),
+                    (true, true) => {}
+                }
+            }
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
+/// The screen at `at`. The archive says whether the moment is lines of
+/// text or a screen; a screen is in FILE.th5, beside the archive.
+fn screen_at(reader: &mut Reader<FileStorage>, screens: &mut Option<Recording>, at: u64, size: (u32, u32)) -> Screen {
     let span = reader.span_at(at).expect("seek");
     if span.representation == th::gop::REPR_LOGICAL && at <= span.end_ns {
-        return (reader.layout_viewport(0, 0, size.0, size.1, Some(at)).expect("layout"), true);
+        let state = reader.layout_viewport(0, 0, size.0, size.1, Some(at)).expect("layout");
+        let (cols, rows) = state.dims();
+        return Screen { cols, rows, what: "lines".into(), text: rows_of(&state) };
     }
-    (reader.seek_time(at).expect("seek").state, false)
+    let screens = screens.as_mut().expect("the archive has a screen span, and no .th5 file is beside it");
+    let f = screens.seek(at, None).expect("seek in the .th5 file");
+    Screen { cols: f.cols.into(), rows: f.rows.into(), what: format!("buffer {}", f.active), text: rows_of_moves(screens, &f) }
 }
 
 fn main() {
@@ -62,29 +103,14 @@ fn main() {
     let mut reader = Reader::open(FileStorage::new(file)).expect("not an archive");
     let first = reader.run(1).expect("no run").start_ns;
     let through = reader.committed_through_ns();
-    if args.get(2).map(String::as_str) == Some("--most-per-second") {
-        // Each GOP record once, found from every beat: a second split at a
-        // checkpoint has a record for each portion.
-        let (mut seen, mut seconds) = (std::collections::BTreeSet::new(), std::collections::BTreeMap::new());
-        for at in (0..).map(|i| first + i * BEAT_NS).take_while(|at| *at < through) {
-            if let Ok(Some((gop, _, _))) = reader.gop_at(at) {
-                if seen.insert((gop.span_id, gop.start_ns)) {
-                    let events: u64 = gop.beats.iter().map(|b| b.event_count).sum();
-                    *seconds.entry((gop.span_id, gop.gop_index)).or_insert(0u64) += events;
-                }
-            }
-        }
-        println!("{}", seconds.values().max().unwrap_or(&0));
-        return;
-    }
+    let mut screens = Recording::open(&std::path::Path::new(&args[1]).with_extension("th5")).ok();
     if args.get(2).map(String::as_str) == Some("--when") {
         let text = &args[3];
         // Each beat, and the archive's last moment: a change after the
         // last beat boundary is still found.
         let moments = (0..).map(|i| first + i * BEAT_NS).take_while(|at| *at < through).chain(std::iter::once(through));
         for at in moments {
-            let (state, _) = screen_at(&mut reader, at, size);
-            if rows_of(&state).iter().any(|row| row.contains(text.as_str())) {
+            if screen_at(&mut reader, &mut screens, at, size).text.iter().any(|row| row.contains(text.as_str())) {
                 println!("{:.4}", (at - first) as f64 / 1e9);
                 return;
             }
@@ -95,11 +121,9 @@ fn main() {
         Some(s) => first + (s.parse::<f64>().expect("seconds") * 1e9) as u64,
         None => through,
     };
-    let (state, lines) = screen_at(&mut reader, at, size);
-    let (cols, rows) = state.dims();
-    let what = if lines { "lines".to_string() } else { format!("buffer {}", state.active_buffer()) };
-    let mut out = format!("# {cols}x{rows} {what} length {:.3}s\n", (through - first) as f64 / 1e9);
-    for row in rows_of(&state) {
+    let screen = screen_at(&mut reader, &mut screens, at, size);
+    let mut out = format!("# {}x{} {} length {:.3}s\n", screen.cols, screen.rows, screen.what, (through - first) as f64 / 1e9);
+    for row in screen.text {
         out.push_str(&row);
         out.push('\n');
     }
