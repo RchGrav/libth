@@ -15,7 +15,7 @@ const blocks = new Map();
 for (const [, index, data] of page.matchAll(/data-th-chunk="(\d+)">([^<]*)</g))
     blocks.set(Number(index), new Uint8Array(Buffer.from(data, 'base64')));
 const Recording = thRecording(fzstd.decompress);
-const recording = new Recording([...blocks.keys()].sort((a, b) => a - b), index => blocks.get(index));
+const recording = new Recording([...blocks.keys()].sort((a, b) => a - b), start => blocks.get(start));
 
 function number(f) {
     let h = 0x811c9dc5;

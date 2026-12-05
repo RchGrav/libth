@@ -16,6 +16,14 @@ use crate::{Error, Result, BEAT_NS};
 
 const FILE_MAGIC: &[u8; 8] = super::file::FILE_MAGIC;
 
+/// A recording shows what was typed and printed: only its owner reads it.
+fn private() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
 /// Records one terminal into a file.
 pub struct FileRecorder {
     rec: Recorder,
@@ -38,11 +46,40 @@ impl FileRecorder {
     /// chunk. A chunk closes once in four minutes and is compressed on
     /// its own thread, so a high level costs the recording nothing.
     pub fn create(path: &Path, rows: u16, cols: u16, origin_ns: u64, level: i32) -> Result<FileRecorder> {
-        let mut main = io(OpenOptions::new().write(true).create(true).truncate(true).open(path))?;
+        let mut main = io(private().write(true).create(true).truncate(true).open(path))?;
         io(main.write_all(FILE_MAGIC))?;
         io(main.write_all(&origin_ns.to_le_bytes()))?;
         let _ = fs::remove_file(beside(path, ".tail"));
         let _ = fs::remove_file(beside(path, ".closing"));
+        FileRecorder::start(main, path, Recorder::new(rows, cols, origin_ns), Vec::new(), HEADER, level)
+    }
+
+    /// Goes on in a recording that ended, cleanly or not: a program that
+    /// was started again records into the file of its earlier run. The
+    /// screen starts empty. Without a file, this is `create`.
+    ///
+    /// The new part starts at `now_ns`, or where the old part ends if that
+    /// is later, and its chunks sit on a four-minute grid from there.
+    pub fn append(path: &Path, rows: u16, cols: u16, now_ns: u64, level: i32) -> Result<FileRecorder> {
+        if !path.exists() {
+            return FileRecorder::create(path, rows, cols, now_ns, level);
+        }
+        recover(path, level)?;
+        let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
+        let Scan { entries, end, .. } = scan(&mut src)?;
+        // The old part ends where its last chunk can end at the latest.
+        let mut from = now_ns;
+        if let Some(e) = entries.last().copied() {
+            from = from.max(e.start_ns + u64::from(load(&mut src, &e)?.beats()?) * BEAT_NS);
+        }
+        let Src::File(mut main) = src else { unreachable!("opened as a file") };
+        // The list that ended the file goes: a new one is written at the end.
+        io(main.set_len(end))?;
+        io(main.seek(SeekFrom::Start(end)))?;
+        FileRecorder::start(main, path, Recorder::new(rows, cols, from), entries, end, level)
+    }
+
+    fn start(main: File, path: &Path, rec: Recorder, entries: Vec<Entry>, pos: u64, level: i32) -> Result<FileRecorder> {
         let (jobs, work) = channel::<Vec<u8>>();
         let (out, done) = channel();
         io(std::thread::Builder::new().name("th-compress".into()).spawn(move || {
@@ -52,7 +89,7 @@ impl FileRecorder {
                 }
             }
         }))?;
-        Ok(FileRecorder { rec: Recorder::new(rows, cols, origin_ns), main, path: path.to_owned(), tail: None, entries: Vec::new(), pos: HEADER, jobs: Some(jobs), done, busy: false })
+        Ok(FileRecorder { rec, main, path: path.to_owned(), tail: None, entries, pos, jobs: Some(jobs), done, busy: false })
     }
 
     /// The recorder: report each change to it, then call `flush`.
@@ -93,7 +130,7 @@ impl FileRecorder {
         for record in self.rec.take_chunks() {
             self.collect(true)?;
             // The whole chunk goes to disk before its tail is removed.
-            io(fs::write(beside(&self.path, ".closing"), &record))?;
+            io(private().write(true).create(true).truncate(true).open(beside(&self.path, ".closing")).and_then(|mut f| f.write_all(&record)))?;
             if self.tail.take().is_some() {
                 let _ = fs::remove_file(beside(&self.path, ".tail"));
             }
@@ -102,7 +139,7 @@ impl FileRecorder {
         }
         if let Some(t) = self.rec.tail() {
             if self.tail.as_ref().map(|x| x.0) != Some(t.start_ns) {
-                let mut f = io(OpenOptions::new().write(true).create(true).truncate(true).open(beside(&self.path, ".tail")))?;
+                let mut f = io(private().write(true).create(true).truncate(true).open(beside(&self.path, ".tail")))?;
                 let mut head = Vec::with_capacity(TAIL_HEADER);
                 head.extend_from_slice(TAIL_MAGIC);
                 head.extend_from_slice(&t.start_ns.to_le_bytes());

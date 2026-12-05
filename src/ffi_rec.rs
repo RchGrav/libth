@@ -69,6 +69,19 @@ pub unsafe extern "C" fn th_rec_create(file: *const c_char, rows: u16, cols: u16
     })())
 }
 
+/// Goes on in a recording that ended, or starts one if there is no file.
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_append(file: *const c_char, rows: u16, cols: u16, now_ns: u64, level: c_int, out: *mut *mut th_rec) -> c_int {
+    code((|| {
+        let out = unique(out)?;
+        if rows == 0 || cols == 0 {
+            return Err(Error::InvalidArg);
+        }
+        *out = Box::into_raw(Box::new(th_rec(FileRecorder::append(path(file)?, rows, cols, now_ns, level)?)));
+        Ok(())
+    })())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn th_rec_write(r: *mut th_rec, now_ns: u64, row: u16, col: u16, cells: *const th_rec_cell, count: usize) -> c_int {
     code((|| {

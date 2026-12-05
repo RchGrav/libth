@@ -47,6 +47,11 @@ typedef struct th_play th_play;
  * four minutes and is compressed on its own thread. */
 th_status th_rec_create(const char *file, uint16_t rows, uint16_t cols, uint64_t origin_ns,
                         int level, th_rec **out);
+/* Goes on in a recording that ended, cleanly or not, or starts one if
+ * there is no file. The screen starts empty. The new part starts at
+ * now_ns, or where the old part ends if that is later. */
+th_status th_rec_append(const char *file, uint16_t rows, uint16_t cols, uint64_t now_ns,
+                        int level, th_rec **out);
 th_status th_rec_write(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col,
                        const th_rec_cell *cells, size_t count);
 th_status th_rec_cursor(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col);

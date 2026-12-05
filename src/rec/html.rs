@@ -9,8 +9,7 @@ use std::io::Write;
 
 use super::chunk::{pack, Chunk};
 use super::file::Recording;
-use super::CHUNK_BEATS;
-use crate::{Error, Result, BEAT_NS};
+use crate::{Error, Result};
 
 const MARKUP: &str = include_str!("../../web/player.html");
 const INFLATE: &str = include_str!("../../web/fzstd.js");
@@ -87,7 +86,6 @@ impl Recording {
         }
         // The chunks the range touches, the chunk that holds the screen as
         // the range begins, and the chunks those lean on.
-        let chunk_ns = CHUNK_BEATS * BEAT_NS;
         let starts = self.starts();
         let before = starts.iter().copied().rfind(|&s| s <= from);
         let mut keep: Vec<u64> = starts.iter().copied().filter(|&s| Some(s) == before || (s > from && s <= to)).collect();
@@ -124,7 +122,8 @@ impl Recording {
         io(base64(out, &theme))?;
         io(out.write_all(b"\"}</script>\n"))?;
         for (start, record) in &records {
-            io(write!(out, "<script type=\"application/octet-stream\" data-th-chunk=\"{}\">", (start - origin) / chunk_ns))?;
+            // The chunk's start, in nanoseconds from the recording's first moment.
+            io(write!(out, "<script type=\"application/octet-stream\" data-th-chunk=\"{}\">", start - origin))?;
             io(base64(out, record))?;
             io(out.write_all(b"</script>\n"))?;
         }
