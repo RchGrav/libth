@@ -1,0 +1,96 @@
+/* libth, recording format 5: terminal moves between keyframes.
+ * SPEC.md, amendment A17, describes the format.
+ *
+ * Every pointer is null or valid. A null pointer where one is needed
+ * gives TH_ERR_INVALID_ARG. Times are nanoseconds on one clock and never
+ * go back. A th_rec or a th_play is used from one thread at a time. */
+#ifndef TH_REC_H
+#define TH_REC_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "th.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A color: 0 the default, 1 + n palette color n, 257 + 0xRRGGBB a direct
+ * color. */
+#define TH_REC_COLOR_DEFAULT 0u
+#define TH_REC_COLOR_INDEXED(n) (1u + (uint32_t)(n))
+#define TH_REC_COLOR_RGB(rgb) (257u + (uint32_t)(rgb))
+
+/* attr: bits 0-7 bold, faint, italic, blink, reverse, conceal, strike,
+ * overline; bits 8-10 the underline type (0 none); bits 12-13 the cell's
+ * width in columns (0 for the second half of a wide character). */
+#define TH_REC_ATTR_UNDERLINE(kind) ((uint32_t)(kind) << 8)
+#define TH_REC_ATTR_WIDTH(columns) ((uint32_t)(columns) << 12)
+
+/* Cursor flags: 1 shown, 2 blinks, then the shape: 0 block, 4 underline,
+ * 8 bar. */
+
+typedef struct {
+    const uint8_t *text; /* UTF-8, with combining marks; not terminated */
+    size_t text_len;     /* 0 for an empty cell */
+    uint32_t fg, bg, attr, underline_color, link;
+} th_rec_cell;
+
+typedef struct th_rec th_rec;
+typedef struct th_play th_play;
+
+/* Recording. Report each change as it happens, in order; then th_rec_flush.
+ * A write that changes nothing is not recorded. While nothing changes,
+ * nothing is written.
+ *
+ * `level`: the Zstandard level for a closed chunk. A chunk closes once in
+ * four minutes and is compressed on its own thread. */
+th_status th_rec_create(const char *file, uint16_t rows, uint16_t cols, uint64_t origin_ns,
+                        int level, th_rec **out);
+th_status th_rec_write(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col,
+                       const th_rec_cell *cells, size_t count);
+th_status th_rec_cursor(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col);
+th_status th_rec_cursor_flags(th_rec *r, uint64_t now_ns, uint8_t flags);
+/* Rows top..=bottom move up by rows_up, or down when it is negative. The
+ * rows that open are empty. */
+th_status th_rec_scroll(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up);
+th_status th_rec_resize(th_rec *r, uint64_t now_ns, uint16_t rows, uint16_t cols);
+th_status th_rec_screen(th_rec *r, uint64_t now_ns, int alternate);
+/* State that is not cells, such as a title: the host's own bytes. */
+th_status th_rec_extra(th_rec *r, uint64_t now_ns, const uint8_t *data, size_t len);
+th_status th_rec_bell(th_rec *r, uint64_t now_ns);
+/* Hands what was recorded to the file system. It does not force the disk. */
+th_status th_rec_flush(th_rec *r);
+th_status th_rec_sync(th_rec *r);
+/* Ends the recording and frees `r`, whatever the status. */
+th_status th_rec_finish(th_rec *r, uint64_t now_ns);
+/* Frees `r` and leaves the files as a crash would. */
+void th_rec_abort(th_rec *r);
+/* After a crash: puts the chunks left beside the file into it. */
+th_status th_rec_recover(const char *file, int level, int *recovered_out);
+
+/* Playing. A file may be open for recording while it is played. */
+typedef struct {
+    uint16_t rows, cols, cursor_row, cursor_col;
+    uint8_t cursor_flags, alternate;
+} th_play_screen;
+
+th_status th_play_open(const char *file, th_play **out);
+void th_play_close(th_play *p);
+th_status th_play_range(th_play *p, uint64_t *origin_ns_out, uint64_t *end_ns_out);
+/* The screen at a time. Read it with the two calls below. */
+th_status th_play_seek(th_play *p, uint64_t time_ns);
+th_status th_play_get_screen(const th_play *p, th_play_screen *out);
+/* The cell's text is borrowed: good until the next seek on `p`. */
+th_status th_play_get_cell(const th_play *p, uint16_t row, uint16_t col, th_rec_cell *out);
+/* One HTML page that plays the recording with no server. `theme`: 774
+ * bytes (default foreground, default background, 256 palette colors; each
+ * red, green, blue), or null. from_ns == to_ns == 0: all of it.
+ * level < 0: keep the chunks as the file has them. */
+th_status th_play_export_html(th_play *p, const char *page, const char *title, const uint8_t *theme,
+                              uint64_t from_ns, uint64_t to_ns, int level);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* TH_REC_H */

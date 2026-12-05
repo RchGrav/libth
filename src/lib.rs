@@ -31,6 +31,8 @@ mod ffi_reader;
 mod ffi_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi_lines;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub mod ffi_rec;
 pub mod gop;
 pub mod journal;
 pub mod io;
