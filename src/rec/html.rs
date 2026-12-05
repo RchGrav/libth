@@ -89,7 +89,7 @@ impl Recording {
         // the range begins, and the chunks those lean on.
         let chunk_ns = CHUNK_BEATS * BEAT_NS;
         let starts = self.starts();
-        let before = starts.iter().copied().filter(|&s| s <= from).last();
+        let before = starts.iter().copied().rfind(|&s| s <= from);
         let mut keep: Vec<u64> = starts.iter().copied().filter(|&s| Some(s) == before || (s > from && s <= to)).collect();
         if keep.is_empty() {
             keep.extend(starts.first());

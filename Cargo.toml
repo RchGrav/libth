@@ -24,3 +24,14 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 [dev-dependencies]
 # The tests forge a frame with bytes after it, to see it refused.
 zstd-safe = { version = "7.2", default-features = false, features = ["std"] }
+
+# examples/threc, the terminal recorder: a pseudo-terminal, a parser for
+# what a program writes to it, and the width of each character.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+vte = "0.15"
+unicode-width = "0.2"
+
+[[example]]
+name = "threc"
+path = "examples/threc/main.rs"

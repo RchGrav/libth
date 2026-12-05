@@ -19,6 +19,10 @@ pub mod frame;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod html;
 pub mod moves;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod recorder;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod save;
 
 use crate::{Error, Result};
 

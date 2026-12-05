@@ -1,10 +1,12 @@
 //! Recording format 5: terminal moves between layered keyframes, in chunks.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use th::rec::chunk::{pack, CellIn, Chunk, Recorder};
-use th::rec::file::{recover, FileRecorder, Recording};
+use th::rec::chunk::{pack, Chunk};
+use th::rec::recorder::{CellIn, Recorder};
+use th::rec::file::Recording;
+use th::rec::save::{recover, FileRecorder};
 use th::rec::frame::Frame;
 use th::rec::html::{Export, Theme};
 use th::rec::moves::{undo, Note};
@@ -163,6 +165,12 @@ fn notes_made_while_playing_undo_a_slice_exactly() {
         for slice in 0..c.slices() {
             let mut notes: Vec<Note> = Vec::new();
             let mut f = c.seek(slice as u32 * SLICE_BEATS + SLICE_BEATS - 1, base(&chunks, c), Some(&mut notes)).unwrap();
+            // Back to the middle of the slice first: the cursor too must
+            // be where it was then.
+            let mut early: Vec<Note> = Vec::new();
+            let middle = c.seek(slice as u32 * SLICE_BEATS + 100, base(&chunks, c), Some(&mut early)).unwrap();
+            undo(&mut f, &mut notes, early.len());
+            assert_eq!(f, middle);
             undo(&mut f, &mut notes, 0);
             assert_eq!(f, c.slice_start(slice, base(&chunks, c)).unwrap());
         }
@@ -266,11 +274,11 @@ fn temp(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("th-rec5-{}-{name}", std::process::id()))
 }
 
-fn tail_of(p: &PathBuf) -> PathBuf {
+fn tail_of(p: &Path) -> PathBuf {
     PathBuf::from(format!("{}.tail", p.display()))
 }
 
-fn closing_of(p: &PathBuf) -> PathBuf {
+fn closing_of(p: &Path) -> PathBuf {
     PathBuf::from(format!("{}.closing", p.display()))
 }
 
@@ -349,7 +357,7 @@ fn a_file_plays_back_while_it_grows_after_it_ends_and_after_a_crash() {
         assert_eq!(&rec.seek(1_000 + beat * BEAT_NS, None).unwrap(), want, "closing, beat {beat}");
     }
     // The end is the last beat in which something changed.
-    let last = shots.iter().filter(|s| 1_000 + s.0 * BEAT_NS < stop).last().unwrap().0;
+    let last = shots.iter().rfind(|s| 1_000 + s.0 * BEAT_NS < stop).unwrap().0;
     let grid = |ns: u64| (ns - 1_000) / BEAT_NS;
     assert_eq!(grid(rec.end_ns().unwrap()), grid(1_000 + last * BEAT_NS) + 1);
     for p in [path, whole, torn, cut] {

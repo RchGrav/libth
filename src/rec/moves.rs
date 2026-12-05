@@ -158,6 +158,7 @@ impl MoveWriter {
             let mut rep = 0u32;
             for k in i..end {
                 let c = &cells[k];
+                #[allow(clippy::needless_range_loop)] // l names the layer in three places
                 for l in 1..LAYERS {
                     if c[l] != self.pen.set[l] {
                         self.flush(out, &mut rep);
@@ -302,7 +303,12 @@ pub enum Note {
 pub fn undo(f: &mut Frame, notes: &mut Vec<Note>, keep: usize) {
     while notes.len() > keep {
         match notes.pop().expect("more than `keep` notes") {
-            Note::Cell { screen, index, old } => f.screens[usize::from(screen)].set(index as usize, &old),
+            Note::Cell { screen, index, old } => {
+                f.screens[usize::from(screen)].set(index as usize, &old);
+                // The write began where the cell is, and moved the cursor on.
+                let cols = u32::from(f.cols);
+                f.cursor = ((index / cols) as u16, (index % cols) as u16);
+            }
             Note::Cursor(c) => f.cursor = c,
             Note::CursorFlags(v) => f.cursor_flags = v,
             Note::Screen(s) => f.active = s,

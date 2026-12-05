@@ -22,8 +22,8 @@ impl Screen {
         std::array::from_fn(|l| self.layers[l][i])
     }
     pub fn set(&mut self, i: usize, c: &Cell) {
-        for l in 0..LAYERS {
-            self.layers[l][i] = c[l];
+        for (layer, v) in self.layers.iter_mut().zip(c) {
+            layer[i] = *v;
         }
     }
 }
