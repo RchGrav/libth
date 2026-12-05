@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use th::rec::chunk::{pack, CellIn, Chunk, Recorder};
 use th::rec::file::{recover, FileRecorder, Recording};
 use th::rec::frame::Frame;
+use th::rec::html::{Export, Theme};
 use th::rec::moves::{undo, Note};
 use th::rec::{color_indexed, color_rgb, CHUNK_BEATS, SLICE_BEATS};
 use th::BEAT_NS;
@@ -352,6 +353,55 @@ fn a_file_plays_back_while_it_grows_after_it_ends_and_after_a_crash() {
     let grid = |ns: u64| (ns - 1_000) / BEAT_NS;
     assert_eq!(grid(rec.end_ns().unwrap()), grid(1_000 + last * BEAT_NS) + 1);
     for p in [path, whole, torn, cut] {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// The same number web/check.js makes from the screen its reader shows.
+fn number_of(f: &Frame) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    let mut add = |w: u32| h = (h ^ w).wrapping_mul(0x0100_0193);
+    for w in [f.rows.into(), f.cols.into(), f.active.into(), f.cursor.0.into(), f.cursor.1.into(), f.cursor_flags.into()] {
+        add(w);
+    }
+    for s in &f.screens {
+        for layer in &s.layers {
+            layer.iter().for_each(|&w| add(w));
+        }
+    }
+    h
+}
+
+#[test]
+fn the_page_reader_shows_what_the_rust_reader_shows() {
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        println!("skipped: this check needs node");
+        return;
+    }
+    let path = temp("page.th5");
+    let mut fr = FileRecorder::create(&path, 24, 80, 1_000, 19).unwrap();
+    let mut d = Driver::new(33);
+    let mut shots = Vec::new();
+    while d.beat < 13 * 60 * 16 {
+        d.step(fr.recorder());
+        fr.flush().unwrap();
+        let frame = fr.recorder().frame().clone();
+        shoot(&mut shots, d.beat, &frame);
+    }
+    fr.finish(1_000 + (d.beat + 1) * BEAT_NS).unwrap();
+    let mut page = Vec::new();
+    let what = Export { title: "a <test>", theme: &Theme::default(), range_ns: None, level: None, page: true };
+    Recording::open(&path).unwrap().export_html(&what, &mut page).unwrap();
+    let (html, want) = (temp("page.html"), temp("page.want"));
+    fs::write(&html, &page).unwrap();
+    // A time in the middle of each beat, and the number of its screen.
+    let lines: String = shots.iter().map(|(beat, f)| format!("{} {}\n", (*beat as f64 + 0.5) / 16.0, number_of(f))).collect();
+    fs::write(&want, lines).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node").arg(root.join("web/check.js")).arg(&html).arg(&want).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    for p in [path, html, want] {
         let _ = fs::remove_file(p);
     }
 }
