@@ -43,11 +43,12 @@ struct Driver {
     rows: u16,
     cols: u16,
     beat: u64,
+    origin: u64,
 }
 
 impl Driver {
     fn new(seed: u64) -> Driver {
-        Driver { r: Rng(seed), rows: 24, cols: 80, beat: 0 }
+        Driver { r: Rng(seed), rows: 24, cols: 80, beat: 0, origin: 1_000 }
     }
 
     fn step(&mut self, rec: &mut Recorder) {
@@ -60,7 +61,7 @@ impl Driver {
             4..=20 => 1,
             _ => 0,
         };
-        let now = 1_000 + self.beat * BEAT_NS + r.below(BEAT_NS);
+        let now = self.origin + self.beat * BEAT_NS + r.below(BEAT_NS);
         match r.below(30) {
             0 => {
                 let (top, bottom) = (r.below(4) as u16, rows - 1 - r.below(4) as u16);
@@ -397,13 +398,36 @@ fn the_page_reader_shows_what_the_rust_reader_shows() {
         shoot(&mut shots, d.beat, &frame);
     }
     fr.finish(1_000 + (d.beat + 1) * BEAT_NS).unwrap();
+    // The program runs again, 100 seconds later, off the first part's
+    // grid, and records into the same file.
+    let later = 1_000 + (d.beat + 1) * BEAT_NS + 100_000_000_123;
+    let mut fr = FileRecorder::append(&path, 24, 80, later, 19).unwrap();
+    let mut d = Driver::new(34);
+    d.origin = later;
+    let mut second: Vec<(u64, Frame)> = Vec::new();
+    while d.beat < 6 * 60 * 16 {
+        d.step(fr.recorder());
+        fr.flush().unwrap();
+        let frame = fr.recorder().frame().clone();
+        shoot(&mut second, d.beat, &frame);
+    }
+    fr.finish(later + (d.beat + 1) * BEAT_NS).unwrap();
+    let mut both = Recording::open(&path).unwrap();
+    for (beat, want) in &second {
+        assert_eq!(&both.seek(later + beat * BEAT_NS, None).unwrap(), want, "second part, beat {beat}");
+    }
+    // Between the parts the screen is the first part's last.
+    assert_eq!(both.seek(later - 50_000_000_000, None).unwrap(), shots.last().unwrap().1);
     let mut page = Vec::new();
     let what = Export { title: "a <test>", theme: &Theme::default(), range_ns: None, level: None, page: true };
     Recording::open(&path).unwrap().export_html(&what, &mut page).unwrap();
     let (html, want) = (temp("page.html"), temp("page.want"));
     fs::write(&html, &page).unwrap();
     // A time in the middle of each beat, and the number of its screen.
-    let lines: String = shots.iter().map(|(beat, f)| format!("{} {}\n", (*beat as f64 + 0.5) / 16.0, number_of(f))).collect();
+    let mut lines: String = shots.iter().map(|(beat, f)| format!("{} {}\n", (*beat as f64 + 0.5) / 16.0, number_of(f))).collect();
+    for (beat, f) in &second {
+        lines += &format!("{} {}\n", ((later - 1_000) as f64 + (*beat as f64 + 0.5) * BEAT_NS as f64) / 1e9, number_of(f));
+    }
     fs::write(&want, lines).unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = std::process::Command::new("node").arg(root.join("web/check.js")).arg(&html).arg(&want).output().unwrap();

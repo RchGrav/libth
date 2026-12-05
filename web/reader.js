@@ -8,8 +8,8 @@
 // into its bytes.
 const thRecording = inflate => {
     'use strict';
-    const BEAT = 0.0625, SLICE = 240, CHUNK = 3840, LAYERS = 6, PAGE = 224;
-    const CHUNK_NS = 240000000000n, MAX_CELLS = 1 << 22;
+    const SLICE = 240, LAYERS = 6, PAGE = 224;
+    const BEAT_NS = 62500000, MAX_CELLS = 1 << 22;
     const utf8 = new TextDecoder();
     const bad = what => new Error('Recording: ' + what);
 
@@ -125,12 +125,12 @@ const thRecording = inflate => {
     // of that screen.
     const N_CURSOR = 2, N_FLAGS = 3, N_SCREEN = 4, N_BIG = 5;
 
-    // `indices`: the numbers of the chunks, ascending. Chunk n starts
-    // n times four minutes after the recording began. `fetch(n)` gives the
-    // record of chunk n.
+    // `starts`: when each chunk starts, ascending, in nanoseconds from the
+    // recording's first moment. `fetch(start)` gives the record of the
+    // chunk that starts then.
     return class Recording {
-        constructor(indices, fetch) {
-            this.indices = indices;
+        constructor(starts, fetch) {
+            this.starts = starts;
             this.fetch = fetch;
             this.chunks = new Map();
             this.full = null;
@@ -155,7 +155,7 @@ const thRecording = inflate => {
         // The full keyframe of a slice, kept: the keyframes after it are
         // differences from it.
         fullAt(index, c, slice) {
-            const key = index * 16 + slice;
+            const key = index + '/' + slice;
             if (!this.full || this.full.key !== key) {
                 if (slice >= c.offsets.length || !(c.map >> slice & 1)) throw bad('no full keyframe');
                 const rd = new Rd(c.raw, c.offsets[slice], c.bodyLength);
@@ -173,7 +173,7 @@ const thRecording = inflate => {
             if (at >= 0) full = this.fullAt(index, c, at);
             else {
                 if (!c.base) throw bad('no full keyframe');
-                const other = index - Number((c.start - c.base.ns) / CHUNK_NS);
+                const other = index - Number(c.start - c.base.ns);
                 full = this.fullAt(other, this.chunk(other), c.base.slice);
             }
             const end = slice + 1 < c.offsets.length ? c.offsets[slice + 1] : c.bodyLength;
@@ -418,19 +418,19 @@ const thRecording = inflate => {
         // `this.f`. `smooth`: inside a beat, show the part of the beat's
         // moves that the time has reached; without it, the whole beat.
         show(seconds, smooth) {
-            const beats = Math.max(0, seconds) / BEAT, whole = Math.floor(beats);
-            const want = Math.floor(whole / CHUNK);
-            let index = this.indices[0], slice = 0, beat = -1, part = 1;
-            for (const i of this.indices) if (i <= want) index = i;
-            if (index <= want) {
-                const within = whole % CHUNK, slices = this.chunk(index).offsets.length;
-                slice = Math.floor(within / SLICE);
-                if (index < want || slice >= slices) {
+            const now = Math.max(0, seconds) * 1e9;
+            let index = this.starts[0], slice = 0, beat = -1, part = 1;
+            for (const start of this.starts) if (start <= now) index = start;
+            if (index <= now) {
+                const beats = (now - index) / BEAT_NS, whole = Math.floor(beats);
+                const slices = this.chunk(index).offsets.length;
+                slice = Math.floor(whole / SLICE);
+                if (slice >= slices) {
                     // Nothing changed between the chunk's last move and now.
                     slice = slices - 1;
                     beat = SLICE;
                 } else {
-                    beat = within % SLICE;
+                    beat = whole % SLICE;
                     part = smooth ? beats - whole : 1;
                 }
             }

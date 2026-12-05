@@ -362,7 +362,7 @@
         const blocks = new Map();
         for (const block of root.querySelectorAll('[data-th-chunk]')) blocks.set(Number(block.dataset.thChunk), block);
         const Recording = thRecording(fzstd.decompress);
-        recording = new Recording([...blocks.keys()].sort((a, b) => a - b), index => bytes(blocks.get(index).textContent));
+        recording = new Recording([...blocks.keys()].sort((a, b) => a - b), start => bytes(blocks.get(start).textContent));
         seek.max = duration;
         update();
         status.hidden = true;
