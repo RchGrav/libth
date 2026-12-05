@@ -7,7 +7,7 @@ use super::{put_var, Cell, Rd, LAYERS};
 use crate::{Error, Result};
 
 /// The largest screen a keyframe may describe, in cells.
-const MAX_CELLS: usize = 1 << 22;
+pub(crate) const MAX_CELLS: usize = 1 << 22;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Screen {

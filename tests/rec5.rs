@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use th::rec::chunk::{CellIn, Chunk, Recorder};
+use th::rec::chunk::{pack, CellIn, Chunk, Recorder};
 use th::rec::file::{recover, FileRecorder, Recording};
 use th::rec::frame::Frame;
 use th::rec::moves::{undo, Note};
@@ -94,7 +94,7 @@ fn shoot(shots: &mut Vec<(u64, Frame)>, beat: u64, f: &Frame) {
 /// screen after the last change of each beat that had one.
 fn session(seed: u64, minutes: u64) -> (Vec<Vec<u8>>, Vec<(u64, Frame)>) {
     let mut d = Driver::new(seed);
-    let mut rec = Recorder::new(24, 80, 1_000, 3);
+    let mut rec = Recorder::new(24, 80, 1_000);
     let mut shots = Vec::new();
     while d.beat < minutes * 60 * 16 {
         d.step(&mut rec);
@@ -170,7 +170,7 @@ fn notes_made_while_playing_undo_a_slice_exactly() {
 
 #[test]
 fn every_change_inside_one_beat_is_kept_in_order() {
-    let mut rec = Recorder::new(4, 20, 0, 3);
+    let mut rec = Recorder::new(4, 20, 0);
     let spin = ["\\", "-", "/"];
     for (i, s) in spin.iter().enumerate() {
         let c = CellIn { text: s.as_bytes(), ..CellIn::default() };
@@ -191,7 +191,7 @@ fn every_change_inside_one_beat_is_kept_in_order() {
 
 #[test]
 fn nothing_is_written_while_nothing_changes() {
-    let mut rec = Recorder::new(24, 80, 0, 3);
+    let mut rec = Recorder::new(24, 80, 0);
     let hello: Vec<CellIn> = "hello".bytes().map(|_| CellIn { text: b"h", ..CellIn::default() }).collect();
     assert!(rec.write(0, 0, 0, &hello).unwrap());
     // A program draws the same thing again for a day.
@@ -202,12 +202,13 @@ fn nothing_is_written_while_nothing_changes() {
     rec.finish().unwrap();
     let records = rec.take_chunks();
     assert_eq!(records.len(), 1);
-    assert!(records[0].len() < 200, "{}", records[0].len());
+    let packed = pack(&records[0], 3).unwrap();
+    assert!(packed.len() < 200, "{}", packed.len());
 }
 
 #[test]
 fn a_terminal_that_changes_little_does_not_pay_for_a_screen_in_every_chunk() {
-    let mut rec = Recorder::new(50, 195, 0, 19);
+    let mut rec = Recorder::new(50, 195, 0);
     // A full screen of text, then a clock in the corner that ticks once a
     // minute for eight hours.
     let line: Vec<CellIn> = (0..195).map(|i| CellIn { text: &b"the quick brown fox "[i % 20..i % 20 + 1], fg: color_indexed((i % 7) as u8), ..CellIn::default() }).collect();
@@ -222,7 +223,7 @@ fn a_terminal_that_changes_little_does_not_pay_for_a_screen_in_every_chunk() {
         shots.push((minute * 60 * 16, rec.frame().clone()));
     }
     rec.finish().unwrap();
-    let records = rec.take_chunks();
+    let records: Vec<Vec<u8>> = rec.take_chunks().iter().map(|r| pack(r, 19).unwrap()).collect();
     let chunks = parse_all(&records);
     assert_eq!(chunks.len(), 120);
     let full: usize = chunks.iter().map(|c| c.map().count_ones() as usize).sum();
@@ -268,6 +269,10 @@ fn tail_of(p: &PathBuf) -> PathBuf {
     PathBuf::from(format!("{}.tail", p.display()))
 }
 
+fn closing_of(p: &PathBuf) -> PathBuf {
+    PathBuf::from(format!("{}.closing", p.display()))
+}
+
 #[test]
 fn a_file_plays_back_while_it_grows_after_it_ends_and_after_a_crash() {
     let path = temp("whole.th5");
@@ -289,14 +294,18 @@ fn a_file_plays_back_while_it_grows_after_it_ends_and_after_a_crash() {
             for p in [&a, &b] {
                 fs::copy(&path, p).unwrap();
                 fs::copy(tail_of(&path), tail_of(p)).unwrap();
+                // The chunk before may still be with the compressor.
+                let _ = fs::copy(closing_of(&path), closing_of(p));
             }
             // Later changes may land in this same beat: keep the screen as it is now.
             crash = Some((a, b, shots.len() - 1, d.beat, frame.clone()));
         }
     }
-    fr.finish().unwrap();
-    assert!(!tail_of(&path).exists());
+    let end = 1_000 + (d.beat + 40) * BEAT_NS;
+    fr.finish(end).unwrap();
+    assert!(!tail_of(&path).exists() && !closing_of(&path).exists());
     let mut rec = Recording::open(&path).unwrap();
+    assert_eq!(rec.end_ns().unwrap(), end);
     assert!(rec.chunks().len() > 2);
     assert_eq!(rec.full_chunks().first(), rec.chunks().first().map(|e| &e.start_ns));
     for (beat, want) in &shots {
@@ -322,7 +331,27 @@ fn a_file_plays_back_while_it_grows_after_it_ends_and_after_a_crash() {
     for (beat, want) in &shots[..n] {
         assert_eq!(&rec.seek(1_000 + beat * BEAT_NS, None).unwrap(), want, "torn, beat {beat}");
     }
-    for p in [path, whole, torn] {
+    // A crash while a closed chunk was still with the compressor: the
+    // file holds the chunks before it, and the chunk lies beside the file.
+    let bytes = fs::read(&path).unwrap();
+    let entries = Recording::open(&path).unwrap().chunks().to_vec();
+    let (cut, k) = (temp("closing.th5"), entries.len() - 2);
+    fs::write(&cut, &bytes[..entries[k].offset as usize]).unwrap();
+    let (c, _) = Chunk::parse(&bytes[entries[k].offset as usize..]).unwrap();
+    fs::write(closing_of(&cut), c.record().unwrap()).unwrap();
+    assert!(recover(&cut, 3).unwrap());
+    assert!(!closing_of(&cut).exists());
+    let mut rec = Recording::open(&cut).unwrap();
+    assert_eq!(rec.chunks().len(), k + 1);
+    let stop = entries[k + 1].start_ns;
+    for (beat, want) in shots.iter().filter(|s| 1_000 + s.0 * BEAT_NS < stop) {
+        assert_eq!(&rec.seek(1_000 + beat * BEAT_NS, None).unwrap(), want, "closing, beat {beat}");
+    }
+    // The end is the last beat in which something changed.
+    let last = shots.iter().filter(|s| 1_000 + s.0 * BEAT_NS < stop).last().unwrap().0;
+    let grid = |ns: u64| (ns - 1_000) / BEAT_NS;
+    assert_eq!(grid(rec.end_ns().unwrap()), grid(1_000 + last * BEAT_NS) + 1);
+    for p in [path, whole, torn, cut] {
         let _ = fs::remove_file(p);
     }
 }
