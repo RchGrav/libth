@@ -22,7 +22,9 @@ use crate::zstd_web::decompress;
 use crate::{Error, Result, BEAT_NS};
 
 const MAGIC: &[u8; 4] = b"THK5";
-const LEAD_IN: usize = 4 + 8 + 8 + 1 + 4 + 1 + 4;
+/// Magic, time, the base's time and slice, the map, the length
+/// uncompressed, the codec, the length stored.
+pub(crate) const LEAD_IN: usize = 4 + 8 + 8 + 1 + 2 + 4 + 1 + 4;
 const NO_BASE: u8 = 0xff;
 const STORED: u8 = 0;
 const ZSTD: u8 = 1;
@@ -51,6 +53,14 @@ struct Open {
     beat: u32,
 }
 
+/// The chunk being written: its time, the chunk and slice it leans on, and
+/// its bytes so far.
+pub struct Tail<'a> {
+    pub start_ns: u64,
+    pub base: Option<(u64, u8)>,
+    pub body: &'a [u8],
+}
+
 /// Records one terminal. The host reports each change as it happens.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Recorder {
@@ -61,6 +71,9 @@ pub struct Recorder {
     open: Option<Open>,
     /// The most recent full keyframe, and the chunk and slice it is in.
     full: Option<(Frame, u64, u8)>,
+    /// How many characters the code page held when the chunk of that
+    /// keyframe closed: a chunk that leans on it defines the ones since.
+    base_glyphs: u32,
     closed: Vec<Vec<u8>>,
     level: i32,
     cells: Vec<Cell>,
@@ -71,7 +84,7 @@ impl Recorder {
     /// `origin_ns`: when the recording starts. Chunks sit on a four-minute
     /// grid from there. `level`: the Zstandard level for a closed chunk.
     pub fn new(rows: u16, cols: u16, origin_ns: u64, level: i32) -> Recorder {
-        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, closed: Vec::new(), level, cells: Vec::new() }
+        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, base_glyphs: FIRST_DEFINED, closed: Vec::new(), level, cells: Vec::new() }
     }
 
     /// The screen as recorded so far. It is the only copy the recorder keeps.
@@ -81,8 +94,9 @@ impl Recorder {
 
     /// The chunk being written, uncompressed, for a host that saves it as
     /// it grows so that a crash loses nothing.
-    pub fn tail(&self) -> Option<(u64, &[u8])> {
-        self.open.as_ref().map(|o| (o.index, o.body.as_slice()))
+    pub fn tail(&self) -> Option<Tail<'_>> {
+        let time = |index: u64| self.origin_ns + index * CHUNK_BEATS * BEAT_NS;
+        self.open.as_ref().map(|o| Tail { start_ns: time(o.index), base: o.base.map(|(chunk, slice)| (time(chunk), slice)), body: &o.body })
     }
 
     /// The chunks closed since the last call, each a whole record.
@@ -198,12 +212,19 @@ impl Recorder {
             let mut o = Open { index, body: Vec::new(), offsets: Vec::new(), map: 0, base: None, beat: 0 };
             if self.small_diff() {
                 o.base = self.full.as_ref().map(|(_, chunk, slice)| (*chunk, *slice));
+                // The chunk leaned on has the code page as it was when it
+                // closed. A reader of this chunk before it closes needs
+                // the characters defined since.
+                for id in self.base_glyphs..self.glyphs.len() {
+                    MoveWriter::define(&mut o.body, self.glyphs.text(id).expect("defined"));
+                }
             } else {
                 // This chunk will start with a full keyframe, and so with
                 // its own code page.
                 self.full = None;
                 self.renumber(&mut o.body);
             }
+            MoveWriter::slice_end(&mut o.body); // the definitions end
             self.open = Some(o);
         }
         let o = self.open.as_mut().expect("just opened");
@@ -211,6 +232,9 @@ impl Recorder {
             return Ok(()); // a clock that stepped back: stay where the stream is
         }
         while o.offsets.len() <= slice {
+            if !o.offsets.is_empty() {
+                MoveWriter::slice_end(&mut o.body);
+            }
             o.offsets.push(u32::try_from(o.body.len()).map_err(|_| Error::BudgetExceeded)?);
             let (mut whole, mut diff) = (Vec::new(), Vec::new());
             self.frame.encode_full(&mut whole);
@@ -267,37 +291,90 @@ impl Recorder {
 
     fn close(&mut self) -> Result<()> {
         let Some(o) = self.open.take() else { return Ok(()) };
-        let mut raw = o.body;
-        let body_len = raw.len();
-        put_var(&mut raw, u64::from(self.glyphs.len() - FIRST_DEFINED));
-        for id in FIRST_DEFINED..self.glyphs.len() {
-            let t = self.glyphs.text(id).expect("defined");
-            put_var(&mut raw, t.len() as u64);
-            raw.extend_from_slice(t);
-        }
-        raw.push(o.offsets.len() as u8);
-        for off in &o.offsets {
-            raw.extend_from_slice(&off.to_le_bytes());
-        }
-        raw.extend_from_slice(&o.map.to_le_bytes());
-        raw.extend_from_slice(&u32::try_from(raw.len() - body_len).map_err(|_| Error::BudgetExceeded)?.to_le_bytes());
-        let raw_len = u32::try_from(raw.len()).map_err(|_| Error::BudgetExceeded)?;
-        let (codec, data) = match compress(&raw, self.level)? {
-            Some(z) => (ZSTD, z),
-            None => (STORED, raw),
-        };
         let time = |index: u64| self.origin_ns + index * CHUNK_BEATS * BEAT_NS;
-        let mut rec = Vec::with_capacity(LEAD_IN + data.len());
-        rec.extend_from_slice(MAGIC);
-        rec.extend_from_slice(&time(o.index).to_le_bytes());
-        rec.extend_from_slice(&o.base.map_or(0, |(chunk, _)| time(chunk)).to_le_bytes());
-        rec.push(o.base.map_or(NO_BASE, |(_, slice)| slice));
-        rec.extend_from_slice(&raw_len.to_le_bytes());
-        rec.push(codec);
-        rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        rec.extend_from_slice(&data);
-        self.closed.push(rec);
+        let base = o.base.map(|(chunk, slice)| (time(chunk), slice));
+        if self.full.as_ref().is_some_and(|f| f.1 == o.index) {
+            self.base_glyphs = self.glyphs.len();
+        }
+        self.closed.push(seal(time(o.index), base, o.body, &o.offsets, o.map, &self.glyphs, self.level)?);
         Ok(())
+    }
+}
+
+/// Makes the record of a finished chunk: the lead-in, then the body and
+/// its trailer, compressed as one piece.
+#[cfg(not(target_arch = "wasm32"))]
+fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], map: u16, glyphs: &Glyphs, level: i32) -> Result<Vec<u8>> {
+    let mut raw = body;
+    let body_len = raw.len();
+    put_var(&mut raw, u64::from(glyphs.len() - FIRST_DEFINED));
+    for id in FIRST_DEFINED..glyphs.len() {
+        let t = glyphs.text(id).expect("defined");
+        put_var(&mut raw, t.len() as u64);
+        raw.extend_from_slice(t);
+    }
+    raw.push(offsets.len() as u8);
+    for off in offsets {
+        raw.extend_from_slice(&off.to_le_bytes());
+    }
+    raw.extend_from_slice(&u32::try_from(raw.len() - body_len).map_err(|_| Error::BudgetExceeded)?.to_le_bytes());
+    let raw_len = u32::try_from(raw.len()).map_err(|_| Error::BudgetExceeded)?;
+    let (codec, data) = match compress(&raw, level)? {
+        Some(z) => (ZSTD, z),
+        None => (STORED, raw),
+    };
+    let mut rec = Vec::with_capacity(LEAD_IN + data.len());
+    rec.extend_from_slice(MAGIC);
+    rec.extend_from_slice(&start_ns.to_le_bytes());
+    rec.extend_from_slice(&base.map_or(0, |(ns, _)| ns).to_le_bytes());
+    rec.push(base.map_or(NO_BASE, |(_, slice)| slice));
+    rec.extend_from_slice(&map.to_le_bytes());
+    rec.extend_from_slice(&raw_len.to_le_bytes());
+    rec.push(codec);
+    rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    rec.extend_from_slice(&data);
+    Ok(rec)
+}
+
+/// What a chunk's lead-in says, without reading the chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeadIn {
+    pub start_ns: u64,
+    pub base: Option<(u64, u8)>,
+    /// Bit i is set when the keyframe of slice i is full.
+    pub map: u16,
+    pub raw_len: usize,
+    pub codec: u8,
+    pub data_len: usize,
+}
+
+impl LeadIn {
+    /// The whole record's length.
+    pub fn len(&self) -> usize {
+        LEAD_IN + self.data_len
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<LeadIn> {
+        let mut rd = Rd::new(bytes);
+        if rd.take(4)? != MAGIC {
+            return Err(Error::Corrupt);
+        }
+        let start_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
+        let base_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
+        let base = match rd.byte()? {
+            NO_BASE => None,
+            slice if usize::from(slice) < CHUNK_SLICES && base_ns < start_ns => Some((base_ns, slice)),
+            _ => return Err(Error::Corrupt),
+        };
+        let map = u16::from_le_bytes(rd.take(2)?.try_into().expect("2 bytes"));
+        let raw_len = u32::from_le_bytes(rd.take(4)?.try_into().expect("4 bytes")) as usize;
+        let codec = rd.byte()?;
+        let data_len = u32::from_le_bytes(rd.take(4)?.try_into().expect("4 bytes")) as usize;
+        // The first keyframe is full, or the chunk leans on another.
+        if raw_len > MAX_RAW || (map & 1 == 1) != base.is_none() {
+            return Err(Error::Corrupt);
+        }
+        Ok(LeadIn { start_ns, base, map, raw_len, codec, data_len })
     }
 }
 
@@ -317,24 +394,9 @@ impl Chunk {
     /// Reads one chunk record from the front of `bytes`. Also gives the
     /// record's length, so the next record can be found.
     pub fn parse(bytes: &[u8]) -> Result<(Chunk, usize)> {
-        let mut rd = Rd::new(bytes);
-        if rd.take(4)? != MAGIC {
-            return Err(Error::Corrupt);
-        }
-        let start_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
-        let base_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
-        let base = match rd.byte()? {
-            NO_BASE => None,
-            slice if usize::from(slice) < CHUNK_SLICES && base_ns < start_ns => Some((base_ns, slice)),
-            _ => return Err(Error::Corrupt),
-        };
-        let raw_len = u32::from_le_bytes(rd.take(4)?.try_into().expect("4 bytes")) as usize;
-        let codec = rd.byte()?;
-        let data_len = u32::from_le_bytes(rd.take(4)?.try_into().expect("4 bytes")) as usize;
-        let data = rd.take(data_len)?;
-        if raw_len > MAX_RAW {
-            return Err(Error::Corrupt);
-        }
+        let lead = LeadIn::parse(bytes)?;
+        let LeadIn { start_ns, base, map, raw_len, codec, .. } = lead;
+        let data = bytes.get(LEAD_IN..lead.len()).ok_or(Error::Corrupt)?;
         let raw = match codec {
             STORED if data.len() == raw_len => data.to_vec(),
             ZSTD => decompress(data, raw_len)?,
@@ -361,12 +423,63 @@ impl Chunk {
             }
             offsets.push(off);
         }
-        let map = u16::from_le_bytes(t.take(2)?.try_into().expect("2 bytes"));
-        // The first keyframe is full, or the chunk leans on another.
-        if (map & 1 == 1) != base.is_none() || !t.end() {
+        if !t.end() || u32::from(map) >> n != 0 {
             return Err(Error::Corrupt);
         }
-        Ok((Chunk { start_ns, base, raw, body_len, offsets, map, glyphs }, rd.i))
+        Ok((Chunk { start_ns, base, raw, body_len, offsets, map, glyphs }, lead.len()))
+    }
+
+    /// Reads a chunk that was never closed, from its bytes as they were
+    /// written: the chunk still being recorded, or the one a crash left.
+    /// A move or keyframe cut short at the end is dropped. `base`: the
+    /// chunk it leans on, if `leans` names one.
+    pub fn from_tail(start_ns: u64, leans: Option<(u64, u8)>, mut body: Vec<u8>, base: Option<&Chunk>) -> Result<Chunk> {
+        let base = match leans {
+            Some((ns, _)) => Some(base.filter(|b| b.start_ns == ns).ok_or(Error::NotFound)?),
+            None => None,
+        };
+        let mut glyphs = base.map_or_else(Glyphs::default, |b| b.glyphs.clone());
+        let mut full = match (leans, base) {
+            (Some((_, slice)), Some(b)) => Some(b.full_at(usize::from(slice))?),
+            _ => None,
+        };
+        let (mut offsets, mut map, mut cut) = (Vec::new(), 0u16, 0usize);
+        {
+            let mut rd = Rd::new(&body);
+            let mut scratch = Frame::new(1, 1);
+            let mut p = Player::default();
+            let defined = p.run(&mut rd, &mut scratch, &mut glyphs, false, 0, None).unwrap_or(false);
+            if defined && rd.i > 0 && rd.b[rd.i - 1] == 243 {
+                cut = rd.i;
+                while !rd.end() && offsets.len() < CHUNK_SLICES {
+                    let at = rd.i;
+                    let Ok(mut f) = Frame::decode(&mut rd, full.as_ref()) else { break };
+                    if rd.b[at] & 1 == 1 {
+                        map |= 1 << offsets.len();
+                        full = Some(f.clone());
+                    }
+                    offsets.push(at as u32);
+                    let mut p = Player::default();
+                    let whole = p.run(&mut rd, &mut f, &mut glyphs, false, u32::MAX, None).is_ok();
+                    cut = p.good;
+                    if !whole {
+                        break;
+                    }
+                }
+            }
+        }
+        if offsets.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        body.truncate(cut);
+        let body_len = body.len();
+        Ok(Chunk { start_ns, base: leans, raw: body, body_len, offsets, map, glyphs })
+    }
+
+    /// This chunk as a closed record.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn record(&self, level: i32) -> Result<Vec<u8>> {
+        seal(self.start_ns, self.base, self.raw[..self.body_len].to_vec(), &self.offsets, self.map, &self.glyphs, level)
     }
 
     /// The slices this chunk holds: 1 to 16.
