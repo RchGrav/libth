@@ -227,6 +227,8 @@ pub struct Recording {
     live: Vec<Chunk>,
     /// The chunks read last: the one played, and the one it leans on.
     cache: Vec<Chunk>,
+    /// The chunk of the last seek: its code page gives the screen its text.
+    shown: Option<u64>,
 }
 
 impl Recording {
@@ -246,7 +248,7 @@ impl Recording {
     fn new(mut src: Src, closing: Option<&[u8]>, tail: Option<&[u8]>) -> Result<Recording> {
         let Scan { origin_ns, entries, end_ns, .. } = scan(&mut src)?;
         let live = live(&mut src, &entries, closing, tail);
-        Ok(Recording { src, origin_ns, end_ns, entries, live, cache: Vec::new() })
+        Ok(Recording { src, origin_ns, end_ns, entries, live, cache: Vec::new(), shown: None })
     }
 
     /// When the recording began.
@@ -278,6 +280,12 @@ impl Recording {
         let Some(start) = self.entries.last().map(|e| e.start_ns) else { return Ok(self.origin_ns) };
         self.fetch(start)?;
         Ok(start + u64::from(self.chunk(start).expect("fetched").beats()?) * BEAT_NS)
+    }
+
+    /// The UTF-8 text of a character number on the screen that the last
+    /// `seek` gave. Numbers belong to a chunk, so ask before the next seek.
+    pub fn text(&self, glyph: u32) -> Option<&[u8]> {
+        self.chunk(self.shown?)?.glyphs().text(glyph)
     }
 
     /// The times of all chunks: those in the file, then those beside it.
@@ -327,6 +335,7 @@ impl Recording {
             // Fetching the base may have pushed the chunk out.
             self.fetch(start)?;
         }
+        self.shown = Some(start);
         let c = self.chunk(start).expect("fetched");
         let base = c.base().and_then(|(ns, _)| self.chunk(ns));
         if time_ns < start {

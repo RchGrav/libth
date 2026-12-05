@@ -1705,8 +1705,9 @@ copy 0.3 ms of a 2.6 ms seek. With the browser decoder in Node, playing at
 ### A17. Recording format 5: terminal moves between keyframes (`src/rec`)
 
 Format 5 is a second recording format, in `src/rec`. It does not replace
-the version 4 archive in this amendment: both are built, and the C
-interface (`th.h`) still reads and writes version 4 only.
+the version 4 archive in this amendment: both are built. `th.h` still
+reads and writes version 4 only; `th_rec.h` is the C interface for
+format 5.
 
 Reason. Version 4 compares whole screens on a clock and stores each
 change with the value it replaced, in a 33-byte cell. Format 5 records
@@ -1785,8 +1786,13 @@ cover a comparison with version 4 on the same session.
 | A terminal that only moves its cursor for 2 minutes after one line of text | under 200 bytes |
 | `examples/threc`, 8.3 s of two `terminaltexteffects` animations at 100 by 30 | 34 KB recording; 95 KB page, of which 49 KB is the player |
 
-Not built: the C interface for format 5, search, export to text, and the
-host adapter in backmux. Version 4 remains the format backmux writes.
+The C interface. `include/th_rec.h` (`src/ffi_rec.rs`) records into a
+file, recovers after a crash, plays, and exports the page.
+`tests/ffi_rec.c` calls it from C.
+
+Not built for format 5: search, export to text, logical text lines, and
+the host adapter in backmux. Version 4 remains the format backmux
+writes.
 
 ### Status of the build (§19.2)
 
@@ -1802,4 +1808,4 @@ host adapter in backmux. Version 4 remains the format backmux writes.
 | 4 | The spool for a second larger than its memory budget; the playback scheduler | Not built |
 | 5 | The host adapter in backmux | Built for screens and lines (`src/console/record.c`, `record_text.c`); see A8, A9, A14. Resize backfill (Appendix A item 4) is not built. Tests in backmux's `tests/test_record.sh` |
 | | The C interface (`th.h`) | Built for what exists above (`src/ffi.rs`, `src/ffi_lines.rs`, `include/th.h`); tests in `tests/ffi.rs`. The header lists what §17 names that is not in it |
-| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17. Tests in `tests/rec5.rs`. Not in the C interface |
+| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17. Tests in `tests/rec5.rs` and `tests/ffi_rec.rs`. C interface in `th_rec.h` |
