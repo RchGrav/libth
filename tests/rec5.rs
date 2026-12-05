@@ -1,0 +1,193 @@
+//! Recording format 5: terminal moves between layered keyframes, in chunks.
+
+use th::rec::chunk::{CellIn, Chunk, Recorder};
+use th::rec::frame::Frame;
+use th::rec::moves::{undo, Note};
+use th::rec::{color_indexed, color_rgb, CHUNK_BEATS, SLICE_BEATS};
+use th::BEAT_NS;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+const TEXTS: [&str; 12] = ["a", "b", " ", "#", "é", "─", "⠋", "漢", "😀", "👨\u{200D}👩\u{200D}👧", "", "z"];
+
+fn cell<'a>(r: &mut Rng) -> CellIn<'a> {
+    CellIn {
+        text: TEXTS[r.below(12) as usize].as_bytes(),
+        fg: [0, color_indexed(1), color_indexed(200), color_rgb(10, 20, 30)][r.below(4) as usize],
+        bg: [0, 0, 0, color_indexed(4)][r.below(4) as usize],
+        attr: [0, 0, 1, 4 | 1 << 8][r.below(4) as usize],
+        underline_color: 0,
+        link: 0,
+    }
+}
+
+/// Drives a recorder with random changes; gives the chunk records and the
+/// screen after the last change of each beat that had one.
+fn session(seed: u64, minutes: u64) -> (Vec<Vec<u8>>, Vec<(u64, Frame)>) {
+    let mut r = Rng(seed);
+    let mut rec = Recorder::new(24, 80, 1_000, 3);
+    let (mut rows, mut cols) = (24u16, 80u16);
+    let mut shots: Vec<(u64, Frame)> = Vec::new();
+    let mut beat = 0u64;
+    while beat < minutes * 60 * 16 {
+        // Mostly busy, sometimes quiet for a while, once in a while for long.
+        beat += match r.below(40) {
+            0 => 16 * 60 * 5,
+            1..=3 => 16 * 20,
+            4..=20 => 1,
+            _ => 0,
+        };
+        let now = 1_000 + beat * BEAT_NS + r.below(BEAT_NS);
+        match r.below(30) {
+            0 => {
+                let (top, bottom) = (r.below(4) as u16, rows - 1 - r.below(4) as u16);
+                rec.scroll(now, top, bottom, if r.below(2) == 0 { 1 } else { -2 }).unwrap();
+            }
+            1 => rec.cursor(now, r.below(u64::from(rows)) as u16, r.below(u64::from(cols)) as u16).unwrap(),
+            2 if r.below(6) == 0 => {
+                (rows, cols) = (20 + r.below(10) as u16, 60 + r.below(40) as u16);
+                rec.resize(now, rows, cols).unwrap();
+            }
+            3 if r.below(4) == 0 => rec.screen(now, r.below(2) == 0).unwrap(),
+            4 => rec.cursor_flags(now, r.below(16) as u8).unwrap(),
+            5 if r.below(4) == 0 => rec.extra(now, &r.next().to_le_bytes()).unwrap(),
+            6 if r.below(4) == 0 => rec.bell(now).unwrap(),
+            _ => {
+                let n = 1 + r.below(30) as usize;
+                let col = r.below(u64::from(cols) - n as u64 + 1) as u16;
+                let run = cell(&mut r);
+                let cells: Vec<CellIn> = (0..n).map(|_| if r.below(3) == 0 { cell(&mut r) } else { run }).collect();
+                rec.write(now, r.below(u64::from(rows)) as u16, col, &cells).unwrap();
+            }
+        }
+        if shots.last().is_some_and(|s| s.0 == beat) {
+            shots.pop();
+        }
+        shots.push((beat, rec.frame().clone()));
+    }
+    rec.finish().unwrap();
+    (rec.take_chunks(), shots)
+}
+
+fn parse_all(records: &[Vec<u8>]) -> Vec<Chunk> {
+    records
+        .iter()
+        .map(|r| {
+            let (c, used) = Chunk::parse(r).unwrap();
+            assert_eq!(used, r.len());
+            c
+        })
+        .collect()
+}
+
+#[test]
+fn a_seek_to_any_recorded_beat_gives_the_screen_of_that_beat() {
+    for seed in 1..=6 {
+        let (records, shots) = session(seed, 30);
+        let chunks = parse_all(&records);
+        assert!(chunks.len() > 1);
+        let mut checked = 0;
+        for (beat, want) in &shots {
+            let start = 1_000 + beat / CHUNK_BEATS * CHUNK_BEATS * BEAT_NS;
+            let c = chunks.iter().find(|c| c.start_ns == start).expect("a chunk for every beat with a change");
+            // The recorder numbers characters anew in each chunk, so the
+            // snapshot holds this chunk's numbers only if it is the last
+            // of the chunk or nothing renumbered since; compare the frame
+            // the chunk gives with the snapshot taken in that chunk.
+            let got = c.seek((beat % CHUNK_BEATS) as u32, None).unwrap();
+            if &got != want {
+                let mut what = Vec::new();
+                if (got.rows, got.cols) != (want.rows, want.cols) { what.push("size".to_string()); }
+                if got.cursor != want.cursor { what.push(format!("cursor {:?} {:?}", got.cursor, want.cursor)); }
+                if got.cursor_flags != want.cursor_flags { what.push("flags".into()); }
+                if got.active != want.active { what.push("active".into()); }
+                if got.extra != want.extra { what.push("extra".into()); }
+                for s in 0..2 { for l in 0..6 { if got.screens[s].layers[l] != want.screens[s].layers[l] {
+                    let i = (0..got.cells()).find(|&i| got.screens[s].layers[l][i] != want.screens[s].layers[l][i]).unwrap();
+                    what.push(format!("screen {s} layer {l} at {i}: {} {}", got.screens[s].layers[l][i], want.screens[s].layers[l][i])); } } }
+                panic!("seed {seed} beat {beat}: {what:?}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 100);
+    }
+}
+
+#[test]
+fn notes_made_while_playing_undo_a_slice_exactly() {
+    let (records, _) = session(9, 12);
+    for c in parse_all(&records) {
+        for slice in 0..c.slices() {
+            let mut notes: Vec<Note> = Vec::new();
+            let mut f = c.seek(slice as u32 * SLICE_BEATS + SLICE_BEATS - 1, Some(&mut notes)).unwrap();
+            undo(&mut f, &mut notes, 0);
+            assert_eq!(f, c.slice_start(slice).unwrap());
+        }
+    }
+}
+
+#[test]
+fn every_change_inside_one_beat_is_kept_in_order() {
+    let mut rec = Recorder::new(4, 20, 0, 3);
+    let spin = ["\\", "-", "/"];
+    for (i, s) in spin.iter().enumerate() {
+        let c = CellIn { text: s.as_bytes(), ..CellIn::default() };
+        assert!(rec.write(5 * BEAT_NS + i as u64 * 1_000_000, 1, 3, &[c]).unwrap());
+    }
+    rec.finish().unwrap();
+    let (c, _) = Chunk::parse(&rec.take_chunks()[0]).unwrap();
+    let mut notes = Vec::new();
+    let f = c.seek(5, Some(&mut notes)).unwrap();
+    let cells: Vec<u32> = notes.iter().filter_map(|n| if let Note::Cell { old, .. } = n { Some(old[0]) } else { None }).collect();
+    // Three writes to the one cell: it was empty, then "\", then "-".
+    assert_eq!(cells.len(), 3);
+    assert_eq!(c.glyphs().text(cells[1]), Some("\\".as_bytes()));
+    assert_eq!(c.glyphs().text(cells[2]), Some("-".as_bytes()));
+    assert_eq!(c.glyphs().text(f.screens[0].cell(f.index(1, 3))[0]), Some("/".as_bytes()));
+    assert_eq!(c.seek(4, None).unwrap(), Frame::new(4, 20));
+}
+
+#[test]
+fn nothing_is_written_while_nothing_changes() {
+    let mut rec = Recorder::new(24, 80, 0, 3);
+    let hello: Vec<CellIn> = "hello".bytes().map(|_| CellIn { text: b"h", ..CellIn::default() }).collect();
+    assert!(rec.write(0, 0, 0, &hello).unwrap());
+    // A program draws the same thing again for a day.
+    for second in 1..86_400u64 {
+        assert!(!rec.write(second * 1_000_000_000, 0, 0, &hello).unwrap());
+        rec.cursor(second * 1_000_000_000, 0, 5).unwrap();
+    }
+    rec.finish().unwrap();
+    let records = rec.take_chunks();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].len() < 200, "{}", records[0].len());
+}
+
+#[test]
+fn damaged_records_are_refused_not_trusted() {
+    let (records, _) = session(3, 6);
+    let mut r = Rng(77);
+    for rec in &records {
+        for _ in 0..300 {
+            let mut bad = rec.clone();
+            let i = r.below(bad.len() as u64) as usize;
+            bad[i] ^= 1 << r.below(8);
+            if let Ok((c, _)) = Chunk::parse(&bad) {
+                for s in 0..c.slices() {
+                    let _ = c.seek(s as u32 * SLICE_BEATS + 100, None);
+                }
+            }
+            bad.truncate(i);
+            assert!(Chunk::parse(&bad).is_err());
+        }
+    }
+}
