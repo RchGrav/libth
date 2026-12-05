@@ -29,6 +29,7 @@ const OP_CURSOR: u8 = 239; // + flags
 const OP_BELL: u8 = 240;
 const OP_SCREEN: u8 = 241; // + 0 primary, 1 alternate
 const OP_EXTRA: u8 = 242; // + length, bytes: the state that is not cells
+const OP_SLICE: u8 = 243; // the slice ends: a keyframe follows, or nothing
 
 /// The longest text of one cell, as in the 33-byte cell it replaces.
 pub const MAX_TEXT: usize = 4096;
@@ -244,6 +245,10 @@ impl MoveWriter {
         }
     }
 
+    pub(crate) fn slice_end(out: &mut Vec<u8>) {
+        out.push(OP_SLICE);
+    }
+
     pub(crate) fn define(out: &mut Vec<u8>, text: &[u8]) {
         out.push(OP_DEFINE);
         put_var(out, text.len() as u64);
@@ -329,10 +334,12 @@ pub struct Player {
     /// The beat of the slice being played.
     pub beat: u32,
     pub bells: u32,
+    /// Where the last whole move ended: what a torn file is cut back to.
+    pub(crate) good: usize,
 }
 
 impl Player {
-    /// Plays until the bytes end (true) or the next move belongs to a beat
+    /// Plays until the slice or the bytes end (true) or the next move belongs to a beat
     /// after `until` (false). `defined`: the code page is already complete,
     /// so definitions in the stream are passed over.
     pub(crate) fn run(&mut self, rd: &mut Rd, f: &mut Frame, glyphs: &mut Glyphs, defined: bool, until: u32, mut notes: Option<&mut Vec<Note>>) -> Result<bool> {
@@ -345,6 +352,7 @@ impl Player {
         }
         while !rd.end() {
             let at = rd.i;
+            self.good = at;
             let op = rd.byte()?;
             match op {
                 0..=223 => {
@@ -424,9 +432,11 @@ impl Player {
                     let old = std::mem::replace(&mut f.extra, bytes);
                     note!(Note::Extra(old));
                 }
+                OP_SLICE => break,
                 _ => return Err(Error::Corrupt),
             }
         }
+        self.good = rd.i;
         Ok(true)
     }
 

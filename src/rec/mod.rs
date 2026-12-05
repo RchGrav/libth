@@ -11,6 +11,7 @@
 //! compressed once, as one piece, when it closes.
 
 pub mod chunk;
+pub mod file;
 pub mod frame;
 pub mod moves;
 

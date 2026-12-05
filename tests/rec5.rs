@@ -1,6 +1,10 @@
 //! Recording format 5: terminal moves between layered keyframes, in chunks.
 
+use std::fs;
+use std::path::PathBuf;
+
 use th::rec::chunk::{CellIn, Chunk, Recorder};
+use th::rec::file::{recover, FileRecorder, Recording};
 use th::rec::frame::Frame;
 use th::rec::moves::{undo, Note};
 use th::rec::{color_indexed, color_rgb, CHUNK_BEATS, SLICE_BEATS};
@@ -30,23 +34,30 @@ fn cell<'a>(r: &mut Rng) -> CellIn<'a> {
     }
 }
 
-/// Drives a recorder with random changes; gives the chunk records and the
-/// screen after the last change of each beat that had one.
-fn session(seed: u64, minutes: u64) -> (Vec<Vec<u8>>, Vec<(u64, Frame)>) {
-    let mut r = Rng(seed);
-    let mut rec = Recorder::new(24, 80, 1_000, 3);
-    let (mut rows, mut cols) = (24u16, 80u16);
-    let mut shots: Vec<(u64, Frame)> = Vec::new();
-    let mut beat = 0u64;
-    while beat < minutes * 60 * 16 {
+/// Makes random changes to a recorder, one at a time.
+struct Driver {
+    r: Rng,
+    rows: u16,
+    cols: u16,
+    beat: u64,
+}
+
+impl Driver {
+    fn new(seed: u64) -> Driver {
+        Driver { r: Rng(seed), rows: 24, cols: 80, beat: 0 }
+    }
+
+    fn step(&mut self, rec: &mut Recorder) {
+        let r = &mut self.r;
+        let (rows, cols) = (self.rows, self.cols);
         // Mostly busy, sometimes quiet for a while, once in a while for long.
-        beat += match r.below(40) {
+        self.beat += match r.below(40) {
             0 => 16 * 60 * 5,
             1..=3 => 16 * 20,
             4..=20 => 1,
             _ => 0,
         };
-        let now = 1_000 + beat * BEAT_NS + r.below(BEAT_NS);
+        let now = 1_000 + self.beat * BEAT_NS + r.below(BEAT_NS);
         match r.below(30) {
             0 => {
                 let (top, bottom) = (r.below(4) as u16, rows - 1 - r.below(4) as u16);
@@ -54,8 +65,8 @@ fn session(seed: u64, minutes: u64) -> (Vec<Vec<u8>>, Vec<(u64, Frame)>) {
             }
             1 => rec.cursor(now, r.below(u64::from(rows)) as u16, r.below(u64::from(cols)) as u16).unwrap(),
             2 if r.below(6) == 0 => {
-                (rows, cols) = (20 + r.below(10) as u16, 60 + r.below(40) as u16);
-                rec.resize(now, rows, cols).unwrap();
+                (self.rows, self.cols) = (20 + r.below(10) as u16, 60 + r.below(40) as u16);
+                rec.resize(now, self.rows, self.cols).unwrap();
             }
             3 if r.below(4) == 0 => rec.screen(now, r.below(2) == 0).unwrap(),
             4 => rec.cursor_flags(now, r.below(16) as u8).unwrap(),
@@ -64,15 +75,30 @@ fn session(seed: u64, minutes: u64) -> (Vec<Vec<u8>>, Vec<(u64, Frame)>) {
             _ => {
                 let n = 1 + r.below(30) as usize;
                 let col = r.below(u64::from(cols) - n as u64 + 1) as u16;
-                let run = cell(&mut r);
-                let cells: Vec<CellIn> = (0..n).map(|_| if r.below(3) == 0 { cell(&mut r) } else { run }).collect();
+                let run = cell(r);
+                let cells: Vec<CellIn> = (0..n).map(|_| if r.below(3) == 0 { cell(r) } else { run }).collect();
                 rec.write(now, r.below(u64::from(rows)) as u16, col, &cells).unwrap();
             }
         }
-        if shots.last().is_some_and(|s| s.0 == beat) {
-            shots.pop();
-        }
-        shots.push((beat, rec.frame().clone()));
+    }
+}
+
+fn shoot(shots: &mut Vec<(u64, Frame)>, beat: u64, f: &Frame) {
+    if shots.last().is_some_and(|s| s.0 == beat) {
+        shots.pop();
+    }
+    shots.push((beat, f.clone()));
+}
+
+/// Drives a recorder with random changes; gives the chunk records and the
+/// screen after the last change of each beat that had one.
+fn session(seed: u64, minutes: u64) -> (Vec<Vec<u8>>, Vec<(u64, Frame)>) {
+    let mut d = Driver::new(seed);
+    let mut rec = Recorder::new(24, 80, 1_000, 3);
+    let mut shots = Vec::new();
+    while d.beat < minutes * 60 * 16 {
+        d.step(&mut rec);
+        shoot(&mut shots, d.beat, rec.frame());
     }
     rec.finish().unwrap();
     (rec.take_chunks(), shots)
@@ -103,7 +129,8 @@ fn a_seek_to_any_recorded_beat_gives_the_screen_of_that_beat() {
         let mut checked = 0;
         for (beat, want) in &shots {
             let start = 1_000 + beat / CHUNK_BEATS * CHUNK_BEATS * BEAT_NS;
-            let c = chunks.iter().find(|c| c.start_ns == start).expect("a chunk for every beat with a change");
+            // A step that changed nothing opens no chunk.
+            let Some(c) = chunks.iter().find(|c| c.start_ns == start) else { continue };
             // The recorder numbers characters anew in each chunk, so the
             // snapshot holds this chunk's numbers only if it is the last
             // of the chunk or nothing renumbered since; compare the frame
@@ -230,5 +257,72 @@ fn damaged_records_are_refused_not_trusted() {
             bad.truncate(i);
             assert!(Chunk::parse(&bad).is_err());
         }
+    }
+}
+
+fn temp(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("th-rec5-{}-{name}", std::process::id()))
+}
+
+fn tail_of(p: &PathBuf) -> PathBuf {
+    PathBuf::from(format!("{}.tail", p.display()))
+}
+
+#[test]
+fn a_file_plays_back_while_it_grows_after_it_ends_and_after_a_crash() {
+    let path = temp("whole.th5");
+    let mut fr = FileRecorder::create(&path, 24, 80, 1_000, 3).unwrap();
+    let mut d = Driver::new(21);
+    let mut shots = Vec::new();
+    let mut crash: Option<(PathBuf, PathBuf, usize, u64, Frame)> = None;
+    while d.beat < 25 * 60 * 16 {
+        d.step(fr.recorder());
+        fr.flush().unwrap();
+        let frame = fr.recorder().frame().clone();
+        shoot(&mut shots, d.beat, &frame);
+        if crash.is_none() && d.beat > 9 * 60 * 16 && tail_of(&path).exists() {
+            // A reader that opens the growing file sees up to this moment.
+            let mut live = Recording::open(&path).unwrap();
+            assert_eq!(live.seek(1_000 + d.beat * BEAT_NS, None).unwrap(), frame);
+            // The files as a crash at this moment would leave them, twice.
+            let (a, b) = (temp("crash.th5"), temp("torn.th5"));
+            for p in [&a, &b] {
+                fs::copy(&path, p).unwrap();
+                fs::copy(tail_of(&path), tail_of(p)).unwrap();
+            }
+            // Later changes may land in this same beat: keep the screen as it is now.
+            crash = Some((a, b, shots.len() - 1, d.beat, frame.clone()));
+        }
+    }
+    fr.finish().unwrap();
+    assert!(!tail_of(&path).exists());
+    let mut rec = Recording::open(&path).unwrap();
+    assert!(rec.chunks().len() > 2);
+    assert_eq!(rec.full_chunks().first(), rec.chunks().first().map(|e| &e.start_ns));
+    for (beat, want) in &shots {
+        assert_eq!(&rec.seek(1_000 + beat * BEAT_NS, None).unwrap(), want, "beat {beat}");
+    }
+    // Before the first change and long after the last.
+    rec.seek(0, None).unwrap();
+    assert_eq!(&rec.seek(u64::MAX / 2, None).unwrap(), &shots.last().unwrap().1);
+
+    let (whole, torn, n, at, then) = crash.expect("the session passed nine minutes");
+    assert!(recover(&whole, 3).unwrap());
+    assert!(!recover(&whole, 3).unwrap());
+    let mut rec = Recording::open(&whole).unwrap();
+    for (beat, want) in &shots[..n] {
+        assert_eq!(&rec.seek(1_000 + beat * BEAT_NS, None).unwrap(), want, "after a crash, beat {beat}");
+    }
+    assert_eq!(rec.seek(1_000 + at * BEAT_NS, None).unwrap(), then, "the moment of the crash");
+    // The same crash with the last bytes of the tail never written.
+    let bytes = fs::read(tail_of(&torn)).unwrap();
+    fs::write(tail_of(&torn), &bytes[..bytes.len() - 3]).unwrap();
+    assert!(recover(&torn, 3).unwrap());
+    let mut rec = Recording::open(&torn).unwrap();
+    for (beat, want) in &shots[..n] {
+        assert_eq!(&rec.seek(1_000 + beat * BEAT_NS, None).unwrap(), want, "torn, beat {beat}");
+    }
+    for p in [path, whole, torn] {
+        let _ = fs::remove_file(p);
     }
 }
