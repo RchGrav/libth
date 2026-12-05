@@ -13,13 +13,13 @@
 //! While nothing changes, nothing is written: no slice, no chunk.
 
 use super::frame::Frame;
-use super::moves::{Glyphs, MoveWriter, Note, Player, FIRST_DEFINED};
-use super::{put_var, Cell, Rd, CHUNK_BEATS, CHUNK_SLICES, L_GLYPH, SLICE_BEATS};
+use super::moves::{Glyphs, Note, Player, FIRST_DEFINED};
+use super::{put_var, Rd, CHUNK_SLICES, SLICE_BEATS};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::zstd_native::{compress, decompress};
 #[cfg(target_arch = "wasm32")]
 use crate::zstd_web::decompress;
-use crate::{Error, Result, BEAT_NS};
+use crate::{Error, Result};
 
 const MAGIC: &[u8; 4] = b"THK5";
 /// Magic, time, the base's time and slice, the map, the length
@@ -31,280 +31,9 @@ const ZSTD: u8 = 1;
 /// The largest chunk a reader accepts, uncompressed.
 const MAX_RAW: usize = 1 << 30;
 
-/// One cell as a host hands it over.
-#[derive(Clone, Copy, Default)]
-pub struct CellIn<'a> {
-    /// UTF-8 of the character with its combining marks; empty for an empty cell.
-    pub text: &'a [u8],
-    pub fg: u32,
-    pub bg: u32,
-    pub attr: u32,
-    pub underline_color: u32,
-    pub link: u32,
-}
-
-struct Open {
-    index: u64,
-    body: Vec<u8>,
-    offsets: Vec<u32>,
-    map: u16,
-    /// The chunk and slice of the full keyframe this chunk leans on.
-    base: Option<(u64, u8)>,
-    beat: u32,
-}
-
-/// The chunk being written: its time, the chunk and slice it leans on, and
-/// its bytes so far.
-pub struct Tail<'a> {
-    pub start_ns: u64,
-    pub base: Option<(u64, u8)>,
-    pub body: &'a [u8],
-}
-
-/// Records one terminal. The host reports each change as it happens.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct Recorder {
-    frame: Frame,
-    glyphs: Glyphs,
-    w: MoveWriter,
-    origin_ns: u64,
-    open: Option<Open>,
-    /// The most recent full keyframe, and the chunk and slice it is in.
-    full: Option<(Frame, u64, u8)>,
-    /// How many characters the code page held when the chunk of that
-    /// keyframe closed: a chunk that leans on it defines the ones since.
-    base_glyphs: u32,
-    closed: Vec<Vec<u8>>,
-    cells: Vec<Cell>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Recorder {
-    /// `origin_ns`: when the recording starts. Chunks sit on a four-minute
-    /// grid from there.
-    pub fn new(rows: u16, cols: u16, origin_ns: u64) -> Recorder {
-        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, base_glyphs: FIRST_DEFINED, closed: Vec::new(), cells: Vec::new() }
-    }
-
-    /// The screen as recorded so far. It is the only copy the recorder keeps.
-    pub fn frame(&self) -> &Frame {
-        &self.frame
-    }
-
-    /// The chunk being written, uncompressed, for a host that saves it as
-    /// it grows so that a crash loses nothing.
-    pub fn tail(&self) -> Option<Tail<'_>> {
-        let time = |index: u64| self.origin_ns + index * CHUNK_BEATS * BEAT_NS;
-        self.open.as_ref().map(|o| Tail { start_ns: time(o.index), base: o.base.map(|(chunk, slice)| (time(chunk), slice)), body: &o.body })
-    }
-
-    /// The chunks closed since the last call, each a whole record, not
-    /// yet compressed: closing costs the recording thread no more than a
-    /// copy. `pack` compresses a record, on any thread, at any later time.
-    pub fn take_chunks(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.closed)
-    }
-
-    /// Closes the open chunk.
-    pub fn finish(&mut self) -> Result<()> {
-        self.close()
-    }
-
-    pub fn write(&mut self, now_ns: u64, row: u16, col: u16, cells: &[CellIn]) -> Result<bool> {
-        if row >= self.frame.rows || usize::from(col) + cells.len() > usize::from(self.frame.cols) {
-            return Err(Error::InvalidArg);
-        }
-        // A write that changes nothing must not open a chunk.
-        let s = usize::from(self.frame.active);
-        let base = self.frame.index(row, col);
-        let same = cells.iter().enumerate().all(|(i, c)| {
-            let was = self.frame.screens[s].cell(base + i);
-            self.glyphs.find(c.text) == Some(was[L_GLYPH]) && [c.fg, c.bg, c.attr, c.underline_color, c.link] == was[1..]
-        });
-        if same {
-            return Ok(false);
-        }
-        self.at(now_ns)?;
-        let o = self.open.as_mut().expect("at() opens a chunk");
-        self.cells.clear();
-        for c in cells {
-            let g = match self.glyphs.find(c.text) {
-                Some(g) => g,
-                None => {
-                    MoveWriter::define(&mut o.body, c.text);
-                    self.glyphs.define(c.text).map_err(|_| Error::InvalidArg)?
-                }
-            };
-            self.cells.push([g, c.fg, c.bg, c.attr, c.underline_color, c.link]);
-        }
-        self.w.write(&mut o.body, &mut self.frame, row, col, &self.cells)
-    }
-
-    /// Where the cursor rests.
-    pub fn cursor(&mut self, now_ns: u64, row: u16, col: u16) -> Result<()> {
-        if row >= self.frame.rows || col > self.frame.cols {
-            return Err(Error::InvalidArg);
-        }
-        if self.frame.cursor != (row, col) {
-            self.at(now_ns)?;
-            self.w.go(&mut self.open.as_mut().expect("open").body, &mut self.frame, row, col);
-        }
-        Ok(())
-    }
-
-    pub fn scroll(&mut self, now_ns: u64, top: u16, bottom: u16, k: i32) -> Result<()> {
-        if top > bottom || bottom >= self.frame.rows || k == 0 || i64::from(k).abs() > i64::from(bottom - top) + 1 {
-            return Err(Error::InvalidArg);
-        }
-        self.at(now_ns)?;
-        self.w.scroll(&mut self.open.as_mut().expect("open").body, &mut self.frame, top, bottom, k)
-    }
-
-    pub fn resize(&mut self, now_ns: u64, rows: u16, cols: u16) -> Result<()> {
-        if rows == 0 || cols == 0 {
-            return Err(Error::InvalidArg);
-        }
-        if (rows, cols) != (self.frame.rows, self.frame.cols) {
-            self.at(now_ns)?;
-            self.w.resize(&mut self.open.as_mut().expect("open").body, &mut self.frame, rows, cols);
-        }
-        Ok(())
-    }
-
-    pub fn cursor_flags(&mut self, now_ns: u64, flags: u8) -> Result<()> {
-        if self.frame.cursor_flags != flags & 15 {
-            self.at(now_ns)?;
-            self.w.cursor_flags(&mut self.open.as_mut().expect("open").body, &mut self.frame, flags);
-        }
-        Ok(())
-    }
-
-    pub fn screen(&mut self, now_ns: u64, alternate: bool) -> Result<()> {
-        if self.frame.active != u8::from(alternate) {
-            self.at(now_ns)?;
-            self.w.screen(&mut self.open.as_mut().expect("open").body, &mut self.frame, alternate);
-        }
-        Ok(())
-    }
-
-    pub fn extra(&mut self, now_ns: u64, bytes: &[u8]) -> Result<()> {
-        if self.frame.extra != bytes {
-            self.at(now_ns)?;
-            self.w.extra(&mut self.open.as_mut().expect("open").body, &mut self.frame, bytes);
-        }
-        Ok(())
-    }
-
-    pub fn bell(&mut self, now_ns: u64) -> Result<()> {
-        self.at(now_ns)?;
-        self.w.bell(&mut self.open.as_mut().expect("open").body);
-        Ok(())
-    }
-
-    /// Brings the stream to `now`: the right chunk, slice and beat.
-    fn at(&mut self, now_ns: u64) -> Result<()> {
-        let beats = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
-        let (index, within) = (beats / CHUNK_BEATS, (beats % CHUNK_BEATS) as u32);
-        let (slice, beat) = ((within / SLICE_BEATS) as usize, within % SLICE_BEATS);
-        if self.open.as_ref().is_some_and(|o| o.index < index) {
-            self.close()?;
-        }
-        if self.open.is_none() {
-            let mut o = Open { index, body: Vec::new(), offsets: Vec::new(), map: 0, base: None, beat: 0 };
-            if self.small_diff() {
-                o.base = self.full.as_ref().map(|(_, chunk, slice)| (*chunk, *slice));
-                // The chunk leaned on has the code page as it was when it
-                // closed. A reader of this chunk before it closes needs
-                // the characters defined since.
-                for id in self.base_glyphs..self.glyphs.len() {
-                    MoveWriter::define(&mut o.body, self.glyphs.text(id).expect("defined"));
-                }
-            } else {
-                // This chunk will start with a full keyframe, and so with
-                // its own code page.
-                self.full = None;
-                self.renumber(&mut o.body);
-            }
-            MoveWriter::slice_end(&mut o.body); // the definitions end
-            self.open = Some(o);
-        }
-        let o = self.open.as_mut().expect("just opened");
-        if o.index > index {
-            return Ok(()); // a clock that stepped back: stay where the stream is
-        }
-        while o.offsets.len() <= slice {
-            if !o.offsets.is_empty() {
-                MoveWriter::slice_end(&mut o.body);
-            }
-            o.offsets.push(u32::try_from(o.body.len()).map_err(|_| Error::BudgetExceeded)?);
-            let (mut whole, mut diff) = (Vec::new(), Vec::new());
-            self.frame.encode_full(&mut whole);
-            // Full when there is none to refer to, or when the difference
-            // is half a full one: a fresh one keeps the later ones small.
-            let small = self.full.as_ref().is_some_and(|(b, _, _)| self.frame.encode_diff(b, &mut diff) && diff.len() * 2 < whole.len());
-            if small {
-                o.body.extend_from_slice(&diff);
-            } else {
-                o.body.extend_from_slice(&whole);
-                let slice = o.offsets.len() - 1;
-                o.map |= 1 << slice;
-                self.full = Some((self.frame.clone(), o.index, slice as u8));
-            }
-            self.w.reset();
-            o.beat = 0;
-        }
-        if o.offsets.len() == slice + 1 && beat > o.beat {
-            self.w.beats(&mut o.body, beat - o.beat);
-            o.beat = beat;
-        }
-        Ok(())
-    }
-
-    /// Whether the screen is a small difference from the last full keyframe.
-    fn small_diff(&self) -> bool {
-        self.full.as_ref().is_some_and(|(b, _, _)| {
-            let (mut whole, mut diff) = (Vec::new(), Vec::new());
-            self.frame.encode_full(&mut whole);
-            self.frame.encode_diff(b, &mut diff) && diff.len() * 2 < whole.len()
-        })
-    }
-
-    /// A chunk that starts with a full keyframe has its own code page: the characters on screen get new
-    /// numbers, in the order they appear, and are defined at its start.
-    fn renumber(&mut self, body: &mut Vec<u8>) {
-        let mut next = Glyphs::default();
-        for s in &mut self.frame.screens {
-            for g in &mut s.layers[L_GLYPH] {
-                if *g >= FIRST_DEFINED {
-                    let text = self.glyphs.text(*g).expect("a glyph on screen is defined").to_vec();
-                    *g = match next.find(&text) {
-                        Some(id) => id,
-                        None => {
-                            MoveWriter::define(body, &text);
-                            next.define(&text).expect("a new, valid text")
-                        }
-                    };
-                }
-            }
-        }
-        self.glyphs = next;
-    }
-
-    fn close(&mut self) -> Result<()> {
-        let Some(o) = self.open.take() else { return Ok(()) };
-        let time = |index: u64| self.origin_ns + index * CHUNK_BEATS * BEAT_NS;
-        let base = o.base.map(|(chunk, slice)| (time(chunk), slice));
-        if self.full.as_ref().is_some_and(|f| f.1 == o.index) {
-            self.base_glyphs = self.glyphs.len();
-        }
-        self.closed.push(seal(time(o.index), base, o.body, &o.offsets, o.map, &self.glyphs)?);
-        Ok(())
-    }
-}
-
 /// Makes the record of a finished chunk: the lead-in, then the body and
 /// its trailer, not compressed.
-fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], map: u16, glyphs: &Glyphs) -> Result<Vec<u8>> {
+pub(crate) fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], map: u16, glyphs: &Glyphs) -> Result<Vec<u8>> {
     let mut raw = body;
     let body_len = raw.len();
     put_var(&mut raw, u64::from(glyphs.len() - FIRST_DEFINED));
@@ -366,6 +95,7 @@ pub struct LeadIn {
 
 impl LeadIn {
     /// The whole record's length.
+    #[allow(clippy::len_without_is_empty)] // a record is never empty
     pub fn len(&self) -> usize {
         LEAD_IN + self.data_len
     }

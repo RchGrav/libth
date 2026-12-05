@@ -14,45 +14,41 @@
 //! list a reader finds the same by reading each chunk's lead-in.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc::{channel, Receiver, Sender};
 
-#[cfg(not(target_arch = "wasm32"))]
-use super::chunk::{pack, Recorder};
 use super::chunk::{Chunk, LeadIn, LEAD_IN};
 use super::frame::Frame;
 use super::moves::Note;
 use super::CHUNK_BEATS;
 use crate::{Error, Result, BEAT_NS};
 
-const FILE_MAGIC: &[u8; 8] = b"THREC005";
-const HEADER: u64 = 16;
-const TAIL_MAGIC: &[u8; 4] = b"THT5";
-const TAIL_HEADER: usize = 4 + 8 + 8 + 1;
+pub(crate) const FILE_MAGIC: &[u8; 8] = b"THREC005";
+pub(crate) const HEADER: u64 = 16;
+pub(crate) const TAIL_MAGIC: &[u8; 4] = b"THT5";
+pub(crate) const TAIL_HEADER: usize = 4 + 8 + 8 + 1;
 const INDEX_MAGIC: &[u8; 4] = b"THIX";
 const INDEX_ENTRY: usize = 8 + 8 + 2;
 /// After the entries: the end time, the count, the magic again.
 const INDEX_END: usize = 8 + 4 + 4;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn io<T>(r: std::io::Result<T>) -> Result<T> {
+pub(crate) fn io<T>(r: std::io::Result<T>) -> Result<T> {
     r.map_err(|_| Error::Io)
 }
 
 /// Where a recording's bytes are: a file, or memory.
-enum Src {
+pub(crate) enum Src {
     #[cfg(not(target_arch = "wasm32"))]
     File(File),
     Bytes(Vec<u8>),
 }
 
 impl Src {
-    fn len(&mut self) -> Result<u64> {
+    pub(crate) fn len(&mut self) -> Result<u64> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Src::File(f) => Ok(io(f.metadata())?.len()),
@@ -60,7 +56,7 @@ impl Src {
         }
     }
 
-    fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> Result<()> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Src::File(f) => {
@@ -78,7 +74,7 @@ impl Src {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn beside(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(suffix);
     PathBuf::from(s)
@@ -138,16 +134,16 @@ fn read_index(src: &mut Src, len: u64) -> Option<(Vec<Entry>, u64, u64)> {
     Some((entries, at, end_ns))
 }
 
-struct Scan {
-    origin_ns: u64,
-    entries: Vec<Entry>,
+pub(crate) struct Scan {
+    pub(crate) origin_ns: u64,
+    pub(crate) entries: Vec<Entry>,
     /// Where the last whole record ends.
-    end: u64,
+    pub(crate) end: u64,
     /// The end time, when the file finished cleanly.
-    end_ns: Option<u64>,
+    pub(crate) end_ns: Option<u64>,
 }
 
-fn scan(src: &mut Src) -> Result<Scan> {
+pub(crate) fn scan(src: &mut Src) -> Result<Scan> {
     let len = src.len()?;
     let mut head = [0u8; HEADER as usize];
     src.read_at(0, &mut head)?;
@@ -172,7 +168,7 @@ fn scan(src: &mut Src) -> Result<Scan> {
     Ok(Scan { origin_ns, entries, end: pos, end_ns: None })
 }
 
-fn load(src: &mut Src, e: &Entry) -> Result<Chunk> {
+pub(crate) fn load(src: &mut Src, e: &Entry) -> Result<Chunk> {
     let mut lead = [0u8; LEAD_IN];
     src.read_at(e.offset, &mut lead)?;
     let l = LeadIn::parse(&lead)?;
@@ -198,7 +194,7 @@ fn read_tail(bytes: &[u8], find: &mut dyn FnMut(u64) -> Result<Chunk>) -> Result
 
 /// The chunks that are not in the file yet: the one being compressed, then
 /// the one being recorded. Each must be later than what came before it.
-fn live(src: &mut Src, entries: &[Entry], closing: Option<&[u8]>, tail: Option<&[u8]>) -> Vec<Chunk> {
+pub(crate) fn live(src: &mut Src, entries: &[Entry], closing: Option<&[u8]>, tail: Option<&[u8]>) -> Vec<Chunk> {
     let mut out: Vec<Chunk> = Vec::new();
     let mut last = entries.last().map(|e| e.start_ns);
     if let Some(c) = closing.and_then(|b| Chunk::parse(b).ok()).map(|p| p.0) {
@@ -219,174 +215,6 @@ fn live(src: &mut Src, entries: &[Entry], closing: Option<&[u8]>, tail: Option<&
         }
     }
     out
-}
-
-/// Records one terminal into a file.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct FileRecorder {
-    rec: Recorder,
-    main: File,
-    path: PathBuf,
-    /// The tail file: the time of its chunk, and how much of the chunk it holds.
-    tail: Option<(u64, File, usize)>,
-    entries: Vec<Entry>,
-    pos: u64,
-    /// The compressor thread: records go in uncompressed and come back
-    /// compressed, in order.
-    jobs: Option<Sender<Vec<u8>>>,
-    done: Receiver<Result<Vec<u8>>>,
-    /// A chunk is with the compressor, and in `NAME.closing`.
-    busy: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl FileRecorder {
-    /// Starts a new recording. `level`: the Zstandard level for a closed
-    /// chunk. A chunk closes once in four minutes and is compressed on
-    /// its own thread, so a high level costs the recording nothing.
-    pub fn create(path: &Path, rows: u16, cols: u16, origin_ns: u64, level: i32) -> Result<FileRecorder> {
-        let mut main = io(OpenOptions::new().write(true).create(true).truncate(true).open(path))?;
-        io(main.write_all(FILE_MAGIC))?;
-        io(main.write_all(&origin_ns.to_le_bytes()))?;
-        let _ = fs::remove_file(beside(path, ".tail"));
-        let _ = fs::remove_file(beside(path, ".closing"));
-        let (jobs, work) = channel::<Vec<u8>>();
-        let (out, done) = channel();
-        io(std::thread::Builder::new().name("th-compress".into()).spawn(move || {
-            for record in work {
-                if out.send(pack(&record, level)).is_err() {
-                    break;
-                }
-            }
-        }))?;
-        Ok(FileRecorder { rec: Recorder::new(rows, cols, origin_ns), main, path: path.to_owned(), tail: None, entries: Vec::new(), pos: HEADER, jobs: Some(jobs), done, busy: false })
-    }
-
-    /// The recorder: report each change to it, then call `flush`.
-    pub fn recorder(&mut self) -> &mut Recorder {
-        &mut self.rec
-    }
-
-    /// Takes a compressed chunk from the compressor, if one is ready, or
-    /// waits for it, and puts it in the file.
-    fn collect(&mut self, wait: bool) -> Result<()> {
-        if !self.busy {
-            return Ok(());
-        }
-        let record = if wait {
-            self.done.recv().map_err(|_| Error::Io)??
-        } else {
-            match self.done.try_recv() {
-                Ok(r) => r?,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
-                Err(_) => return Err(Error::Io),
-            }
-        };
-        let l = LeadIn::parse(&record)?;
-        io(self.main.write_all(&record))?;
-        self.entries.push(Entry { start_ns: l.start_ns, offset: self.pos, map: l.map });
-        self.pos += record.len() as u64;
-        self.busy = false;
-        let _ = fs::remove_file(beside(&self.path, ".closing"));
-        Ok(())
-    }
-
-    /// Hands what was recorded to the file system: the new bytes of the
-    /// open chunk to the tail, a chunk that closed to the compressor, and
-    /// a chunk the compressor finished to the file. It does not force the
-    /// disk; `sync` does.
-    pub fn flush(&mut self) -> Result<()> {
-        self.collect(false)?;
-        for record in self.rec.take_chunks() {
-            self.collect(true)?;
-            // The whole chunk goes to disk before its tail is removed.
-            io(fs::write(beside(&self.path, ".closing"), &record))?;
-            if self.tail.take().is_some() {
-                let _ = fs::remove_file(beside(&self.path, ".tail"));
-            }
-            self.jobs.as_ref().expect("open until finish").send(record).map_err(|_| Error::Io)?;
-            self.busy = true;
-        }
-        if let Some(t) = self.rec.tail() {
-            if self.tail.as_ref().map(|x| x.0) != Some(t.start_ns) {
-                let mut f = io(OpenOptions::new().write(true).create(true).truncate(true).open(beside(&self.path, ".tail")))?;
-                let mut head = Vec::with_capacity(TAIL_HEADER);
-                head.extend_from_slice(TAIL_MAGIC);
-                head.extend_from_slice(&t.start_ns.to_le_bytes());
-                head.extend_from_slice(&t.base.map_or(0, |b| b.0).to_le_bytes());
-                head.push(t.base.map_or(0xff, |b| b.1));
-                io(f.write_all(&head))?;
-                self.tail = Some((t.start_ns, f, 0));
-            }
-            let (_, f, written) = self.tail.as_mut().expect("just set");
-            io(f.write_all(&t.body[*written..]))?;
-            *written = t.body.len();
-        }
-        Ok(())
-    }
-
-    /// Forces what was flushed onto the disk.
-    pub fn sync(&mut self) -> Result<()> {
-        io(self.main.sync_data())?;
-        if let Some((_, f, _)) = &self.tail {
-            io(f.sync_data())?;
-        }
-        Ok(())
-    }
-
-    /// Ends the recording at `now_ns`: closes the open chunk, waits for
-    /// the compressor, and ends the file with the list of its chunks.
-    pub fn finish(mut self, now_ns: u64) -> Result<()> {
-        self.rec.finish()?;
-        self.flush()?;
-        self.collect(true)?;
-        self.jobs = None; // the compressor thread ends
-        let last = self.entries.last().map_or(0, |e| e.start_ns);
-        io(self.main.write_all(&index_bytes(&self.entries, now_ns.max(last))))?;
-        io(self.main.sync_data())
-    }
-}
-
-/// After a crash: puts the chunks the recorder left beside the file into
-/// it, compressed, and ends the file as a clean finish would. A move cut
-/// short at the very end is dropped. True when there was something to do.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn recover(path: &Path, level: i32) -> Result<bool> {
-    let (closing_path, tail_path) = (beside(path, ".closing"), beside(path, ".tail"));
-    let (closing, tail) = (fs::read(&closing_path).ok(), fs::read(&tail_path).ok());
-    if closing.is_none() && tail.is_none() {
-        return Ok(false);
-    }
-    let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
-    let Scan { mut entries, end, .. } = scan(&mut src)?;
-    let chunks = live(&mut src, &entries, closing.as_deref(), tail.as_deref());
-    let Src::File(mut main) = src else { unreachable!("opened as a file") };
-    io(main.set_len(end))?;
-    io(main.seek(SeekFrom::Start(end)))?;
-    let (mut pos, mut end_ns) = (end, entries.last().map_or(0, |e| e.start_ns));
-    for c in &chunks {
-        let record = pack(&c.record()?, level)?;
-        io(main.write_all(&record))?;
-        entries.push(Entry { start_ns: c.start_ns, offset: pos, map: c.map() });
-        pos += record.len() as u64;
-        end_ns = c.start_ns + u64::from(c.beats()?) * BEAT_NS;
-    }
-    if chunks.is_empty() {
-        // Nothing beside the file could be read: the file ends where its
-        // last chunk's changes end.
-        if let Some(e) = entries.last().copied() {
-            let mut src = Src::File(main);
-            end_ns = e.start_ns + u64::from(load(&mut src, &e)?.beats()?) * BEAT_NS;
-            let Src::File(f) = src else { unreachable!("made as a file") };
-            main = f;
-            io(main.seek(SeekFrom::Start(end)))?;
-        }
-    }
-    io(main.write_all(&index_bytes(&entries, end_ns)))?;
-    io(main.sync_data())?;
-    let _ = fs::remove_file(&closing_path);
-    let _ = fs::remove_file(&tail_path);
-    Ok(true)
 }
 
 /// A recording, opened to play. It may still be growing.
@@ -492,7 +320,7 @@ impl Recording {
     /// what the moves since the keyframe replaced, to step backward.
     pub fn seek(&mut self, time_ns: u64, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
         let starts = || self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns));
-        let start = starts().filter(|&s| s <= time_ns).last().or_else(|| starts().next()).ok_or(Error::NotFound)?;
+        let start = starts().rfind(|&s| s <= time_ns).or_else(|| starts().next()).ok_or(Error::NotFound)?;
         self.fetch(start)?;
         if let Some((ns, _)) = self.chunk(start).expect("fetched").base() {
             self.fetch(ns)?;

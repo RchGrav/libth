@@ -1702,6 +1702,92 @@ copy 0.3 ms of a 2.6 ms seek. With the browser decoder in Node, playing at
 - `th_state` is laid out as a `State` so the C interface can lend the
   working screen without copying it.
 
+### A17. Recording format 5: terminal moves between keyframes (`src/rec`)
+
+Format 5 is a second recording format, in `src/rec`. It does not replace
+the version 4 archive in this amendment: both are built, and the C
+interface (`th.h`) still reads and writes version 4 only.
+
+Reason. Version 4 compares whole screens on a clock and stores each
+change with the value it replaced, in a 33-byte cell. Format 5 records
+what the terminal did, in the order it did it, and stores no replaced
+values. The owner's design asked for that order, for small data before
+compression, and for no cost while a terminal is idle.
+
+Time.
+
+- A beat is 62.5 ms. A slice is 240 beats (15 seconds). A chunk is 16
+  slices (4 minutes). Chunks sit on a 4-minute grid from the recording's
+  first moment.
+- A slice starts with a keyframe. The moves of its beats follow.
+- While nothing changes, the recorder writes nothing: no beat, no slice,
+  no chunk.
+
+Moves. Between keyframes the record is a stream of bytes.
+
+- Bytes 0 to 223 write one character of the current page of the code
+  page at the cursor, with the settings in force, and move the cursor on.
+- Bytes 224 and above are the other moves: the next beat, a cursor move,
+  a setting (foreground, background, attributes, underline color, link),
+  a scroll of a row range, a repeat, a page change, a new character of
+  the code page, a resize, the cursor's look, the bell, the other screen,
+  and the end of the slice. `src/rec/moves.rs` lists each with its
+  arguments.
+- A setting holds until a move changes it, as in a terminal's own stream.
+- A write that leaves the cell as it was is not recorded. The cursor
+  still goes where the next recorded write happens.
+- The moves of one beat stay in the order the host reported them.
+
+Screen state. A cell is six numbers, one in each layer: character,
+foreground, background, attributes, underline color, link. The character
+is a number in the chunk's code page; the code page maps the number to
+UTF-8 text. A keyframe writes each layer as runs of equal values.
+
+Keyframes. A keyframe is full, or it is the difference from the most
+recent full keyframe before it.
+
+- A two-byte map in the chunk's lead-in has one bit for each slice: set
+  when that slice's keyframe is full.
+- The full keyframe may be in an earlier chunk. The lead-in then names
+  that chunk and slice. A chunk whose map is zero holds no full keyframe.
+- The recorder writes a full keyframe when there is none to refer to,
+  when the screen's size differs, or when the difference is at least
+  half the size of a full keyframe.
+- A finished file ends with a list of its chunks and their maps, so a
+  reader knows which chunks hold a full keyframe without reading them.
+
+Compression. A chunk is compressed once, as one Zstandard frame, after it
+closes.
+
+- The open chunk goes to `NAME.tail` uncompressed as changes happen.
+- A closed chunk goes to `NAME.closing` uncompressed and to a compressor
+  thread. The recording thread does not wait for the compressor, except
+  when a second chunk closes before the first is compressed.
+- `rec::save::recover` puts the chunks that a crash left beside the file
+  into the file.
+
+Playback. A reader keeps no stored record of what a move replaced. It
+notes that as it plays, and steps backward from its notes. A seek costs
+one full keyframe, at most one difference, and the moves of at most 15
+seconds.
+
+The page. `rec::html` writes a recording as one HTML file. `web/reader.js`
+is the same reader for a browser, and `web/check.js` checks it against
+the Rust reader. While the page plays, it spreads the moves of a beat
+across the beat's 62.5 ms.
+
+Measurements, on synthetic sessions and one recorded session. They do not
+cover a comparison with version 4 on the same session.
+
+| What | Result |
+| --- | ---: |
+| 8 hours, a 195 by 50 screen of text, a clock that ticks each minute: 120 chunks at level 19 | under 40 KB in all; 2 full keyframes |
+| A terminal that only moves its cursor for 2 minutes after one line of text | under 200 bytes |
+| `examples/threc`, 8.3 s of two `terminaltexteffects` animations at 100 by 30 | 34 KB recording; 95 KB page, of which 49 KB is the player |
+
+Not built: the C interface for format 5, search, export to text, and the
+host adapter in backmux. Version 4 remains the format backmux writes.
+
 ### Status of the build (§19.2)
 
 | Phase | What | State |
@@ -1716,3 +1802,4 @@ copy 0.3 ms of a 2.6 ms seek. With the browser decoder in Node, playing at
 | 4 | The spool for a second larger than its memory budget; the playback scheduler | Not built |
 | 5 | The host adapter in backmux | Built for screens and lines (`src/console/record.c`, `record_text.c`); see A8, A9, A14. Resize backfill (Appendix A item 4) is not built. Tests in backmux's `tests/test_record.sh` |
 | | The C interface (`th.h`) | Built for what exists above (`src/ffi.rs`, `src/ffi_lines.rs`, `include/th.h`); tests in `tests/ffi.rs`. The header lists what §17 names that is not in it |
+| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17. Tests in `tests/rec5.rs`. Not in the C interface |

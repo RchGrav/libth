@@ -346,7 +346,10 @@ const thRecording = inflate => {
                     const i = notes[this.n - 7], layers = f.s[tag];
                     for (let l = 0; l < LAYERS; l++) layers[l][i] = notes[this.n - 6 + l];
                     this.n -= 7;
-                    this.rows[Math.floor(i / f.cols)] = 1;
+                    // The write began where the cell is, and moved the cursor on.
+                    f.row = Math.floor(i / f.cols);
+                    f.col = i % f.cols;
+                    this.rows[f.row] = 1;
                     if (tag !== f.active) this.all = true;
                 } else if (tag === N_CURSOR) {
                     f.col = notes[--this.n];

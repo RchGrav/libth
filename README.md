@@ -43,6 +43,19 @@ cargo run --release --example thst_text -- FILE.thst 12.5
 cargo run --release --example thst_text -- FILE.thst --when "build finished"
 ```
 
+## Record a terminal
+
+`examples/threc` records a terminal session and saves it as one HTML
+page. The page plays in a browser with no server and no other file.
+
+```sh
+cargo run --release --example threc                         # your shell
+cargo run --release --example threc -- -o demo.html -- htop # one command
+```
+
+The recording ends when the command ends. `threc` uses recording
+format 5 (`src/rec`): SPEC.md, amendment A17, describes it.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
