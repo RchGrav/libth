@@ -229,6 +229,9 @@ pub struct Recording {
     cache: Vec<Chunk>,
     /// The chunk of the last seek: its code page gives the screen its text.
     shown: Option<u64>,
+    /// The file's name, to read it again when it has grown.
+    #[cfg(not(target_arch = "wasm32"))]
+    path: Option<PathBuf>,
 }
 
 impl Recording {
@@ -237,7 +240,19 @@ impl Recording {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Recording> {
         let (closing, tail) = (fs::read(beside(path, ".closing")).ok(), fs::read(beside(path, ".tail")).ok());
-        Recording::new(Src::File(io(File::open(path))?), closing.as_deref(), tail.as_deref())
+        let mut r = Recording::new(Src::File(io(File::open(path))?), closing.as_deref(), tail.as_deref())?;
+        r.path = Some(path.to_owned());
+        Ok(r)
+    }
+
+    /// Reads the file again: a recording that is still being made has
+    /// grown. The screen of the last seek is no longer held; seek again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn refresh(&mut self) -> Result<()> {
+        if let Some(path) = self.path.clone() {
+            *self = Recording::open(&path)?;
+        }
+        Ok(())
     }
 
     /// Opens a finished recording held in memory.
@@ -248,7 +263,17 @@ impl Recording {
     fn new(mut src: Src, closing: Option<&[u8]>, tail: Option<&[u8]>) -> Result<Recording> {
         let Scan { origin_ns, entries, end_ns, .. } = scan(&mut src)?;
         let live = live(&mut src, &entries, closing, tail);
-        Ok(Recording { src, origin_ns, end_ns, entries, live, cache: Vec::new(), shown: None })
+        Ok(Recording {
+            src,
+            origin_ns,
+            end_ns,
+            entries,
+            live,
+            cache: Vec::new(),
+            shown: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            path: None,
+        })
     }
 
     /// When the recording began.
@@ -286,6 +311,12 @@ impl Recording {
     /// `seek` gave. Numbers belong to a chunk, so ask before the next seek.
     pub fn text(&self, glyph: u32) -> Option<&[u8]> {
         self.chunk(self.shown?)?.glyphs().text(glyph)
+    }
+
+    /// The chunk of the last seek, by its time. Character numbers on that
+    /// seek's screen belong to this chunk.
+    pub fn shown(&self) -> Option<u64> {
+        self.shown
     }
 
     /// The times of all chunks: those in the file, then those beside it.

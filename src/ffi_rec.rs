@@ -11,7 +11,9 @@ use std::ffi::{c_char, c_int, CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::ffi::{code, shared, unique};
+use crate::cell::{Cell, Cursor, RowMeta, ROW_SPATIAL};
+use crate::ffi::{code, shared, th_state, unique};
+use crate::style::{Color, Style};
 use crate::rec::file::Recording;
 use crate::rec::frame::Frame;
 use crate::rec::html::{Export, Theme};
@@ -40,6 +42,9 @@ pub struct th_rec(FileRecorder);
 pub struct th_play {
     recording: Recording,
     frame: Option<Frame>,
+    /// What `th_play_fill_state` last wrote, and where: the next call
+    /// writes only the cells that differ.
+    filled: Option<(usize, u64, Frame)>,
 }
 
 unsafe fn path<'a>(p: *const c_char) -> Result<&'a Path> {
@@ -173,7 +178,7 @@ pub unsafe extern "C" fn th_rec_recover(file: *const c_char, level: c_int, recov
 pub unsafe extern "C" fn th_play_open(file: *const c_char, out: *mut *mut th_play) -> c_int {
     code((|| {
         let out = unique(out)?;
-        *out = Box::into_raw(Box::new(th_play { recording: Recording::open(path(file)?)?, frame: None }));
+        *out = Box::into_raw(Box::new(th_play { recording: Recording::open(path(file)?)?, frame: None, filled: None }));
         Ok(())
     })())
 }
@@ -202,6 +207,16 @@ pub unsafe extern "C" fn th_play_seek(p: *mut th_play, time_ns: u64) -> c_int {
         p.frame = None;
         p.frame = Some(p.recording.seek(time_ns, None)?);
         Ok(())
+    })())
+}
+
+/// Reads the file again when it has grown. Seek again afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_refresh(p: *mut th_play) -> c_int {
+    code((|| {
+        let p = unique(p)?;
+        p.frame = None;
+        p.recording.refresh()
     })())
 }
 
@@ -242,6 +257,96 @@ pub unsafe extern "C" fn th_play_get_cell(p: *const th_play, row: u16, col: u16,
     })())
 }
 
+fn color(v: u32) -> Color {
+    match v {
+        0 => Color::default(),
+        1..=256 => Color::indexed((v - 1) as u8),
+        _ => Color { kind: crate::style::COLOR_RGB, value: v - 257 },
+    }
+}
+
+/// One cell of a frame as a `th_state` cell. `before`: the cell to its left.
+fn state_cell(p: &th_play, c: &[u32; 6], before: Option<&[u32; 6]>) -> Result<Cell> {
+    let style = |c: &[u32; 6]| Style { flags: c[3] & 255, underline: (c[3] >> 8 & 7) as u8, fg: color(c[1]), bg: color(c[2]), underline_color: color(c[4]), hyperlink_id: 0 };
+    let text = p.recording.text(c[L_GLYPH]).ok_or(Error::Corrupt)?;
+    Ok(match (text.is_empty(), before) {
+        (false, _) => Cell { role: crate::cell::ROLE_LEADING, width: if c[3] >> 12 & 3 == 2 { 2 } else { 1 }, meaningful: true, style: style(c), text: text.to_vec() },
+        // The second half of a wide character carries the first half's style.
+        (true, Some(b)) if b[3] >> 12 & 3 == 2 && b[L_GLYPH] != 0 => Cell::continuation(style(b)),
+        _ => Cell { style: Style { bg: color(c[2]), ..Style::default() }, ..Cell::empty() },
+    })
+}
+
+/// Puts the screen of the last seek into `out`, for code that draws a
+/// `th_state`. The title is the recording's extra bytes. A second call
+/// with the same `out` writes only the cells that changed.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state) -> c_int {
+    code((|| {
+        let (p, key) = (unique(p)?, out as usize);
+        let s = &mut unique(out)?.state;
+        let f = p.frame.as_ref().ok_or(Error::NotFound)?;
+        let shown = p.recording.shown().ok_or(Error::NotFound)?;
+        let (rows, cols) = (u32::from(f.rows), u32::from(f.cols));
+        let old = p.filled.take().filter(|o| o.0 == key && o.1 == shown && (o.2.rows, o.2.cols, o.2.active) == (f.rows, f.cols, f.active) && s.dims() == (cols, rows));
+        if old.is_none() {
+            s.resize(cols, rows)?;
+            let meta = RowMeta { ending: ROW_SPATIAL, ..RowMeta::default() };
+            for row in 0..rows {
+                s.set_row_meta(f.active, row, &meta)?;
+            }
+        }
+        s.set_active_buffer(f.active)?;
+        let screen = &f.screens[usize::from(f.active)];
+        for row in 0..f.rows {
+            for col in 0..f.cols {
+                let i = f.index(row, col);
+                let (c, before) = (screen.cell(i), (col > 0).then(|| screen.cell(i - 1)));
+                if let Some((_, _, was)) = &old {
+                    let w = &was.screens[usize::from(f.active)];
+                    if w.cell(i) == c && (col == 0 || Some(w.cell(i - 1)) == before) {
+                        continue;
+                    }
+                }
+                s.set_cell(f.active, u32::from(row), u32::from(col), &state_cell(p, &c, before.as_ref())?)?;
+            }
+        }
+        let cursor = Cursor { row: u32::from(f.cursor.0), column: u32::from(f.cursor.1.min(f.cols - 1)), shape: f.cursor_flags >> 2 & 3, blink: f.cursor_flags & 2 != 0, visible: f.cursor_flags & 1 != 0, wrap_pending: false };
+        s.set_cursor(f.active, &cursor)?;
+        s.set_title(&f.extra)?;
+        p.filled = Some((key, shown, f.clone()));
+        Ok(())
+    })())
+}
+
+/// As `th_play_export_html`, to an open file. The file stays open.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, fd: c_int, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> c_int {
+    use std::os::fd::FromRawFd;
+    code((|| {
+        let p = unique(p)?;
+        if fd < 0 {
+            return Err(Error::InvalidArg);
+        }
+        // The caller owns the descriptor: it must not close here.
+        let file = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
+        let mut out = std::io::BufWriter::new(&*file);
+        export(p, &mut out, title, theme, from_ns, to_ns, level)?;
+        std::io::Write::flush(&mut out).map_err(|_| Error::Io)
+    })())
+}
+
+unsafe fn export(p: &mut th_play, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> Result<()> {
+    let title = if title.is_null() { "" } else { CStr::from_ptr(title).to_str().map_err(|_| Error::InvalidArg)? };
+    let mut colors = Theme::default();
+    if !theme.is_null() {
+        let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
+        colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
+    }
+    let what = Export { title, theme: &colors, range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)), level: (level >= 0).then_some(level), page: true };
+    p.recording.export_html(&what, out)
+}
+
 /// Writes the recording as one HTML page. `theme`: 774 bytes (the default
 /// foreground, the default background, then 256 palette colors, each red,
 /// green, blue), or null for the xterm palette. `from_ns == to_ns == 0`:
@@ -250,15 +355,8 @@ pub unsafe extern "C" fn th_play_get_cell(p: *const th_play, row: u16, col: u16,
 pub unsafe extern "C" fn th_play_export_html(p: *mut th_play, page: *const c_char, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> c_int {
     code((|| {
         let p = unique(p)?;
-        let title = if title.is_null() { "" } else { CStr::from_ptr(title).to_str().map_err(|_| Error::InvalidArg)? };
-        let mut colors = Theme::default();
-        if !theme.is_null() {
-            let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
-            colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
-        }
-        let what = Export { title, theme: &colors, range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)), level: (level >= 0).then_some(level), page: true };
         let mut out = std::io::BufWriter::new(std::fs::File::create(path(page)?).map_err(|_| Error::Io)?);
-        p.recording.export_html(&what, &mut out)?;
+        export(p, &mut out, title, theme, from_ns, to_ns, level)?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }
