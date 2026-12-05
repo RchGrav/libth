@@ -42,6 +42,7 @@ mod motion;
 pub mod reader;
 mod reader_checkpoint;
 mod reader_playhead;
+pub mod rec;
 pub mod record;
 pub mod shift;
 pub mod state;
