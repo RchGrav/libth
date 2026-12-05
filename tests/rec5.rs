@@ -89,6 +89,11 @@ fn parse_all(records: &[Vec<u8>]) -> Vec<Chunk> {
         .collect()
 }
 
+/// The chunk a chunk leans on, if it leans on one.
+fn base<'a>(chunks: &'a [Chunk], c: &Chunk) -> Option<&'a Chunk> {
+    c.base().map(|(ns, _)| chunks.iter().find(|b| b.start_ns == ns).expect("the chunk leaned on is kept"))
+}
+
 #[test]
 fn a_seek_to_any_recorded_beat_gives_the_screen_of_that_beat() {
     for seed in 1..=6 {
@@ -103,7 +108,7 @@ fn a_seek_to_any_recorded_beat_gives_the_screen_of_that_beat() {
             // snapshot holds this chunk's numbers only if it is the last
             // of the chunk or nothing renumbered since; compare the frame
             // the chunk gives with the snapshot taken in that chunk.
-            let got = c.seek((beat % CHUNK_BEATS) as u32, None).unwrap();
+            let got = c.seek((beat % CHUNK_BEATS) as u32, base(&chunks, c), None).unwrap();
             if &got != want {
                 let mut what = Vec::new();
                 if (got.rows, got.cols) != (want.rows, want.cols) { what.push("size".to_string()); }
@@ -125,12 +130,13 @@ fn a_seek_to_any_recorded_beat_gives_the_screen_of_that_beat() {
 #[test]
 fn notes_made_while_playing_undo_a_slice_exactly() {
     let (records, _) = session(9, 12);
-    for c in parse_all(&records) {
+    let chunks = parse_all(&records);
+    for c in &chunks {
         for slice in 0..c.slices() {
             let mut notes: Vec<Note> = Vec::new();
-            let mut f = c.seek(slice as u32 * SLICE_BEATS + SLICE_BEATS - 1, Some(&mut notes)).unwrap();
+            let mut f = c.seek(slice as u32 * SLICE_BEATS + SLICE_BEATS - 1, base(&chunks, c), Some(&mut notes)).unwrap();
             undo(&mut f, &mut notes, 0);
-            assert_eq!(f, c.slice_start(slice).unwrap());
+            assert_eq!(f, c.slice_start(slice, base(&chunks, c)).unwrap());
         }
     }
 }
@@ -146,14 +152,14 @@ fn every_change_inside_one_beat_is_kept_in_order() {
     rec.finish().unwrap();
     let (c, _) = Chunk::parse(&rec.take_chunks()[0]).unwrap();
     let mut notes = Vec::new();
-    let f = c.seek(5, Some(&mut notes)).unwrap();
+    let f = c.seek(5, None, Some(&mut notes)).unwrap();
     let cells: Vec<u32> = notes.iter().filter_map(|n| if let Note::Cell { old, .. } = n { Some(old[0]) } else { None }).collect();
     // Three writes to the one cell: it was empty, then "\", then "-".
     assert_eq!(cells.len(), 3);
     assert_eq!(c.glyphs().text(cells[1]), Some("\\".as_bytes()));
     assert_eq!(c.glyphs().text(cells[2]), Some("-".as_bytes()));
     assert_eq!(c.glyphs().text(f.screens[0].cell(f.index(1, 3))[0]), Some("/".as_bytes()));
-    assert_eq!(c.seek(4, None).unwrap(), Frame::new(4, 20));
+    assert_eq!(c.seek(4, None, None).unwrap(), Frame::new(4, 20));
 }
 
 #[test]
@@ -173,6 +179,41 @@ fn nothing_is_written_while_nothing_changes() {
 }
 
 #[test]
+fn a_terminal_that_changes_little_does_not_pay_for_a_screen_in_every_chunk() {
+    let mut rec = Recorder::new(50, 195, 0, 19);
+    // A full screen of text, then a clock in the corner that ticks once a
+    // minute for eight hours.
+    let line: Vec<CellIn> = (0..195).map(|i| CellIn { text: &b"the quick brown fox "[i % 20..i % 20 + 1], fg: color_indexed((i % 7) as u8), ..CellIn::default() }).collect();
+    for row in 0..50 {
+        rec.write(0, row, 0, &line).unwrap();
+    }
+    let mut shots = Vec::new();
+    for minute in 1..480u64 {
+        let text = format!("{:02}:{:02}", minute / 60, minute % 60);
+        let cells: Vec<CellIn> = text.as_bytes().chunks(1).map(|c| CellIn { text: c, ..CellIn::default() }).collect();
+        rec.write(minute * 60_000_000_000, 49, 190, &cells).unwrap();
+        shots.push((minute * 60 * 16, rec.frame().clone()));
+    }
+    rec.finish().unwrap();
+    let records = rec.take_chunks();
+    let chunks = parse_all(&records);
+    assert_eq!(chunks.len(), 120);
+    let full: usize = chunks.iter().map(|c| c.map().count_ones() as usize).sum();
+    // The empty screen as the recording opens, and the screen of text at
+    // the next keyframe, 15 seconds in. Every later keyframe is a
+    // difference from that one.
+    assert_eq!(full, 2, "full keyframes in eight hours");
+    assert!(chunks[1..].iter().all(|c| c.base() == Some((0, 1))));
+    let total: usize = records.iter().map(Vec::len).sum();
+    assert!(total < 40_000, "{total}");
+    for (beat, want) in shots {
+        let c = &chunks[(beat / CHUNK_BEATS) as usize];
+        assert_eq!(c.seek((beat % CHUNK_BEATS) as u32, base(&chunks, c), None).unwrap(), want);
+    }
+    println!("eight hours, a clock ticking each minute: {} chunks, {} bytes in all, {} in the first", records.len(), total, records[0].len());
+}
+
+#[test]
 fn damaged_records_are_refused_not_trusted() {
     let (records, _) = session(3, 6);
     let mut r = Rng(77);
@@ -183,7 +224,7 @@ fn damaged_records_are_refused_not_trusted() {
             bad[i] ^= 1 << r.below(8);
             if let Ok((c, _)) = Chunk::parse(&bad) {
                 for s in 0..c.slices() {
-                    let _ = c.seek(s as u32 * SLICE_BEATS + 100, None);
+                    let _ = c.seek(s as u32 * SLICE_BEATS + 100, None, None);
                 }
             }
             bad.truncate(i);

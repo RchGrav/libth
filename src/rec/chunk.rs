@@ -1,10 +1,14 @@
-//! Chunks: four minutes of recording that stand alone.
+//! Chunks: four minutes of recording.
 //!
 //! A chunk is written uncompressed as it happens, and compressed once, as
 //! one piece, when it closes. Its lead-in holds its time. Its body is 16
 //! slices of 15 seconds; each slice is a keyframe, then the moves of its
 //! 240 beats. A two-byte map says which keyframes are full. A keyframe that
-//! is not full is the difference from the most recent full one before it.
+//! is not full is the difference from the most recent full one before it,
+//! which may be in an earlier chunk: a terminal that changes a few cells
+//! now and then does not pay for a whole screen in every chunk. Such a
+//! chunk names, in its lead-in, the chunk and slice it leans on, and keeps
+//! that chunk's code page.
 //!
 //! While nothing changes, nothing is written: no slice, no chunk.
 
@@ -18,7 +22,8 @@ use crate::zstd_web::decompress;
 use crate::{Error, Result, BEAT_NS};
 
 const MAGIC: &[u8; 4] = b"THK5";
-const LEAD_IN: usize = 4 + 8 + 4 + 1 + 4;
+const LEAD_IN: usize = 4 + 8 + 8 + 1 + 4 + 1 + 4;
+const NO_BASE: u8 = 0xff;
 const STORED: u8 = 0;
 const ZSTD: u8 = 1;
 /// The largest chunk a reader accepts, uncompressed.
@@ -41,7 +46,8 @@ struct Open {
     body: Vec<u8>,
     offsets: Vec<u32>,
     map: u16,
-    full: Option<Frame>,
+    /// The chunk and slice of the full keyframe this chunk leans on.
+    base: Option<(u64, u8)>,
     beat: u32,
 }
 
@@ -53,6 +59,8 @@ pub struct Recorder {
     w: MoveWriter,
     origin_ns: u64,
     open: Option<Open>,
+    /// The most recent full keyframe, and the chunk and slice it is in.
+    full: Option<(Frame, u64, u8)>,
     closed: Vec<Vec<u8>>,
     level: i32,
     cells: Vec<Cell>,
@@ -63,7 +71,7 @@ impl Recorder {
     /// `origin_ns`: when the recording starts. Chunks sit on a four-minute
     /// grid from there. `level`: the Zstandard level for a closed chunk.
     pub fn new(rows: u16, cols: u16, origin_ns: u64, level: i32) -> Recorder {
-        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, closed: Vec::new(), level, cells: Vec::new() }
+        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, closed: Vec::new(), level, cells: Vec::new() }
     }
 
     /// The screen as recorded so far. It is the only copy the recorder keeps.
@@ -187,8 +195,15 @@ impl Recorder {
             self.close()?;
         }
         if self.open.is_none() {
-            let mut o = Open { index, body: Vec::new(), offsets: Vec::new(), map: 0, full: None, beat: 0 };
-            self.renumber(&mut o.body);
+            let mut o = Open { index, body: Vec::new(), offsets: Vec::new(), map: 0, base: None, beat: 0 };
+            if self.small_diff() {
+                o.base = self.full.as_ref().map(|(_, chunk, slice)| (*chunk, *slice));
+            } else {
+                // This chunk will start with a full keyframe, and so with
+                // its own code page.
+                self.full = None;
+                self.renumber(&mut o.body);
+            }
             self.open = Some(o);
         }
         let o = self.open.as_mut().expect("just opened");
@@ -201,13 +216,14 @@ impl Recorder {
             self.frame.encode_full(&mut whole);
             // Full when there is none to refer to, or when the difference
             // is half a full one: a fresh one keeps the later ones small.
-            let small = o.full.as_ref().is_some_and(|b| self.frame.encode_diff(b, &mut diff) && diff.len() * 2 < whole.len());
+            let small = self.full.as_ref().is_some_and(|(b, _, _)| self.frame.encode_diff(b, &mut diff) && diff.len() * 2 < whole.len());
             if small {
                 o.body.extend_from_slice(&diff);
             } else {
                 o.body.extend_from_slice(&whole);
-                o.map |= 1 << (o.offsets.len() - 1);
-                o.full = Some(self.frame.clone());
+                let slice = o.offsets.len() - 1;
+                o.map |= 1 << slice;
+                self.full = Some((self.frame.clone(), o.index, slice as u8));
             }
             self.w.reset();
             o.beat = 0;
@@ -219,7 +235,16 @@ impl Recorder {
         Ok(())
     }
 
-    /// A chunk has its own code page: the characters on screen get new
+    /// Whether the screen is a small difference from the last full keyframe.
+    fn small_diff(&self) -> bool {
+        self.full.as_ref().is_some_and(|(b, _, _)| {
+            let (mut whole, mut diff) = (Vec::new(), Vec::new());
+            self.frame.encode_full(&mut whole);
+            self.frame.encode_diff(b, &mut diff) && diff.len() * 2 < whole.len()
+        })
+    }
+
+    /// A chunk that starts with a full keyframe has its own code page: the characters on screen get new
     /// numbers, in the order they appear, and are defined at its start.
     fn renumber(&mut self, body: &mut Vec<u8>) {
         let mut next = Glyphs::default();
@@ -261,10 +286,12 @@ impl Recorder {
             Some(z) => (ZSTD, z),
             None => (STORED, raw),
         };
-        let start_ns = self.origin_ns + o.index * CHUNK_BEATS * BEAT_NS;
+        let time = |index: u64| self.origin_ns + index * CHUNK_BEATS * BEAT_NS;
         let mut rec = Vec::with_capacity(LEAD_IN + data.len());
         rec.extend_from_slice(MAGIC);
-        rec.extend_from_slice(&start_ns.to_le_bytes());
+        rec.extend_from_slice(&time(o.index).to_le_bytes());
+        rec.extend_from_slice(&o.base.map_or(0, |(chunk, _)| time(chunk)).to_le_bytes());
+        rec.push(o.base.map_or(NO_BASE, |(_, slice)| slice));
         rec.extend_from_slice(&raw_len.to_le_bytes());
         rec.push(codec);
         rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -278,6 +305,7 @@ impl Recorder {
 pub struct Chunk {
     /// The time of the chunk's first beat.
     pub start_ns: u64,
+    base: Option<(u64, u8)>,
     raw: Vec<u8>,
     body_len: usize,
     offsets: Vec<u32>,
@@ -294,6 +322,12 @@ impl Chunk {
             return Err(Error::Corrupt);
         }
         let start_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
+        let base_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
+        let base = match rd.byte()? {
+            NO_BASE => None,
+            slice if usize::from(slice) < CHUNK_SLICES && base_ns < start_ns => Some((base_ns, slice)),
+            _ => return Err(Error::Corrupt),
+        };
         let raw_len = u32::from_le_bytes(rd.take(4)?.try_into().expect("4 bytes")) as usize;
         let codec = rd.byte()?;
         let data_len = u32::from_le_bytes(rd.take(4)?.try_into().expect("4 bytes")) as usize;
@@ -328,10 +362,11 @@ impl Chunk {
             offsets.push(off);
         }
         let map = u16::from_le_bytes(t.take(2)?.try_into().expect("2 bytes"));
-        if map & 1 == 0 || !t.end() {
+        // The first keyframe is full, or the chunk leans on another.
+        if (map & 1 == 1) != base.is_none() || !t.end() {
             return Err(Error::Corrupt);
         }
-        Ok((Chunk { start_ns, raw, body_len, offsets, map, glyphs }, rd.i))
+        Ok((Chunk { start_ns, base, raw, body_len, offsets, map, glyphs }, rd.i))
     }
 
     /// The slices this chunk holds: 1 to 16.
@@ -349,36 +384,62 @@ impl Chunk {
         &self.glyphs
     }
 
-    /// The keyframe of a slice, and where its moves begin.
-    fn keyframe(&self, slice: usize) -> Result<(Frame, usize)> {
-        let full = (0..=slice).rev().find(|&i| self.map >> i & 1 == 1).ok_or(Error::Corrupt)?;
-        let mut rd = Rd::new(&self.raw[..self.body_len]);
-        rd.i = self.offsets[full] as usize;
-        let base = Frame::decode(&mut rd, None)?;
-        if full == slice {
-            return Ok((base, rd.i));
+    /// The chunk this one leans on, by its time, and the slice there that
+    /// holds the full keyframe. None when this chunk stands alone.
+    pub fn base(&self) -> Option<(u64, usize)> {
+        self.base.map(|(ns, slice)| (ns, usize::from(slice)))
+    }
+
+    fn full_at(&self, slice: usize) -> Result<Frame> {
+        if slice >= self.slices() || self.map >> slice & 1 == 0 {
+            return Err(Error::Corrupt);
         }
+        let mut rd = Rd::new(&self.raw[..self.body_len]);
+        rd.i = self.offsets[slice] as usize;
+        Frame::decode(&mut rd, None)
+    }
+
+    /// The keyframe of a slice, and where its moves begin. `base`: the
+    /// chunk `base()` names, needed while no keyframe of this chunk up to
+    /// the slice is full.
+    fn keyframe(&self, slice: usize, base: Option<&Chunk>) -> Result<(Frame, usize)> {
+        let mut rd = Rd::new(&self.raw[..self.body_len]);
+        let base = match (0..=slice).rev().find(|&i| self.map >> i & 1 == 1) {
+            Some(full) => {
+                rd.i = self.offsets[full] as usize;
+                let f = Frame::decode(&mut rd, None)?;
+                if full == slice {
+                    return Ok((f, rd.i));
+                }
+                f
+            }
+            None => {
+                let (ns, at) = self.base.ok_or(Error::Corrupt)?;
+                base.filter(|b| b.start_ns == ns).ok_or(Error::NotFound)?.full_at(usize::from(at))?
+            }
+        };
         rd.i = self.offsets[slice] as usize;
         let f = Frame::decode(&mut rd, Some(&base))?;
         Ok((f, rd.i))
     }
 
     /// The screen as a slice begins: its keyframe, before any move.
-    pub fn slice_start(&self, slice: usize) -> Result<Frame> {
+    pub fn slice_start(&self, slice: usize, base: Option<&Chunk>) -> Result<Frame> {
         if slice >= self.slices() {
             return Err(Error::InvalidArg);
         }
-        Ok(self.keyframe(slice)?.0)
+        Ok(self.keyframe(slice, base)?.0)
     }
 
     /// The screen at the end of a beat of this chunk (0..3840): one full
     /// keyframe, at most one difference, and the moves of at most 15
     /// seconds. With `notes`, also what those moves replaced, so the
-    /// caller can step backward from there.
-    pub fn seek(&self, beat: u32, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
+    /// caller can step backward from there. `base`: the chunk `base()`
+    /// names, if any.
+    pub fn seek(&self, beat: u32, base: Option<&Chunk>, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
         let slice = ((beat / SLICE_BEATS) as usize).min(self.slices() - 1);
         let until = if (beat / SLICE_BEATS) as usize > slice { SLICE_BEATS } else { beat % SLICE_BEATS };
-        let (mut f, start) = self.keyframe(slice)?;
+        let (mut f, start) = self.keyframe(slice, base)?;
         let end = self.offsets.get(slice + 1).map_or(self.body_len, |&o| o as usize);
         let mut rd = Rd::new(&self.raw[..end]);
         rd.i = start;
