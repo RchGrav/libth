@@ -75,16 +75,15 @@ pub struct Recorder {
     /// keyframe closed: a chunk that leans on it defines the ones since.
     base_glyphs: u32,
     closed: Vec<Vec<u8>>,
-    level: i32,
     cells: Vec<Cell>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Recorder {
     /// `origin_ns`: when the recording starts. Chunks sit on a four-minute
-    /// grid from there. `level`: the Zstandard level for a closed chunk.
-    pub fn new(rows: u16, cols: u16, origin_ns: u64, level: i32) -> Recorder {
-        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, base_glyphs: FIRST_DEFINED, closed: Vec::new(), level, cells: Vec::new() }
+    /// grid from there.
+    pub fn new(rows: u16, cols: u16, origin_ns: u64) -> Recorder {
+        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, base_glyphs: FIRST_DEFINED, closed: Vec::new(), cells: Vec::new() }
     }
 
     /// The screen as recorded so far. It is the only copy the recorder keeps.
@@ -99,7 +98,9 @@ impl Recorder {
         self.open.as_ref().map(|o| Tail { start_ns: time(o.index), base: o.base.map(|(chunk, slice)| (time(chunk), slice)), body: &o.body })
     }
 
-    /// The chunks closed since the last call, each a whole record.
+    /// The chunks closed since the last call, each a whole record, not
+    /// yet compressed: closing costs the recording thread no more than a
+    /// copy. `pack` compresses a record, on any thread, at any later time.
     pub fn take_chunks(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.closed)
     }
@@ -296,15 +297,14 @@ impl Recorder {
         if self.full.as_ref().is_some_and(|f| f.1 == o.index) {
             self.base_glyphs = self.glyphs.len();
         }
-        self.closed.push(seal(time(o.index), base, o.body, &o.offsets, o.map, &self.glyphs, self.level)?);
+        self.closed.push(seal(time(o.index), base, o.body, &o.offsets, o.map, &self.glyphs)?);
         Ok(())
     }
 }
 
 /// Makes the record of a finished chunk: the lead-in, then the body and
-/// its trailer, compressed as one piece.
-#[cfg(not(target_arch = "wasm32"))]
-fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], map: u16, glyphs: &Glyphs, level: i32) -> Result<Vec<u8>> {
+/// its trailer, not compressed.
+fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], map: u16, glyphs: &Glyphs) -> Result<Vec<u8>> {
     let mut raw = body;
     let body_len = raw.len();
     put_var(&mut raw, u64::from(glyphs.len() - FIRST_DEFINED));
@@ -319,20 +319,36 @@ fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], 
     }
     raw.extend_from_slice(&u32::try_from(raw.len() - body_len).map_err(|_| Error::BudgetExceeded)?.to_le_bytes());
     let raw_len = u32::try_from(raw.len()).map_err(|_| Error::BudgetExceeded)?;
-    let (codec, data) = match compress(&raw, level)? {
-        Some(z) => (ZSTD, z),
-        None => (STORED, raw),
-    };
-    let mut rec = Vec::with_capacity(LEAD_IN + data.len());
+    let mut rec = Vec::with_capacity(LEAD_IN + raw.len());
     rec.extend_from_slice(MAGIC);
     rec.extend_from_slice(&start_ns.to_le_bytes());
     rec.extend_from_slice(&base.map_or(0, |(ns, _)| ns).to_le_bytes());
     rec.push(base.map_or(NO_BASE, |(_, slice)| slice));
     rec.extend_from_slice(&map.to_le_bytes());
     rec.extend_from_slice(&raw_len.to_le_bytes());
-    rec.push(codec);
-    rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    rec.extend_from_slice(&data);
+    rec.push(STORED);
+    rec.extend_from_slice(&raw_len.to_le_bytes());
+    rec.extend_from_slice(&raw);
+    Ok(rec)
+}
+
+/// Compresses a chunk record as one piece. It is done once for a chunk,
+/// after the chunk closes, and need not be done on the thread that
+/// records. A record that is already compressed, or that would be no
+/// smaller, comes back as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pack(record: &[u8], level: i32) -> Result<Vec<u8>> {
+    let lead = LeadIn::parse(record)?;
+    let data = record.get(LEAD_IN..lead.len()).ok_or(Error::Corrupt)?;
+    if lead.codec != STORED || data.len() != lead.raw_len {
+        return Ok(record[..lead.len()].to_vec());
+    }
+    let Some(z) = compress(data, level)? else { return Ok(record[..lead.len()].to_vec()) };
+    let mut rec = Vec::with_capacity(LEAD_IN + z.len());
+    rec.extend_from_slice(&record[..LEAD_IN - 5]);
+    rec.push(ZSTD);
+    rec.extend_from_slice(&(z.len() as u32).to_le_bytes());
+    rec.extend_from_slice(&z);
     Ok(rec)
 }
 
@@ -476,10 +492,31 @@ impl Chunk {
         Ok(Chunk { start_ns, base: leans, raw: body, body_len, offsets, map, glyphs })
     }
 
-    /// This chunk as a closed record.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn record(&self, level: i32) -> Result<Vec<u8>> {
-        seal(self.start_ns, self.base, self.raw[..self.body_len].to_vec(), &self.offsets, self.map, &self.glyphs, level)
+    /// This chunk as a closed record, not compressed.
+    pub fn record(&self) -> Result<Vec<u8>> {
+        seal(self.start_ns, self.base, self.raw[..self.body_len].to_vec(), &self.offsets, self.map, &self.glyphs)
+    }
+
+    /// How many beats this chunk covers: one past the last beat in which
+    /// something changed.
+    pub fn beats(&self) -> Result<u32> {
+        let last = self.slices() - 1;
+        let mut rd = Rd::new(&self.raw[..self.body_len]);
+        rd.i = self.offsets[last] as usize;
+        // Only the beat marks matter, so a blank screen of the right
+        // size stands in for the keyframe a difference was made from.
+        let mut head = Rd::new(&self.raw[..self.body_len]);
+        head.i = rd.i + 1;
+        let rows = u16::try_from(head.var()?).map_err(|_| Error::Corrupt)?;
+        let cols = u16::try_from(head.var()?).map_err(|_| Error::Corrupt)?;
+        if usize::from(rows) * usize::from(cols) > super::frame::MAX_CELLS {
+            return Err(Error::Corrupt);
+        }
+        let mut f = Frame::decode(&mut rd, Some(&Frame::new(rows, cols)))?;
+        let mut p = Player::default();
+        let mut glyphs = self.glyphs.clone();
+        p.run(&mut rd, &mut f, &mut glyphs, true, u32::MAX, None)?;
+        Ok(last as u32 * SLICE_BEATS + p.beat + 1)
     }
 
     /// The slices this chunk holds: 1 to 16.

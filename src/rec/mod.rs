@@ -10,6 +10,9 @@
 //! a keyframe. A chunk is 16 slices (4 minutes), stands alone, and is
 //! compressed once, as one piece, when it closes.
 
+// The web build only reads: the recorder is not in it.
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
+
 pub mod chunk;
 pub mod file;
 pub mod frame;
