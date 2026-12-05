@@ -95,6 +95,15 @@ th_status th_play_get_cell(const th_play *p, uint16_t row, uint16_t col, th_rec_
 th_status th_play_export_html(th_play *p, const char *page, const char *title, const uint8_t *theme,
                               uint64_t from_ns, uint64_t to_ns, int level);
 
+th_status th_play_export_html_fd(th_play *p, int fd, const char *title, const uint8_t *theme,
+                                 uint64_t from_ns, uint64_t to_ns, int level);
+/* Puts the screen of the last seek into `out`, for code that draws a
+ * th_state. Its title is the recording's extra bytes. A second call with
+ * the same `out` writes only the cells that changed. */
+th_status th_play_fill_state(th_play *p, th_state *out);
+/* Reopens the file when it has grown. */
+th_status th_play_refresh(th_play *p);
+
 #ifdef __cplusplus
 }
 #endif
