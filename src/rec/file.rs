@@ -452,6 +452,24 @@ impl Recording {
         Ok(start + u64::from(self.chunk(start).expect("fetched").beats()?) * BEAT_NS)
     }
 
+    /// The times of all chunks: those in the file, then those beside it.
+    pub(crate) fn starts(&self) -> Vec<u64> {
+        self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns)).collect()
+    }
+
+    /// The record of one chunk, as the file has it.
+    pub(crate) fn record(&mut self, start_ns: u64) -> Result<Vec<u8>> {
+        if let Some(c) = self.live.iter().find(|c| c.start_ns == start_ns) {
+            return c.record();
+        }
+        let e = *self.entries.iter().find(|e| e.start_ns == start_ns).ok_or(Error::NotFound)?;
+        let mut lead = [0u8; LEAD_IN];
+        self.src.read_at(e.offset, &mut lead)?;
+        let mut record = vec![0u8; LeadIn::parse(&lead)?.len()];
+        self.src.read_at(e.offset, &mut record)?;
+        Ok(record)
+    }
+
     fn chunk(&self, start_ns: u64) -> Option<&Chunk> {
         self.live.iter().chain(&self.cache).find(|c| c.start_ns == start_ns)
     }

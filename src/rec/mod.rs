@@ -16,6 +16,8 @@
 pub mod chunk;
 pub mod file;
 pub mod frame;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod html;
 pub mod moves;
 
 use crate::{Error, Result};

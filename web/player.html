@@ -1,0 +1,59 @@
+<section data-th-recording>
+<style>
+[data-th-recording] {
+    --terminal-bg: #16181d;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    width: 100%;
+    height: min(80vh, 48rem);
+    box-sizing: border-box;
+    color: #eee;
+    background: var(--terminal-bg);
+    font: 14px system-ui, sans-serif;
+}
+body[data-th-standalone] { margin: 0 }
+body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
+[data-th-recording] figure {
+    position: relative;
+    display: grid;
+    place-items: center;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+[data-th-recording] [data-frame] { position: relative; line-height: 0 }
+[data-th-recording] canvas { display: block; width: 100%; height: 100% }
+[data-th-recording] [data-cursor] {
+    position: absolute;
+    background: white;
+    pointer-events: none;
+    mix-blend-mode: difference;
+}
+[data-th-recording] [role=status] { position: absolute; margin: 1rem; text-align: center }
+[data-th-recording] nav { background: #111; display: grid; gap: 6px; padding: 8px; min-width: 0 }
+[data-th-recording] nav div { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
+[data-th-recording] output { margin-inline-start: auto; font-variant-numeric: tabular-nums }
+[data-th-recording] input { display: block; width: 100%; min-width: 0; margin: 0 }
+</style>
+<figure>
+    <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i></div>
+    <p role="status">Loading recording…</p>
+    <noscript>Enable JavaScript to play this recording.</noscript>
+</figure>
+<nav aria-label="Recording controls">
+    <div>
+        <button type="button" disabled>Play</button>
+        <label>Speed <select disabled>
+            <option value="-2">−2×</option>
+            <option value="-1">−1×</option>
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+        </select></label>
+        <output>0.00 / 0.00 s</output>
+    </div>
+    <input type="range" aria-label="Seek" min="0" value="0" step="any" disabled>
+</nav>
