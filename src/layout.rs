@@ -6,6 +6,7 @@ use crate::cell::{Cell, Cursor, RowMeta, ROW_HARD_LF, ROW_OPEN, ROW_SOFT_WRAP};
 use crate::component::SIDECAR_SLAB;
 use crate::gop::SpanRecord;
 use crate::io::Storage;
+use crate::played::Cut;
 use crate::reader::Reader;
 use crate::record::FILE_HEADER_LEN;
 use crate::state::{check_geometry, State};
@@ -78,33 +79,48 @@ impl<S: Storage> Reader<S> {
     /// The versions' times are in the index, so the search reads no slab
     /// until it has found the one.
     pub fn line_version(&mut self, line_id: u64, at_ns: Option<u64>) -> Result<LineVersion> {
+        self.line_version_by(line_id, Cut::at(at_ns))
+    }
+
+    /// Line `line_id` as of `cut`: its last version the cut holds.
+    pub fn line_version_by(&mut self, line_id: u64, cut: Cut) -> Result<LineVersion> {
         let t = self.logical();
         let latest = t.floor(&self.io, self.end, (line_id, u64::MAX))?.filter(|e| e.key.0 == line_id).ok_or(Error::NotFound)?;
-        let found = match at_ns {
-            Some(when) if latest.aux > when => {
-                let mut lo = t.get(&self.io, self.end, (line_id, 0))?.ok_or(Error::Corrupt)?;
-                if lo.aux > when {
-                    return Err(Error::NotFound); // the line had not begun
-                }
-                let mut hi = latest;
-                // Versions are numbered without gaps, and their times never
-                // go back: the last one at or before the moment is found by
-                // halving.
-                while hi.key.1 - lo.key.1 > 1 {
-                    let mid = t.get(&self.io, self.end, (line_id, lo.key.1 + (hi.key.1 - lo.key.1) / 2))?.ok_or(Error::Corrupt)?;
-                    if mid.aux <= when {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                lo
+        let when = cut.time_ns;
+        let mut found = if latest.aux > when {
+            let mut lo = t.get(&self.io, self.end, (line_id, 0))?.ok_or(Error::Corrupt)?;
+            if lo.aux > when {
+                return Err(Error::NotFound); // the line had not begun
             }
-            _ => latest,
+            let mut hi = latest;
+            // Versions are numbered without gaps, and their times never
+            // go back: the last one at or before the moment is found by
+            // halving.
+            while hi.key.1 - lo.key.1 > 1 {
+                let mid = t.get(&self.io, self.end, (line_id, lo.key.1 + (hi.key.1 - lo.key.1) / 2))?.ok_or(Error::Corrupt)?;
+                if mid.aux <= when {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        } else {
+            latest
         };
-        match self.entry(found.target, self.end)? {
-            Entry::Version(v) if v.line_id == line_id && v.version == found.key.1 && v.observed_ns == found.aux => Ok(v),
-            _ => Err(Error::Corrupt),
+        loop {
+            let v = match self.entry(found.target, self.end)? {
+                Entry::Version(v) if v.line_id == line_id && v.version == found.key.1 && v.observed_ns == found.aux => v,
+                _ => return Err(Error::Corrupt),
+            };
+            if cut.holds(v.observed_ns, v.ordinal) {
+                return Ok(v);
+            }
+            // Written at the cut's time, after the cut: the version before.
+            if found.key.1 == 0 {
+                return Err(Error::NotFound);
+            }
+            found = t.get(&self.io, self.end, (line_id, found.key.1 - 1))?.ok_or(Error::Corrupt)?;
         }
     }
 
@@ -211,26 +227,52 @@ impl<S: Storage> Reader<S> {
     /// The newest line that had begun by `at_ns`. Lines are numbered in the
     /// order they begin, so it is found by halving.
     pub fn last_line_at(&mut self, at_ns: Option<u64>) -> Result<Option<u64>> {
+        self.last_line_by(Cut::at(at_ns))
+    }
+
+    /// The newest line whose beginning `cut` holds.
+    pub fn last_line_by(&mut self, cut: Cut) -> Result<Option<u64>> {
         let Some((first, last)) = self.line_range()? else { return Ok(None) };
-        let Some(when) = at_ns else { return Ok(Some(last)) };
-        let t = self.logical();
-        let begun = |id: u64| -> Result<bool> { Ok(t.get(&self.io, self.end, (id, 0))?.is_some_and(|e| e.aux <= when)) };
-        if !begun(first)? {
-            return Ok(None);
-        }
-        if begun(last)? {
+        if cut == Cut::ALL {
             return Ok(Some(last));
         }
-        let (mut lo, mut hi) = (first, last);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if begun(mid)? {
-                lo = mid;
-            } else {
-                hi = mid;
+        let when = cut.time_ns;
+        let t = self.logical();
+        let mut id = {
+            let begun = |id: u64| -> Result<bool> { Ok(t.get(&self.io, self.end, (id, 0))?.is_some_and(|e| e.aux <= when)) };
+            if !begun(first)? {
+                return Ok(None);
+            }
+            let (mut lo, mut hi) = (first, last);
+            if begun(last)? {
+                lo = last;
+            }
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if begun(mid)? {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        if cut.ordinal == u64::MAX {
+            return Ok(Some(id));
+        }
+        // Lines begun at the cut's time after the cut have not begun.
+        loop {
+            let e = t.get(&self.io, self.end, (id, 0))?.ok_or(Error::Corrupt)?;
+            if e.aux < when {
+                return Ok(Some(id));
+            }
+            match self.entry(e.target, self.end)? {
+                Entry::Version(v) if cut.holds(v.observed_ns, v.ordinal) => return Ok(Some(id)),
+                Entry::Version(_) if id > first => id -= 1,
+                Entry::Version(_) => return Ok(None),
+                _ => return Err(Error::Corrupt),
             }
         }
-        Ok(Some(lo))
     }
 
     /// The start of each visual row of a line at `width` (§8.2).
@@ -245,6 +287,12 @@ impl<S: Storage> Reader<S> {
     /// are fewer rows than that, they start at the top. (Filled in: §17
     /// does not say where the anchor goes, and a player needs both.)
     pub fn layout_viewport(&mut self, anchor_line: u64, anchor_glyph: u64, width: u32, height: u32, at_ns: Option<u64>) -> Result<State> {
+        self.layout_by(anchor_line, anchor_glyph, width, height, Cut::at(at_ns))
+    }
+
+    /// `layout_viewport` as of `cut`, a place in the order the versions
+    /// were written.
+    pub fn layout_by(&mut self, anchor_line: u64, anchor_glyph: u64, width: u32, height: u32, cut: Cut) -> Result<State> {
         check_geometry(width, height)?;
         let mut lines: Vec<(LineVersion, Vec<u64>)> = Vec::new();
         let mut plan: Vec<RowPlan> = Vec::new();
@@ -252,11 +300,11 @@ impl<S: Storage> Reader<S> {
             (0..starts.len()).map(|i| RowPlan { line: index, start: starts[i], end: starts.get(i + 1).copied().unwrap_or(glyphs), last: i + 1 == starts.len() }).collect()
         };
         if anchor_line == 0 {
-            let Some(mut id) = self.last_line_at(at_ns)? else { return State::new(width, height) };
+            let Some(mut id) = self.last_line_by(cut)? else { return State::new(width, height) };
             let mut back: Vec<Vec<RowPlan>> = Vec::new();
             let mut count = 0usize;
             while count < height as usize && id > 0 {
-                let v = match self.line_version(id, at_ns) {
+                let v = match self.line_version_by(id, cut) {
                     Ok(v) => v,
                     Err(Error::NotFound) => break,
                     Err(e) => return Err(e),
@@ -276,7 +324,7 @@ impl<S: Storage> Reader<S> {
         } else {
             let mut id = anchor_line;
             while plan.len() < height as usize {
-                let v = match self.line_version(id, at_ns) {
+                let v = match self.line_version_by(id, cut) {
                     Ok(v) => v,
                     Err(Error::NotFound) if id == anchor_line => return Err(Error::NotFound),
                     Err(Error::NotFound) => break,

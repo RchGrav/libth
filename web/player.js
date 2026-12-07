@@ -4,8 +4,8 @@
     'use strict';
     const root = document.currentScript.parentElement;
     const selectors = ['figure', '[data-frame]', 'canvas', '[data-cursor]', 'button',
-        'select', 'input', 'output', '[role=status]'];
-    const [stage, frame, canvas, cursor, button, speed, seek, time, status] =
+        'select', 'input', 'output', '[role=status]', '[data-size] select'];
+    const [stage, frame, canvas, cursor, button, speed, seek, time, status, size] =
         selectors.map(selector => root.querySelector(selector));
     const ctx = canvas.getContext('2d');
     const bytes = base64 => Uint8Array.from(atob(base64), character => character.charCodeAt(0));
@@ -21,7 +21,9 @@
     const background = rgb(3);
     root.style.setProperty('--terminal-bg', background);
     const duration = Math.max(0, head.to - head.from);
-    let recording, shown, elapsed = 0, last = null, playing = false;
+    // The screens (web/reader.js) and, when the page has them, the lines
+    // (web/lines.js); `source` is the one that shows the current moment.
+    let recording, lines, source, shown, elapsed = 0, last = null, playing = false;
     let animation = 0, scrub = 0;
 
     // A color is 0 for the default, 1 to 256 for the palette, and above
@@ -181,9 +183,9 @@
 
     // Draws the rows that changed since the last call, or every row.
     function draw(everything) {
-        const f = recording && recording.f;
+        const f = source && source.f;
         if (!f) return;
-        const {cols, rows} = f, layers = f.s[f.active], glyphs = recording.glyphs;
+        const {cols, rows} = f, layers = f.s[f.active], glyphs = source.glyphs;
         const height = Math.min(stage.clientHeight / rows, stage.clientWidth / (cols * cellRatio));
         if (!height) return;
         const width = height * cellRatio;
@@ -192,7 +194,7 @@
         frame.style.height = rows * height + 'px';
         const pixelsWide = Math.max(1, Math.round(cols * width * ratio));
         const pixelsHigh = Math.max(1, Math.round(rows * height * ratio));
-        let all = everything === true || recording.all || shown !== f;
+        let all = everything === true || source.all || shown !== f;
         if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
             canvas.width = pixelsWide;
             canvas.height = pixelsHigh;
@@ -210,8 +212,8 @@
         ctx.textAlign = 'center';
         let font = '';
         for (let row = 0; row < rows; row++) {
-            if (!all && !recording.rows[row]) continue;
-            recording.rows[row] = 0;
+            if (!all && !source.rows[row]) continue;
+            source.rows[row] = 0;
             const y = edgeY(row), h = edgeY(row + 1) - y, first = row * cols;
             ctx.fillStyle = background;
             ctx.fillRect(0, y, pixelsWide, h);
@@ -262,13 +264,13 @@
             }
         }
         ctx.globalAlpha = 1;
-        recording.all = false;
+        source.all = false;
     }
 
     // The cursor's flags: 1 shown, 2 blinks, and in the next two bits its
     // shape: 0 a block, 1 an underline, 2 a bar.
     function drawCursor() {
-        const {cols, rows, col, row, flags} = recording.f, shape = flags >> 2;
+        const {cols, rows, col, row, flags} = source.f, shape = flags >> 2;
         cursor.hidden = !(flags & 1) || col >= cols || row >= rows || (flags & 2 && elapsed % 1 >= 0.5);
         Object.assign(cursor.style, {
             left: 100 * col / cols + '%',
@@ -280,8 +282,15 @@
 
     // While it plays, a beat's moves are spread across the beat's time, in
     // the order they were recorded. Paused, the screen is the whole beat.
+    // A moment the archive holds as lines of text shows the lines. The
+    // terminal size applies to lines only: on a screen it is greyed out
+    // and keeps its choice.
     function update() {
-        recording.show(head.from + elapsed, playing);
+        const place = lines ? lines.place(head.from + elapsed, recording ? recording.starts : []) :
+            {lines: false, at: head.from + elapsed};
+        source = place.lines ? lines : recording;
+        size.disabled = source !== lines;
+        source.show(place.at, playing);
         draw();
         drawCursor();
         seek.value = elapsed;
@@ -296,7 +305,7 @@
 
     function fail(error) {
         stop();
-        seek.disabled = speed.disabled = button.disabled = true;
+        seek.disabled = speed.disabled = button.disabled = size.disabled = true;
         status.hidden = false;
         status.textContent = 'Could not play this recording.';
         console.error(error);
@@ -343,6 +352,16 @@
             try { update(); } catch (error) { fail(error); }
         });
     };
+    // The terminal size the lines are laid out at. Screens keep their own.
+    // Read from the menu, which a browser may restore when the page reloads.
+    function resize() {
+        const [cols, rows] = size.value.split('x').map(Number);
+        lines.resize(cols, rows);
+    }
+    size.onchange = () => {
+        resize();
+        try { update(); } catch (error) { fail(error); }
+    };
     new ResizeObserver(() => draw(true)).observe(stage);
     root.tabIndex = 0;
     root.onkeydown = event => {
@@ -362,7 +381,14 @@
         const blocks = new Map();
         for (const block of root.querySelectorAll('[data-th-chunk]')) blocks.set(Number(block.dataset.thChunk), block);
         const Recording = thRecording(fzstd.decompress);
-        recording = new Recording([...blocks.keys()].sort((a, b) => a - b), start => bytes(blocks.get(start).textContent));
+        if (blocks.size) recording = new Recording([...blocks.keys()].sort((a, b) => a - b), start => bytes(blocks.get(start).textContent));
+        const block = root.querySelector('[data-th-lines]');
+        if (block) {
+            const raw = bytes(block.textContent);
+            lines = new (thLines())(block.dataset.thLines === 'zstd' ? fzstd.decompress(raw) : raw);
+            resize();
+        }
+        if (!recording && !lines) throw new Error('the page holds no recording');
         seek.max = duration;
         update();
         status.hidden = true;

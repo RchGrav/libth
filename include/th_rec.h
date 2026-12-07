@@ -7,6 +7,7 @@
 #ifndef TH_REC_H
 #define TH_REC_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "th.h"
@@ -64,6 +65,19 @@ th_status th_rec_screen(th_rec *r, uint64_t now_ns, int alternate);
 /* State that is not cells, such as a title: the host's own bytes. */
 th_status th_rec_extra(th_rec *r, uint64_t now_ns, const uint8_t *data, size_t len);
 th_status th_rec_bell(th_rec *r, uint64_t now_ns);
+/* The changes reported between th_rec_change_begin and th_rec_change_end
+ * are one change: a player shows them at once, where it shows the other
+ * changes of a beat one after another across the beat. Report a change a
+ * host gathers, such as the screen after a synchronized update, as one. A
+ * change still going on as its beat ends goes on as one change of the
+ * next beat. */
+th_status th_rec_change_begin(th_rec *r);
+th_status th_rec_change_end(th_rec *r);
+/* The last moment of the beat before the one now_ns falls in, or now_ns
+ * when that beat is the recording's first or the recording has reached it
+ * already. A change recorded at that moment is in place as the beat
+ * starts: a player spreads only the beat's own changes across it. */
+th_status th_rec_before_beat(th_rec *r, uint64_t now_ns, uint64_t *out_ns);
 /* Hands what was recorded to the file system. It does not force the disk. */
 th_status th_rec_flush(th_rec *r);
 th_status th_rec_sync(th_rec *r);
@@ -83,20 +97,27 @@ typedef struct {
 th_status th_play_open(const char *file, th_play **out);
 void th_play_close(th_play *p);
 th_status th_play_range(th_play *p, uint64_t *origin_ns_out, uint64_t *end_ns_out);
-/* The screen at a time. Read it with the two calls below. */
-th_status th_play_seek(th_play *p, uint64_t time_ns);
+/* The screen at a time. Read it with the two calls below. spread: of the
+ * time's beat, as many of the beat's moves as the time has reached, in
+ * the order they were made, as a playing player shows them (th.h,
+ * th_reader_beat_time); false: all of them, as a paused player shows. */
+th_status th_play_seek(th_play *p, uint64_t time_ns, bool spread);
 th_status th_play_get_screen(const th_play *p, th_play_screen *out);
 /* The cell's text is borrowed: good until the next seek on `p`. */
 th_status th_play_get_cell(const th_play *p, uint16_t row, uint16_t col, th_rec_cell *out);
-/* One HTML page that plays the recording with no server. `theme`: 774
- * bytes (default foreground, default background, 256 palette colors; each
- * red, green, blue), or null. from_ns == to_ns == 0: all of it.
- * level < 0: keep the chunks as the file has them. */
-th_status th_play_export_html(th_play *p, const char *page, const char *title, const uint8_t *theme,
-                              uint64_t from_ns, uint64_t to_ns, int level);
+/* One HTML page that plays the recording with no server. `archive`: the
+ * version 4 archive of the same terminal, on the same clock, or null. The
+ * page plays the archive's lines for the moments the archive holds as
+ * lines of text, laid out at a terminal size the viewer chooses (80x25 at
+ * first), and the recording's screens for the rest. `theme`: 774 bytes (default foreground, default
+ * background, 256 palette colors; each red, green, blue), or null.
+ * from_ns == to_ns == 0: all of it. level < 0: keep the chunks as the file
+ * has them, and compress the lines at level 19. */
+th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, const char *title,
+                              const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level);
 
-th_status th_play_export_html_fd(th_play *p, int fd, const char *title, const uint8_t *theme,
-                                 uint64_t from_ns, uint64_t to_ns, int level);
+th_status th_play_export_html_fd(th_play *p, th_reader *archive, int fd, const char *title,
+                                 const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level);
 /* Puts the screen of the last seek into `out`, for code that draws a
  * th_state. Its title is the recording's extra bytes. A second call with
  * the same `out` writes only the cells that changed. */

@@ -101,3 +101,36 @@ fn lines_revisions_and_reflow() {
     assert_eq!([row_text(&at4, 0), row_text(&at4, 1), row_text(&at4, 2)], ["ab世", "cdef", "gh"]);
     assert_eq!(at4.cursor(0).unwrap().row, 1, "the cursor stays on its glyph");
 }
+
+/// Two edits of a line at one moment are one version, the second, unless
+/// the host keeps the first: a spinner's steps that arrive in one read are
+/// each a version then, in order (amendment A18).
+#[test]
+fn a_kept_version_stays_its_own_at_the_same_moment() {
+    let mut w = Writer::open(MemStorage::default(), WriterConfig::default()).unwrap();
+    w.begin_run(0, TRANSPORT_PTY, b"").unwrap();
+    w.begin_logical_span(0).unwrap();
+    let theme = w.register_theme(&[7u8; 777]).unwrap();
+    let folded = w.begin_line(MS, 1).unwrap();
+    w.edit_line(2 * MS, folded, 0, 0, &glyphs("a"), theme, NO_CURSOR).unwrap();
+    w.edit_line(2 * MS, folded, 0, 1, &glyphs("b"), theme, NO_CURSOR).unwrap();
+    let kept = w.begin_line(3 * MS, 1).unwrap();
+    for (i, step) in ["⠋", "⠙", "⠹"].iter().enumerate() {
+        if i > 0 {
+            w.keep_line(kept).unwrap();
+        }
+        w.edit_line(4 * MS, kept, 0, u64::from(i > 0), &glyphs(step), theme, NO_CURSOR).unwrap();
+    }
+    w.commit().unwrap();
+    let mut r = Reader::open(w.storage().clone()).unwrap();
+    let texts = |r: &mut Reader<MemStorage>, line: u64| -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(v) = r.line_version_number(line, out.len() as u64) {
+            out.push(r.line_glyphs(&v, 0, usize::MAX).unwrap().iter().map(|g| String::from_utf8(g.text.clone()).unwrap()).collect());
+        }
+        out
+    };
+    assert_eq!(texts(&mut r, folded), ["", "b"], "the begun line, then one version for both edits");
+    assert_eq!(texts(&mut r, kept), ["", "⠋", "⠙", "⠹"], "each kept step is a version");
+    assert_eq!(text_of(&mut r, kept, Some(4 * MS)), "⠹", "as of the moment, the last");
+}

@@ -1,7 +1,8 @@
 // Checks web/reader.js against the Rust reader. tests/rec5.rs runs it:
 //     node web/check.js PAGE.html WANT
-// WANT has a line for each moment: seconds, then the number the Rust
-// reader's screen makes. The moments are visited forward, backward and in
+// WANT has a line for each moment: seconds, the number the Rust reader's
+// screen makes, and 1 if a playing player shows the part of the beat the
+// moment has reached (0: the whole beat, as paused). The moments are visited forward, backward and in
 // a scattered order, with a part of a beat shown in between, so stepping
 // backward from notes is checked as well as playing forward.
 'use strict';
@@ -31,10 +32,10 @@ const random = () => (seed = Math.imul(seed, 1103515245) + 12345 >>> 0) / 2 ** 3
 const scattered = want.map(w => [random(), w]).sort((a, b) => a[0] - b[0]).map(pair => pair[1]);
 let checked = 0;
 for (const [name, order] of [['forward', want], ['backward', [...want].reverse()], ['scattered', scattered]]) {
-    for (const [seconds, n] of order) {
+    for (const [seconds, n, playing] of order) {
         // A part of some beat nearby first: the whole beat must still follow.
         if (random() < 0.3) recording.show(Math.max(0, seconds + (random() - 0.5) * 2), true);
-        const got = number(recording.show(seconds, false));
+        const got = number(recording.show(seconds, playing === 1));
         if (got !== n) {
             console.error(`${name}: at ${seconds} s the page reader shows ${got}, the Rust reader ${n}`);
             process.exit(1);

@@ -40,6 +40,9 @@ struct Line {
     next_version: u64,
     /// Its newest version not yet written, as an index into `pending`.
     pending: Option<usize>,
+    /// The host keeps that version: a change at the same moment makes a
+    /// new one (`keep_line`).
+    kept: bool,
 }
 
 struct Pending {
@@ -247,9 +250,9 @@ impl<S: Storage> Writer<S> {
     }
 
     /// Holds the line's state as a version to write. Two versions of a line
-    /// at one instant are one: a reader asks for a line as of a moment, and
-    /// of two versions at the same moment it can only ever get the second.
-    /// (Filled in, amendment A9.)
+    /// at one instant are one: a reader that asks for a line as of a moment
+    /// gets only the second (amendment A9). A version the host keeps stays
+    /// its own: a page plays every version in order (amendment A18).
     fn push_version(&mut self, line_id: u64, time_ns: u64) {
         let book = &mut self.book;
         let l = book.lines.get_mut(&line_id).expect("a line pushed is held");
@@ -266,13 +269,14 @@ impl<S: Storage> Writer<S> {
             cursor_glyph: l.cursor_glyph,
             text_root: 0,
         };
-        if let Some(i) = l.pending {
+        if let Some(i) = l.pending.filter(|_| !l.kept) {
             if book.pending[i].v.observed_ns == time_ns {
                 v.version = book.pending[i].v.version;
                 book.pending[i] = Pending { v, root: l.root.clone() };
                 return;
             }
         }
+        l.kept = false;
         l.next_version += 1;
         l.pending = Some(book.pending.len());
         book.pending.push(Pending { v, root: l.root.clone() });
@@ -287,7 +291,7 @@ impl<S: Storage> Writer<S> {
         self.at(time_ns)?;
         let id = self.book.next_line;
         self.book.next_line += 1;
-        let line = Line { run_id, span_id, first_ns: time_ns, source, ending: ENDING_OPEN, cursor_glyph: NO_CURSOR, root: None, next_version: 0, pending: None };
+        let line = Line { run_id, span_id, first_ns: time_ns, source, ending: ENDING_OPEN, cursor_glyph: NO_CURSOR, root: None, next_version: 0, pending: None, kept: false };
         self.book.lines.insert(id, line);
         self.push_version(id, time_ns);
         Ok(id)
@@ -316,6 +320,16 @@ impl<S: Storage> Writer<S> {
         let line = self.book.lines.get_mut(&line_id).unwrap();
         (line.root, line.cursor_glyph, line.span_id) = (root, cursor_glyph, span_id);
         self.push_version(line_id, time_ns);
+        Ok(())
+    }
+
+    /// The line's newest version stays a version of its own: a later change
+    /// at the same moment makes a new version instead of replacing it. A
+    /// host calls this before a change that overwrites what the version
+    /// shows, such as a spinner's next step in the same read. (Amendment
+    /// A18.)
+    pub fn keep_line(&mut self, line_id: u64) -> Result<()> {
+        self.book.lines.get_mut(&line_id).ok_or(Error::NotFound)?.kept = true;
         Ok(())
     }
 

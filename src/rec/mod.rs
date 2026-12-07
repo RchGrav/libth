@@ -19,6 +19,9 @@ pub mod frame;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod html;
 pub mod moves;
+pub mod play;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod page_lines;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod recorder;
 #[cfg(not(target_arch = "wasm32"))]

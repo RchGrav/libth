@@ -280,6 +280,12 @@ th_status th_begin_line(th_writer *w, uint64_t time_ns, th_line_source source, u
 /* TH_ERR_NOT_FOUND for a line ended so long ago it is no longer held. */
 th_status th_edit_line(th_writer *w, uint64_t time_ns, uint64_t line_id, const th_text_edit *edit);
 th_status th_end_line(th_writer *w, uint64_t time_ns, uint64_t line_id, th_line_ending ending);
+/* Two versions of a line at one moment are one, the second, unless the
+ * host keeps the first: after th_keep_line, the line's next change makes a
+ * new version even at the same moment. Call it before a change that
+ * overwrites what the newest version shows (a spinner's next step in the
+ * same read), so a player that plays every version shows each. */
+th_status th_keep_line(th_writer *w, uint64_t line_id);
 /* Writes the lines held without committing them; th_commit does both. */
 th_status th_flush(th_writer *w);
 
@@ -363,6 +369,21 @@ th_status th_line_rows(th_reader *r, uint64_t line_id, uint64_t at_time_ns, uint
 th_status th_layout_viewport(th_reader *r, uint64_t anchor_line_id, uint64_t anchor_glyph,
                              uint32_t width, uint32_t height, uint64_t at_time_ns,
                              th_state *viewport_out);
+
+/* Playing on the beat schedule (SPEC.md A19). Beats are 1/16 s and count
+ * from the start of the run a moment falls in. A player shows each beat's
+ * changes across the beat, in the order they were made.
+ * th_reader_beat_time: the time a player shows at the playhead. Where a
+ * switch between lines and a screen divides the playhead's beat, the side
+ * the playhead is in shows all of the beat's changes across its own part
+ * of the beat. Give the time to th_layout_played or th_play_seek.
+ * th_layout_played: the lines at that time, laid out at width x height as
+ * th_layout_viewport lays them out with anchor line 0. spread: the beat's
+ * line versions are shown across the beat, as while playing; false: all
+ * of them, as while paused. */
+th_status th_reader_beat_time(th_reader *r, uint64_t playhead_ns, uint64_t *time_out);
+th_status th_layout_played(th_reader *r, uint32_t width, uint32_t height, uint64_t time_ns, bool spread,
+                           th_state *viewport_out);
 
 /* Independently encode or decode one broker output block. */
 int th_compress_output(const char *src, size_t len, char *dst, size_t cap, size_t *written);

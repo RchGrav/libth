@@ -3,18 +3,28 @@
 //!
 //! The page holds the player (`web/`), and each chunk as its own block of
 //! base64. The player reads a block when its chunk is played, so a long
-//! recording opens as fast as a short one.
+//! recording opens as fast as a short one. With the archive of the same
+//! terminal, the page also holds the archive's lines (`page_lines`), and
+//! plays them for the moments the archive holds as lines of text.
 
 use std::io::Write;
 
 use super::chunk::{pack, Chunk};
 use super::file::Recording;
+use super::page_lines::page_lines;
+use crate::io::{MemStorage, Storage};
+use crate::reader::Reader;
+use crate::zstd_native::compress;
 use crate::{Error, Result};
 
 const MARKUP: &str = include_str!("../../web/player.html");
 const INFLATE: &str = include_str!("../../web/fzstd.js");
 const READER: &str = include_str!("../../web/reader.js");
+const LINES: &str = include_str!("../../web/lines.js");
 const PLAYER: &str = include_str!("../../web/player.js");
+/// The Zstandard level of the lines when the export gives none: the level
+/// a chunk of moves is compressed at.
+const LINES_LEVEL: i32 = 19;
 
 /// The colors a page draws with.
 #[derive(Clone)]
@@ -73,10 +83,24 @@ fn escape(text: &str) -> String {
 }
 
 impl Recording {
-    /// Writes the recording as HTML.
+    /// Writes the recording's screens as HTML.
     pub fn export_html(&mut self, what: &Export, out: &mut dyn Write) -> Result<()> {
+        self.export_page(what, None::<&mut Reader<MemStorage>>, out)
+    }
+
+    /// Writes the recording as HTML with the lines of `archive`, the
+    /// version 4 archive of the same terminal on the same clock.
+    pub fn export_html_with_lines<S: Storage>(&mut self, what: &Export, archive: &mut Reader<S>, out: &mut dyn Write) -> Result<()> {
+        self.export_page(what, Some(archive), out)
+    }
+
+    fn export_page<S: Storage>(&mut self, what: &Export, mut archive: Option<&mut Reader<S>>, out: &mut dyn Write) -> Result<()> {
         let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
-        let (origin, end) = (self.origin_ns(), self.end_ns()?);
+        let origin = self.origin_ns();
+        let mut end = self.end_ns()?;
+        if let Some(a) = archive.as_deref_mut() {
+            end = end.max(a.committed_through_ns());
+        }
         let (from, to) = match what.range_ns {
             Some((a, b)) => (a.clamp(origin, end), b.clamp(origin, end)),
             None => (origin, end),
@@ -127,6 +151,16 @@ impl Recording {
             io(base64(out, record))?;
             io(out.write_all(b"</script>\n"))?;
         }
-        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{PLAYER}</script>\n</section>\n"))
+        if let Some(a) = archive {
+            let block = page_lines(a, origin, from, to)?;
+            let (kind, bytes) = match compress(&block, what.level.unwrap_or(LINES_LEVEL))? {
+                Some(z) => ("zstd", z),
+                None => ("stored", block),
+            };
+            io(write!(out, "<script type=\"application/octet-stream\" data-th-lines=\"{kind}\">"))?;
+            io(base64(out, &bytes))?;
+            io(out.write_all(b"</script>\n"))?;
+        }
+        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{LINES}\n{PLAYER}</script>\n</section>\n"))
     }
 }
