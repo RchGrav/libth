@@ -20,6 +20,8 @@ use crate::key::Key;
 use crate::state::State;
 use crate::style::{Color, Style};
 use crate::txn::{Transaction, EVENT_VIEWPORT_RECONSTRUCT};
+use crate::calls::Calls;
+use crate::ffi_calls::Sink;
 use crate::writer::{Writer, WriterConfig};
 pub use crate::ffi_reader::*;
 use crate::{Error, Result};
@@ -57,6 +59,15 @@ pub struct th_io {
 pub(crate) struct HostIo(th_io);
 
 impl HostIo {
+    /// For a call log (A22): only `append` and `flush` are used.
+    pub(crate) fn for_calls(io: th_io) -> Result<HostIo> {
+        if io.append.is_some() && io.flush.is_some() {
+            Ok(HostIo(io))
+        } else {
+            Err(Error::InvalidArg)
+        }
+    }
+
     pub(crate) fn new(io: th_io) -> Result<HostIo> {
         // truncate may be missing; the rest are needed by every archive.
         let whole = io.append.is_some() && io.read_at.is_some() && io.size.is_some() && io.flush.is_some() && io.sync.is_some();
@@ -174,7 +185,7 @@ impl th_state {
 }
 
 pub struct th_writer {
-    pub(crate) w: Writer<HostIo>,
+    pub(crate) w: Sink,
 }
 
 pub(crate) unsafe fn bytes_of<'a>(p: *const c_char, len: usize) -> Result<&'a [u8]> {
@@ -353,14 +364,14 @@ pub unsafe extern "C" fn th_writer_open(out: *mut *mut th_writer, io: *const th_
                 _ => return Err(Error::InvalidArg),
             }
         }
-        *out = Box::into_raw(Box::new(th_writer { w: Writer::open(HostIo::new(io)?, config)? }));
+        *out = Box::into_raw(Box::new(th_writer { w: Sink::Archive(Writer::open(HostIo::new(io)?, config)?) }));
         Ok(())
     })())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn th_set_keyframe_seconds(w: *mut th_writer, seconds: u32) -> c_int {
-    code(unique(w).and_then(|w| w.w.set_keyframe_seconds(seconds)))
+    code(unique(w).and_then(|w| w.w.archive()?.set_keyframe_seconds(seconds)))
 }
 
 #[no_mangle]
@@ -406,12 +417,12 @@ pub unsafe extern "C" fn th_diff_states(before: *const th_state, after: *const t
         }
         let changes = match before.as_ref() {
             Some(b) => diff_with_scrolls(&b.state, &after.state),
-            None => diff_with_scrolls(w.w.state().ok_or(Error::InvalidArg)?, &after.state),
+            None => diff_with_scrolls(w.w.archive_ref()?.state().ok_or(Error::InvalidArg)?, &after.state),
         };
         if changes.is_empty() {
             return Ok(());
         }
-        w.w.record_transaction(time_ns, &Transaction { event_kind, changes, effects: Vec::new() })
+        w.w.archive()?.record_transaction(time_ns, &Transaction { event_kind, changes, effects: Vec::new() })
     })())
 }
 
@@ -420,12 +431,12 @@ pub unsafe extern "C" fn th_record_scroll(w: *mut th_writer, after: *const th_st
                                             source: u32, dest: u32, count: u32) -> c_int {
     code((|| {
         let (w, after) = (unique(w)?, shared(after)?);
-        let prior = w.w.state().ok_or(Error::InvalidArg)?;
+        let prior = w.w.archive_ref()?.state().ok_or(Error::InvalidArg)?;
         let changes = diff_after_scroll(prior, &after.state, source, dest, count);
         if changes.is_empty() {
             return Ok(());
         }
-        w.w.record_transaction(time_ns, &Transaction { changes, ..Transaction::default() })
+        w.w.archive()?.record_transaction(time_ns, &Transaction { changes, ..Transaction::default() })
     })())
 }
 
@@ -459,7 +470,7 @@ pub unsafe extern "C" fn th_commit(w: *mut th_writer) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn th_sync(w: *mut th_writer) -> c_int {
-    code((|| unique(w)?.w.sync())())
+    code((|| unique(w)?.w.archive()?.sync())())
 }
 
 /// Commits and lets the writer go. The host ends the span and the run
