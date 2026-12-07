@@ -7,6 +7,7 @@
 
 use std::ffi::{c_char, c_int};
 
+use crate::calls::Calls;
 use crate::ffi::{bytes_of, code, shared, style_in, style_out, th_state, th_style, th_writer, unique};
 use crate::ffi_reader::th_reader;
 use crate::lines::THEME_LEN;
@@ -140,7 +141,7 @@ pub unsafe extern "C" fn th_end_line(w: *mut th_writer, time_ns: u64, line_id: u
 /// Writes what is held without committing it: §17's `th_flush`.
 #[no_mangle]
 pub unsafe extern "C" fn th_flush(w: *mut th_writer) -> c_int {
-    code((|| unique(w)?.w.flush_lines())())
+    code((|| unique(w)?.w.archive()?.flush_lines())())
 }
 
 /// The first and last line id the archive holds. `TH_ERR_NOT_FOUND` when

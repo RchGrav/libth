@@ -241,6 +241,28 @@ th_status th_sync(th_writer *w);
 /* Commits and frees the writer. End the span and the run first. */
 th_status th_writer_close(th_writer *w);
 
+/* --- a call log (SPEC.md A22) --- */
+
+/* A writer that writes no archive: each call made to it becomes one frame,
+ * appended through `io`, which needs only append and flush. It takes
+ * th_begin_run, th_end_run, th_begin_spatial_span, th_begin_logical_span,
+ * th_end_span, th_advance_time, th_publish_idle_time, th_commit,
+ * th_register_theme, th_register_hyperlink, th_begin_line, th_edit_line,
+ * th_keep_line, th_end_line and th_writer_close (which logs a commit). Every
+ * other call that takes a writer gives TH_ERR_UNSUPPORTED. The ids it gives
+ * back are its own. */
+th_status th_writer_open_calls(th_writer **out, const th_io *io);
+
+/* Makes a call log's calls on a writer, in order. th_calls_apply takes the
+ * whole frames at the start of `bytes` and sets *used_out to the bytes they
+ * take; a frame cut short waits for a later call with the rest of it. Keep
+ * one th_calls for one log: it maps the log's ids to the writer's. A frame
+ * that the writer refuses stops the replay with the writer's status. */
+typedef struct th_calls th_calls;
+th_status th_calls_open(th_calls **out);
+th_status th_calls_apply(th_calls *c, th_writer *w, const uint8_t *bytes, size_t len, size_t *used_out);
+void th_calls_close(th_calls *c);
+
 /* --- logical text (section 7) --- */
 
 typedef struct {

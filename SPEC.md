@@ -1991,6 +1991,51 @@ sent twice after 12 minutes and the receiver opened again at 17 minutes,
 gives the screen of every recorded beat. A chunk left in `NAME.closing`
 goes in with `Receiver::open` or `save::recover`.
 
+### A22. A call log: an archive's calls made on another machine (`src/calls.rs`, `src/ffi_calls.rs`)
+
+Reason. Backmux keeps the recording of a program that it runs on another
+machine on the machine that started it (A21). The recorder runs beside
+the program, so the archive's times are the program's times. The archive
+cannot be written there and copied byte for byte. A program that is
+started again records its next run into the same archive, and the writer
+reads back the pages it wrote earlier (§14). So the other machine would
+need the whole archive before each run.
+
+The call log. `calls::CallLog` (`th_writer_open_calls`) takes the calls
+that a recorder makes to a writer and writes each call as one frame. A
+frame is its length (u32, little endian, without the length itself), the
+call (one byte), and the call's fields. Times are u64; ids are varints. A
+screen at the start of a spatial span is the state's anchor encoding
+(§12.4). The log gives back ids of its own, starting at 1, for runs,
+spans, lines, themes and hyperlinks. The log writes nothing else and reads
+nothing. A call that reads the writer's archive or screen is not taken:
+`th_diff_states`, `th_record_scroll`, `th_set_keyframe_seconds`,
+`th_sync` and `th_flush` give `TH_ERR_UNSUPPORTED`.
+
+Glyphs. Each glyph of an edit is a varint of its text's length, its width
+and whether a style follows (`length << 3 | width << 1 | style`), then its
+text, then its style when the style differs from the glyph before. A line
+of plain text costs two bytes a glyph: 1,000 glyphs log in under 2,100
+bytes, with the frame.
+
+Replay. `calls::Replay` (`th_calls_*`) makes the calls of each whole frame
+on a writer, in order, with the times the frame holds. It maps each id the
+log gave to the id the writer gave, and a hyperlink id in a glyph's style
+the same way. A frame cut short waits for the rest of its bytes. A frame
+that names an id the log never gave, or a call that does not exist, is
+`Corrupt`. The writer may be an archive with earlier runs: the replay goes
+on after them.
+
+What the archive is. A replay on a writer makes the archive that the same
+calls make on that writer directly, byte for byte. The tests check this
+for a new archive and for an archive with an earlier run.
+
+Tests. `tests/calls.rs`: the replayed archive equals the direct one, for a
+new archive and for one with an earlier run, with the log given in pieces
+cut at any byte; a damaged log is refused. `tests/ffi_calls.rs`: the same
+through the C interface, from a log written through an `io` that has only
+append and flush.
+
 ### Status of the build (§19.2)
 
 | Phase | What | State |

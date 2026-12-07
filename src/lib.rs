@@ -15,6 +15,8 @@
 pub mod anchor;
 pub mod beats;
 pub mod btree;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod calls;
 pub mod cell;
 #[cfg(not(target_arch = "wasm32"))]
 mod clip;
@@ -31,6 +33,8 @@ mod ffi_reader;
 mod ffi_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi_lines;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ffi_calls;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod ffi_rec;
 pub mod gop;
