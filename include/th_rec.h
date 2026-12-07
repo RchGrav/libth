@@ -119,6 +119,22 @@ typedef struct {
 } th_play_screen;
 
 th_status th_play_open(const char *file, th_play **out);
+/* A recording read through calls in place of its files: one on another
+ * machine, for one. File 0 is `file`, 1 `file`.closing, and 2 `file`.tail.
+ * size: 0 with the file's size, or -1 when the file is not there. read_at:
+ * 0 with all len bytes at offset, or -1. The calls are made while
+ * th_play_open_io, th_play_refresh, and each seek run; ctx stays the
+ * caller's. */
+typedef struct {
+    void *ctx;
+    int (*size)(void *ctx, int file, uint64_t *size_out);
+    int (*read_at)(void *ctx, int file, uint64_t offset, void *data, size_t len);
+} th_play_io;
+th_status th_play_open_io(const th_play_io *io, th_play **out);
+/* The bytes of `file` before this offset never change: a reader that reads
+ * them from far away may keep them. Past it, a file may be cut back and
+ * written again (a new run, or a recovery). */
+th_status th_play_kept_end(const th_play *p, uint64_t *offset_out);
 void th_play_close(th_play *p);
 th_status th_play_range(th_play *p, uint64_t *origin_ns_out, uint64_t *end_ns_out);
 /* The screen at a time. Read it with the two calls below. spread: of the
@@ -146,7 +162,7 @@ th_status th_play_export_html_fd(th_play *p, th_reader *archive, int fd, const c
  * th_state. Its title is the recording's extra bytes. A second call with
  * the same `out` writes only the cells that changed. */
 th_status th_play_fill_state(th_play *p, th_state *out);
-/* Reopens the file when it has grown. */
+/* Reopens the file when it has grown, or calls io again. */
 th_status th_play_refresh(th_play *p);
 
 #ifdef __cplusplus

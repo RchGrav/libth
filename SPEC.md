@@ -2036,6 +2036,34 @@ cut at any byte; a damaged log is refused. `tests/ffi_calls.rs`: the same
 through the C interface, from a log written through an `io` that has only
 append and flush.
 
+### A23. A recording read through calls (`src/rec/file.rs`, `src/ffi_rec.rs`)
+
+Reason. Backmux plays the recording of a process on another machine
+without copying the recording first. It reads only the bytes that the
+player shows, and keeps the bytes that cannot change.
+
+The calls. `th_play_open_io` opens a recording through two calls in place
+of its files: `size` gives a file's size, or says the file is not there,
+and `read_at` gives a range of a file's bytes. File 0 is the recording, 1
+its `.closing`, and 2 its `.tail`. The recording is read a range at a
+time, as a file is. `.closing` and `.tail` are read whole when the
+recording opens, as `th_play_open` reads them, and `th_play_refresh` reads
+them again through the same calls. A failed `size` or `read_at` of the
+recording is `TH_ERR_IO`; a `.closing` or `.tail` that cannot be read is
+left out, as a missing file is.
+
+What a reader may keep. `th_play_kept_end` is where the last whole chunk
+of the file ends. The bytes before it never change: chunks are only
+appended, and an append or a recovery cuts the file back to that point
+before it writes. The list that a clean finish writes after the chunks,
+and a chunk cut short by a crash, can change. `.closing` and `.tail` change
+while the recording runs.
+
+Tests. `tests/ffi_rec.c`: a recording still being made, played through
+calls that read its files, shows what a refresh adds; the end that may be
+kept is the header while no chunk has closed, and after a clean finish it
+is the end of the chunk, before the list.
+
 ### Status of the build (§19.2)
 
 | Phase | What | State |
@@ -2050,4 +2078,4 @@ append and flush.
 | 4 | The spool for a second larger than its memory budget; the playback scheduler | Not built |
 | 5 | The host adapter in backmux | Built for screens and lines (`src/console/record.c`, `record_text.c`); see A8, A9, A14. Resize backfill (Appendix A item 4) is not built. Tests in backmux's `tests/test_record.sh` |
 | | The C interface (`th.h`) | Built for what exists above (`src/ffi.rs`, `src/ffi_lines.rs`, `include/th.h`); tests in `tests/ffi.rs`. The header lists what §17 names that is not in it |
-| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17, A20 and A21. Tests in `tests/rec5.rs`, `tests/rec5_change.rs`, `tests/rec5_spool.rs` and `tests/ffi_rec.rs`. C interface in `th_rec.h` |
+| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17, A20, A21 and A23. Tests in `tests/rec5.rs`, `tests/rec5_change.rs`, `tests/rec5_spool.rs` and `tests/ffi_rec.rs`. C interface in `th_rec.h` |
