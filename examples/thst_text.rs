@@ -13,6 +13,9 @@
 //! beat (62.5 ms), at which the screen shows TEXT; exit status 1 if it
 //! never does.
 //!
+//! A moment between two runs (a program started again later) shows an
+//! empty screen, `# COLSxROWS between runs`.
+//!
 //! The archive FILE says which moments are a screen and which are lines of
 //! text. The screens are terminal moves in the file beside it, named as
 //! FILE with the extension `th5` (recording format 5).
@@ -80,7 +83,11 @@ fn rows_of_moves(screens: &Recording, f: &Frame) -> Vec<String> {
 /// The screen at `at`. The archive says whether the moment is lines of
 /// text or a screen; a screen is in FILE.th5, beside the archive.
 fn screen_at(reader: &mut Reader<FileStorage>, screens: &mut Option<Recording>, at: u64, size: (u32, u32)) -> Screen {
-    let span = reader.span_at(at).expect("seek");
+    let span = match reader.span_at(at) {
+        Ok(span) => span,
+        Err(th::Error::NotFound) => return Screen { cols: size.0, rows: size.1, what: "between runs".into(), text: Vec::new() },
+        Err(e) => panic!("seek: {e:?}"),
+    };
     if span.representation == th::gop::REPR_LOGICAL && at <= span.end_ns {
         let state = reader.layout_viewport(0, 0, size.0, size.1, Some(at)).expect("layout");
         let (cols, rows) = state.dims();
