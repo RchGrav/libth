@@ -1,6 +1,6 @@
 /* The C interface of format 5, called from C: record, crash, recover,
- * play, export, and spool mode. tests/ffi_rec.rs compiles and runs this
- * file. */
+ * play, export, spool mode, and play through calls. tests/ffi_rec.rs
+ * compiles and runs this file. */
 #include <stdio.h>
 #include <string.h>
 #include "th_rec.h"
@@ -27,6 +27,61 @@ static int spew(const char *path, const uint8_t *buf, size_t n) {
     if (!f) return -1;
     size_t w = fwrite(buf, 1, n, f);
     return fclose(f) == 0 && w == n ? 0 : -1;
+}
+
+/* The files of recording ctx, read through calls (th_play_io), as a
+ * recording on another machine is. */
+static FILE *open_part(const char *name, int file) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s%s", name, file == 1 ? ".closing" : file == 2 ? ".tail" : "");
+    return fopen(path, "rb");
+}
+
+static int part_size(void *ctx, int file, uint64_t *size_out) {
+    FILE *f = open_part(ctx, file);
+    if (!f) return -1;
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    fclose(f);
+    if (n < 0) return -1;
+    *size_out = (uint64_t)n;
+    return 0;
+}
+
+static int part_read(void *ctx, int file, uint64_t offset, void *data, size_t len) {
+    FILE *f = open_part(ctx, file);
+    if (!f) return -1;
+    int ok = fseek(f, (long)offset, SEEK_SET) == 0 && fread(data, 1, len, f) == len;
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+/* A recording still being made, played through calls: a refresh shows
+ * what was recorded since. */
+static int through_calls(const char *file) {
+    char live[1024];
+    snprintf(live, sizeof(live), "%s.live", file);
+    th_rec *r = NULL;
+    th_play *p = NULL;
+    th_rec_cell c, h = cell("h", 0), e = cell("e", 0);
+    uint64_t origin, end;
+    th_play_io io = {live, part_size, part_read}, none = {live, NULL, part_read};
+    CHECK(th_play_open_io(&none, &p) == TH_ERR_INVALID_ARG);
+    CHECK(th_rec_create(live, 24, 80, 1000, 3, &r) == TH_OK);
+    CHECK(th_rec_write(r, 1000 + BEAT, 0, 0, &h, 1) == TH_OK && th_rec_flush(r) == TH_OK);
+    CHECK(th_play_open_io(&io, &p) == TH_OK);
+    CHECK(th_play_range(p, &origin, &end) == TH_OK && th_play_seek(p, end, false) == TH_OK);
+    CHECK(th_play_get_cell(p, 0, 0, &c) == TH_OK && c.text_len == 1 && c.text[0] == 'h');
+    CHECK(th_rec_write(r, 1000 + 3 * BEAT, 0, 1, &e, 1) == TH_OK && th_rec_flush(r) == TH_OK);
+    CHECK(th_play_refresh(p) == TH_OK && th_play_range(p, &origin, &end) == TH_OK && th_play_seek(p, end, false) == TH_OK);
+    CHECK(th_play_get_cell(p, 0, 1, &c) == TH_OK && c.text_len == 1 && c.text[0] == 'e');
+    uint64_t kept = 1, size = 0;
+    CHECK(th_play_kept_end(p, &kept) == TH_OK && kept == 16); /* the header: no chunk has closed */
+    th_play_close(p);
+    CHECK(th_rec_finish(r, 1000 + 4 * BEAT) == TH_OK);
+    CHECK(th_play_open_io(&io, &p) == TH_OK && th_play_kept_end(p, &kept) == TH_OK && part_size(live, 0, &size) == 0);
+    CHECK(kept > 16 && kept < size); /* the chunk, but not the list a clean finish ends the file with */
+    th_play_close(p);
+    return 0;
 }
 
 /* Records a spool, as a remote machine would, and puts it together under
@@ -122,7 +177,7 @@ int main(int argc, char **argv) {
     CHECK(th_play_refresh(p) == TH_OK && th_play_seek(p, end, false) == TH_OK);
     CHECK(th_play_export_html(p, NULL, page, "from C", NULL, 0, 0, 19) == TH_OK);
     th_play_close(p);
-    if (spool(file) != 0) return 1;
+    if (spool(file) != 0 || through_calls(file) != 0) return 1;
     puts("ok");
     return 0;
 }

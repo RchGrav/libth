@@ -15,7 +15,7 @@ use crate::cell::{Cell, Cursor, RowMeta, ROW_SPATIAL};
 use crate::ffi::{code, shared, th_state, unique};
 use crate::ffi_reader::th_reader;
 use crate::style::{Color, Style};
-use crate::rec::file::Recording;
+use crate::rec::file::{Calls, Recording};
 use crate::rec::frame::Frame;
 use crate::rec::html::{Export, Theme};
 use crate::rec::recorder::CellIn;
@@ -262,6 +262,33 @@ pub unsafe extern "C" fn th_play_open(file: *const c_char, out: *mut *mut th_pla
     code((|| {
         let out = unique(out)?;
         *out = Box::into_raw(Box::new(th_play { recording: Recording::open(path(file)?)?, frame: None, filled: None }));
+        Ok(())
+    })())
+}
+
+/// `th_play_io`: the calls a recording on another machine is read through.
+#[repr(C)]
+pub struct th_play_io {
+    pub ctx: *mut std::ffi::c_void,
+    pub size: Option<unsafe extern "C" fn(*mut std::ffi::c_void, c_int, *mut u64) -> c_int>,
+    pub read_at: Option<unsafe extern "C" fn(*mut std::ffi::c_void, c_int, u64, *mut std::ffi::c_void, usize) -> c_int>,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_play_open_io(io: *const th_play_io, out: *mut *mut th_play) -> c_int {
+    code((|| {
+        let io = shared(io)?;
+        let calls = Calls { ctx: io.ctx, size: io.size.ok_or(Error::InvalidArg)?, read_at: io.read_at.ok_or(Error::InvalidArg)? };
+        let out = unique(out)?;
+        *out = Box::into_raw(Box::new(th_play { recording: Recording::from_calls(calls)?, frame: None, filled: None }));
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_play_kept_end(p: *const th_play, offset_out: *mut u64) -> c_int {
+    code((|| {
+        *unique(offset_out)? = shared(p)?.recording.kept_end();
         Ok(())
     })())
 }

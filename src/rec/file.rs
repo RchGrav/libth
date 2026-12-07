@@ -40,10 +40,48 @@ pub(crate) fn io<T>(r: std::io::Result<T>) -> Result<T> {
     r.map_err(|_| Error::Io)
 }
 
-/// Where a recording's bytes are: a file, or memory.
+/// Calls that read a recording's files in place of the files: for a
+/// recording on another machine (`th_play_open_io`). File 0 is `NAME`,
+/// 1 `NAME.closing`, and 2 `NAME.tail`. `size` gives 0 and the file's size,
+/// or -1 when the file is not there; `read_at` gives 0 with all `len`
+/// bytes at `offset`, or -1.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub struct Calls {
+    pub ctx: *mut std::ffi::c_void,
+    pub size: unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *mut u64) -> std::ffi::c_int,
+    pub read_at:
+        unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, u64, *mut std::ffi::c_void, usize) -> std::ffi::c_int,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Calls {
+    fn len(&self, file: i32) -> Option<u64> {
+        let mut n = 0u64;
+        // SAFETY: the caller of th_play_open_io gave calls that take these arguments.
+        (unsafe { (self.size)(self.ctx, file, &mut n) } == 0).then_some(n)
+    }
+
+    fn read_at(&self, file: i32, pos: u64, buf: &mut [u8]) -> Result<()> {
+        // SAFETY: buf is valid for buf.len() bytes, as read_at may write.
+        let r = unsafe { (self.read_at)(self.ctx, file, pos, buf.as_mut_ptr().cast(), buf.len()) };
+        if r == 0 { Ok(()) } else { Err(Error::Io) }
+    }
+
+    /// A whole file beside `NAME`, or None.
+    fn whole(&self, file: i32) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; usize::try_from(self.len(file)?).ok()?];
+        self.read_at(file, 0, &mut bytes).ok()?;
+        Some(bytes)
+    }
+}
+
+/// Where a recording's bytes are: a file, calls, or memory.
 pub(crate) enum Src {
     #[cfg(not(target_arch = "wasm32"))]
     File(File),
+    #[cfg(not(target_arch = "wasm32"))]
+    Calls(Calls),
     Bytes(Vec<u8>),
 }
 
@@ -52,6 +90,8 @@ impl Src {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Src::File(f) => Ok(io(f.metadata())?.len()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Src::Calls(c) => c.len(0).ok_or(Error::Io),
             Src::Bytes(b) => Ok(b.len() as u64),
         }
     }
@@ -63,6 +103,8 @@ impl Src {
                 io(f.seek(SeekFrom::Start(pos)))?;
                 io(f.read_exact(buf))
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Src::Calls(c) => c.read_at(0, pos, buf),
             Src::Bytes(b) => {
                 let from = usize::try_from(pos).map_err(|_| Error::Corrupt)?;
                 let part = from.checked_add(buf.len()).and_then(|to| b.get(from..to)).ok_or(Error::Corrupt)?;
@@ -220,6 +262,9 @@ pub(crate) fn live(src: &mut Src, entries: &[Entry], closing: Option<&[u8]>, tai
 /// A recording, opened to play. It may still be growing.
 pub struct Recording {
     src: Src,
+    /// Where the file's last whole chunk ends: the bytes before it never
+    /// change (an append or a recovery cuts the file back to here).
+    kept: u64,
     origin_ns: u64,
     end_ns: Option<u64>,
     entries: Vec<Entry>,
@@ -232,6 +277,9 @@ pub struct Recording {
     /// The file's name, to read it again when it has grown.
     #[cfg(not(target_arch = "wasm32"))]
     path: Option<PathBuf>,
+    /// The calls it is read through, to read it again the same way.
+    #[cfg(not(target_arch = "wasm32"))]
+    calls: Option<Calls>,
 }
 
 impl Recording {
@@ -245,12 +293,23 @@ impl Recording {
         Ok(r)
     }
 
+    /// Opens a recording read through calls in place of its files.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_calls(calls: Calls) -> Result<Recording> {
+        let (closing, tail) = (calls.whole(1), calls.whole(2));
+        let mut r = Recording::new(Src::Calls(calls), closing.as_deref(), tail.as_deref())?;
+        r.calls = Some(calls);
+        Ok(r)
+    }
+
     /// Reads the file again: a recording that is still being made has
     /// grown. The screen of the last seek is no longer held; seek again.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn refresh(&mut self) -> Result<()> {
         if let Some(path) = self.path.clone() {
             *self = Recording::open(&path)?;
+        } else if let Some(calls) = self.calls {
+            *self = Recording::from_calls(calls)?;
         }
         Ok(())
     }
@@ -261,10 +320,11 @@ impl Recording {
     }
 
     fn new(mut src: Src, closing: Option<&[u8]>, tail: Option<&[u8]>) -> Result<Recording> {
-        let Scan { origin_ns, entries, end_ns, .. } = scan(&mut src)?;
+        let Scan { origin_ns, entries, end, end_ns } = scan(&mut src)?;
         let live = live(&mut src, &entries, closing, tail);
         Ok(Recording {
             src,
+            kept: end,
             origin_ns,
             end_ns,
             entries,
@@ -273,7 +333,15 @@ impl Recording {
             shown: None,
             #[cfg(not(target_arch = "wasm32"))]
             path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            calls: None,
         })
+    }
+
+    /// The bytes of the file before this offset never change, and may be
+    /// kept by a reader that reads them from far away.
+    pub fn kept_end(&self) -> u64 {
+        self.kept
     }
 
     /// When the recording began.
