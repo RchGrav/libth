@@ -40,6 +40,7 @@ pub mod key;
 pub mod layout;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lines;
+pub mod played;
 mod motion;
 pub mod reader;
 mod reader_checkpoint;

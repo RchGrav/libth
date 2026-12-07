@@ -189,6 +189,7 @@ const thRecording = inflate => {
             this.n = 0;
             this.big = [];
             this.done = 0;
+            this.inside = false;
             this.marks = [this.mark(0)];
             this.damage();
         }
@@ -318,21 +319,31 @@ const thRecording = inflate => {
                 this.note(0, N_BIG);
                 f.extra = rd.take(rd.var()).slice();
                 break;
+            case 244: // one change begins or ends
+                this.inside = !this.inside;
+                break;
             default:
                 throw bad('move ' + op);
             }
         }
 
-        // How many moves a beat holds, from where it begins.
+        // How many moves a beat holds, from where it begins. The moves of
+        // one change count as one.
         count(pos) {
             const rd = new Rd(this.rd.b, pos, this.rd.end);
-            let n = 0;
-            for (; rd.i < rd.end; n++) {
+            let n = 0, inside = false;
+            while (rd.i < rd.end) {
                 const op = rd.byte();
                 if (op === 224 || op === 225 || op === 243) break;
+                if (op === 244) {
+                    inside = !inside;
+                    if (inside) n++;
+                    continue;
+                }
                 if (op === 237 || op === 242) rd.take(rd.var());
                 else if (op === 239 || op === 241) rd.byte();
                 else for (let k = op === 233 ? 3 : op === 226 || op === 238 ? 2 : op >= 228 && op <= 236 && op !== 233 ? 1 : 0; k > 0; k--) rd.var();
+                if (!inside) n++;
             }
             return n;
         }
@@ -372,12 +383,13 @@ const thRecording = inflate => {
                 }
             }
             this.rd.i = mark.pos;
-            Object.assign(this, {pen: mark.pen.slice(), page: mark.page, last: mark.last, done: 0});
+            Object.assign(this, {pen: mark.pen.slice(), page: mark.page, last: mark.last, done: 0, inside: false});
         }
 
         // Brings the slice to a beat: every move of the beats before it,
         // and the first `part` (0 to 1) of the moves of the beat itself, so
         // that a player can spread a beat's moves across the beat's time.
+        // It never stops within one change.
         to(beat, part) {
             const marks = this.marks;
             if (marks[marks.length - 1].beat > beat) {
@@ -388,7 +400,7 @@ const thRecording = inflate => {
             for (;;) {
                 const top = marks[marks.length - 1];
                 if (top.beat > beat) return;
-                if (top.beat === beat && part < 1) {
+                if (top.beat === beat && part < 1 && !this.inside) {
                     if (top.total < 0) top.total = this.count(top.pos);
                     const want = Math.floor(part * top.total);
                     if (this.done > want) this.rewind(top);
@@ -404,12 +416,13 @@ const thRecording = inflate => {
                     }
                     marks.push(this.mark(next));
                     this.done = 0;
+                    this.inside = false;
                 } else if (op === 243) { // the slice ends
                     rd.i = at;
                     return;
                 } else {
+                    if (!this.inside) this.done++; // one change counts once
                     this.apply(op);
-                    this.done++;
                 }
             }
         }

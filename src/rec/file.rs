@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use super::chunk::{Chunk, LeadIn, LEAD_IN};
 use super::frame::Frame;
-use super::moves::Note;
+use super::play::Note;
 use super::CHUNK_BEATS;
 use crate::{Error, Result, BEAT_NS};
 
@@ -122,7 +122,7 @@ fn read_index(src: &mut Src, len: u64) -> Option<(Vec<Entry>, u64, u64)> {
         return None;
     }
     let mut entries: Vec<Entry> = Vec::with_capacity(n as usize);
-    for e in raw[4..].chunks_exact(INDEX_ENTRY) {
+    for e in raw[4..].as_chunks::<INDEX_ENTRY>().0 {
         let start_ns = u64::from_le_bytes(e[..8].try_into().expect("8 bytes"));
         let offset = u64::from_le_bytes(e[8..16].try_into().expect("8 bytes"));
         let ordered = entries.last().is_none_or(|p| p.start_ns < start_ns && p.offset < offset);
@@ -358,6 +358,17 @@ impl Recording {
     /// recording began with; after the last, the last. With `notes`, also
     /// what the moves since the keyframe replaced, to step backward.
     pub fn seek(&mut self, time_ns: u64, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
+        self.seek_at(time_ns, false, notes)
+    }
+
+    /// The screen a player shows at a time while it plays: `seek` with the
+    /// moves of the time's beat spread across the beat in the order they
+    /// were made, as many as the time has reached (SPEC.md A19).
+    pub fn seek_spread(&mut self, time_ns: u64, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
+        self.seek_at(time_ns, true, notes)
+    }
+
+    fn seek_at(&mut self, time_ns: u64, spread: bool, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
         let starts = || self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns));
         let start = starts().rfind(|&s| s <= time_ns).or_else(|| starts().next()).ok_or(Error::NotFound)?;
         self.fetch(start)?;
@@ -372,7 +383,8 @@ impl Recording {
         if time_ns < start {
             return c.slice_start(0, base);
         }
-        let beat = ((time_ns - start) / BEAT_NS).min(CHUNK_BEATS - 1) as u32;
-        c.seek(beat, base, notes)
+        let beats = (time_ns - start) / BEAT_NS;
+        let part = if spread && beats < CHUNK_BEATS { ((time_ns - start) % BEAT_NS) as f64 / BEAT_NS as f64 } else { 1.0 };
+        c.seek_part(beats.min(CHUNK_BEATS - 1) as u32, part, base, notes)
     }
 }

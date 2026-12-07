@@ -40,10 +40,10 @@ int main(int argc, char **argv) {
     th_play_screen s;
     th_rec_cell c;
     CHECK(th_play_get_screen(p, &s) == TH_ERR_NOT_FOUND);
-    CHECK(th_play_seek(p, 1000 + 10 * BEAT) == TH_OK);
+    CHECK(th_play_seek(p, 1000 + 10 * BEAT, false) == TH_OK);
     CHECK(th_play_get_screen(p, &s) == TH_OK && s.rows == 24 && s.cols == 80);
     CHECK(th_play_get_cell(p, 2, 14, &c) == TH_OK && c.text_len == 1 && c.text[0] == 'o' && c.fg == TH_REC_COLOR_INDEXED(2));
-    CHECK(th_play_seek(p, end) == TH_OK); /* after the scroll, the text is one row up */
+    CHECK(th_play_seek(p, end, false) == TH_OK); /* after the scroll, the text is one row up */
     CHECK(th_play_get_cell(p, 1, 10, &c) == TH_OK && c.text_len == 1 && c.text[0] == 'h');
     CHECK(th_play_get_cell(p, 5, 0, &c) == TH_OK && c.text_len == 3 && c.attr == TH_REC_ATTR_WIDTH(2));
     CHECK(th_play_get_screen(p, &s) == TH_OK && s.cursor_row == 5 && s.cursor_col == 2);
@@ -58,12 +58,12 @@ int main(int argc, char **argv) {
     CHECK(th_state_get_cell(state, 0, 5, 0, &sc) == TH_OK && sc.width == 2 && sc.style.fg.value == 0x3366ff);
     CHECK(th_state_get_cell(state, 0, 5, 1, &sc) == TH_OK && sc.role == TH_ROLE_CONTINUATION);
     CHECK(th_state_get_cursor(state, 0, &cur) == TH_OK && cur.row == 5 && cur.column == 2);
-    CHECK(th_play_seek(p, 1000 + 10 * BEAT) == TH_OK && th_play_fill_state(p, state) == TH_OK);
+    CHECK(th_play_seek(p, 1000 + 10 * BEAT, false) == TH_OK && th_play_fill_state(p, state) == TH_OK);
     CHECK(th_state_get_cell(state, 0, 2, 10, &sc) == TH_OK && sc.utf8_len == 1 && sc.utf8[0] == 'h');
     CHECK(th_state_get_cell(state, 0, 1, 10, &sc) == TH_OK && sc.role == TH_ROLE_EMPTY);
     th_state_destroy(state);
-    CHECK(th_play_refresh(p) == TH_OK && th_play_seek(p, end) == TH_OK);
-    CHECK(th_play_export_html(p, page, "from C", NULL, 0, 0, 19) == TH_OK);
+    CHECK(th_play_refresh(p) == TH_OK && th_play_seek(p, end, false) == TH_OK);
+    CHECK(th_play_export_html(p, NULL, page, "from C", NULL, 0, 0, 19) == TH_OK);
     th_play_close(p);
     puts("ok");
     return 0;

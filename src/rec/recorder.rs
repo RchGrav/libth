@@ -33,6 +33,15 @@ struct Open {
     beat: u32,
 }
 
+/// Whether the changes reported now are one change (`begin_change`): not
+/// asked for, asked for and not yet begun in the stream, or begun.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum One {
+    No,
+    Asked,
+    Begun,
+}
+
 /// The chunk being written: its time, the chunk and slice it leans on, and
 /// its bytes so far.
 pub struct Tail<'a> {
@@ -55,13 +64,14 @@ pub struct Recorder {
     base_glyphs: u32,
     closed: Vec<Vec<u8>>,
     cells: Vec<Cell>,
+    one: One,
 }
 
 impl Recorder {
     /// `origin_ns`: when the recording starts. Chunks sit on a four-minute
     /// grid from there.
     pub fn new(rows: u16, cols: u16, origin_ns: u64) -> Recorder {
-        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, base_glyphs: FIRST_DEFINED, closed: Vec::new(), cells: Vec::new() }
+        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, base_glyphs: FIRST_DEFINED, closed: Vec::new(), cells: Vec::new(), one: One::No }
     }
 
     /// The screen as recorded so far. It is the only copy the recorder keeps.
@@ -85,35 +95,60 @@ impl Recorder {
 
     /// Closes the open chunk.
     pub fn finish(&mut self) -> Result<()> {
+        self.end_change();
         self.close()
+    }
+
+    /// The changes reported until `end_change` are one change: a player
+    /// shows them at once, where it shows the other changes of a beat one
+    /// after another across the beat. A host reports a change it has
+    /// gathered, such as the screen after a synchronized update, as one.
+    /// A change still going on as its beat ends goes on as one change of
+    /// the next beat. Without a change reported, nothing is written.
+    pub fn begin_change(&mut self) {
+        if self.one == One::No {
+            self.one = One::Asked;
+        }
+    }
+
+    pub fn end_change(&mut self) {
+        if self.one == One::Begun {
+            MoveWriter::one(&mut self.open.as_mut().expect("a change is begun in the open chunk").body);
+        }
+        self.one = One::No;
     }
 
     pub fn write(&mut self, now_ns: u64, row: u16, col: u16, cells: &[CellIn]) -> Result<bool> {
         if row >= self.frame.rows || usize::from(col) + cells.len() > usize::from(self.frame.cols) {
             return Err(Error::InvalidArg);
         }
-        // A write that changes nothing must not open a chunk.
+        // A write that changes nothing must not open a chunk. Each text is
+        // looked up once; UNDEFINED marks one the code page lacks so far.
+        const UNDEFINED: u32 = u32::MAX;
         let s = usize::from(self.frame.active);
         let base = self.frame.index(row, col);
-        let same = cells.iter().enumerate().all(|(i, c)| {
-            let was = self.frame.screens[s].cell(base + i);
-            self.glyphs.find(c.text) == Some(was[L_GLYPH]) && [c.fg, c.bg, c.attr, c.underline_color, c.link] == was[1..]
-        });
+        let mut same = true;
+        self.cells.clear();
+        for (i, c) in cells.iter().enumerate() {
+            let cell = [self.glyphs.find(c.text).unwrap_or(UNDEFINED), c.fg, c.bg, c.attr, c.underline_color, c.link];
+            same = same && cell == self.frame.screens[s].cell(base + i);
+            self.cells.push(cell);
+        }
         if same {
             return Ok(false);
         }
         self.at(now_ns)?;
         let o = self.open.as_mut().expect("at() opens a chunk");
-        self.cells.clear();
-        for c in cells {
-            let g = match self.glyphs.find(c.text) {
-                Some(g) => g,
-                None => {
-                    MoveWriter::define(&mut o.body, c.text);
-                    self.glyphs.define(c.text).map_err(|_| Error::InvalidArg)?
-                }
-            };
-            self.cells.push([g, c.fg, c.bg, c.attr, c.underline_color, c.link]);
+        for (cell, c) in self.cells.iter_mut().zip(cells) {
+            if cell[L_GLYPH] == UNDEFINED {
+                cell[L_GLYPH] = match self.glyphs.find(c.text) {
+                    Some(g) => g, // defined by an earlier cell of this write
+                    None => {
+                        MoveWriter::define(&mut o.body, c.text);
+                        self.glyphs.define(c.text).map_err(|_| Error::InvalidArg)?
+                    }
+                };
+            }
         }
         self.w.write(&mut o.body, &mut self.frame, row, col, &self.cells)
     }
@@ -173,14 +208,47 @@ impl Recorder {
         Ok(())
     }
 
+    /// The last moment of the beat before the one `now_ns` falls in: a
+    /// change recorded then is in place as that beat starts, where a reader
+    /// spreads the beat's own changes. `now_ns` itself when its beat is the
+    /// recording's first, or when the stream has reached that beat already.
+    pub fn before_beat(&self, now_ns: u64) -> Result<u64> {
+        let beats = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
+        if beats == 0 || self.reached().is_some_and(|b| b >= beats) {
+            return Ok(now_ns);
+        }
+        Ok(self.origin_ns + beats * BEAT_NS - 1)
+    }
+
     pub fn bell(&mut self, now_ns: u64) -> Result<()> {
         self.at(now_ns)?;
         self.w.bell(&mut self.open.as_mut().expect("open").body);
         Ok(())
     }
 
-    /// Brings the stream to `now`: the right chunk, slice and beat.
+    /// The beat the stream has reached, counted from the recording's start.
+    fn reached(&self) -> Option<u64> {
+        self.open.as_ref().map(|o| o.index * CHUNK_BEATS + o.offsets.len().saturating_sub(1) as u64 * u64::from(SLICE_BEATS) + u64::from(o.beat))
+    }
+
+    /// Brings the stream to `now` for a move: the right chunk, slice and
+    /// beat, and the change the move is part of.
     fn at(&mut self, now_ns: u64) -> Result<()> {
+        let beats = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
+        if self.one == One::Begun && self.reached().is_some_and(|b| b < beats) {
+            MoveWriter::one(&mut self.open.as_mut().expect("a change is begun in the open chunk").body);
+            self.one = One::Asked;
+        }
+        self.go(now_ns)?;
+        if self.one == One::Asked {
+            MoveWriter::one(&mut self.open.as_mut().expect("go() opens a chunk").body);
+            self.one = One::Begun;
+        }
+        Ok(())
+    }
+
+    /// Brings the stream to `now`: the right chunk, slice and beat.
+    fn go(&mut self, now_ns: u64) -> Result<()> {
         let beats = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
         let (index, within) = (beats / CHUNK_BEATS, (beats % CHUNK_BEATS) as u32);
         let (slice, beat) = ((within / SLICE_BEATS) as usize, within % SLICE_BEATS);

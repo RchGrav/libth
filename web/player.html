@@ -34,6 +34,7 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
 [data-th-recording] nav { background: #111; display: grid; gap: 6px; padding: 8px; min-width: 0 }
 [data-th-recording] nav div { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
 [data-th-recording] output { margin-inline-start: auto; font-variant-numeric: tabular-nums }
+[data-th-recording] [data-size]:has(:disabled) { opacity: 0.5 }
 [data-th-recording] input { display: block; width: 100%; min-width: 0; margin: 0 }
 </style>
 <figure>
@@ -52,6 +53,12 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
             <option value="1" selected>1×</option>
             <option value="2">2×</option>
             <option value="4">4×</option>
+        </select></label>
+        <label data-size>Terminal size <select disabled>
+            <option value="80x25" selected>80×25</option>
+            <option value="100x30">100×30</option>
+            <option value="120x30">120×30</option>
+            <option value="132x43">132×43</option>
         </select></label>
         <output>0.00 / 0.00 s</output>
     </div>

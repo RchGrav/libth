@@ -13,6 +13,7 @@ use std::path::Path;
 
 use crate::cell::{Cell, Cursor, RowMeta, ROW_SPATIAL};
 use crate::ffi::{code, shared, th_state, unique};
+use crate::ffi_reader::th_reader;
 use crate::style::{Color, Style};
 use crate::rec::file::Recording;
 use crate::rec::frame::Frame;
@@ -92,11 +93,21 @@ pub unsafe extern "C" fn th_rec_write(r: *mut th_rec, now_ns: u64, row: u16, col
     code((|| {
         let r = unique(r)?;
         let cells = if count == 0 { &[] } else { std::slice::from_raw_parts(cells.as_ref().ok_or(Error::InvalidArg)?, count) };
-        let mut given = Vec::with_capacity(count);
-        for c in cells {
-            given.push(CellIn { text: bytes(c.text, c.text_len)?, fg: c.fg, bg: c.bg, attr: c.attr, underline_color: c.underline_color, link: c.link });
+        // A write is most often one cell: a short one is converted on the
+        // stack, and only a long one allocates.
+        const SHORT: usize = 64;
+        let mut short = [CellIn::default(); SHORT];
+        let mut long = Vec::new();
+        let given: &mut [CellIn] = if count <= SHORT {
+            &mut short[..count]
+        } else {
+            long.resize(count, CellIn::default());
+            &mut long
+        };
+        for (g, c) in given.iter_mut().zip(cells) {
+            *g = CellIn { text: bytes(c.text, c.text_len)?, fg: c.fg, bg: c.bg, attr: c.attr, underline_color: c.underline_color, link: c.link };
         }
-        r.0.recorder().write(now_ns, row, col, &given).map(|_| ())
+        r.0.recorder().write(now_ns, row, col, given).map(|_| ())
     })())
 }
 
@@ -133,6 +144,29 @@ pub unsafe extern "C" fn th_rec_extra(r: *mut th_rec, now_ns: u64, data: *const 
 #[no_mangle]
 pub unsafe extern "C" fn th_rec_bell(r: *mut th_rec, now_ns: u64) -> c_int {
     code(unique(r).and_then(|r| r.0.recorder().bell(now_ns)))
+}
+
+/// The changes reported until `th_rec_change_end` are one change: see
+/// `Recorder::begin_change`.
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_change_begin(r: *mut th_rec) -> c_int {
+    code(unique(r).map(|r| r.0.recorder().begin_change()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_change_end(r: *mut th_rec) -> c_int {
+    code(unique(r).map(|r| r.0.recorder().end_change()))
+}
+
+/// The last moment of the beat before the one `now_ns` falls in, or
+/// `now_ns`: see `Recorder::before_beat`.
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_before_beat(r: *mut th_rec, now_ns: u64, out: *mut u64) -> c_int {
+    code((|| {
+        let at = unique(r)?.0.recorder().before_beat(now_ns)?;
+        *out.as_mut().ok_or(Error::InvalidArg)? = at;
+        Ok(())
+    })())
 }
 
 #[no_mangle]
@@ -201,11 +235,11 @@ pub unsafe extern "C" fn th_play_range(p: *mut th_play, origin_ns_out: *mut u64,
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn th_play_seek(p: *mut th_play, time_ns: u64) -> c_int {
+pub unsafe extern "C" fn th_play_seek(p: *mut th_play, time_ns: u64, spread: bool) -> c_int {
     code((|| {
         let p = unique(p)?;
         p.frame = None;
-        p.frame = Some(p.recording.seek(time_ns, None)?);
+        p.frame = Some(if spread { p.recording.seek_spread(time_ns, None)? } else { p.recording.seek(time_ns, None)? });
         Ok(())
     })())
 }
@@ -321,7 +355,7 @@ pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state)
 
 /// As `th_play_export_html`, to an open file. The file stays open.
 #[no_mangle]
-pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, fd: c_int, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> c_int {
+pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> c_int {
     use std::os::fd::FromRawFd;
     code((|| {
         let p = unique(p)?;
@@ -331,12 +365,13 @@ pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, fd: c_int, titl
         // The caller owns the descriptor: it must not close here.
         let file = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
         let mut out = std::io::BufWriter::new(&*file);
-        export(p, &mut out, title, theme, from_ns, to_ns, level)?;
+        export(p, archive, &mut out, title, theme, from_ns, to_ns, level)?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }
 
-unsafe fn export(p: &mut th_play, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> Result<()> {
+#[allow(clippy::too_many_arguments)] // the C call's arguments, passed on
+unsafe fn export(p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> Result<()> {
     let title = if title.is_null() { "" } else { CStr::from_ptr(title).to_str().map_err(|_| Error::InvalidArg)? };
     let mut colors = Theme::default();
     if !theme.is_null() {
@@ -344,19 +379,24 @@ unsafe fn export(p: &mut th_play, out: &mut dyn std::io::Write, title: *const c_
         colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
     }
     let what = Export { title, theme: &colors, range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)), level: (level >= 0).then_some(level), page: true };
-    p.recording.export_html(&what, out)
+    match archive.as_mut() {
+        Some(a) => p.recording.export_html_with_lines(&what, &mut a.r, out),
+        None => p.recording.export_html(&what, out),
+    }
 }
 
-/// Writes the recording as one HTML page. `theme`: 774 bytes (the default
+/// Writes the recording as one HTML page. `archive`: the version 4 archive
+/// of the same terminal, whose lines the page plays where the archive holds
+/// lines of text, or null for screens only. `theme`: 774 bytes (the default
 /// foreground, the default background, then 256 palette colors, each red,
 /// green, blue), or null for the xterm palette. `from_ns == to_ns == 0`:
 /// all of it. `level < 0`: keep the chunks as the file has them.
 #[no_mangle]
-pub unsafe extern "C" fn th_play_export_html(p: *mut th_play, page: *const c_char, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> c_int {
+pub unsafe extern "C" fn th_play_export_html(p: *mut th_play, archive: *mut th_reader, page: *const c_char, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> c_int {
     code((|| {
         let p = unique(p)?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path(page)?).map_err(|_| Error::Io)?);
-        export(p, &mut out, title, theme, from_ns, to_ns, level)?;
+        export(p, archive, &mut out, title, theme, from_ns, to_ns, level)?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }

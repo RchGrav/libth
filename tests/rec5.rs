@@ -9,7 +9,7 @@ use th::rec::file::Recording;
 use th::rec::save::{recover, FileRecorder};
 use th::rec::frame::Frame;
 use th::rec::html::{Export, Theme};
-use th::rec::moves::{undo, Note};
+use th::rec::play::{undo, Note};
 use th::rec::{color_indexed, color_rgb, CHUNK_BEATS, SLICE_BEATS};
 use th::BEAT_NS;
 
@@ -423,10 +423,21 @@ fn the_page_reader_shows_what_the_rust_reader_shows() {
     Recording::open(&path).unwrap().export_html(&what, &mut page).unwrap();
     let (html, want) = (temp("page.html"), temp("page.want"));
     fs::write(&html, &page).unwrap();
-    // A time in the middle of each beat, and the number of its screen.
-    let mut lines: String = shots.iter().map(|(beat, f)| format!("{} {}\n", (*beat as f64 + 0.5) / 16.0, number_of(f))).collect();
+    // A time in the middle of each beat, the number of its screen, and 0:
+    // the whole beat, as a paused player shows it.
+    let mut lines: String = shots.iter().map(|(beat, f)| format!("{} {} 0\n", (*beat as f64 + 0.5) / 16.0, number_of(f))).collect();
     for (beat, f) in &second {
-        lines += &format!("{} {}\n", ((later - 1_000) as f64 + (*beat as f64 + 0.5) * BEAT_NS as f64) / 1e9, number_of(f));
+        lines += &format!("{} {} 0\n", ((later - 1_000) as f64 + (*beat as f64 + 0.5) * BEAT_NS as f64) / 1e9, number_of(f));
+    }
+    // 37% into some beats, and 1: the part of the beat's moves a playing
+    // player shows, which the Rust reader gives as well.
+    let mut rec = Recording::open(&path).unwrap();
+    let starts = [(1_000, shots.iter().map(|s| s.0).collect::<Vec<_>>()), (later, second.iter().map(|s| s.0).collect())];
+    for (origin, beats) in starts {
+        for beat in beats.iter().step_by(5) {
+            let at = origin + beat * BEAT_NS + 23_193_750;
+            lines += &format!("{} {} 1\n", (at - 1_000) as f64 / 1e9, number_of(&rec.seek_spread(at, None).unwrap()));
+        }
     }
     fs::write(&want, lines).unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

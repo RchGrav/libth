@@ -1732,8 +1732,8 @@ Moves. Between keyframes the record is a stream of bytes.
   a setting (foreground, background, attributes, underline color, link),
   a scroll of a row range, a repeat, a page change, a new character of
   the code page, a resize, the cursor's look, the bell, the other screen,
-  and the end of the slice. `src/rec/moves.rs` lists each with its
-  arguments.
+  the end of the slice, and the start or end of one change (A20).
+  `src/rec/moves.rs` lists each with its arguments.
 - A setting holds until a move changes it, as in a terminal's own stream.
 - A write that leaves the cell as it was is not recorded. The cursor
   still goes where the next recorded write happens.
@@ -1790,9 +1790,155 @@ The C interface. `include/th_rec.h` (`src/ffi_rec.rs`) records into a
 file, recovers after a crash, plays, and exports the page.
 `tests/ffi_rec.c` calls it from C.
 
-Not built for format 5: search, export to text, logical text lines, and
-the host adapter in backmux. Version 4 remains the format backmux
-writes.
+Not built for format 5: search and export to text. Format 5 holds
+screens only: lines of text stay in the version 4 archive, and the page
+plays them from there (A18).
+
+### A18. The page plays lines of text (`src/rec/page_lines.rs`, `web/lines.js`)
+
+Reason. §1.1: a span holds lines of text or screens, one at a time. A host
+records format 5 only during a screen (`SPATIAL`) span: while a program
+writes lines of text, the version 4 archive holds the lines and format 5
+holds nothing. A page that played only format 5 had nothing to show then.
+Recording screens during lines of text as well, to fill the page, cost
+5.7 to 6 times the capture CPU of version 4 on line output (a build log,
+100,000 lines), for screens that a reader of lines does not use.
+
+What the page holds. `Recording::export_html_with_lines`, or
+`th_play_export_html` with an archive, adds one block to the page: the
+archive's spans that touch the range, with their kind, and its lines, as
+edits in the order they happened (the format is in `page_lines.rs`). The
+block is compressed as one Zstandard frame, at the export's level or 19.
+It holds the 43 lines begun last before the range, so the range's first
+moment fills the tallest terminal size, and every line version in the
+range.
+
+Layout. `web/lines.js` lays the lines out as `layout_viewport` with anchor
+0 does (§8): the newest line's last row at the bottom. The terminal size
+is the viewer's choice in the page: 80 by 25 at first, 100 by 30, 120 by
+30, or 132 by 43. The choice applies to lines only; it is greyed out while
+a screen shows. `tests/page_lines.rs` lays out every beat of an archive at
+each size with both and compares the screens, cell by cell, with the
+cursor.
+
+Every version. A9 makes two versions of a line at one moment one, the
+second: a reader that asks for a line as of a moment gets only the
+second. The page plays every version in order, so a version that a
+change at the same moment would replace can be kept: after
+`Writer::keep_line` (`th_keep_line`), the line's next change makes a new
+version. A host calls it before a change that overwrites what the newest
+version shows, such as a spinner's next step in the same read. Changes
+that only add glyphs still fold into one version.
+
+Timing. The page spreads a beat's line edits across the beat, as it
+spreads moves (A19). In a beat that a switch between lines and screens divides,
+each side spreads its own changes across its own part of the beat, so no
+change passes while the other side shows. `th_rec_before_beat` gives the
+last moment of the beat before a time: a host records a screen span's
+opening screen then, so that it is in place as the span's beat starts.
+
+Measurements. Backmux's `scripts/recorder_battery.py`, 120 by 40, each
+workload once, against Backmux with version 4 alone:
+
+| Workload | Size | Capture CPU |
+| --- | ---: | ---: |
+| A build log | 1.00 | 1.01 |
+| 100,000 lines as fast as the terminal takes them | 1.00 | 0.99 |
+| A person typing at a shell | 1.00 | 0.91 |
+| A pager (a screen) | 0.12 | 0.03 |
+
+An 11.4 s session of 100 by 30, with 82 lines of a build log and a 3 s
+full-screen part: a 67 KB page, of which the lines are 2.0 KB and the
+screens 1.5 KB.
+
+### A19. Players play on the beat schedule (`src/played.rs`, `src/rec/play.rs`)
+
+Reason. Format 5 holds every change of a screen in the order the program
+made it, and the page shows a beat's moves one after another across the
+beat (A17). The page showed a beat's line edits the same way (A18), but
+counted their beats from the page's first moment, not from the start of
+their run. The other players showed no part of a beat: a reader that asks
+for the lines as of a moment gets one version for all of that moment's
+versions (A9), and `Recording::seek` gave a beat's last screen. A spinner's
+eight steps written in one read played as the last step.
+
+The beat schedule. A beat is 1/16 s. A run's beats count from the start of
+the run. A host starts a run and its format 5 part at the same moment
+(Backmux's `record.c` does), so a run's line versions and its moves fall
+in the same beats. Before the first run, beats count from 0.
+`Reader::beat_start` gives the start of a moment's beat.
+
+Lines. The text timeline holds every line version in the order it was
+written, by time and ordinal (§13.3). A `Cut` is a place in that order.
+`layout_by` lays the lines out as of a cut, as `layout_viewport` lays them
+out as of a moment: a version written at the cut's time after the cut is
+not shown, and a line that such a version begins has not begun.
+`played_cut` gives the cut a playing player shows at a time: every version
+of the beats before, and the first part of the beat's own, as large a part
+of them as the time is of the beat, rounded down. A paused player shows
+the whole beat: every version up to the beat's last moment.
+`layout_played` lays out a player's cut, with anchor 0.
+
+Screens. `Chunk::seek_part` plays the moves of the beats before and the
+first part of the beat's own moves, rounded down, as `web/reader.js` `to`
+does: each byte code except a beat or the end of a slice is one move, and
+the moves of one change count as one (A20).
+`Recording::seek_spread` gives the part that a time has reached.
+
+Divided beats. Where the start or end of a span divides a beat, the side
+the playhead is in shows all of the beat's changes across its own part of
+the beat. `Reader::beat_time` gives the time to show: as far through the
+beat as the playhead is through its side's part. A span still open divides
+no beat. `web/lines.js` `place` does the same in a page.
+
+C interface. `th_reader_beat_time` and `th_layout_played` (`th.h`), and a
+`spread` argument to `th_play_seek` (`th_rec.h`): true while a player
+plays, false while it is paused. The page's lines block holds each run's
+start (`page_lines.rs`), and `web/lines.js` counts the lines' beats from
+it.
+
+Tests. `tests/played.rs`: a beat's start, a beat's versions in order, two
+lines begun at one moment, and a divided beat. `tests/page_lines.rs`
+compares the page with `layout_played` partway through each beat of two
+runs, the second off the first's beats. `tests/rec5.rs` compares
+`Recording::seek_spread` with `web/reader.js` partway through beats of two
+parts.
+
+Measurements. A frame of 80 by 25 at 2,000 moments of an archive in memory
+that holds 100,000 lines written in 10 s, 625 in each beat:
+`layout_viewport` 1.56 ms, `beat_time` with `layout_played` 1.60 ms. The
+archive format does not change.
+
+### A20. One change: moves a player shows at once (`src/rec/recorder.rs`, `src/rec/play.rs`)
+
+Reason. A player shows a beat's moves one after another across the beat
+(A19). Some changes are a whole new screen: the screen after a
+synchronized update, or after a program clears the screen and draws it
+again. A host gathers such a change and reports the cells that differ,
+row by row. Played one after another, those cells showed rows of two
+pictures at once: in Backmux's demo, a block that moves down the screen
+was torn at 70% of the moments of its part while the page played.
+
+Format. Byte code 244 begins one change, and the next 244 ends it. The
+moves between are one move for a player: `moves_in_beat` and
+`web/reader.js` `count` count them once, and `Player::run` and
+`web/reader.js` `to` never stop between them. A beat or the end of a
+slice ends a change. The format's version does not change: a file without
+244 reads as before.
+
+Recorder. `Recorder::begin_change` and `end_change`. The change begins in
+the stream with its first move, so a change that moves nothing writes
+nothing. A change still going on as its beat ends goes on as one change of
+the next beat.
+
+C interface. `th_rec_change_begin` and `th_rec_change_end` (`th_rec.h`).
+Backmux reports each whole screen it records (`record_moves_sync`) as one
+change.
+
+Tests. `tests/rec5_change.rs`: a change between two moves is shown at once
+at every part of its beat, in order with them; a change that goes on into
+the next beat; a change that moves nothing writes nothing; and the page's
+reader shows what the Rust reader shows at 200 moments of each beat.
 
 ### Status of the build (§19.2)
 
@@ -1808,4 +1954,4 @@ writes.
 | 4 | The spool for a second larger than its memory budget; the playback scheduler | Not built |
 | 5 | The host adapter in backmux | Built for screens and lines (`src/console/record.c`, `record_text.c`); see A8, A9, A14. Resize backfill (Appendix A item 4) is not built. Tests in backmux's `tests/test_record.sh` |
 | | The C interface (`th.h`) | Built for what exists above (`src/ffi.rs`, `src/ffi_lines.rs`, `include/th.h`); tests in `tests/ffi.rs`. The header lists what §17 names that is not in it |
-| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17. Tests in `tests/rec5.rs` and `tests/ffi_rec.rs`. C interface in `th_rec.h` |
+| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17 and A20. Tests in `tests/rec5.rs`, `tests/rec5_change.rs` and `tests/ffi_rec.rs`. C interface in `th_rec.h` |

@@ -123,6 +123,12 @@ pub unsafe extern "C" fn th_edit_line(w: *mut th_writer, time_ns: u64, line_id: 
     })())
 }
 
+/// The line's newest version stays its own: see `Writer::keep_line`.
+#[no_mangle]
+pub unsafe extern "C" fn th_keep_line(w: *mut th_writer, line_id: u64) -> c_int {
+    code(unique(w).and_then(|w| w.w.keep_line(line_id)))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn th_end_line(w: *mut th_writer, time_ns: u64, line_id: u64, ending: c_int) -> c_int {
     code((|| {
@@ -235,6 +241,27 @@ pub unsafe extern "C" fn th_layout_viewport(r: *mut th_reader, anchor_line_id: u
     code((|| {
         let (r, out) = (unique(r)?, unique(viewport_out)?);
         out.state = r.r.layout_viewport(anchor_line_id, anchor_glyph, width, height, when(at_time_ns))?;
+        Ok(())
+    })())
+}
+
+/// The time a player shows at a playhead, on the beat schedule (A19).
+#[no_mangle]
+pub unsafe extern "C" fn th_reader_beat_time(r: *mut th_reader, playhead_ns: u64, time_out: *mut u64) -> c_int {
+    code((|| {
+        let r = unique(r)?;
+        *unique(time_out)? = r.r.beat_time(playhead_ns)?;
+        Ok(())
+    })())
+}
+
+/// The lines a player shows at `time_ns`, a time `th_reader_beat_time`
+/// gave, laid out as `th_layout_viewport` does with anchor line 0.
+#[no_mangle]
+pub unsafe extern "C" fn th_layout_played(r: *mut th_reader, width: u32, height: u32, time_ns: u64, spread: bool, viewport_out: *mut th_state) -> c_int {
+    code((|| {
+        let (r, out) = (unique(r)?, unique(viewport_out)?);
+        out.state = r.r.layout_played(width, height, time_ns, spread)?;
         Ok(())
     })())
 }

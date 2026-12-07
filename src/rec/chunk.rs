@@ -13,7 +13,8 @@
 //! While nothing changes, nothing is written: no slice, no chunk.
 
 use super::frame::Frame;
-use super::moves::{Glyphs, Note, Player, FIRST_DEFINED};
+use super::moves::{Glyphs, FIRST_DEFINED};
+use super::play::{moves_in_beat, Note, Player};
 use super::{put_var, Rd, CHUNK_SLICES, SLICE_BEATS};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::zstd_native::{compress, decompress};
@@ -317,14 +318,34 @@ impl Chunk {
     /// caller can step backward from there. `base`: the chunk `base()`
     /// names, if any.
     pub fn seek(&self, beat: u32, base: Option<&Chunk>, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
+        self.seek_part(beat, 1.0, base, notes)
+    }
+
+    /// `seek` with only the first `part` (0 to 1) of the beat's own moves,
+    /// so that a player can spread a beat's moves across the beat, in the
+    /// order they were made, as web/reader.js `to` does.
+    pub fn seek_part(&self, beat: u32, part: f64, base: Option<&Chunk>, mut notes: Option<&mut Vec<Note>>) -> Result<Frame> {
         let slice = ((beat / SLICE_BEATS) as usize).min(self.slices() - 1);
-        let until = if (beat / SLICE_BEATS) as usize > slice { SLICE_BEATS } else { beat % SLICE_BEATS };
+        let past = (beat / SLICE_BEATS) as usize > slice;
+        let until = if past { SLICE_BEATS } else { beat % SLICE_BEATS };
         let (mut f, start) = self.keyframe(slice, base)?;
         let end = self.offsets.get(slice + 1).map_or(self.body_len, |&o| o as usize);
         let mut rd = Rd::new(&self.raw[..end]);
         rd.i = start;
         let mut glyphs = self.glyphs.clone();
-        Player::default().run(&mut rd, &mut f, &mut glyphs, true, until, notes)?;
+        let mut p = Player::default();
+        if !past && part < 1.0 {
+            // To the beat's first move, then as many of its moves as the
+            // part reaches.
+            p.limit = Some(0);
+            p.run(&mut rd, &mut f, &mut glyphs, true, until, notes.as_deref_mut())?;
+            if p.beat != until {
+                return Ok(f); // the beat has no moves
+            }
+            let total = moves_in_beat(rd.b, rd.i)?;
+            p.limit = Some((part.max(0.0) * total as f64) as usize);
+        }
+        p.run(&mut rd, &mut f, &mut glyphs, true, until, notes)?;
         Ok(f)
     }
 }
