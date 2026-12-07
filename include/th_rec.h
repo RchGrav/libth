@@ -88,6 +88,30 @@ void th_rec_abort(th_rec *r);
 /* After a crash: puts the chunks left beside the file into it. */
 th_status th_rec_recover(const char *file, int level, int *recovered_out);
 
+/* Spool mode, for a host that sends a recording to another machine. As
+ * th_rec_create, but nothing is compressed and nothing is written to
+ * `file` after its header: the open chunk is `file`.tail, as always, and
+ * each chunk that closes is `file`.chunk-<its start time in 16 lowercase hex
+ * digits>, uncompressed, whole once it has that name; the host deletes it
+ * once the other machine has it. th_rec_finish adds the last chunk and
+ * `file`.end, the end time (8 bytes, little endian). */
+th_status th_rec_create_spool(const char *file, uint16_t rows, uint16_t cols, uint64_t origin_ns, th_rec **out);
+
+/* Receiving a spool on this machine. `file` starts as a copy of the
+ * spool's `file` (the header); the host keeps `file`.tail a copy of the
+ * spool's tail, so the recording plays while it is made. th_rec_rx_chunk
+ * takes the bytes of one chunk file, compresses them at `level` into
+ * `file`, and removes `file`.tail when it held that chunk; a chunk already
+ * in the file changes nothing. A chunk received but not yet in the file
+ * when the host stopped is put in by the next th_rec_rx_open (or by
+ * th_rec_recover). th_rec_rx_finish ends the file at the spool's end time
+ * and frees `rx`; th_rec_rx_close frees it and leaves the file to go on. */
+typedef struct th_rec_rx th_rec_rx;
+th_status th_rec_rx_open(const char *file, int level, th_rec_rx **out);
+th_status th_rec_rx_chunk(th_rec_rx *rx, const uint8_t *record, size_t len);
+th_status th_rec_rx_finish(th_rec_rx *rx, uint64_t end_ns);
+void th_rec_rx_close(th_rec_rx *rx);
+
 /* Playing. A file may be open for recording while it is played. */
 typedef struct {
     uint16_t rows, cols, cursor_row, cursor_col;

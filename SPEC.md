@@ -1940,6 +1940,57 @@ at every part of its beat, in order with them; a change that goes on into
 the next beat; a change that moves nothing writes nothing; and the page's
 reader shows what the Rust reader shows at 200 moments of each beat.
 
+### A21. Spool mode: a recording made on one machine and kept on another (`src/rec/save.rs`, `src/rec/receive.rs`)
+
+Reason. Backmux runs a program on another machine through a small
+program it copies there, and keeps the program's recording on the machine
+that started it. The other machine may be small, and the connection
+between the two may drop for minutes. So the other machine compresses
+nothing and keeps every chunk until this machine has it.
+
+Spool mode. `FileRecorder::spool` (`th_rec_create_spool`) records as
+`create` does, with three differences.
+
+- `NAME` gets the 16-byte file header and nothing more.
+- Each chunk that closes goes to `NAME.chunk-<start time>`, where the start
+  time is 16 lowercase hex digits. The chunk is uncompressed, and the file
+  is whole once it has that name: it is written as `NAME.chunk-<start
+  time>.part`, forced to disk, then renamed. The host deletes the file once
+  the other machine has it.
+- `finish` writes the last chunk the same way, then `NAME.end`: the end
+  time, 8 bytes, little endian.
+
+The open chunk goes to `NAME.tail` as always.
+
+Receiving. `receive::Receiver` (`th_rec_rx_*`) puts the recording
+together. The host first copies the spool's `NAME`, which is the header.
+The host keeps `NAME.tail` a copy of the spool's tail, so a reader plays
+the recording while it is made. `Receiver::chunk` takes the bytes of one
+chunk file and compresses them into `NAME`. It removes `NAME.tail` when
+the tail held that chunk. A chunk that the file already holds changes
+nothing, so a host may send a chunk again after a connection drops before
+the chunk is acknowledged. `Receiver::finish` ends the file with the list
+of its chunks at the spool's end time.
+
+Order. The host sends each closed chunk before the tail that follows it.
+A tail may lean on the chunk before it for its keyframe (A17), and a
+reader cannot use that tail until the chunk is in the file.
+
+Crash. `Receiver::chunk` writes the chunk to `NAME.closing` before it
+puts the chunk in the file. A reader sees that chunk beside the file. The
+next `Receiver::open`, or `save::recover`, puts it in.
+
+Sizes. A chunk in a spool is the uncompressed record, so it is larger
+than the chunk in the finished file. It stays on the other machine only
+until this machine has it. The format does not change: the finished file
+is the file that `FileRecorder` makes.
+
+Tests. `tests/rec5_spool.rs`: a 25-minute recording made in spool mode,
+put together while it is made, played while it grows, with every chunk
+sent twice after 12 minutes and the receiver opened again at 17 minutes,
+gives the screen of every recorded beat. A chunk left in `NAME.closing`
+goes in with `Receiver::open` or `save::recover`.
+
 ### Status of the build (§19.2)
 
 | Phase | What | State |
@@ -1954,4 +2005,4 @@ reader shows what the Rust reader shows at 200 moments of each beat.
 | 4 | The spool for a second larger than its memory budget; the playback scheduler | Not built |
 | 5 | The host adapter in backmux | Built for screens and lines (`src/console/record.c`, `record_text.c`); see A8, A9, A14. Resize backfill (Appendix A item 4) is not built. Tests in backmux's `tests/test_record.sh` |
 | | The C interface (`th.h`) | Built for what exists above (`src/ffi.rs`, `src/ffi_lines.rs`, `include/th.h`); tests in `tests/ffi.rs`. The header lists what §17 names that is not in it |
-| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17 and A20. Tests in `tests/rec5.rs`, `tests/rec5_change.rs` and `tests/ffi_rec.rs`. C interface in `th_rec.h` |
+| | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17, A20 and A21. Tests in `tests/rec5.rs`, `tests/rec5_change.rs`, `tests/rec5_spool.rs` and `tests/ffi_rec.rs`. C interface in `th_rec.h` |

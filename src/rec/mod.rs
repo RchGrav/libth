@@ -26,6 +26,8 @@ pub mod page_lines;
 pub mod recorder;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod save;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod receive;
 
 use crate::{Error, Result};
 

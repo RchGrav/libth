@@ -1,5 +1,6 @@
 /* The C interface of format 5, called from C: record, crash, recover,
- * play, export. tests/ffi_rec.rs compiles and runs this file. */
+ * play, export, and spool mode. tests/ffi_rec.rs compiles and runs this
+ * file. */
 #include <stdio.h>
 #include <string.h>
 #include "th_rec.h"
@@ -10,6 +11,62 @@
 static th_rec_cell cell(const char *text, uint32_t fg) {
     th_rec_cell c = {(const uint8_t *)text, strlen(text), fg, 0, TH_REC_ATTR_WIDTH(1), 0, 0};
     return c;
+}
+
+/* Reads a whole file into buf; its length, or -1. */
+static long slurp(const char *path, uint8_t *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, cap, f);
+    fclose(f);
+    return n < cap ? (long)n : -1;
+}
+
+static int spew(const char *path, const uint8_t *buf, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t w = fwrite(buf, 1, n, f);
+    return fclose(f) == 0 && w == n ? 0 : -1;
+}
+
+/* Records a spool, as a remote machine would, and puts it together under
+ * another name, as the machine that started it would. */
+static int spool(const char *file) {
+    char there[512], here[512], name[600];
+    snprintf(there, sizeof(there), "%s.there", file);
+    snprintf(here, sizeof(here), "%s.here", file);
+    th_rec *r = NULL;
+    CHECK(th_rec_create_spool(there, 24, 80, 1000, &r) == TH_OK);
+    th_rec_cell hi[2] = {cell("h", 0), cell("i", 0)};
+    CHECK(th_rec_write(r, 1000 + 3 * BEAT, 0, 0, hi, 2) == TH_OK);
+    CHECK(th_rec_finish(r, 1000 + 50 * BEAT) == TH_OK);
+
+    static uint8_t buf[1 << 16];
+    long n = slurp(there, buf, sizeof(buf));
+    CHECK(n == 16 && spew(here, buf, (size_t)n) == 0);
+    th_rec_rx *rx = NULL;
+    CHECK(th_rec_rx_open(here, 3, &rx) == TH_OK);
+    snprintf(name, sizeof(name), "%s.chunk-%016llx", there, 1000ull);
+    CHECK((n = slurp(name, buf, sizeof(buf))) > 0);
+    CHECK(th_rec_rx_chunk(rx, buf, (size_t)n) == TH_OK);
+    CHECK(th_rec_rx_chunk(rx, buf, (size_t)n) == TH_OK); /* sent again: no change */
+    CHECK(th_rec_rx_chunk(rx, buf, 3) == TH_ERR_CORRUPT);
+    snprintf(name, sizeof(name), "%s.end", there);
+    uint64_t end = 0;
+    CHECK(slurp(name, buf, sizeof(buf)) == 8);
+    for (int i = 7; i >= 0; i--) end = end << 8 | buf[i];
+    CHECK(end == 1000 + 50 * BEAT);
+    CHECK(th_rec_rx_finish(rx, end) == TH_OK);
+
+    th_play *p = NULL;
+    uint64_t origin, last;
+    th_rec_cell c;
+    CHECK(th_play_open(here, &p) == TH_OK);
+    CHECK(th_play_range(p, &origin, &last) == TH_OK && origin == 1000 && last == end);
+    CHECK(th_play_seek(p, end, false) == TH_OK);
+    CHECK(th_play_get_cell(p, 0, 1, &c) == TH_OK && c.text_len == 1 && c.text[0] == 'i');
+    th_play_close(p);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -65,6 +122,7 @@ int main(int argc, char **argv) {
     CHECK(th_play_refresh(p) == TH_OK && th_play_seek(p, end, false) == TH_OK);
     CHECK(th_play_export_html(p, NULL, page, "from C", NULL, 0, 0, 19) == TH_OK);
     th_play_close(p);
+    if (spool(file) != 0) return 1;
     puts("ok");
     return 0;
 }

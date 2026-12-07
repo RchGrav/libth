@@ -19,6 +19,7 @@ use crate::rec::file::Recording;
 use crate::rec::frame::Frame;
 use crate::rec::html::{Export, Theme};
 use crate::rec::recorder::CellIn;
+use crate::rec::receive::Receiver;
 use crate::rec::save::{recover, FileRecorder};
 use crate::rec::L_GLYPH;
 use crate::{Error, Result};
@@ -38,6 +39,9 @@ pub struct th_rec_cell {
 }
 
 pub struct th_rec(FileRecorder);
+
+/// A recording made in spool mode on another machine, put together here.
+pub struct th_rec_rx(Receiver);
 
 /// A recording opened to play, and the screen of its last seek.
 pub struct th_play {
@@ -73,6 +77,51 @@ pub unsafe extern "C" fn th_rec_create(file: *const c_char, rows: u16, cols: u16
         *out = Box::into_raw(Box::new(th_rec(FileRecorder::create(path(file)?, rows, cols, origin_ns, level)?)));
         Ok(())
     })())
+}
+
+/// Spool mode: as `th_rec_create`, but nothing is compressed and each
+/// closed chunk is a file of its own until the host deletes it.
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_create_spool(file: *const c_char, rows: u16, cols: u16, origin_ns: u64, out: *mut *mut th_rec) -> c_int {
+    code((|| {
+        let out = unique(out)?;
+        if rows == 0 || cols == 0 {
+            return Err(Error::InvalidArg);
+        }
+        *out = Box::into_raw(Box::new(th_rec(FileRecorder::spool(path(file)?, rows, cols, origin_ns)?)));
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_rx_open(file: *const c_char, level: c_int, out: *mut *mut th_rec_rx) -> c_int {
+    code((|| {
+        let out = unique(out)?;
+        *out = Box::into_raw(Box::new(th_rec_rx(Receiver::open(path(file)?, level)?)));
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_rx_chunk(rx: *mut th_rec_rx, record: *const u8, len: usize) -> c_int {
+    code((|| unique(rx)?.0.chunk(bytes(record, len)?))())
+}
+
+/// Ends the file and frees `rx`, whatever the status.
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_rx_finish(rx: *mut th_rec_rx, end_ns: u64) -> c_int {
+    if rx.is_null() {
+        return Error::InvalidArg.code();
+    }
+    code(Box::from_raw(rx).0.finish(end_ns))
+}
+
+/// Frees `rx` and leaves the file as it is: open it again to go on.
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_rx_close(rx: *mut th_rec_rx) {
+    if !rx.is_null() {
+        drop(Box::from_raw(rx));
+    }
 }
 
 /// Goes on in a recording that ended, or starts one if there is no file.

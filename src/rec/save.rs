@@ -3,6 +3,10 @@
 //! See `file.rs` for the files. The recording thread writes the open
 //! chunk's new bytes to the tail and never waits for the compressor,
 //! except when a second chunk closes before the first is compressed.
+//!
+//! In spool mode (`FileRecorder::spool`) nothing is compressed: a host
+//! that sends the recording to another machine keeps each closed chunk in
+//! a file of its own until that machine has it (`receive.rs`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -17,7 +21,7 @@ use crate::{Error, Result, BEAT_NS};
 const FILE_MAGIC: &[u8; 8] = super::file::FILE_MAGIC;
 
 /// A recording shows what was typed and printed: only its owner reads it.
-fn private() -> OpenOptions {
+pub(crate) fn private() -> OpenOptions {
     let mut o = OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
@@ -39,6 +43,8 @@ pub struct FileRecorder {
     done: Receiver<Result<Vec<u8>>>,
     /// A chunk is with the compressor, and in `NAME.closing`.
     busy: bool,
+    /// Spool mode: closed chunks go to files of their own, uncompressed.
+    spool: bool,
 }
 
 impl FileRecorder {
@@ -89,7 +95,35 @@ impl FileRecorder {
                 }
             }
         }))?;
-        Ok(FileRecorder { rec, main, path: path.to_owned(), tail: None, entries, pos, jobs: Some(jobs), done, busy: false })
+        Ok(FileRecorder { rec, main, path: path.to_owned(), tail: None, entries, pos, jobs: Some(jobs), done, busy: false, spool: false })
+    }
+
+    /// Starts a recording in spool mode, for a host that sends it to
+    /// another machine, where `receive::Receiver` puts it together. `NAME`
+    /// gets its header and nothing more. The open chunk is `NAME.tail`, as
+    /// always; each chunk that closes is `NAME.chunk-<its start time in 16
+    /// hex digits>`, uncompressed and whole once it has that name, and the
+    /// host deletes it when the other machine has it. `finish` adds the
+    /// last chunk and `NAME.end`, the end time (8 bytes, little endian).
+    pub fn spool(path: &Path, rows: u16, cols: u16, origin_ns: u64) -> Result<FileRecorder> {
+        let mut main = io(private().write(true).create(true).truncate(true).open(path))?;
+        io(main.write_all(FILE_MAGIC))?;
+        io(main.write_all(&origin_ns.to_le_bytes()))?;
+        let _ = fs::remove_file(beside(path, ".tail"));
+        let _ = fs::remove_file(beside(path, ".end"));
+        let (_, done) = channel();
+        Ok(FileRecorder {
+            rec: Recorder::new(rows, cols, origin_ns),
+            main,
+            path: path.to_owned(),
+            tail: None,
+            entries: Vec::new(),
+            pos: HEADER,
+            jobs: None,
+            done,
+            busy: false,
+            spool: true,
+        })
     }
 
     /// The recorder: report each change to it, then call `flush`.
@@ -128,6 +162,14 @@ impl FileRecorder {
     pub fn flush(&mut self) -> Result<()> {
         self.collect(false)?;
         for record in self.rec.take_chunks() {
+            if self.spool {
+                let name = format!(".chunk-{:016x}", LeadIn::parse(&record)?.start_ns);
+                put_whole(&beside(&self.path, &name), &record)?;
+                if self.tail.take().is_some() {
+                    let _ = fs::remove_file(beside(&self.path, ".tail"));
+                }
+                continue;
+            }
             self.collect(true)?;
             // The whole chunk goes to disk before its tail is removed.
             io(private().write(true).create(true).truncate(true).open(beside(&self.path, ".closing")).and_then(|mut f| f.write_all(&record)))?;
@@ -169,12 +211,26 @@ impl FileRecorder {
     pub fn finish(mut self, now_ns: u64) -> Result<()> {
         self.rec.finish()?;
         self.flush()?;
+        if self.spool {
+            return put_whole(&beside(&self.path, ".end"), &now_ns.to_le_bytes());
+        }
         self.collect(true)?;
         self.jobs = None; // the compressor thread ends
         let last = self.entries.last().map_or(0, |e| e.start_ns);
         io(self.main.write_all(&index_bytes(&self.entries, now_ns.max(last))))?;
         io(self.main.sync_data())
     }
+}
+
+/// Writes a file that is whole whenever it has its name: written under
+/// another, forced to disk, then renamed.
+fn put_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let part = beside(path, ".part");
+    io(private().write(true).create(true).truncate(true).open(&part).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_data()
+    }))?;
+    io(fs::rename(&part, path))
 }
 
 /// After a crash: puts the chunks the recorder left beside the file into
