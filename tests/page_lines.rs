@@ -176,7 +176,7 @@ fn the_page_lays_out_lines_as_the_archive_reader_does() {
 
     let mut archive = Reader::open(w.storage().clone()).unwrap();
     let mut page = Vec::new();
-    let what = Export { title: "lines", theme: &Theme::default(), range_ns: None, level: None, page: true };
+    let what = Export { title: "lines", theme: &Theme::default(), range_ns: None, level: None, page: true, progress: None };
     Recording::open(&path).unwrap().export_html_with_lines(&what, &mut archive, &mut page).unwrap();
     let page_path = path.with_extension("html");
     fs::write(&page_path, &page).unwrap();

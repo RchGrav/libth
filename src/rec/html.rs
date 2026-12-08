@@ -14,7 +14,7 @@ use super::file::Recording;
 use super::page_lines::page_lines;
 use crate::io::{MemStorage, Storage};
 use crate::reader::Reader;
-use crate::zstd_native::compress;
+use crate::zstd_native::compress_stepped;
 use crate::{Error, Result};
 
 const MARKUP: &str = include_str!("../../web/player.html");
@@ -22,9 +22,15 @@ const INFLATE: &str = include_str!("../../web/fzstd.js");
 const READER: &str = include_str!("../../web/reader.js");
 const LINES: &str = include_str!("../../web/lines.js");
 const PLAYER: &str = include_str!("../../web/player.js");
-/// The Zstandard level of the lines when the export gives none: the level
-/// a chunk of moves is compressed at.
-const LINES_LEVEL: i32 = 19;
+/// The Zstandard level of the lines when the export gives none. Why 9 and
+/// not 19, the level a chunk of moves is compressed at: a chunk is
+/// compressed once, as it closes, while the lines are compressed while
+/// the person waits. On 79 MB of lines (2026-12-08) level 19 took 31.6 s
+/// for 8.9 MB, 12 took 1.8 s for 9.8 MB, and 9 took 0.9 s for 10.0 MB.
+const LINES_LEVEL: i32 = 9;
+/// Of the export's progress, the part that reading the lines takes; the
+/// rest is compressing them. Both scale with the lines; reading is slower.
+const READING_PERCENT: u64 = 90;
 
 /// The colors a page draws with.
 #[derive(Clone)]
@@ -64,6 +70,9 @@ pub struct Export<'a> {
     pub level: Option<i32>,
     /// False: only the `<section>` that plays, to put in a page of your own.
     pub page: bool,
+    /// Called with how much of the export is done, 0 to 99 percent, as it
+    /// rises; None for no report.
+    pub progress: Option<&'a dyn Fn(u32)>,
 }
 
 fn base64(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
@@ -152,8 +161,22 @@ impl Recording {
             io(out.write_all(b"</script>\n"))?;
         }
         if let Some(a) = archive {
-            let block = page_lines(a, origin, from, to)?;
-            let (kind, bytes) = match compress(&block, what.level.unwrap_or(LINES_LEVEL))? {
+            let mut reported = 0;
+            let mut report = |percent: u64| {
+                if let Some(progress) = what.progress {
+                    let percent = percent.min(99) as u32;
+                    if percent > reported {
+                        reported = percent;
+                        progress(percent);
+                    }
+                }
+            };
+            let block = page_lines(a, origin, from, to, &mut |done, total| report(done * READING_PERCENT / total.max(1)))?;
+            let level = what.level.unwrap_or(LINES_LEVEL);
+            let squeezed = compress_stepped(&block, level, &mut |done, total| {
+                report(READING_PERCENT + (done as u64) * (100 - READING_PERCENT) / (total.max(1) as u64))
+            })?;
+            let (kind, bytes) = match squeezed {
                 Some(z) => ("zstd", z),
                 None => ("stored", block),
             };

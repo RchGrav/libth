@@ -86,30 +86,18 @@ impl Tables {
     }
 }
 
-/// Every version of line `id` up to `to_ns`, with the versions up to
-/// `from_ns` reduced to the last of them.
-fn versions<S: Storage>(r: &mut Reader<S>, id: u64, from_ns: u64, to_ns: u64) -> Result<Vec<LineVersion>> {
-    let mut out: Vec<LineVersion> = Vec::new();
-    for k in 0.. {
-        let v = match r.line_version_number(id, k) {
-            Ok(v) => v,
-            Err(Error::NotFound) => break,
-            Err(e) => return Err(e),
-        };
-        if v.observed_ns > to_ns {
-            break;
-        }
-        if v.observed_ns <= from_ns {
-            out.clear();
-        }
-        out.push(v);
-    }
-    Ok(out)
+/// Of one line's versions (keys of `line_version_keys`), those up to
+/// `to_ns`, with the versions up to `from_ns` reduced to the last of them.
+fn in_range(keys: &[(u64, u64, u64, u64)], from_ns: u64, to_ns: u64) -> &[(u64, u64, u64, u64)] {
+    let end = keys.iter().take_while(|k| k.2 <= to_ns).count();
+    let start = keys[..end].iter().rposition(|k| k.2 <= from_ns).unwrap_or(0);
+    &keys[start..end]
 }
 
 /// The block for the moments `from_ns..=to_ns`, times on the archive's
-/// clock; `origin_ns` is the page's first moment.
-pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, to_ns: u64) -> Result<Vec<u8>> {
+/// clock; `origin_ns` is the page's first moment. `step(done, total)`
+/// after each line read: a busy terminal has hundreds of thousands.
+pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, to_ns: u64, step: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>> {
     let rel = |ns: u64| ns.saturating_sub(origin_ns);
     let mut spans = Vec::new();
     for id in 1.. {
@@ -143,8 +131,14 @@ pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, t
             Some(id) => id.saturating_sub(PAGE_ROWS - 1).max(first),
             None => first,
         };
+        let keys = r.line_version_keys(start)?;
+        let mut at = 0;
         for id in start..=last {
-            let versions = versions(r, id, from_ns, to_ns)?;
+            let begin = at;
+            while at < keys.len() && keys[at].0 == id {
+                at += 1;
+            }
+            let versions: Vec<LineVersion> = in_range(&keys[begin..at], from_ns, to_ns).iter().map(|&k| r.line_version_at(k)).collect::<Result<_>>()?;
             if versions.is_empty() {
                 break; // this line and every line after it began after the range
             }
@@ -158,6 +152,7 @@ pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, t
                 before = now;
             }
             count = id - start + 1;
+            step(id - start + 1, last - start + 1);
         }
     }
     edits.sort_by_key(|e| (e.at, e.ordinal));

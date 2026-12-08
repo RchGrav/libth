@@ -429,9 +429,15 @@ pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state)
     })())
 }
 
+/// A progress report: `ctx` as given, and how much is done, 0 to 99
+/// percent, each call higher than the last.
+pub type th_progress_fn = Option<unsafe extern "C" fn(ctx: *mut std::ffi::c_void, percent: u32)>;
+
 /// As `th_play_export_html`, to an open file. The file stays open.
+/// `progress`, when not null, is called with `ctx` as the export goes.
 #[no_mangle]
-pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> c_int {
+#[allow(clippy::too_many_arguments)] // the C call's arguments
+pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, progress: th_progress_fn, ctx: *mut std::ffi::c_void) -> c_int {
     use std::os::fd::FromRawFd;
     code((|| {
         let p = unique(p)?;
@@ -441,20 +447,25 @@ pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, archive: *mut t
         // The caller owns the descriptor: it must not close here.
         let file = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
         let mut out = std::io::BufWriter::new(&*file);
-        export(p, archive, &mut out, title, theme, from_ns, to_ns, level)?;
+        let report = |percent: u32| {
+            if let Some(f) = progress {
+                f(ctx, percent)
+            }
+        };
+        export(p, archive, &mut out, title, theme, from_ns, to_ns, level, progress.is_some().then_some(&report as &dyn Fn(u32)))?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }
 
 #[allow(clippy::too_many_arguments)] // the C call's arguments, passed on
-unsafe fn export(p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> Result<()> {
+unsafe fn export(p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, progress: Option<&dyn Fn(u32)>) -> Result<()> {
     let title = if title.is_null() { "" } else { CStr::from_ptr(title).to_str().map_err(|_| Error::InvalidArg)? };
     let mut colors = Theme::default();
     if !theme.is_null() {
         let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
         colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
     }
-    let what = Export { title, theme: &colors, range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)), level: (level >= 0).then_some(level), page: true };
+    let what = Export { title, theme: &colors, range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)), level: (level >= 0).then_some(level), page: true, progress };
     match archive.as_mut() {
         Some(a) => p.recording.export_html_with_lines(&what, &mut a.r, out),
         None => p.recording.export_html(&what, out),
@@ -472,7 +483,7 @@ pub unsafe extern "C" fn th_play_export_html(p: *mut th_play, archive: *mut th_r
     code((|| {
         let p = unique(p)?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path(page)?).map_err(|_| Error::Io)?);
-        export(p, archive, &mut out, title, theme, from_ns, to_ns, level)?;
+        export(p, archive, &mut out, title, theme, from_ns, to_ns, level, None)?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }

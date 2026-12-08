@@ -148,16 +148,22 @@ th_status th_play_get_cell(const th_play *p, uint16_t row, uint16_t col, th_rec_
 /* One HTML page that plays the recording with no server. `archive`: the
  * version 4 archive of the same terminal, on the same clock, or null. The
  * page plays the archive's lines for the moments the archive holds as
- * lines of text, laid out at a terminal size the viewer chooses (80x25 at
- * first), and the recording's screens for the rest. `theme`: 774 bytes (default foreground, default
- * background, 256 palette colors; each red, green, blue), or null.
- * from_ns == to_ns == 0: all of it. level < 0: keep the chunks as the file
- * has them, and compress the lines at level 19. */
+ * lines of text, filling the player at a font size the viewer chooses,
+ * and the recording's screens for the rest. `theme`: 774 bytes (default
+ * foreground, default background, 256 palette colors; each red, green,
+ * blue), or null. from_ns == to_ns == 0: all of it. level < 0: keep the
+ * chunks as the file has them, and compress the lines at level 9. */
 th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, const char *title,
                               const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level);
 
+/* As th_play_export_html, to an open file, which stays open. progress,
+ * when not null, is called with ctx and how much is done, 0 to 99 percent,
+ * each call higher than the last: reading a busy terminal's lines and
+ * compressing them can take many seconds. */
+typedef void (*th_progress_fn)(void *ctx, unsigned percent);
 th_status th_play_export_html_fd(th_play *p, th_reader *archive, int fd, const char *title,
-                                 const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level);
+                                 const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level,
+                                 th_progress_fn progress, void *ctx);
 /* Puts the screen of the last seek into `out`, for code that draws a
  * th_state. Its title is the recording's extra bytes. A second call with
  * the same `out` writes only the cells that changed. */
