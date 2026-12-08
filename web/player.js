@@ -186,7 +186,9 @@
         const f = source && source.f;
         if (!f) return;
         const {cols, rows} = f, layers = f.s[f.active], glyphs = source.glyphs;
-        const height = Math.min(stage.clientHeight / rows, stage.clientWidth / (cols * cellRatio));
+        // Lines are drawn at the font size chosen; a screen scales to fit.
+        const height = source === lines ? cellHeight() :
+            Math.min(stage.clientHeight / rows, stage.clientWidth / (cols * cellRatio));
         if (!height) return;
         const width = height * cellRatio;
         const ratio = window.devicePixelRatio || 1;
@@ -283,8 +285,8 @@
     // While it plays, a beat's moves are spread across the beat's time, in
     // the order they were recorded. Paused, the screen is the whole beat.
     // A moment the archive holds as lines of text shows the lines. The
-    // terminal size applies to lines only: on a screen it is greyed out
-    // and keeps its choice.
+    // font size applies to lines only: on a screen, which keeps its own
+    // terminal size and scales to fit, it is greyed out and keeps its choice.
     function update() {
         const place = lines ? lines.place(head.from + elapsed, recording ? recording.starts : []) :
             {lines: false, at: head.from + elapsed};
@@ -352,17 +354,28 @@
             try { update(); } catch (error) { fail(error); }
         });
     };
-    // The terminal size the lines are laid out at. Screens keep their own.
-    // Read from the menu, which a browser may restore when the page reloads.
+    // Lines fill the player edge to edge: as many columns and rows of the
+    // font size chosen as fit, laid out again when the player or the font
+    // size changes. Screens keep their own size. The font size is read
+    // from the menu, which a browser may restore when the page reloads.
+    function cellHeight() {
+        return Number(size.value) * 1.2;
+    }
     function resize() {
-        const [cols, rows] = size.value.split('x').map(Number);
-        lines.resize(cols, rows);
+        const height = cellHeight(), width = height * cellRatio;
+        const cols = Math.max(1, Math.floor(stage.clientWidth / width));
+        const rows = Math.max(1, Math.floor(stage.clientHeight / height));
+        if (lines.cols !== cols || lines.height !== rows) lines.resize(cols, rows);
     }
     size.onchange = () => {
         resize();
         try { update(); } catch (error) { fail(error); }
     };
-    new ResizeObserver(() => draw(true)).observe(stage);
+    new ResizeObserver(() => {
+        if (!lines) return draw(true);
+        resize();
+        try { update(); } catch (error) { fail(error); }
+    }).observe(stage);
     root.tabIndex = 0;
     root.onkeydown = event => {
         if (event.target !== root && event.target !== document.body) return;
