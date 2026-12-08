@@ -419,7 +419,7 @@ fn the_page_reader_shows_what_the_rust_reader_shows() {
     // Between the parts the screen is the first part's last.
     assert_eq!(both.seek(later - 50_000_000_000, None).unwrap(), shots.last().unwrap().1);
     let mut page = Vec::new();
-    let what = Export { title: "a <test>", theme: &Theme::default(), range_ns: None, level: None, page: true };
+    let what = Export { title: "a <test>", theme: &Theme::default(), range_ns: None, level: None, page: true, progress: None };
     Recording::open(&path).unwrap().export_html(&what, &mut page).unwrap();
     let (html, want) = (temp("page.html"), temp("page.want"));
     fs::write(&html, &page).unwrap();

@@ -124,6 +124,28 @@ impl<S: Storage> Reader<S> {
         }
     }
 
+    /// Every line version from line `first` on, by the index alone, in
+    /// order: (line, version, observed_ns, where it is), for
+    /// `line_version_at`. One walk of the index in place of a search for
+    /// each version: an export reads hundreds of thousands.
+    pub(crate) fn line_version_keys(&self, first: u64) -> Result<Vec<(u64, u64, u64, u64)>> {
+        let mut out = Vec::new();
+        self.logical().scan(&self.io, self.end, (first, 0), &mut |e| {
+            out.push((e.key.0, e.key.1, e.aux, e.target));
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// The version a key of `line_version_keys` names.
+    pub(crate) fn line_version_at(&mut self, key: (u64, u64, u64, u64)) -> Result<LineVersion> {
+        let (line_id, version, observed_ns, target) = key;
+        match self.entry(target, self.end)? {
+            Entry::Version(v) if v.line_id == line_id && v.version == version && v.observed_ns == observed_ns => Ok(v),
+            _ => Err(Error::Corrupt),
+        }
+    }
+
     /// A specific version of a line.
     pub fn line_version_number(&mut self, line_id: u64, version: u64) -> Result<LineVersion> {
         let found = self.logical().get(&self.io, self.end, (line_id, version))?.ok_or(Error::NotFound)?;
