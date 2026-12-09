@@ -6,10 +6,11 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const thAgent = require(path.join(__dirname, 'agent.js'));
+const thAgentView = require(path.join(__dirname, 'agent_view.js'));
 const thRecording = require(path.join(__dirname, 'reader.js'));
 const fzstd = require(path.join(__dirname, 'fzstd.js'));
 
-const {detectSplit, AgentHistory} = thAgent();
+const {detectSplit, SplitTracker, AgentHistory, extractRow, MAX_HISTORY} = thAgent();
 
 function makeFrame(rows, cols, lines) {
     const glyphs = [''];
@@ -126,6 +127,245 @@ function makeFrame(rows, cols, lines) {
     // Backward seek to t=2.0 trims lines added at t=3.0.
     hist.update(2.0, f2.f, f2.glyphs, l1);
     assert.deepStrictEqual(hist.committed.map(x => x.key), ['msg-0', 'msg-1', 'msg-2']);
+}
+
+// 5a. Finding 1: Static 10-row code screen with repeated "}" + blank lines
+// run through AgentHistory.update 10 times must commit 0 rows, even when a
+// bottom status/spinner line changes while the top stays static.
+{
+    const hist = new AgentHistory();
+    const rows = 13, cols = 40;
+    const baseLines = [
+        '}',
+        '',
+        'fn alpha() {',
+        '    return 1;',
+        '}',
+        '',
+        'fn beta() {',
+        '    return 2;',
+        '}',
+        'spinner: |',
+        '─'.repeat(cols),
+        '> ',
+        '─'.repeat(cols),
+    ];
+    const staticFrame = makeFrame(rows, cols, baseLines);
+    const layout = detectSplit(staticFrame.f, staticFrame.glyphs, null);
+    assert.strictEqual(layout.active, true);
+    for (let i = 0; i < 10; i++) {
+        hist.update(i * 0.5, staticFrame.f, staticFrame.glyphs, layout);
+    }
+    assert.strictEqual(hist.committed.length, 0, 'static repeated-} screen must commit 0 rows');
+
+    // Bottom-line edit while top repeated "}" + blank stays static -> still 0 commits.
+    const edited = baseLines.slice();
+    edited[9] = 'spinner: /';
+    const fEdit = makeFrame(rows, cols, edited);
+    hist.update(6.0, fEdit.f, fEdit.glyphs, layout);
+    assert.strictEqual(hist.committed.length, 0, 'bottom-line edit must not false-commit repeated "}"');
+}
+
+// 5b. Finding 2 & 3: 20,000-row cap rollover and incremental backward seek
+// in both AgentHistory and AgentView.syncHistory.
+{
+    function makeMockDom() {
+        class MockEl {
+            constructor(tag) {
+                this.tag = tag;
+                this.children = [];
+                this.style = {};
+                this.dataset = {};
+                this._text = '';
+                this.clears = 0;
+                this.headRemoves = 0;
+                this.tailRemoves = 0;
+            }
+            get childElementCount() { return this.children.length; }
+            get firstChild() { return this.children[0] || null; }
+            get lastChild() { return this.children[this.children.length - 1] || null; }
+            set textContent(v) {
+                this._text = v;
+                if (v === '') {
+                    this.children.length = 0;
+                    this.clears++;
+                }
+            }
+            get textContent() { return this._text; }
+            appendChild(node) {
+                if (node.tag === '#frag') {
+                    for (const ch of node.children) this.appendChild(ch);
+                    node.children.length = 0;
+                    return node;
+                }
+                node.parent = this;
+                this.children.push(node);
+                return node;
+            }
+            remove() {
+                if (!this.parent) return;
+                const p = this.parent;
+                const idx = p.children.indexOf(this);
+                if (idx === 0) p.headRemoves++;
+                else if (idx === p.children.length - 1) p.tailRemoves++;
+                if (idx >= 0) p.children.splice(idx, 1);
+                this.parent = null;
+            }
+            querySelector() { return new MockEl('canvas'); }
+        }
+        global.document = {
+            createElement: tag => new MockEl(tag),
+            createDocumentFragment: () => new MockEl('#frag'),
+        };
+        const nodes = new Map();
+        const root = {
+            querySelector: sel => {
+                if (!nodes.has(sel)) nodes.set(sel, new MockEl(sel));
+                return nodes.get(sel);
+            },
+        };
+        return {root, nodes};
+    }
+
+    const hist = new AgentHistory();
+    const rows = 8, cols = 30;
+    const mk = start => {
+        const lines = Array.from({length: rows}, (_, r) => {
+            if (r < 5) return `row-${start + r}`;
+            if (r === 5 || r === 7) return '─'.repeat(cols);
+            return '> ';
+        });
+        return makeFrame(rows, cols, lines);
+    };
+    const f0 = mk(0);
+    const lay = detectSplit(f0.f, f0.glyphs, null);
+    hist.update(0, f0.f, f0.glyphs, lay);
+    // Pre-fill near MAX_HISTORY, then scroll past the cap via update().
+    for (let i = 0; i < MAX_HISTORY - 2; i++) {
+        hist.committed.push({time: 1 + i * 0.001, runs: [{text: `pre-${i}`, fg: 0, bg: 0, flags: 0, underline: 0, ucolor: 0}], key: `pre-${i}`, sig: `pre-${i}`});
+    }
+    hist.version++;
+
+    const {root} = makeMockDom();
+    const AgentView = thAgentView();
+    const view = new AgentView(root, {
+        color: (_, d) => d, foreground: '#fff', background: '#000',
+        fonts: 'monospace', cellRatio: 0.6, drawShape: () => false, colorEmoji: /$^/,
+    });
+    view.syncHistory(hist);
+    assert.strictEqual(view.histEl.childElementCount, MAX_HISTORY - 2);
+    const clearsBefore = view.histEl.clears;
+
+    // Scroll by 2 twice -> pushes 4 rows, crossing MAX_HISTORY by 2.
+    const f1 = mk(2);
+    hist.update(100, f1.f, f1.glyphs, lay);
+    const f2 = mk(4);
+    hist.update(101, f2.f, f2.glyphs, lay);
+    assert.strictEqual(hist.committed.length, MAX_HISTORY);
+    assert.strictEqual(hist.dropped, 2);
+    assert.strictEqual(hist.committed[hist.committed.length - 1].key, 'row-3');
+
+    view.syncHistory(hist);
+    assert.strictEqual(view.histEl.childElementCount, MAX_HISTORY);
+    assert.strictEqual(view.histEl.headRemoves, 2, 'rollover must remove 2 dropped head DOM nodes');
+    assert.strictEqual(view.histEl.clears, clearsBefore, 'rollover must not clear and rebuild DOM');
+    assert.strictEqual(view.histEl.lastChild.children[0].textContent, 'row-3');
+
+    // Backward seek trims the 2 rows added at t=101 incrementally via tail pops.
+    hist.update(100, f1.f, f1.glyphs, lay);
+    assert.strictEqual(hist.committed.length, MAX_HISTORY - 2);
+    assert.strictEqual(hist.dropped, 2);
+    view.syncHistory(hist);
+    assert.strictEqual(view.histEl.childElementCount, MAX_HISTORY - 2);
+    assert.strictEqual(view.histEl.tailRemoves, 2, 'backward seek must pop tail DOM nodes');
+    assert.strictEqual(view.histEl.clears, clearsBefore, 'backward seek must not clear and rebuild DOM');
+    delete global.document;
+}
+
+// 5c. Finding 5: Style-only change (same text, different fg/bg/flags/underline/ucolor)
+// produces a different row signature.
+{
+    const a = makeFrame(2, 20, ['hello world', '']);
+    const b = makeFrame(2, 20, ['hello world', '']);
+    b.f.s[0][2][0] = 5; // change bg on cell 0
+    const ra = extractRow(a.f, a.glyphs, 0, 20);
+    const rb = extractRow(b.f, b.glyphs, 0, 20);
+    assert.strictEqual(ra.key, rb.key);
+    assert.notStrictEqual(ra.sig, rb.sig, 'bg change must alter sig');
+
+    const c = makeFrame(2, 20, ['hello world', '']);
+    c.f.s[0][1][2] = 7; // change fg on cell 2
+    assert.notStrictEqual(ra.sig, extractRow(c.f, c.glyphs, 0, 20).sig, 'fg change must alter sig');
+
+    const d = makeFrame(2, 20, ['hello world', '']);
+    d.f.s[0][3][0] = 1 | (2 << 8); // bold + underline
+    d.f.s[0][4][0] = 9; // ucolor
+    assert.notStrictEqual(ra.sig, extractRow(d.f, d.glyphs, 0, 20).sig, 'flags/underline/ucolor change must alter sig');
+}
+
+// 5d. Finding 4: Forward seek populates history from intermediate frames via catchUp.
+{
+    const rows = 10, cols = 40;
+    const mk = start => {
+        const lines = Array.from({length: rows}, (_, r) => {
+            if (r < 7) return `line-${start + r}`;
+            if (r === 7 || r === 9) return '─'.repeat(cols);
+            return '> ';
+        });
+        return makeFrame(rows, cols, lines);
+    };
+    const mockRec = {
+        glyphs: [''],
+        show(t) {
+            const step = Math.floor(t);
+            const built = mk(step * 2);
+            this.glyphs = built.glyphs;
+            this.f = built.f;
+            return built.f;
+        },
+    };
+    const hist = new AgentHistory();
+    const f0 = mockRec.show(0);
+    const lay = detectSplit(f0, mockRec.glyphs, null);
+    hist.update(0, f0, mockRec.glyphs, lay);
+    assert.strictEqual(hist.committed.length, 0);
+
+    // Jump straight from t=0 to t=5.0: catchUp samples intermediate frames.
+    hist.catchUp(mockRec, 0, 5.0, lay);
+    const fEnd = mockRec.show(5.0);
+    hist.update(5.0, fEnd, mockRec.glyphs, lay);
+    assert.ok(hist.committed.length >= 8, `expected >=8 committed rows after forward seek, got ${hist.committed.length}`);
+    assert.strictEqual(hist.committed[0].key, 'line-0');
+}
+
+// 5e. Finding 6: SplitTracker hysteresis (no auto-enable on single transient "─",
+// and tolerates a single redraw-glitch frame once active).
+{
+    const tracker = new SplitTracker();
+    const rows = 12, cols = 40;
+    const transient = makeFrame(rows, cols, Array.from({length: rows}, (_, r) =>
+        r === 8 ? '─'.repeat(cols) : `plain ${r}`
+    ));
+    const plain = makeFrame(rows, cols, Array.from({length: rows}, (_, r) => `plain ${r}`));
+    const agentFrame = makeFrame(rows, cols, Array.from({length: rows}, (_, r) => {
+        if (r === 8 || r === 10) return '─'.repeat(cols);
+        if (r === 9) return '> ';
+        return `msg ${r}`;
+    }));
+
+    // Single transient "─" without footer structure must NOT auto-enable.
+    assert.strictEqual(tracker.update(transient.f, transient.glyphs).active, false);
+    assert.strictEqual(tracker.update(plain.f, plain.glyphs).active, false);
+
+    // Real agent frame with footer structure activates immediately.
+    assert.strictEqual(tracker.update(agentFrame.f, agentFrame.glyphs).active, true);
+    // Single redraw-glitch frame must be tolerated without flickering out.
+    assert.strictEqual(tracker.update(plain.f, plain.glyphs).active, true);
+    // Recovery frame resets miss counter.
+    assert.strictEqual(tracker.update(agentFrame.f, agentFrame.glyphs).active, true);
+    // Two consecutive non-split frames drop cleanly out of Agent mode.
+    assert.strictEqual(tracker.update(plain.f, plain.glyphs).active, true);
+    assert.strictEqual(tracker.update(plain.f, plain.glyphs).active, false);
 }
 
 // 6. Optional real exported HTML page verification.

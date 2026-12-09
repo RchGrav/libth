@@ -291,7 +291,8 @@
         ? new (thAgentView())(root, {color, foreground, background, fonts, cellRatio, drawShape, colorEmoji})
         : null;
     const agentHist = agent ? new agent.AgentHistory() : null;
-    let agentLayout = null, agentUserSet = false;
+    const agentSplit = agent ? new agent.SplitTracker() : null;
+    let agentUserSet = false;
 
     // While it plays, a beat's moves are spread across the beat's time, in
     // the order they were recorded. Paused, the screen is the whole beat.
@@ -303,10 +304,9 @@
             {lines: false, at: head.from + elapsed};
         source = place.lines ? lines : recording;
         source.show(place.at, playing);
-        const layout = agent && source === recording
-            ? agent.detectSplit(source.f, source.glyphs, agentLayout)
+        const layout = agentSplit && source === recording
+            ? agentSplit.update(source.f, source.glyphs)
             : {active: false, topHeader: 0, splitY: 0, splitX: 0};
-        agentLayout = layout;
         if (layout.active && !agentUserSet && agentWrap.hidden) {
             agentToggle.checked = true;
         }
@@ -317,6 +317,11 @@
         frame.hidden = useAgent;
         if (agentView) agentView.el.hidden = !useAgent;
         if (useAgent) {
+            const fromTime = agentHist.lastTime < 0 ? head.from : agentHist.lastTime;
+            if (place.at - fromTime > 0.125) {
+                agentHist.catchUp(source, fromTime, place.at, layout);
+                source.show(place.at, playing);
+            }
             const visible = agentHist.update(place.at, source.f, source.glyphs, layout);
             agentView.render(source.f, source.glyphs, layout, agentHist, visible,
                 sideToggle.checked, size.value, elapsed, agent.extractRow);
@@ -403,7 +408,12 @@
     };
     agentToggle.onchange = () => {
         agentUserSet = true;
-        if (agentView && !agentToggle.checked) draw(true);
+        if (agentToggle.checked) {
+            if (agentHist) agentHist.reset();
+            if (agentView) agentView.reset();
+        } else if (agentView) {
+            draw(true);
+        }
         try { update(); } catch (error) { fail(error); }
     };
     sideToggle.onchange = () => {

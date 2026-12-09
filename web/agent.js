@@ -6,7 +6,7 @@
 //   - col 0, rows ceil(H/2)-1..H-2  => horizontal rule (─, ━, ═) => splitY
 //   - row 0, cols ceil(W/2)-1..W-1  => vertical rule (│, ┃, ║)   => splitX
 //
-// thAgent() returns {detectSplit, AgentHistory, extractRow, rowKey}.
+// thAgent() returns {detectSplit, hasFooterStructure, SplitTracker, AgentHistory, extractRow}.
 const thAgent = () => {
     'use strict';
 
@@ -14,6 +14,8 @@ const thAgent = () => {
     const isVert = ch => ch === '│' || ch === '┃' || ch === '║';
     const isPrompt = ch => ch === '>' || ch === '❯' || ch === '›';
     const MAX_HISTORY = 20000;
+    const MIN_CATCHUP_STEP = 0.0625;
+    const MAX_CATCHUP_STEPS = 120;
 
     function cellText(f, glyphs, row, col) {
         const layers = f.s[f.active];
@@ -80,7 +82,61 @@ const thAgent = () => {
         return {active: true, topHeader, splitY, splitX};
     }
 
-    // Extract one row [0, maxCol) into compact styled runs and a plain text key.
+    // Confirm a detected split has prompt/footer structure beyond a single
+    // transient horizontal rule (sticky prompt, side divider, a prompt marker
+    // inside the footer, or a second horizontal rule in the footer).
+    function hasFooterStructure(f, glyphs, layout) {
+        if (!layout || !layout.active) return false;
+        if (layout.topHeader || layout.splitX > 0) return true;
+        const maxPromptCol = Math.min(4, f.cols);
+        for (let r = layout.splitY + 1; r < f.rows; r++) {
+            for (let c = 0; c < maxPromptCol; c++) {
+                if (isPrompt(cellText(f, glyphs, r, c))) return true;
+            }
+            if (isHoriz(cellText(f, glyphs, r, 0)) && isHorizRuleRow(f, glyphs, r, f.cols)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Hysteresis wrapper around detectSplit:
+    //   - Entry: requires either footer structure confirmation or 2+
+    //     consecutive split-positive frames (prevents a single transient "─"
+    //     line from auto-enabling Agent mode).
+    //   - Active: tolerates a single redraw-glitch frame before dropping out.
+    class SplitTracker {
+        constructor() {
+            this.reset();
+        }
+        reset() {
+            this.layout = {active: false, topHeader: 0, splitY: 0, splitX: 0};
+            this.hits = 0;
+            this.misses = 0;
+        }
+        update(f, glyphs) {
+            const raw = detectSplit(f, glyphs, this.layout);
+            if (raw.active) {
+                this.misses = 0;
+                this.hits++;
+                if (this.layout.active || this.hits >= 2 || hasFooterStructure(f, glyphs, raw)) {
+                    this.layout = raw;
+                }
+                return this.layout;
+            }
+            this.hits = 0;
+            if (this.layout.active) {
+                const fits = f && this.layout.splitY < f.rows && this.layout.splitX < f.cols;
+                this.misses++;
+                if (fits && this.misses <= 1) return this.layout;
+                this.layout = raw;
+            }
+            return this.layout;
+        }
+    }
+
+    // Extract one row [0, maxCol) into compact styled runs, a plain text key,
+    // and a style-inclusive signature for redraw and frame-equality checks.
     function extractRow(f, glyphs, row, maxCol) {
         const layers = f.s[f.active];
         const first = row * f.cols;
@@ -90,7 +146,7 @@ const thAgent = () => {
             const text = glyphs[layers[0][i]] || '';
             const bg = layers[2][i];
             const attr = layers[3][i];
-            if ((text && text !== ' ') || bg !== 0 || (attr & 16)) {
+            if ((text && text !== ' ') || bg !== 0 || (attr & 16) || ((attr >> 8) & 7) || (attr & 192)) {
                 lastNonBlank = c;
                 break;
             }
@@ -117,7 +173,33 @@ const thAgent = () => {
             const span = ((attr >> 12) & 3) || 1;
             if (span > 1) c += span - 1;
         }
-        return {runs, key: key.trimEnd()};
+        let sig = '';
+        for (let i = 0; i < runs.length; i++) {
+            const r = runs[i];
+            if (i > 0) sig += '\x00';
+            sig += `${r.fg},${r.bg},${r.flags},${r.underline},${r.ucolor}:${r.text}`;
+        }
+        return {runs, key: key.trimEnd(), sig};
+    }
+
+    function sameVisible(a, b) {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (a[i].sig !== b[i].sig) return false;
+        }
+        return true;
+    }
+
+    // Count consecutive rows matching prevVisible[anchor + shift + d] === visible[anchor + d].
+    function matchRun(prev, cur, anchor, shift) {
+        let matched = 0, nonBlank = 0;
+        while (anchor + matched < cur.length && anchor + shift + matched < prev.length) {
+            const k = cur[anchor + matched].key;
+            if (prev[anchor + shift + matched].key !== k) break;
+            if (k) nonBlank++;
+            matched++;
+        }
+        return {matched, nonBlank};
     }
 
     // Tracks committed scrollback rows that scroll off the top of the
@@ -132,6 +214,25 @@ const thAgent = () => {
             this.prevVisible = [];
             this.lastTime = -1;
             this.version = 0;
+            this.dropped = 0;
+        }
+        // Sample intermediate recording moments on forward jumps (seeks, 4x+
+        // playback, or enabling Agent mode mid-recording) so scrollback is
+        // populated from intermediate frames rather than only drawn frames.
+        catchUp(rec, fromTime, toTime, prevLayout) {
+            let layout = prevLayout || null;
+            if (!rec || toTime <= fromTime + MIN_CATCHUP_STEP) return layout;
+            const span = toTime - fromTime;
+            const step = Math.max(MIN_CATCHUP_STEP, span / MAX_CATCHUP_STEPS);
+            for (let t = fromTime + step; t < toTime - 1e-6; t += step) {
+                const frame = rec.show(t, false);
+                const lay = detectSplit(frame, rec.glyphs, layout);
+                if (lay.active) {
+                    layout = lay;
+                    this.update(t, frame, rec.glyphs, lay);
+                }
+            }
+            return layout;
         }
         update(time, f, glyphs, layout) {
             const maxCol = layout.splitX > 0 ? layout.splitX : f.cols;
@@ -151,36 +252,49 @@ const thAgent = () => {
                 this.lastTime = time;
                 return visible;
             }
+            // Static visible frame: never commit scrollback rows.
+            if (this.prevVisible.length && sameVisible(this.prevVisible, visible)) {
+                this.lastTime = time;
+                return visible;
+            }
             if (this.prevVisible.length && visible.length) {
-                // Find the smallest positive upward scroll shift k where the
-                // new top non-blank anchor matches prevVisible[k].
                 let anchor = 0;
                 while (anchor < visible.length && !visible[anchor].key) anchor++;
                 if (anchor < visible.length) {
-                    const needle = visible[anchor].key;
-                    let shift = 0;
-                    for (let k = anchor + 1; k < this.prevVisible.length; k++) {
-                        if (this.prevVisible[k].key !== needle) continue;
-                        // Verify at least one following row matches (or single-line tail)
-                        // so a repeated short line like "{" does not false-trigger.
-                        const nextIdx = anchor + 1;
-                        if (nextIdx >= visible.length || k + 1 >= this.prevVisible.length ||
-                            visible[nextIdx].key === this.prevVisible[k + 1].key) {
-                            shift = k - anchor;
-                            break;
+                    // Check whether the top rows stayed in place (shift === 0).
+                    const avail0 = Math.min(visible.length - anchor, this.prevVisible.length - anchor);
+                    const min0 = visible.length >= 3 ? Math.min(3, avail0) : avail0;
+                    const atTop = avail0 > 0 ? matchRun(this.prevVisible, visible, anchor, 0) : {matched: 0, nonBlank: 0};
+                    const stayedAtTop = atTop.matched >= min0 && (visible.length < 3 || atTop.matched >= 2);
+                    if (!stayedAtTop) {
+                        const needle = visible[anchor].key;
+                        let shift = 0;
+                        for (let k = anchor + 1; k < this.prevVisible.length; k++) {
+                            if (this.prevVisible[k].key !== needle) continue;
+                            const s = k - anchor;
+                            const avail = Math.min(visible.length - anchor, this.prevVisible.length - k);
+                            if (visible.length >= 3 && avail < 2) continue;
+                            const need = visible.length >= 3 ? Math.min(3, avail) : avail;
+                            const run = matchRun(this.prevVisible, visible, anchor, s);
+                            if (run.matched >= need && (visible.length < 3 || run.matched >= 3 || run.nonBlank >= 2)) {
+                                shift = s;
+                                break;
+                            }
                         }
-                    }
-                    if (shift > 0) {
-                        for (let i = 0; i < shift; i++) {
-                            const row = this.prevVisible[i];
-                            const last = this.committed.length ? this.committed[this.committed.length - 1] : null;
-                            if (!row.key && (!last || !last.key)) continue;
-                            this.committed.push({time, runs: row.runs, key: row.key});
+                        if (shift > 0) {
+                            for (let i = 0; i < shift; i++) {
+                                const row = this.prevVisible[i];
+                                const last = this.committed.length ? this.committed[this.committed.length - 1] : null;
+                                if (!row.key && (!last || !last.key)) continue;
+                                this.committed.push({time, runs: row.runs, key: row.key, sig: row.sig});
+                            }
+                            if (this.committed.length > MAX_HISTORY) {
+                                const excess = this.committed.length - MAX_HISTORY;
+                                this.committed.splice(0, excess);
+                                this.dropped += excess;
+                            }
+                            this.version++;
                         }
-                        if (this.committed.length > MAX_HISTORY) {
-                            this.committed.splice(0, this.committed.length - MAX_HISTORY);
-                        }
-                        this.version++;
                     }
                 }
             }
@@ -190,7 +304,7 @@ const thAgent = () => {
         }
     }
 
-    return {detectSplit, AgentHistory, extractRow};
+    return {detectSplit, hasFooterStructure, SplitTracker, AgentHistory, extractRow, MAX_HISTORY};
 };
 
 if (typeof module !== 'undefined') module.exports = thAgent;
