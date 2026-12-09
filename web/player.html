@@ -35,85 +35,10 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
 [data-th-recording] nav div { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
 [data-th-recording] output { margin-inline-start: auto; font-variant-numeric: tabular-nums }
 [data-th-recording] [data-size]:has(:disabled) { opacity: 0.5 }
-[data-th-recording] [data-agent-view] {
-    display: grid;
-    grid-template-rows: auto minmax(0, 1fr) auto;
-    width: 100%;
-    height: 100%;
-    min-width: 0;
-    min-height: 0;
-}
-[data-th-recording] [data-agent-view][hidden] { display: none }
-[data-th-recording] [data-agent-top] {
-    padding: 2px 8px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
-    white-space: pre-wrap;
-    word-break: break-word;
-    line-height: 1.2;
-}
-[data-th-recording] [data-agent-body] {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-}
-[data-th-recording] [data-agent-body][data-split="1"] {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 44%);
-}
-[data-th-recording] [data-agent-scroll] {
-    overflow-y: auto;
-    scrollbar-width: none;
-    -ms-overflow-style: none;
-    padding: 4px 8px;
-    line-height: 1.25;
-    white-space: pre-wrap;
-    word-break: break-word;
-    min-width: 0;
-    min-height: 0;
-}
-[data-th-recording] [data-agent-scroll]::-webkit-scrollbar { display: none }
-[data-th-recording] [data-agent-scroll] .th-row { min-height: 1.2em }
-[data-th-recording] [data-agent-side] {
-    border-left: 1px solid rgba(255, 255, 255, 0.16);
-    display: grid;
-    place-items: start center;
-    overflow: hidden;
-    min-width: 0;
-    min-height: 0;
-}
-[data-th-recording] [data-agent-side][hidden] { display: none }
-[data-th-recording] [data-agent-footer] {
-    position: relative;
-    line-height: 0;
-    justify-self: center;
-}
-[data-th-recording] [data-agent-footer] canvas,
-[data-th-recording] [data-agent-side] canvas { display: block }
-[data-th-recording] [data-agent], [data-th-recording] [data-side] {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    cursor: pointer;
-}
-[data-th-recording] [data-agent][hidden],
-[data-th-recording] [data-side][hidden] { display: none }
-[data-th-recording] input[type=checkbox] { width: auto }
 [data-th-recording] input { display: block; width: 100%; min-width: 0; margin: 0 }
 </style>
 <figure>
     <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i></div>
-    <div data-agent-view hidden>
-        <div data-agent-top hidden></div>
-        <div data-agent-body data-split="0">
-            <div data-agent-scroll role="log" aria-label="Scrollable conversation">
-                <div data-agent-hist></div>
-                <div data-agent-live></div>
-            </div>
-            <div data-agent-side hidden><canvas role="img" aria-label="Side panel"></canvas></div>
-        </div>
-        <div data-agent-footer><canvas role="img" aria-label="Pinned terminal footer"></canvas><i data-cursor hidden></i></div>
-    </div>
     <p role="status">Loading recording…</p>
     <noscript>Enable JavaScript to play this recording.</noscript>
 </figure>
@@ -130,24 +55,15 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
             <option value="4">4×</option>
         </select></label>
         <label data-size>Font size <select disabled>
-            <option value="match" selected>Auto (match footer)</option>
             <option value="10">10</option>
             <option value="12">12</option>
-            <option value="14">14</option>
+            <option value="14" selected>14</option>
             <option value="16">16</option>
             <option value="18">18</option>
             <option value="20">20</option>
             <option value="24">24</option>
             <option value="28">28</option>
-            <option value="32">32</option>
-            <option value="36">36</option>
-            <option value="42">42</option>
-            <option value="48">48</option>
-            <option value="56">56</option>
-            <option value="64">64</option>
         </select></label>
-        <label data-agent hidden><input type="checkbox"> Agent mode</label>
-        <label data-side hidden><input type="checkbox"> Hide side panel</label>
         <output>0.00 / 0.00 s</output>
     </div>
     <input type="range" aria-label="Seek" min="0" value="0" step="any" disabled>
