@@ -99,9 +99,11 @@ function makeFrame(rows, cols, lines) {
     assert.deepStrictEqual(detectSplit(f, glyphs, null), {active: false, topHeader: 0, splitY: 0, splitX: 0});
 }
 
-// 5. Rolling scrollback accumulation + backward seek trimming.
+// 5. Exact move-driven capture (onRowScroll) including >1 screen scrolling
+// inside a single 62.5 ms beat (0 rows lost!) + backward seek trimming.
 {
     const hist = new AgentHistory();
+    hist.capturing = true;
     const rows = 10, cols = 40;
     const mk = start => {
         const lines = Array.from({length: rows}, (_, r) => {
@@ -111,29 +113,34 @@ function makeFrame(rows, cols, lines) {
         });
         return makeFrame(rows, cols, lines);
     };
-    const f1 = mk(0);
-    const l1 = detectSplit(f1.f, f1.glyphs, null);
-    hist.update(1.0, f1.f, f1.glyphs, l1);
-    assert.strictEqual(hist.committed.length, 0);
 
-    const f2 = mk(3);
+    // Simulate 10 upward scrolls of 2 rows each (= 20 rows, nearly 3 full
+    // 7-row screens!) all inside a single 62.5 ms beat at t=1.0.
+    for (let step = 0; step < 10; step++) {
+        const before = mk(step * 2);
+        hist.onRowScroll(0, 6, 2, 1.0, before.f, before.glyphs);
+    }
+    assert.strictEqual(hist.committed.length, 20, 'all 20 scrolled rows inside one beat must be captured');
+    assert.strictEqual(hist.committed[0].key, 'msg-0');
+    assert.strictEqual(hist.committed[19].key, 'msg-19');
+
+    // Add 3 more rows at t=2.0, then seek backward to t=1.5 -> trims only t=2.0 rows.
+    const f2 = mk(20);
+    hist.onRowScroll(0, 6, 3, 2.0, f2.f, f2.glyphs);
+    const l1 = detectSplit(f2.f, f2.glyphs, null);
     hist.update(2.0, f2.f, f2.glyphs, l1);
-    assert.deepStrictEqual(hist.committed.map(x => x.key), ['msg-0', 'msg-1', 'msg-2']);
+    assert.strictEqual(hist.committed.length, 23);
 
-    const f3 = mk(5);
-    hist.update(3.0, f3.f, f3.glyphs, l1);
-    assert.deepStrictEqual(hist.committed.map(x => x.key), ['msg-0', 'msg-1', 'msg-2', 'msg-3', 'msg-4']);
-
-    // Backward seek to t=2.0 trims lines added at t=3.0.
-    hist.update(2.0, f2.f, f2.glyphs, l1);
-    assert.deepStrictEqual(hist.committed.map(x => x.key), ['msg-0', 'msg-1', 'msg-2']);
+    hist.update(1.5, f2.f, f2.glyphs, l1);
+    assert.strictEqual(hist.committed.length, 20);
+    assert.strictEqual(hist.committed[19].key, 'msg-19');
 }
 
-// 5a. Finding 1: Static 10-row code screen with repeated "}" + blank lines
-// run through AgentHistory.update 10 times must commit 0 rows, even when a
-// bottom status/spinner line changes while the top stays static.
+// 5a. Static 10-row code screen with repeated "}" + blank lines run through
+// AgentHistory.update 10 times must commit 0 rows.
 {
     const hist = new AgentHistory();
+    hist.capturing = true;
     const rows = 13, cols = 40;
     const baseLines = [
         '}',
@@ -158,24 +165,14 @@ function makeFrame(rows, cols, lines) {
     }
     assert.strictEqual(hist.committed.length, 0, 'static repeated-} screen must commit 0 rows');
 
-    // Bottom-line edit while top repeated "}" + blank stays static -> still 0 commits.
     const edited = baseLines.slice();
     edited[9] = 'spinner: /';
     const fEdit = makeFrame(rows, cols, edited);
     hist.update(6.0, fEdit.f, fEdit.glyphs, layout);
-    assert.strictEqual(hist.committed.length, 0, 'bottom-line edit must not false-commit repeated "}"');
-
-    // Mostly-blank 3-row overlap ("}", "", "") when screen has >=2 non-blank rows -> 0 commits.
-    const histBlank = new AgentHistory();
-    const b1 = makeFrame(10, cols, ['alpha', 'beta', '}', '', '', 'gamma', 'delta', '─'.repeat(cols), '> ', '─'.repeat(cols)]);
-    const b2 = makeFrame(10, cols, ['}', '', '', 'omega', 'theta', 'iota', 'kappa', '─'.repeat(cols), '> ', '─'.repeat(cols)]);
-    const bLay = detectSplit(b1.f, b1.glyphs, null);
-    histBlank.update(1.0, b1.f, b1.glyphs, bLay);
-    histBlank.update(2.0, b2.f, b2.glyphs, bLay);
-    assert.strictEqual(histBlank.committed.length, 0, '3-row overlap with only 1 non-blank row must not commit');
+    assert.strictEqual(hist.committed.length, 0, 'bottom-line edit must commit 0 rows');
 }
 
-// 5b. Finding 2 & 3: 20,000-row cap rollover and incremental backward seek
+// 5b. 20,000-row cap rollover and incremental backward seek
 // in both AgentHistory and AgentView.syncHistory.
 {
     function makeMockDom() {
@@ -237,6 +234,7 @@ function makeFrame(rows, cols, lines) {
     }
 
     const hist = new AgentHistory();
+    hist.capturing = true;
     const rows = 8, cols = 30;
     const mk = start => {
         const lines = Array.from({length: rows}, (_, r) => {
@@ -249,7 +247,6 @@ function makeFrame(rows, cols, lines) {
     const f0 = mk(0);
     const lay = detectSplit(f0.f, f0.glyphs, null);
     hist.update(0, f0.f, f0.glyphs, lay);
-    // Pre-fill near MAX_HISTORY, then scroll past the cap via update().
     for (let i = 0; i < MAX_HISTORY - 2; i++) {
         hist.committed.push({time: 1 + i * 0.001, runs: [{text: `pre-${i}`, fg: 0, bg: 0, flags: 0, underline: 0, ucolor: 0}], key: `pre-${i}`, sig: `pre-${i}`});
     }
@@ -265,11 +262,10 @@ function makeFrame(rows, cols, lines) {
     assert.strictEqual(view.histEl.childElementCount, MAX_HISTORY - 2);
     const clearsBefore = view.histEl.clears;
 
-    // Scroll by 2 twice -> pushes 4 rows, crossing MAX_HISTORY by 2.
-    const f1 = mk(2);
-    hist.update(100, f1.f, f1.glyphs, lay);
-    const f2 = mk(4);
-    hist.update(101, f2.f, f2.glyphs, lay);
+    // Two move ops of 2 rows each -> pushes 4 rows, crossing MAX_HISTORY by 2.
+    hist.onRowScroll(0, 4, 2, 100, mk(0).f, mk(0).glyphs);
+    hist.onRowScroll(0, 4, 2, 101, mk(2).f, mk(2).glyphs);
+    hist.update(101, mk(4).f, mk(4).glyphs, lay);
     assert.strictEqual(hist.committed.length, MAX_HISTORY);
     assert.strictEqual(hist.dropped, 2);
     assert.strictEqual(hist.committed[hist.committed.length - 1].key, 'row-3');
@@ -281,7 +277,7 @@ function makeFrame(rows, cols, lines) {
     assert.strictEqual(view.histEl.lastChild.children[0].textContent, 'row-3');
 
     // Backward seek trims the 2 rows added at t=101 incrementally via tail pops.
-    hist.update(100, f1.f, f1.glyphs, lay);
+    hist.update(100, mk(2).f, mk(2).glyphs, lay);
     assert.strictEqual(hist.committed.length, MAX_HISTORY - 2);
     assert.strictEqual(hist.dropped, 2);
     view.syncHistory(hist);
@@ -291,7 +287,7 @@ function makeFrame(rows, cols, lines) {
     delete global.document;
 }
 
-// 5c. Finding 5: Style-only change (same text, different fg/bg/flags/underline/ucolor)
+// 5c. Style-only change (same text, different fg/bg/flags/underline/ucolor)
 // produces a different row signature.
 {
     const a = makeFrame(2, 20, ['hello world', '']);
@@ -312,7 +308,7 @@ function makeFrame(rows, cols, lines) {
     assert.notStrictEqual(ra.sig, extractRow(d.f, d.glyphs, 0, 20).sig, 'flags/underline/ucolor change must alter sig');
 }
 
-// 5d. Finding 4: Forward seek populates history from intermediate frames via catchUp.
+// 5d. Resumable multi-step catchUpStep across multiple slices/chunks (0 rows skipped!).
 {
     const rows = 10, cols = 40;
     const mk = start => {
@@ -323,78 +319,76 @@ function makeFrame(rows, cols, lines) {
         });
         return makeFrame(rows, cols, lines);
     };
+    // Mock Recording with 2 chunks x 4 slices (= 120 seconds, 8 slices total).
+    // Each slice emits 5 scroll ops of 2 rows each (= 10 rows/slice, 80 rows total).
+    const SLICE_NS = 240 * 62500000;
     const mockRec = {
-        glyphs: [''],
-        show(t) {
-            const step = Math.floor(t);
-            const built = mk(step * 2);
-            this.glyphs = built.glyphs;
+        starts: [0, 4 * SLICE_NS],
+        index: -1,
+        slice: -1,
+        emitted: 0,
+        onRowScroll: null,
+        chunk() { return {offsets: [0, 1, 2, 3]}; },
+        enter(index, slice) {
+            this.index = index;
+            this.slice = slice;
+            this.emitted = 0;
+        },
+        to(beat) {
+            const ci = this.index === 0 ? 0 : 1;
+            const globalSlice = ci * 4 + this.slice;
+            const targetOps = beat >= 240 ? 5 : Math.min(5, Math.floor(beat / 40) + 1);
+            while (this.emitted < targetOps) {
+                const rowBase = globalSlice * 10 + this.emitted * 2;
+                const built = mk(rowBase);
+                this.f = built.f;
+                this.glyphs = built.glyphs;
+                const at = (this.index + (this.slice * 240 + this.emitted * 40) * 62500000) / 1e9;
+                if (this.onRowScroll) this.onRowScroll(0, 6, 2, at, built.f, built.glyphs);
+                this.emitted++;
+            }
+        },
+        show(sec) {
+            const built = mk(Math.floor(sec));
             this.f = built.f;
+            this.glyphs = built.glyphs;
             return built.f;
         },
     };
     const hist = new AgentHistory();
-    const f0 = mockRec.show(0);
-    const lay = detectSplit(f0, mockRec.glyphs, null);
-    hist.update(0, f0, mockRec.glyphs, lay);
-    assert.strictEqual(hist.committed.length, 0);
-
-    // Jump straight from t=0 to t=64.0 (long 64s recording with 1 row scrolled every 0.5s).
-    const longRec = {
-        glyphs: [''],
-        show(t) {
-            const built = mk(Math.floor(t * 2));
-            this.glyphs = built.glyphs;
-            this.f = built.f;
-            return built.f;
-        },
-    };
-    const longHist = new AgentHistory();
-    const lf0 = longRec.show(0);
-    const lLay = detectSplit(lf0, longRec.glyphs, null);
-    longHist.update(0, lf0, longRec.glyphs, lLay);
-    longHist.catchUp(longRec, 0, 64.0, lLay);
-    const lfEnd = longRec.show(64.0);
-    longHist.update(64.0, lfEnd, longRec.glyphs, lLay);
-    assert.strictEqual(longHist.committed.length, 128, `64s seek should capture all 128 rows, got ${longHist.committed.length}`);
-    assert.strictEqual(longHist.committed[0].key, 'line-0');
-    assert.strictEqual(longHist.committed[127].key, 'line-127');
-
-    // 4x playback run at 60fps (0.067 s/frame) with 2 rows scrolled per beat (0.0625 s).
-    const fastRec = {
-        glyphs: [''],
-        show(t) {
-            const beat = Math.floor(t / 0.0625);
-            const built = mk(beat * 2);
-            this.glyphs = built.glyphs;
-            this.f = built.f;
-            return built.f;
-        },
-    };
-    const fastHist = new AgentHistory();
-    const ff0 = fastRec.show(0);
-    const fLay = detectSplit(ff0, fastRec.glyphs, null);
-    fastHist.update(0, ff0, fastRec.glyphs, fLay);
-    for (let i = 1; i <= 30; i++) {
-        const t = i * 0.067;
-        const fromT = fastHist.lastTime;
-        if (t - fromT >= 0.0625) fastHist.catchUp(fastRec, fromT, t, fLay);
-        const ff = fastRec.show(t);
-        fastHist.update(t, ff, fastRec.glyphs, fLay);
+    hist.attach(mockRec);
+    // Use budgetMs = 0? Note: budgetMs > 0 triggers pause; simulate slow clock
+    // with Date.now override so catchUpStep MUST pause and resume across multiple steps.
+    const realNow = Date.now;
+    let fakeNow = 1000;
+    Date.now = () => (fakeNow += 25); // exceeds 20 ms budget on every slice!
+    let calls = 0;
+    let res = {done: false};
+    try {
+        while (!res.done) {
+            calls++;
+            res = hist.catchUpStep(mockRec, 119.5, 20);
+            assert.ok(calls <= 20, 'catchUpStep must terminate');
+        }
+    } finally {
+        Date.now = realNow;
     }
-    const wantRows = Math.floor((30 * 0.067) / 0.0625) * 2;
-    assert.strictEqual(fastHist.committed.length, wantRows, `4x playback should capture ${wantRows} rows, got ${fastHist.committed.length}`);
+    assert.ok(calls >= 8, `expected multi-step resumable catchUp (>=8 steps), got ${calls}`);
+    assert.strictEqual(hist.committed.length, 80, `all 80 scrolled rows across 8 slices must be captured, got ${hist.committed.length}`);
+    assert.strictEqual(hist.committed[0].key, 'line-0');
+    assert.strictEqual(hist.committed[79].key, 'line-79');
 }
 
-// 5e. Finding 6: SplitTracker hysteresis (no auto-enable on single transient "─"
-// or identical transient frame redrawn twice in 33 ms, and tolerates a single
-// redraw-glitch frame once active).
+// 5e. SplitTracker hysteresis: identical transient "─" in 33 ms rejected,
+// scrolling "─" moving across different splitY rows rejected, persistent
+// same-splitY confirmed, and single redraw-glitch tolerated once active.
 {
     const tracker = new SplitTracker();
     const rows = 12, cols = 40;
-    const transient = makeFrame(rows, cols, Array.from({length: rows}, (_, r) =>
-        r === 8 ? '─'.repeat(cols) : `plain ${r}`
+    const ruleAt = y => makeFrame(rows, cols, Array.from({length: rows}, (_, r) =>
+        r === y ? '─'.repeat(cols) : `plain ${r}`
     ));
+    const transient = ruleAt(8);
     const plain = makeFrame(rows, cols, Array.from({length: rows}, (_, r) => `plain ${r}`));
     const agentFrame = makeFrame(rows, cols, Array.from({length: rows}, (_, r) => {
         if (r === 8 || r === 10) return '─'.repeat(cols);
@@ -405,12 +399,15 @@ function makeFrame(rows, cols, lines) {
     // Identical transient "─" frame drawn twice in 33 ms must NOT auto-enable.
     assert.strictEqual(tracker.update(transient.f, transient.glyphs, 1.0).active, false);
     assert.strictEqual(tracker.update(transient.f, transient.glyphs, 1.033).active, false);
-    // Persisting >= 0.25 s later confirms a real split.
+    // Persisting at same splitY >= 0.25 s later confirms a real split.
     assert.strictEqual(tracker.update(transient.f, transient.glyphs, 1.30).active, true);
-    // Reset and verify single transient followed by plain stays inactive.
+
+    // Scrolling "─" rule moving upward across different splitY rows (10 -> 9 -> 8)
+    // must NEVER trigger Agent mode.
     tracker.reset();
-    assert.strictEqual(tracker.update(transient.f, transient.glyphs, 2.0).active, false);
-    assert.strictEqual(tracker.update(plain.f, plain.glyphs, 2.033).active, false);
+    assert.strictEqual(tracker.update(ruleAt(10).f, ruleAt(10).glyphs, 2.0).active, false);
+    assert.strictEqual(tracker.update(ruleAt(9).f, ruleAt(9).glyphs, 2.3).active, false);
+    assert.strictEqual(tracker.update(ruleAt(8).f, ruleAt(8).glyphs, 2.6).active, false);
 
     // Real agent frame with footer structure activates immediately.
     assert.strictEqual(tracker.update(agentFrame.f, agentFrame.glyphs, 3.0).active, true);

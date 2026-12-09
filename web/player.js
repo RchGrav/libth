@@ -292,7 +292,15 @@
         : null;
     const agentHist = agent ? new agent.AgentHistory() : null;
     const agentSplit = agent ? new agent.SplitTracker() : null;
-    let agentUserSet = false;
+    let agentUserSet = false, catchUpRaf = 0;
+
+    function cancelCatchUp() {
+        if (catchUpRaf) {
+            cancelAnimationFrame(catchUpRaf);
+            catchUpRaf = 0;
+        }
+        if (agentHist) agentHist.cancelCatchUp();
+    }
 
     // While it plays, a beat's moves are spread across the beat's time, in
     // the order they were recorded. Paused, the screen is the whole beat.
@@ -303,7 +311,34 @@
         const place = lines ? lines.place(head.from + elapsed, recording ? recording.starts : []) :
             {lines: false, at: head.from + elapsed};
         source = place.lines ? lines : recording;
-        source.show(place.at, playing);
+        const wantAgent = Boolean(agentHist && source === recording && (agentToggle.checked || !agentUserSet));
+        if (wantAgent) {
+            if (place.at < agentHist.lastTime) {
+                cancelCatchUp();
+                agentHist.capturing = false;
+                source.show(place.at, playing);
+                agentHist.capturing = true;
+            } else if (agentHist.catchingUp || agentHist.needsCatchUp(source, place.at)) {
+                const res = agentHist.catchUpStep(source, place.at, 20);
+                if (!res.done) {
+                    if (!catchUpRaf) catchUpRaf = requestAnimationFrame(() => {
+                        catchUpRaf = 0;
+                        try { update(); } catch (error) { fail(error); }
+                    });
+                    seek.value = elapsed;
+                    time.value = elapsed.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
+                    return;
+                }
+                source.show(place.at, playing);
+            } else {
+                agentHist.capturing = true;
+                source.show(place.at, playing);
+            }
+        } else {
+            cancelCatchUp();
+            if (agentHist) agentHist.capturing = false;
+            source.show(place.at, playing);
+        }
         const layout = agentSplit && source === recording
             ? agentSplit.update(source.f, source.glyphs, place.at)
             : {active: false, topHeader: 0, splitY: 0, splitX: 0};
@@ -317,11 +352,6 @@
         frame.hidden = useAgent;
         if (agentView) agentView.el.hidden = !useAgent;
         if (useAgent) {
-            const fromTime = agentHist.lastTime < 0 ? head.from : agentHist.lastTime;
-            if (place.at - fromTime >= 0.0625) {
-                agentHist.catchUp(source, fromTime, place.at, layout);
-                source.show(place.at, playing);
-            }
             const visible = agentHist.update(place.at, source.f, source.glyphs, layout);
             agentView.render(source.f, source.glyphs, layout, agentHist, visible,
                 sideToggle.checked, size.value, elapsed, agent.extractRow);
@@ -408,6 +438,7 @@
     };
     agentToggle.onchange = () => {
         agentUserSet = true;
+        cancelCatchUp();
         if (agentToggle.checked) {
             if (agentHist) agentHist.reset();
             if (agentView) agentView.reset();
@@ -445,7 +476,10 @@
         const blocks = new Map();
         for (const block of root.querySelectorAll('[data-th-chunk]')) blocks.set(Number(block.dataset.thChunk), block);
         const Recording = thRecording(fzstd.decompress);
-        if (blocks.size) recording = new Recording([...blocks.keys()].sort((a, b) => a - b), start => bytes(blocks.get(start).textContent));
+        if (blocks.size) {
+            recording = new Recording([...blocks.keys()].sort((a, b) => a - b), start => bytes(blocks.get(start).textContent));
+            if (agentHist) agentHist.attach(recording);
+        }
         const block = root.querySelector('[data-th-lines]');
         if (block) {
             const raw = bytes(block.textContent);
