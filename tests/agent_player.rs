@@ -6,7 +6,7 @@ use std::process::Command;
 #[test]
 fn agent_player_js_checks_pass() {
     if Command::new("node").arg("--version").output().is_err() {
-        println!("skipped: this check needs node");
+        eprintln!("agent_player_js_checks_pass: skipped (node not found)");
         return;
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
