@@ -122,26 +122,87 @@ const thAgentView = () => {
             this.footWrap = root.querySelector('[data-agent-footer]');
             this.footCanvas = this.footWrap.querySelector('canvas');
             this.footCursor = this.footWrap.querySelector('[data-cursor]');
-            this.renderedHist = 0;
+            this.renderedDropped = 0;
+            this.renderedTotal = 0;
             this.histVersion = -1;
             this.lastLiveKey = '';
             this.lastTopKey = '';
+            this.lastFont = '';
         }
 
         reset() {
             this.histEl.textContent = '';
             this.liveEl.textContent = '';
             this.topEl.textContent = '';
-            this.renderedHist = 0;
+            this.renderedDropped = 0;
+            this.renderedTotal = 0;
             this.histVersion = -1;
             this.lastLiveKey = '';
             this.lastTopKey = '';
+            this.lastFont = '';
+        }
+
+        syncHistory(history) {
+            const histDropped = history.dropped || 0;
+            const histTotal = histDropped + history.committed.length;
+            if (history.version === this.histVersion &&
+                histDropped === this.renderedDropped &&
+                histTotal === this.renderedTotal) {
+                return false;
+            }
+            if (histDropped < this.renderedDropped || histDropped > this.renderedTotal) {
+                this.histEl.textContent = '';
+                const frag = document.createDocumentFragment();
+                for (let i = 0; i < history.committed.length; i++) {
+                    frag.appendChild(buildRowEl(history.committed[i], this.helpers));
+                }
+                this.histEl.appendChild(frag);
+                this.renderedDropped = histDropped;
+                this.renderedTotal = histTotal;
+                this.histVersion = history.version;
+                return true;
+            }
+            if (histDropped > this.renderedDropped) {
+                let toDrop = histDropped - this.renderedDropped;
+                while (toDrop > 0 && this.histEl.firstChild) {
+                    this.histEl.firstChild.remove();
+                    toDrop--;
+                }
+                this.renderedDropped = histDropped;
+            }
+            if (histTotal < this.renderedTotal) {
+                const want = history.committed.length;
+                while (this.histEl.childElementCount > want && this.histEl.lastChild) {
+                    this.histEl.lastChild.remove();
+                }
+                this.renderedTotal = histTotal;
+            }
+            if (histTotal > this.renderedTotal) {
+                const startIdx = this.renderedTotal - this.renderedDropped;
+                const frag = document.createDocumentFragment();
+                for (let i = startIdx; i < history.committed.length; i++) {
+                    frag.appendChild(buildRowEl(history.committed[i], this.helpers));
+                }
+                this.histEl.appendChild(frag);
+                this.renderedTotal = histTotal;
+            }
+            this.histVersion = history.version;
+            return true;
         }
 
         render(f, glyphs, layout, history, visible, hideSide, fontChoice, elapsed, extractRow) {
             const {cellRatio, fonts} = this.helpers;
+            // Batch all DOM layout reads before any style or content writes to
+            // avoid mid-render forced reflows.
             const stageW = Math.max(1, this.el.clientWidth);
             const stageH = Math.max(1, this.el.clientHeight);
+            const bodyH = this.bodyEl.clientHeight;
+            const sideW = this.sideWrap.clientWidth;
+            const scrollH = this.scrollEl.scrollHeight;
+            const scrollTop = this.scrollEl.scrollTop;
+            const scrollClientH = this.scrollEl.clientHeight;
+            const atBottom = scrollH - scrollTop - scrollClientH <= 24;
+
             const footRows = f.rows - layout.splitY;
             // Footer scales edge-to-edge to fit the player width, capped at 55% height.
             const maxFootH = Math.max(24, stageH * 0.55);
@@ -170,47 +231,36 @@ const thAgentView = () => {
             const scrollPx = fontChoice === 'match'
                 ? Math.max(9, footCellH / 1.2)
                 : Math.max(8, Number(fontChoice) || 14);
-            this.scrollEl.style.fontFamily = fonts;
-            this.scrollEl.style.fontSize = scrollPx.toFixed(2) + 'px';
-            this.topEl.style.fontFamily = fonts;
-            this.topEl.style.fontSize = scrollPx.toFixed(2) + 'px';
+            const fontSpec = scrollPx.toFixed(2) + 'px';
+            if (fontSpec !== this.lastFont) {
+                this.scrollEl.style.fontFamily = fonts;
+                this.scrollEl.style.fontSize = fontSpec;
+                this.topEl.style.fontFamily = fonts;
+                this.topEl.style.fontSize = fontSpec;
+                this.lastFont = fontSpec;
+            }
 
-            // Pinned top header (row 0).
+            // Pinned top header (row 0), keyed by style-inclusive signature.
             if (layout.topHeader) {
                 const maxCol = layout.splitX > 0 ? layout.splitX : f.cols;
                 const topRow = extractRow(f, glyphs, 0, maxCol);
+                const topSig = topRow.sig !== undefined ? topRow.sig : topRow.key;
                 this.topEl.hidden = false;
-                if (topRow.key !== this.lastTopKey) {
+                if (topSig !== this.lastTopKey) {
                     this.topEl.textContent = '';
                     this.topEl.appendChild(buildRowEl(topRow, this.helpers));
-                    this.lastTopKey = topRow.key;
+                    this.lastTopKey = topSig;
                 }
             } else {
                 this.topEl.hidden = true;
                 this.lastTopKey = '';
             }
 
-            // Keep scroll pinned to bottom only if viewer has not scrolled up.
-            const atBottom = this.scrollEl.scrollHeight - this.scrollEl.scrollTop -
-                this.scrollEl.clientHeight <= 24;
+            // Sync committed scrollback history incrementally (head rollover & tail trim).
+            this.syncHistory(history);
 
-            // Sync committed scrollback history incrementally.
-            if (history.version !== this.histVersion) {
-                if (history.committed.length < this.renderedHist) {
-                    this.histEl.textContent = '';
-                    this.renderedHist = 0;
-                }
-                const frag = document.createDocumentFragment();
-                for (let i = this.renderedHist; i < history.committed.length; i++) {
-                    frag.appendChild(buildRowEl(history.committed[i], this.helpers));
-                }
-                this.histEl.appendChild(frag);
-                this.renderedHist = history.committed.length;
-                this.histVersion = history.version;
-            }
-
-            // Sync live visible conversation rows (topHeader..splitY-1).
-            const liveKey = visible.map(r => r.key).join('\n');
+            // Sync live visible conversation rows (topHeader..splitY-1), keyed by style signature.
+            const liveKey = visible.map(r => r.sig !== undefined ? r.sig : r.key).join('\n');
             if (liveKey !== this.lastLiveKey) {
                 const frag = document.createDocumentFragment();
                 for (const row of visible) frag.appendChild(buildRowEl(row, this.helpers));
@@ -218,7 +268,6 @@ const thAgentView = () => {
                 this.liveEl.appendChild(frag);
                 this.lastLiveKey = liveKey;
             }
-            if (atBottom) this.scrollEl.scrollTop = this.scrollEl.scrollHeight;
 
             // Optional right-hand side panel (e.g. Claude Code diff panel).
             const showSide = layout.splitX > 0 && !hideSide;
@@ -227,12 +276,15 @@ const thAgentView = () => {
             if (showSide) {
                 const sideCols = f.cols - (layout.splitX + 1);
                 const sideRows = layout.splitY;
-                const availW = Math.max(1, this.sideWrap.clientWidth || stageW * 0.42);
-                const availH = Math.max(1, this.bodyEl.clientHeight || (stageH - footH));
+                const availW = Math.max(1, sideW || stageW * 0.42);
+                const availH = Math.max(1, bodyH || (stageH - footH));
                 const sCellH = Math.min(availH / sideRows, availW / (sideCols * cellRatio));
                 paintRegion(this.sideCanvas, f, glyphs, 0, layout.splitY, layout.splitX + 1, f.cols,
                     sideCols * sCellH * cellRatio, sideRows * sCellH, this.helpers);
             }
+
+            // Single scroll-pin write at the end when the viewer was at the bottom.
+            if (atBottom) this.scrollEl.scrollTop = this.scrollEl.scrollHeight;
         }
     };
 };
