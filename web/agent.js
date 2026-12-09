@@ -206,7 +206,14 @@ const thAgent = () => {
         return {runs, key: key.trimEnd(), sig};
     }
 
-    function locateTime(rec, seconds) {
+    function cmpPos(a, b) {
+        for (let i = 0; i < 4; i++) {
+            if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+        }
+        return 0;
+    }
+
+    function locateTime(rec, seconds, smooth) {
         const now = Math.max(0, seconds) * 1e9;
         let ci = 0;
         for (let i = 0; i < rec.starts.length; i++) {
@@ -214,9 +221,9 @@ const thAgent = () => {
             else break;
         }
         const index = rec.starts[ci];
-        let slice = 0, beat = -1;
+        let slice = 0, beat = -1, part = 1;
         if (index <= now) {
-            const whole = Math.floor((now - index) / BEAT_NS);
+            const beats = (now - index) / BEAT_NS, whole = Math.floor(beats);
             const slices = rec.chunk(index).offsets.length;
             slice = Math.floor(whole / SLICE);
             if (slice >= slices) {
@@ -224,15 +231,16 @@ const thAgent = () => {
                 beat = SLICE;
             } else {
                 beat = whole % SLICE;
+                part = smooth ? beats - whole : 1;
             }
         }
-        return {ci, index, slice, beat};
+        return {ci, index, slice, beat, part};
     }
 
     // Exact, lossless scrollback accumulator driven by Recording.onRowScroll
     // (op 233 upward row moves) rather than overlap heuristics or clock sampling.
-    // Supports resumable, budgeted forward catch-up across chunks/slices and
-    // exact incremental trimming on backward seeks.
+    // Uses monotonic op positions [chunkStart, slice, beat, opPos] so duplicate
+    // captures are impossible across partial-beat replays and slice boundaries.
     class AgentHistory {
         constructor() {
             this.reset();
@@ -241,40 +249,55 @@ const thAgent = () => {
             this.committed = [];
             this.lastTime = -1;
             this.lastLayout = null;
+            this.highWater = [-1, -1, -1, -1];
             this.version = 0;
             this.dropped = 0;
             this.capturing = false;
             this.catchingUp = false;
             this.curChunk = 0;
             this.curSlice = 0;
+            this.curBeat = 0;
             this.catchUpTarget = -1;
         }
         attach(rec) {
             if (!rec) return;
-            rec.onRowScroll = (top, bottom, k, at, f, glyphs) => {
-                this.onRowScroll(top, bottom, k, at, f, glyphs);
+            rec.onRowScroll = (top, bottom, k, pos, at, f, glyphs) => {
+                this.onRowScroll(top, bottom, k, pos, at, f, glyphs);
             };
         }
         cancelCatchUp() {
             this.catchingUp = false;
             this.catchUpTarget = -1;
         }
+        trimToPos(pos) {
+            let keep = this.committed.length;
+            while (keep > 0 && cmpPos(this.committed[keep - 1].pos, pos) > 0) keep--;
+            if (keep !== this.committed.length) {
+                this.committed.length = keep;
+                this.version++;
+            }
+            this.highWater = pos;
+        }
         // Called by Recording right before an upward scroll (k > 0) shifts rows
-        // [top .. top + k - 1] off the top of [top .. bottom].
-        onRowScroll(top, bottom, k, atSeconds, f, glyphs) {
+        // [top .. top + k - 1] off the top of [top .. bottom]. Accepts full-screen
+        // scrolls (bottom > splitY) as well as margined conversation scrolls.
+        onRowScroll(top, bottom, k, pos, atSeconds, f, glyphs) {
             if (!this.capturing || k <= 0) return;
+            if (cmpPos(pos, this.highWater) <= 0) return;
+            this.highWater = pos;
             const lay = detectSplit(f, glyphs, this.lastLayout);
             if (!lay.active) return;
-            if (top > lay.topHeader || bottom < lay.topHeader || bottom > lay.splitY) return;
+            if (top > lay.topHeader || bottom < lay.topHeader) return;
             this.lastLayout = lay;
             const maxCol = lay.splitX > 0 ? lay.splitX : f.cols;
-            const endRow = Math.min(bottom, lay.topHeader + k - 1);
+            const endRow = Math.min(bottom, top + k - 1);
             let added = 0;
-            for (let r = lay.topHeader; r <= endRow; r++) {
+            for (let r = top; r <= endRow; r++) {
+                if (r === 0 && lay.topHeader === 1 && isPrompt(cellText(f, glyphs, 0, 0))) continue;
                 const row = extractRow(f, glyphs, r, maxCol);
                 const last = this.committed.length ? this.committed[this.committed.length - 1] : null;
                 if (!row.key && (!last || !last.key)) continue;
-                this.committed.push({time: atSeconds, runs: row.runs, key: row.key, sig: row.sig});
+                this.committed.push({time: atSeconds, pos, runs: row.runs, key: row.key, sig: row.sig});
                 added++;
             }
             if (added) {
@@ -292,34 +315,34 @@ const thAgent = () => {
             if (!rec || !rec.starts || !rec.starts.length) return false;
             if (this.lastTime < 0) return true;
             if (targetSeconds < this.lastTime) return false;
-            const want = locateTime(rec, targetSeconds);
+            const want = locateTime(rec, targetSeconds, false);
             return rec.index !== want.index || rec.slice !== want.slice;
         }
-        // Resumable, lossless catch-up: advances `rec` through every recorded
-        // slice/beat from `lastTime` to `targetSeconds` in exact order, firing
-        // onRowScroll for every move. Pauses after `budgetMs` and returns
-        // `{done: false}` so the caller can resume on the next animation frame
-        // without ever skipping rows or falling back to sampling.
-        catchUpStep(rec, targetSeconds, budgetMs = 20) {
+        // Resumable, lossless catch-up: advances `rec` beat-by-beat through every
+        // slice from `lastTime` to `targetSeconds`, checking `budgetMs` every 16
+        // beats so dense 15 s slices yield cleanly without skipping any rows.
+        catchUpStep(rec, targetSeconds, budgetMs = 20, smooth = false) {
             if (!rec || !rec.starts || !rec.starts.length) {
                 this.cancelCatchUp();
                 return {done: true};
             }
-            const target = locateTime(rec, targetSeconds);
+            const target = locateTime(rec, targetSeconds, smooth);
             if (!this.catchingUp) {
                 if (this.lastTime < 0) {
                     this.capturing = false;
                     rec.enter(rec.starts[0], 0);
                     this.curChunk = 0;
                     this.curSlice = 0;
+                    this.curBeat = 0;
                 } else {
-                    const cur = locateTime(rec, this.lastTime);
+                    const cur = locateTime(rec, this.lastTime, false);
                     if (rec.index !== cur.index || rec.slice !== cur.slice) {
                         this.capturing = false;
                         rec.show(this.lastTime, false);
                     }
                     this.curChunk = cur.ci;
                     this.curSlice = cur.slice;
+                    this.curBeat = Math.max(0, cur.beat);
                 }
                 this.catchingUp = true;
             }
@@ -327,15 +350,27 @@ const thAgent = () => {
             this.capturing = true;
             const startMs = Date.now();
             for (;;) {
-                if (this.curChunk > target.ci ||
-                    (this.curChunk === target.ci && this.curSlice === target.slice)) {
-                    rec.to(target.beat, 1);
+                const atTarget = this.curChunk > target.ci ||
+                    (this.curChunk === target.ci && this.curSlice === target.slice);
+                const endBeat = atTarget ? target.beat : SLICE;
+                while (this.curBeat < endBeat) {
+                    const nextBeat = Math.min(endBeat, this.curBeat + 16);
+                    const part = atTarget && nextBeat === endBeat ? target.part : 1;
+                    rec.to(nextBeat, part);
+                    this.curBeat = nextBeat;
+                    this.lastTime = (rec.starts[this.curChunk] +
+                        (this.curSlice * SLICE + Math.min(this.curBeat, SLICE)) * BEAT_NS) / 1e9;
+                    if (budgetMs > 0 && Date.now() - startMs >= budgetMs) {
+                        if (atTarget && this.curBeat >= endBeat) break;
+                        return {done: false};
+                    }
+                }
+                if (atTarget) {
+                    rec.to(target.beat, target.part);
                     this.lastTime = targetSeconds;
                     this.cancelCatchUp();
                     return {done: true};
                 }
-                // Replay all remaining moves in the current slice in exact order.
-                rec.to(SLICE, 1);
                 const slices = rec.chunk(rec.starts[this.curChunk]).offsets.length;
                 if (this.curSlice + 1 < slices) {
                     this.curSlice++;
@@ -343,25 +378,28 @@ const thAgent = () => {
                     this.curChunk++;
                     this.curSlice = 0;
                 }
+                this.curBeat = 0;
                 if (this.curChunk >= rec.starts.length) {
                     this.lastTime = targetSeconds;
                     this.cancelCatchUp();
                     return {done: true};
                 }
                 rec.enter(rec.starts[this.curChunk], this.curSlice);
+                this.lastTime = (rec.starts[this.curChunk] + this.curSlice * SLICE * BEAT_NS) / 1e9;
                 if (budgetMs > 0 && Date.now() - startMs >= budgetMs) {
                     return {done: false};
                 }
             }
         }
-        update(time, f, glyphs, layout) {
+        update(time, f, glyphs, layout, curPos) {
             const maxCol = layout.splitX > 0 ? layout.splitX : f.cols;
             const visible = [];
             for (let r = layout.topHeader; r < layout.splitY; r++) {
                 visible.push(extractRow(f, glyphs, r, maxCol));
             }
-            if (time < this.lastTime) {
-                // Backward seek: trim committed lines recorded after `time`.
+            if (curPos && cmpPos(curPos, this.highWater) < 0) {
+                this.trimToPos(curPos);
+            } else if (!curPos && time < this.lastTime) {
                 let keep = this.committed.length;
                 while (keep > 0 && this.committed[keep - 1].time > time) keep--;
                 if (keep !== this.committed.length) {
@@ -375,7 +413,7 @@ const thAgent = () => {
         }
     }
 
-    return {detectSplit, hasFooterStructure, SplitTracker, AgentHistory, extractRow, MAX_HISTORY};
+    return {detectSplit, hasFooterStructure, SplitTracker, AgentHistory, extractRow, cmpPos, MAX_HISTORY};
 };
 
 if (typeof module !== 'undefined') module.exports = thAgent;
