@@ -139,7 +139,6 @@ const thRecording = inflate => {
             // What changed since the page last drew: every row, or these rows.
             this.all = true;
             this.rows = new Uint8Array(0);
-            this.onRowScroll = null;
         }
 
         chunk(index) {
@@ -247,7 +246,7 @@ const thRecording = inflate => {
             return left;
         }
 
-        apply(op, opPos) {
+        apply(op) {
             const f = this.f, rd = this.rd;
             if (op < PAGE) return this.put(this.page * PAGE + op);
             switch (op) {
@@ -271,11 +270,6 @@ const thRecording = inflate => {
             case 233: {
                 const top = rd.var(), bottom = rd.var(), k = rd.zig();
                 if (top > bottom || bottom >= f.rows || !k || Math.abs(k) > bottom - top + 1) throw bad('scroll');
-                if (this.onRowScroll && k > 0) {
-                    const beat = this.marks[this.marks.length - 1].beat;
-                    const at = (this.index + (this.slice * SLICE + beat) * BEAT_NS) / 1e9;
-                    this.onRowScroll(top, bottom, k, [this.index, this.slice, beat, opPos], at, f, this.glyphs);
-                }
                 this.big.push({top, bottom, k, gone: this.scroll(top, bottom, k)});
                 this.note(f.active, N_BIG);
                 break;
@@ -428,15 +422,9 @@ const thRecording = inflate => {
                     return;
                 } else {
                     if (!this.inside) this.done++; // one change counts once
-                    this.apply(op, at);
+                    this.apply(op);
                 }
             }
-        }
-
-        // Exact monotonic position of the last op applied: [chunkStart, slice, beat, opPos].
-        cursorPos() {
-            if (this.index < 0 || !this.marks || !this.marks.length) return [-1, -1, -1, -1];
-            return [this.index, this.slice, this.marks[this.marks.length - 1].beat, this.rd.i - 1];
         }
 
         // Shows the screen at `seconds` after the recording began, in
