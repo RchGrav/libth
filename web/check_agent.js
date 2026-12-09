@@ -416,6 +416,9 @@ if (process.argv[2] === '--real-test') {
     }
     const Recording = thRecording(fzstd.decompress);
     const makeRec = () => new Recording([...blocks.keys()].sort((a, b) => a - b), s => blocks.get(s));
+    // every row once, in the order it scrolled off: row-0, row-1, ...
+    const order = Array.from({length: wantCount}, (_, i) => `row-${i}`);
+    const rows = h => h.committed.map(x => x.key).filter(k => k.startsWith('row-'));
 
     // (a) Full-screen scrolls + multi-scroll beat + 2+ slices via catchUpStep.
     const rec1 = makeRec();
@@ -423,9 +426,7 @@ if (process.argv[2] === '--real-test') {
     h1.attach(rec1);
     let r = {done: false};
     while (!r.done) r = h1.catchUpStep(rec1, head.to, 5, false);
-    const keys1 = h1.committed.map(x => x.key).filter(k => k.startsWith('row-'));
-    assert.strictEqual(keys1.length, wantCount, `catchUpStep captured ${keys1.length} rows, want ${wantCount}`);
-    assert.strictEqual(new Set(keys1).size, wantCount, 'catchUpStep must produce 0 duplicate rows');
+    assert.deepStrictEqual(rows(h1), order, 'catchUpStep: every row once, in order');
 
     // (b) Playing forward across the 15 s slice boundary with smooth=true -> 0 duplicates.
     const rec2 = makeRec();
@@ -441,9 +442,7 @@ if (process.argv[2] === '--real-test') {
         rec2.show(at, true);
     }
     rec2.show(head.to, false);
-    const keys2 = h2.committed.map(x => x.key).filter(k => k.startsWith('row-'));
-    assert.strictEqual(keys2.length, wantCount, `smooth play across slice boundary captured ${keys2.length}, want ${wantCount}`);
-    assert.strictEqual(new Set(keys2).size, wantCount, 'smooth play must produce 0 duplicates');
+    assert.deepStrictEqual(rows(h2), order, 'smooth play across a slice boundary: every row once, in order');
 
     // (c) Backward seek mid-beat during play trims undone ops and re-playing
     // forward recaptures them with 0 duplicates.
@@ -462,9 +461,24 @@ if (process.argv[2] === '--real-test') {
         rec2.show(at, true);
     }
     rec2.show(head.to, false);
-    const keys3 = h2.committed.map(x => x.key).filter(k => k.startsWith('row-'));
-    assert.strictEqual(keys3.length, wantCount, `re-play after mid-beat seek captured ${keys3.length}, want ${wantCount}`);
-    assert.strictEqual(new Set(keys3).size, wantCount, 're-play after mid-beat seek must produce 0 duplicates');
+    assert.deepStrictEqual(rows(h2), order, 're-play after a mid-beat seek: every row once, in order');
+
+    // (d) Capture paused while the recording moves on (another view shown),
+    // then resumed: the rows scrolled meanwhile are caught up, in order.
+    const rec4 = makeRec();
+    const h4 = new AgentHistory();
+    h4.attach(rec4);
+    const third = (head.to - head.from) / 3;
+    for (let t = head.from; t <= head.to + 0.05; t += 0.05) {
+        const at = Math.min(head.to, t);
+        if (at > head.from + third && at < head.from + 2 * third) {
+            h4.pause();
+            rec4.show(at, true);
+            continue;
+        }
+        while (!h4.advance(rec4, at, true)) { /* a catch-up continues */ }
+    }
+    assert.deepStrictEqual(rows(h4), order, 'pause and resume: the rows scrolled while paused are caught up, in order');
 } else {
     for (const file of process.argv.slice(2)) {
         const page = fs.readFileSync(file, 'utf8');

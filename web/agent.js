@@ -258,6 +258,44 @@ const thAgent = () => {
             this.curSlice = 0;
             this.curBeat = 0;
             this.catchUpTarget = -1;
+            this.paused = false;
+            this.forceCatchUp = false;
+        }
+        // Capture stops while the player shows something else (the archive's
+        // lines), and the recording moves on without it. On resume the
+        // recording goes back to where capture stopped, and a catch-up replays
+        // what it missed; highWater keeps the rows already taken from repeating.
+        pause() {
+            this.capturing = false;
+            if (this.lastTime >= 0) this.paused = true;
+        }
+        resume(rec) {
+            if (!this.paused) return;
+            this.paused = false;
+            this.capturing = false;
+            rec.show(this.lastTime, false);
+            this.cancelCatchUp();
+            this.forceCatchUp = true;
+        }
+        // One player frame: the recording at `at`, its scrolled rows taken.
+        // False while a catch-up has more to do: call again on the next frame.
+        advance(rec, at, playing) {
+            this.resume(rec);
+            if (at < this.lastTime) {
+                this.cancelCatchUp();
+                this.capturing = false;
+                rec.show(at, playing);
+                this.trimToPos(rec.cursorPos());
+                this.capturing = true;
+            } else if (this.catchingUp || this.needsCatchUp(rec, at)) {
+                if (!this.catchUpStep(rec, at, 20, playing).done) return false;
+                rec.show(at, playing);
+            } else {
+                this.capturing = true;
+                rec.show(at, playing);
+            }
+            this.lastTime = at;
+            return true;
         }
         attach(rec) {
             if (!rec) return;
@@ -268,6 +306,7 @@ const thAgent = () => {
         cancelCatchUp() {
             this.catchingUp = false;
             this.catchUpTarget = -1;
+            this.forceCatchUp = false;
         }
         trimToPos(pos) {
             let keep = this.committed.length;
@@ -290,7 +329,8 @@ const thAgent = () => {
             if (top > lay.topHeader || bottom < lay.topHeader) return;
             this.lastLayout = lay;
             const maxCol = lay.splitX > 0 ? lay.splitX : f.cols;
-            const endRow = Math.min(bottom, top + k - 1);
+            // rows below the conversation (the input bar) are not history
+            const endRow = Math.min(bottom, top + k - 1, lay.splitY - 1);
             let added = 0;
             for (let r = top; r <= endRow; r++) {
                 if (r === 0 && lay.topHeader === 1 && isPrompt(cellText(f, glyphs, 0, 0))) continue;
@@ -313,7 +353,7 @@ const thAgent = () => {
         // chunk/slice boundaries or catching up from an uninitialized state.
         needsCatchUp(rec, targetSeconds) {
             if (!rec || !rec.starts || !rec.starts.length) return false;
-            if (this.lastTime < 0) return true;
+            if (this.lastTime < 0 || this.forceCatchUp) return true;
             if (targetSeconds < this.lastTime) return false;
             const want = locateTime(rec, targetSeconds, false);
             return rec.index !== want.index || rec.slice !== want.slice;
