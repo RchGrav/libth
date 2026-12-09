@@ -313,31 +313,22 @@
         source = place.lines ? lines : recording;
         const wantAgent = Boolean(agentHist && source === recording && (agentToggle.checked || !agentUserSet));
         if (wantAgent) {
-            if (place.at < agentHist.lastTime) {
-                cancelCatchUp();
-                agentHist.capturing = false;
-                source.show(place.at, playing);
-                agentHist.trimToPos(source.cursorPos());
-                agentHist.capturing = true;
-            } else if (agentHist.catchingUp || agentHist.needsCatchUp(source, place.at)) {
-                const res = agentHist.catchUpStep(source, place.at, 20, playing);
-                if (!res.done) {
-                    if (!catchUpRaf) catchUpRaf = requestAnimationFrame(() => {
-                        catchUpRaf = 0;
-                        try { update(); } catch (error) { fail(error); }
-                    });
-                    seek.value = elapsed;
-                    time.value = elapsed.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
-                    return;
-                }
-                source.show(place.at, playing);
-            } else {
-                agentHist.capturing = true;
-                source.show(place.at, playing);
+            if (place.at < agentHist.lastTime && catchUpRaf) {
+                cancelAnimationFrame(catchUpRaf);
+                catchUpRaf = 0;
+            }
+            if (!agentHist.advance(source, place.at, playing)) { // a catch-up continues next frame
+                if (!catchUpRaf) catchUpRaf = requestAnimationFrame(() => {
+                    catchUpRaf = 0;
+                    try { update(); } catch (error) { fail(error); }
+                });
+                seek.value = elapsed;
+                time.value = elapsed.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
+                return;
             }
         } else {
             cancelCatchUp();
-            if (agentHist) agentHist.capturing = false;
+            if (agentHist) agentHist.pause();
             source.show(place.at, playing);
         }
         const layout = agentSplit && source === recording
