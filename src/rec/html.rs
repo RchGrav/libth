@@ -21,6 +21,8 @@ const MARKUP: &str = include_str!("../../web/player.html");
 const INFLATE: &str = include_str!("../../web/fzstd.js");
 const READER: &str = include_str!("../../web/reader.js");
 const LINES: &str = include_str!("../../web/lines.js");
+const AGENT: &str = include_str!("../../web/agent.js");
+const AGENT_VIEW: &str = include_str!("../../web/agent_view.js");
 const PLAYER: &str = include_str!("../../web/player.js");
 /// The Zstandard level of the lines when the export gives none. Why 9 and
 /// not 19, the level a chunk of moves is compressed at: a chunk is
@@ -184,6 +186,6 @@ impl Recording {
             io(base64(out, &bytes))?;
             io(out.write_all(b"</script>\n"))?;
         }
-        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{LINES}\n{PLAYER}</script>\n</section>\n"))
+        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{LINES}\n{AGENT}\n{AGENT_VIEW}\n{PLAYER}</script>\n</section>\n"))
     }
 }
