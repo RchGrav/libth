@@ -115,23 +115,27 @@ function makeFrame(rows, cols, lines) {
     };
 
     // Simulate 10 upward scrolls of 2 rows each (= 20 rows, nearly 3 full
-    // 7-row screens!) all inside a single 62.5 ms beat at t=1.0.
+    // 7-row screens!) all inside a single 62.5 ms beat at t=1.0, using
+    // full-screen scroll bounds (top=0, bottom=9 > splitY=7).
     for (let step = 0; step < 10; step++) {
         const before = mk(step * 2);
-        hist.onRowScroll(0, 6, 2, 1.0, before.f, before.glyphs);
+        hist.onRowScroll(0, rows - 1, 2, [0, 0, 16, step * 10], 1.0, before.f, before.glyphs);
     }
     assert.strictEqual(hist.committed.length, 20, 'all 20 scrolled rows inside one beat must be captured');
     assert.strictEqual(hist.committed[0].key, 'msg-0');
     assert.strictEqual(hist.committed[19].key, 'msg-19');
+    // Replaying an already-seen op position must produce 0 duplicates.
+    hist.onRowScroll(0, rows - 1, 2, [0, 0, 16, 90], 1.0, mk(18).f, mk(18).glyphs);
+    assert.strictEqual(hist.committed.length, 20, 'duplicate pos must be ignored');
 
-    // Add 3 more rows at t=2.0, then seek backward to t=1.5 -> trims only t=2.0 rows.
+    // Add 3 more rows at t=2.0, then seek backward via trimToPos -> trims only t=2.0 rows.
     const f2 = mk(20);
-    hist.onRowScroll(0, 6, 3, 2.0, f2.f, f2.glyphs);
+    hist.onRowScroll(0, rows - 1, 3, [0, 0, 32, 0], 2.0, f2.f, f2.glyphs);
     const l1 = detectSplit(f2.f, f2.glyphs, null);
-    hist.update(2.0, f2.f, f2.glyphs, l1);
+    hist.update(2.0, f2.f, f2.glyphs, l1, [0, 0, 32, 1]);
     assert.strictEqual(hist.committed.length, 23);
 
-    hist.update(1.5, f2.f, f2.glyphs, l1);
+    hist.update(1.5, f2.f, f2.glyphs, l1, [0, 0, 24, 0]);
     assert.strictEqual(hist.committed.length, 20);
     assert.strictEqual(hist.committed[19].key, 'msg-19');
 }
@@ -178,25 +182,12 @@ function makeFrame(rows, cols, lines) {
     function makeMockDom() {
         class MockEl {
             constructor(tag) {
-                this.tag = tag;
-                this.children = [];
-                this.style = {};
-                this.dataset = {};
-                this._text = '';
-                this.clears = 0;
-                this.headRemoves = 0;
-                this.tailRemoves = 0;
+                Object.assign(this, {tag, children: [], style: {}, dataset: {}, _text: '', clears: 0, headRemoves: 0, tailRemoves: 0});
             }
             get childElementCount() { return this.children.length; }
             get firstChild() { return this.children[0] || null; }
             get lastChild() { return this.children[this.children.length - 1] || null; }
-            set textContent(v) {
-                this._text = v;
-                if (v === '') {
-                    this.children.length = 0;
-                    this.clears++;
-                }
-            }
+            set textContent(v) { this._text = v; if (v === '') { this.children.length = 0; this.clears++; } }
             get textContent() { return this._text; }
             appendChild(node) {
                 if (node.tag === '#frag') {
@@ -209,8 +200,8 @@ function makeFrame(rows, cols, lines) {
                 return node;
             }
             remove() {
-                if (!this.parent) return;
                 const p = this.parent;
+                if (!p) return;
                 const idx = p.children.indexOf(this);
                 if (idx === 0) p.headRemoves++;
                 else if (idx === p.children.length - 1) p.tailRemoves++;
@@ -219,17 +210,9 @@ function makeFrame(rows, cols, lines) {
             }
             querySelector() { return new MockEl('canvas'); }
         }
-        global.document = {
-            createElement: tag => new MockEl(tag),
-            createDocumentFragment: () => new MockEl('#frag'),
-        };
+        global.document = {createElement: tag => new MockEl(tag), createDocumentFragment: () => new MockEl('#frag')};
         const nodes = new Map();
-        const root = {
-            querySelector: sel => {
-                if (!nodes.has(sel)) nodes.set(sel, new MockEl(sel));
-                return nodes.get(sel);
-            },
-        };
+        const root = {querySelector: sel => (nodes.has(sel) || nodes.set(sel, new MockEl(sel)), nodes.get(sel))};
         return {root, nodes};
     }
 
@@ -262,10 +245,9 @@ function makeFrame(rows, cols, lines) {
     assert.strictEqual(view.histEl.childElementCount, MAX_HISTORY - 2);
     const clearsBefore = view.histEl.clears;
 
-    // Two move ops of 2 rows each -> pushes 4 rows, crossing MAX_HISTORY by 2.
-    hist.onRowScroll(0, 4, 2, 100, mk(0).f, mk(0).glyphs);
-    hist.onRowScroll(0, 4, 2, 101, mk(2).f, mk(2).glyphs);
-    hist.update(101, mk(4).f, mk(4).glyphs, lay);
+    hist.onRowScroll(0, 4, 2, [0, 0, 100, 0], 100, mk(0).f, mk(0).glyphs);
+    hist.onRowScroll(0, 4, 2, [0, 0, 101, 0], 101, mk(2).f, mk(2).glyphs);
+    hist.update(101, mk(4).f, mk(4).glyphs, lay, [0, 0, 101, 1]);
     assert.strictEqual(hist.committed.length, MAX_HISTORY);
     assert.strictEqual(hist.dropped, 2);
     assert.strictEqual(hist.committed[hist.committed.length - 1].key, 'row-3');
@@ -277,7 +259,7 @@ function makeFrame(rows, cols, lines) {
     assert.strictEqual(view.histEl.lastChild.children[0].textContent, 'row-3');
 
     // Backward seek trims the 2 rows added at t=101 incrementally via tail pops.
-    hist.update(100, mk(2).f, mk(2).glyphs, lay);
+    hist.update(100, mk(2).f, mk(2).glyphs, lay, [0, 0, 100, 1]);
     assert.strictEqual(hist.committed.length, MAX_HISTORY - 2);
     assert.strictEqual(hist.dropped, 2);
     view.syncHistory(hist);
@@ -343,8 +325,9 @@ function makeFrame(rows, cols, lines) {
                 const built = mk(rowBase);
                 this.f = built.f;
                 this.glyphs = built.glyphs;
-                const at = (this.index + (this.slice * 240 + this.emitted * 40) * 62500000) / 1e9;
-                if (this.onRowScroll) this.onRowScroll(0, 6, 2, at, built.f, built.glyphs);
+                const opBeat = this.emitted * 40;
+                const at = (this.index + (this.slice * 240 + opBeat) * 62500000) / 1e9;
+                if (this.onRowScroll) this.onRowScroll(0, rows - 1, 2, [this.index, this.slice, opBeat, this.emitted], at, built.f, built.glyphs);
                 this.emitted++;
             }
         },
@@ -368,12 +351,12 @@ function makeFrame(rows, cols, lines) {
         while (!res.done) {
             calls++;
             res = hist.catchUpStep(mockRec, 119.5, 20);
-            assert.ok(calls <= 20, 'catchUpStep must terminate');
+            assert.ok(calls <= 200, 'catchUpStep must terminate');
         }
     } finally {
         Date.now = realNow;
     }
-    assert.ok(calls >= 8, `expected multi-step resumable catchUp (>=8 steps), got ${calls}`);
+    assert.ok(calls >= 20, `expected intra-slice resumable catchUp (>=20 steps), got ${calls}`);
     assert.strictEqual(hist.committed.length, 80, `all 80 scrolled rows across 8 slices must be captured, got ${hist.committed.length}`);
     assert.strictEqual(hist.committed[0].key, 'line-0');
     assert.strictEqual(hist.committed[79].key, 'line-79');
@@ -420,8 +403,11 @@ function makeFrame(rows, cols, lines) {
     assert.strictEqual(tracker.update(plain.f, plain.glyphs, 3.133).active, false);
 }
 
-// 6. Optional real exported HTML page verification.
-for (const file of process.argv.slice(2)) {
+// 6. Real exported HTML recording verification.
+if (process.argv[2] === '--real-test') {
+    const file = process.argv[3];
+    const wantCount = Number(process.argv[4]);
+    const multiBeatSec = Number(process.argv[5]);
     const page = fs.readFileSync(file, 'utf8');
     const head = JSON.parse(page.match(/data-th-head>([^<]+)</)[1]);
     const blocks = new Map();
@@ -429,12 +415,71 @@ for (const file of process.argv.slice(2)) {
         blocks.set(Number(index), new Uint8Array(Buffer.from(data, 'base64')));
     }
     const Recording = thRecording(fzstd.decompress);
-    const rec = new Recording([...blocks.keys()].sort((a, b) => a - b), s => blocks.get(s));
-    const at = head.to;
-    const frame = rec.show(at, false);
-    const layout = detectSplit(frame, rec.glyphs, null);
-    console.log(`${path.basename(file)}: ${frame.cols}x${frame.rows} -> active=${layout.active} topHeader=${layout.topHeader} splitY=${layout.splitY} splitX=${layout.splitX}`);
-    assert.strictEqual(layout.active, true, `${file} did not detect Agent mode at end of recording`);
+    const makeRec = () => new Recording([...blocks.keys()].sort((a, b) => a - b), s => blocks.get(s));
+
+    // (a) Full-screen scrolls + multi-scroll beat + 2+ slices via catchUpStep.
+    const rec1 = makeRec();
+    const h1 = new AgentHistory();
+    h1.attach(rec1);
+    let r = {done: false};
+    while (!r.done) r = h1.catchUpStep(rec1, head.to, 5, false);
+    const keys1 = h1.committed.map(x => x.key).filter(k => k.startsWith('row-'));
+    assert.strictEqual(keys1.length, wantCount, `catchUpStep captured ${keys1.length} rows, want ${wantCount}`);
+    assert.strictEqual(new Set(keys1).size, wantCount, 'catchUpStep must produce 0 duplicate rows');
+
+    // (b) Playing forward across the 15 s slice boundary with smooth=true -> 0 duplicates.
+    const rec2 = makeRec();
+    const h2 = new AgentHistory();
+    h2.attach(rec2);
+    h2.capturing = true;
+    for (let t = head.from; t <= head.to + 0.05; t += 0.05) {
+        const at = Math.min(head.to, t);
+        if (h2.needsCatchUp(rec2, at)) {
+            let sr = {done: false};
+            while (!sr.done) sr = h2.catchUpStep(rec2, at, 20, true);
+        }
+        rec2.show(at, true);
+    }
+    rec2.show(head.to, false);
+    const keys2 = h2.committed.map(x => x.key).filter(k => k.startsWith('row-'));
+    assert.strictEqual(keys2.length, wantCount, `smooth play across slice boundary captured ${keys2.length}, want ${wantCount}`);
+    assert.strictEqual(new Set(keys2).size, wantCount, 'smooth play must produce 0 duplicates');
+
+    // (c) Backward seek mid-beat during play trims undone ops and re-playing
+    // forward recaptures them with 0 duplicates.
+    h2.capturing = false;
+    rec2.show(multiBeatSec + 0.02, true); // mid-beat into the multi-scroll beat
+    h2.trimToPos(rec2.cursorPos());
+    const midCount = h2.committed.map(x => x.key).filter(k => k.startsWith('row-')).length;
+    assert.ok(midCount < wantCount, `mid-beat backward seek must trim undone rows (${midCount} < ${wantCount})`);
+    h2.capturing = true;
+    for (let t = multiBeatSec + 0.02; t <= head.to + 0.05; t += 0.02) {
+        const at = Math.min(head.to, t);
+        if (h2.needsCatchUp(rec2, at)) {
+            let sr = {done: false};
+            while (!sr.done) sr = h2.catchUpStep(rec2, at, 20, true);
+        }
+        rec2.show(at, true);
+    }
+    rec2.show(head.to, false);
+    const keys3 = h2.committed.map(x => x.key).filter(k => k.startsWith('row-'));
+    assert.strictEqual(keys3.length, wantCount, `re-play after mid-beat seek captured ${keys3.length}, want ${wantCount}`);
+    assert.strictEqual(new Set(keys3).size, wantCount, 're-play after mid-beat seek must produce 0 duplicates');
+} else {
+    for (const file of process.argv.slice(2)) {
+        const page = fs.readFileSync(file, 'utf8');
+        const head = JSON.parse(page.match(/data-th-head>([^<]+)</)[1]);
+        const blocks = new Map();
+        for (const [, index, data] of page.matchAll(/data-th-chunk="(\d+)">([^<]*)</g)) {
+            blocks.set(Number(index), new Uint8Array(Buffer.from(data, 'base64')));
+        }
+        const Recording = thRecording(fzstd.decompress);
+        const rec = new Recording([...blocks.keys()].sort((a, b) => a - b), s => blocks.get(s));
+        const frame = rec.show(head.to, false);
+        const layout = detectSplit(frame, rec.glyphs, null);
+        console.log(`${path.basename(file)}: ${frame.cols}x${frame.rows} -> active=${layout.active} topHeader=${layout.topHeader} splitY=${layout.splitY} splitX=${layout.splitX}`);
+        assert.strictEqual(layout.active, true, `${file} did not detect Agent mode at end of recording`);
+    }
 }
 
 console.log('check_agent: PASS');

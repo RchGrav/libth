@@ -317,9 +317,10 @@
                 cancelCatchUp();
                 agentHist.capturing = false;
                 source.show(place.at, playing);
+                agentHist.trimToPos(source.cursorPos());
                 agentHist.capturing = true;
             } else if (agentHist.catchingUp || agentHist.needsCatchUp(source, place.at)) {
-                const res = agentHist.catchUpStep(source, place.at, 20);
+                const res = agentHist.catchUpStep(source, place.at, 20, playing);
                 if (!res.done) {
                     if (!catchUpRaf) catchUpRaf = requestAnimationFrame(() => {
                         catchUpRaf = 0;
@@ -352,7 +353,7 @@
         frame.hidden = useAgent;
         if (agentView) agentView.el.hidden = !useAgent;
         if (useAgent) {
-            const visible = agentHist.update(place.at, source.f, source.glyphs, layout);
+            const visible = agentHist.update(place.at, source.f, source.glyphs, layout, source.cursorPos());
             agentView.render(source.f, source.glyphs, layout, agentHist, visible,
                 sideToggle.checked, size.value, elapsed, agent.extractRow);
         } else {
