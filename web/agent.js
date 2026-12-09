@@ -15,7 +15,9 @@ const thAgent = () => {
     const isPrompt = ch => ch === '>' || ch === '❯' || ch === '›';
     const MAX_HISTORY = 20000;
     const MIN_CATCHUP_STEP = 0.0625;
-    const MAX_CATCHUP_STEPS = 120;
+    const CATCHUP_BUDGET_MS = 40;
+    const MAX_CATCHUP_STEPS = 8000;
+    const FALLBACK_CATCHUP_SAMPLES = 120;
 
     function cellText(f, glyphs, row, col) {
         const layers = f.s[f.active];
@@ -101,9 +103,9 @@ const thAgent = () => {
     }
 
     // Hysteresis wrapper around detectSplit:
-    //   - Entry: requires either footer structure confirmation or 2+
-    //     consecutive split-positive frames (prevents a single transient "─"
-    //     line from auto-enabling Agent mode).
+    //   - Entry: requires either footer structure confirmation or 2+ distinct
+    //     split-positive frames (different visible signature or >= 0.25 s apart)
+    //     so a single transient "─" redrawn twice in 33 ms never auto-enables.
     //   - Active: tolerates a single redraw-glitch frame before dropping out.
     class SplitTracker {
         constructor() {
@@ -113,18 +115,38 @@ const thAgent = () => {
             this.layout = {active: false, topHeader: 0, splitY: 0, splitX: 0};
             this.hits = 0;
             this.misses = 0;
+            this.firstTime = -1;
+            this.firstSig = '';
         }
-        update(f, glyphs) {
+        update(f, glyphs, time) {
             const raw = detectSplit(f, glyphs, this.layout);
             if (raw.active) {
                 this.misses = 0;
-                this.hits++;
-                if (this.layout.active || this.hits >= 2 || hasFooterStructure(f, glyphs, raw)) {
+                if (this.layout.active || hasFooterStructure(f, glyphs, raw)) {
+                    this.hits++;
+                    this.layout = raw;
+                    return this.layout;
+                }
+                const maxCol = raw.splitX > 0 ? raw.splitX : f.cols;
+                let sig = '';
+                for (let r = raw.topHeader; r < raw.splitY; r++) {
+                    if (r > raw.topHeader) sig += '\n';
+                    sig += extractRow(f, glyphs, r, maxCol).sig;
+                }
+                const t = typeof time === 'number' ? time : 0;
+                if (this.hits === 0) {
+                    this.hits = 1;
+                    this.firstTime = t;
+                    this.firstSig = sig;
+                } else if (sig !== this.firstSig || (typeof time === 'number' && t - this.firstTime >= 0.25)) {
+                    this.hits++;
                     this.layout = raw;
                 }
                 return this.layout;
             }
             this.hits = 0;
+            this.firstTime = -1;
+            this.firstSig = '';
             if (this.layout.active) {
                 const fits = f && this.layout.splitY < f.rows && this.layout.splitX < f.cols;
                 this.misses++;
@@ -219,17 +241,31 @@ const thAgent = () => {
         // Sample intermediate recording moments on forward jumps (seeks, 4x+
         // playback, or enabling Agent mode mid-recording) so scrollback is
         // populated from intermediate frames rather than only drawn frames.
+        // Steps by 1 beat (0.0625 s) within a work budget, falling back to
+        // even spacing only for multi-hour seeks that would exceed the budget.
         catchUp(rec, fromTime, toTime, prevLayout) {
             let layout = prevLayout || null;
-            if (!rec || toTime <= fromTime + MIN_CATCHUP_STEP) return layout;
-            const span = toTime - fromTime;
-            const step = Math.max(MIN_CATCHUP_STEP, span / MAX_CATCHUP_STEPS);
+            if (!rec || toTime - fromTime < MIN_CATCHUP_STEP) return layout;
+            const startMs = Date.now();
+            let step = MIN_CATCHUP_STEP;
+            let fallback = false;
+            if ((toTime - fromTime) / MIN_CATCHUP_STEP > MAX_CATCHUP_STEPS) {
+                step = Math.max(MIN_CATCHUP_STEP, (toTime - fromTime) / FALLBACK_CATCHUP_SAMPLES);
+                fallback = true;
+            }
+            let steps = 0;
             for (let t = fromTime + step; t < toTime - 1e-6; t += step) {
                 const frame = rec.show(t, false);
                 const lay = detectSplit(frame, rec.glyphs, layout);
                 if (lay.active) {
                     layout = lay;
                     this.update(t, frame, rec.glyphs, lay);
+                }
+                steps++;
+                if (!fallback && (steps >= MAX_CATCHUP_STEPS ||
+                    ((steps & 15) === 0 && Date.now() - startMs >= CATCHUP_BUDGET_MS))) {
+                    step = Math.max(MIN_CATCHUP_STEP, (toTime - t) / FALLBACK_CATCHUP_SAMPLES);
+                    fallback = true;
                 }
             }
             return layout;
@@ -267,6 +303,9 @@ const thAgent = () => {
                     const atTop = avail0 > 0 ? matchRun(this.prevVisible, visible, anchor, 0) : {matched: 0, nonBlank: 0};
                     const stayedAtTop = atTop.matched >= min0 && (visible.length < 3 || atTop.matched >= 2);
                     if (!stayedAtTop) {
+                        let visibleNonBlank = 0;
+                        for (let i = 0; i < visible.length; i++) if (visible[i].key) visibleNonBlank++;
+                        const needNonBlank = visibleNonBlank <= 1 ? 1 : 2;
                         const needle = visible[anchor].key;
                         let shift = 0;
                         for (let k = anchor + 1; k < this.prevVisible.length; k++) {
@@ -276,7 +315,7 @@ const thAgent = () => {
                             if (visible.length >= 3 && avail < 2) continue;
                             const need = visible.length >= 3 ? Math.min(3, avail) : avail;
                             const run = matchRun(this.prevVisible, visible, anchor, s);
-                            if (run.matched >= need && (visible.length < 3 || run.matched >= 3 || run.nonBlank >= 2)) {
+                            if (run.matched >= need && run.nonBlank >= needNonBlank) {
                                 shift = s;
                                 break;
                             }

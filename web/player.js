@@ -305,7 +305,7 @@
         source = place.lines ? lines : recording;
         source.show(place.at, playing);
         const layout = agentSplit && source === recording
-            ? agentSplit.update(source.f, source.glyphs)
+            ? agentSplit.update(source.f, source.glyphs, place.at)
             : {active: false, topHeader: 0, splitY: 0, splitX: 0};
         if (layout.active && !agentUserSet && agentWrap.hidden) {
             agentToggle.checked = true;
@@ -318,7 +318,7 @@
         if (agentView) agentView.el.hidden = !useAgent;
         if (useAgent) {
             const fromTime = agentHist.lastTime < 0 ? head.from : agentHist.lastTime;
-            if (place.at - fromTime > 0.125) {
+            if (place.at - fromTime >= 0.0625) {
                 agentHist.catchUp(source, fromTime, place.at, layout);
                 source.show(place.at, playing);
             }

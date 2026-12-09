@@ -164,6 +164,15 @@ function makeFrame(rows, cols, lines) {
     const fEdit = makeFrame(rows, cols, edited);
     hist.update(6.0, fEdit.f, fEdit.glyphs, layout);
     assert.strictEqual(hist.committed.length, 0, 'bottom-line edit must not false-commit repeated "}"');
+
+    // Mostly-blank 3-row overlap ("}", "", "") when screen has >=2 non-blank rows -> 0 commits.
+    const histBlank = new AgentHistory();
+    const b1 = makeFrame(10, cols, ['alpha', 'beta', '}', '', '', 'gamma', 'delta', '─'.repeat(cols), '> ', '─'.repeat(cols)]);
+    const b2 = makeFrame(10, cols, ['}', '', '', 'omega', 'theta', 'iota', 'kappa', '─'.repeat(cols), '> ', '─'.repeat(cols)]);
+    const bLay = detectSplit(b1.f, b1.glyphs, null);
+    histBlank.update(1.0, b1.f, b1.glyphs, bLay);
+    histBlank.update(2.0, b2.f, b2.glyphs, bLay);
+    assert.strictEqual(histBlank.committed.length, 0, '3-row overlap with only 1 non-blank row must not commit');
 }
 
 // 5b. Finding 2 & 3: 20,000-row cap rollover and incremental backward seek
@@ -330,16 +339,56 @@ function makeFrame(rows, cols, lines) {
     hist.update(0, f0, mockRec.glyphs, lay);
     assert.strictEqual(hist.committed.length, 0);
 
-    // Jump straight from t=0 to t=5.0: catchUp samples intermediate frames.
-    hist.catchUp(mockRec, 0, 5.0, lay);
-    const fEnd = mockRec.show(5.0);
-    hist.update(5.0, fEnd, mockRec.glyphs, lay);
-    assert.ok(hist.committed.length >= 8, `expected >=8 committed rows after forward seek, got ${hist.committed.length}`);
-    assert.strictEqual(hist.committed[0].key, 'line-0');
+    // Jump straight from t=0 to t=64.0 (long 64s recording with 1 row scrolled every 0.5s).
+    const longRec = {
+        glyphs: [''],
+        show(t) {
+            const built = mk(Math.floor(t * 2));
+            this.glyphs = built.glyphs;
+            this.f = built.f;
+            return built.f;
+        },
+    };
+    const longHist = new AgentHistory();
+    const lf0 = longRec.show(0);
+    const lLay = detectSplit(lf0, longRec.glyphs, null);
+    longHist.update(0, lf0, longRec.glyphs, lLay);
+    longHist.catchUp(longRec, 0, 64.0, lLay);
+    const lfEnd = longRec.show(64.0);
+    longHist.update(64.0, lfEnd, longRec.glyphs, lLay);
+    assert.strictEqual(longHist.committed.length, 128, `64s seek should capture all 128 rows, got ${longHist.committed.length}`);
+    assert.strictEqual(longHist.committed[0].key, 'line-0');
+    assert.strictEqual(longHist.committed[127].key, 'line-127');
+
+    // 4x playback run at 60fps (0.067 s/frame) with 2 rows scrolled per beat (0.0625 s).
+    const fastRec = {
+        glyphs: [''],
+        show(t) {
+            const beat = Math.floor(t / 0.0625);
+            const built = mk(beat * 2);
+            this.glyphs = built.glyphs;
+            this.f = built.f;
+            return built.f;
+        },
+    };
+    const fastHist = new AgentHistory();
+    const ff0 = fastRec.show(0);
+    const fLay = detectSplit(ff0, fastRec.glyphs, null);
+    fastHist.update(0, ff0, fastRec.glyphs, fLay);
+    for (let i = 1; i <= 30; i++) {
+        const t = i * 0.067;
+        const fromT = fastHist.lastTime;
+        if (t - fromT >= 0.0625) fastHist.catchUp(fastRec, fromT, t, fLay);
+        const ff = fastRec.show(t);
+        fastHist.update(t, ff, fastRec.glyphs, fLay);
+    }
+    const wantRows = Math.floor((30 * 0.067) / 0.0625) * 2;
+    assert.strictEqual(fastHist.committed.length, wantRows, `4x playback should capture ${wantRows} rows, got ${fastHist.committed.length}`);
 }
 
-// 5e. Finding 6: SplitTracker hysteresis (no auto-enable on single transient "─",
-// and tolerates a single redraw-glitch frame once active).
+// 5e. Finding 6: SplitTracker hysteresis (no auto-enable on single transient "─"
+// or identical transient frame redrawn twice in 33 ms, and tolerates a single
+// redraw-glitch frame once active).
 {
     const tracker = new SplitTracker();
     const rows = 12, cols = 40;
@@ -353,19 +402,25 @@ function makeFrame(rows, cols, lines) {
         return `msg ${r}`;
     }));
 
-    // Single transient "─" without footer structure must NOT auto-enable.
-    assert.strictEqual(tracker.update(transient.f, transient.glyphs).active, false);
-    assert.strictEqual(tracker.update(plain.f, plain.glyphs).active, false);
+    // Identical transient "─" frame drawn twice in 33 ms must NOT auto-enable.
+    assert.strictEqual(tracker.update(transient.f, transient.glyphs, 1.0).active, false);
+    assert.strictEqual(tracker.update(transient.f, transient.glyphs, 1.033).active, false);
+    // Persisting >= 0.25 s later confirms a real split.
+    assert.strictEqual(tracker.update(transient.f, transient.glyphs, 1.30).active, true);
+    // Reset and verify single transient followed by plain stays inactive.
+    tracker.reset();
+    assert.strictEqual(tracker.update(transient.f, transient.glyphs, 2.0).active, false);
+    assert.strictEqual(tracker.update(plain.f, plain.glyphs, 2.033).active, false);
 
     // Real agent frame with footer structure activates immediately.
-    assert.strictEqual(tracker.update(agentFrame.f, agentFrame.glyphs).active, true);
+    assert.strictEqual(tracker.update(agentFrame.f, agentFrame.glyphs, 3.0).active, true);
     // Single redraw-glitch frame must be tolerated without flickering out.
-    assert.strictEqual(tracker.update(plain.f, plain.glyphs).active, true);
+    assert.strictEqual(tracker.update(plain.f, plain.glyphs, 3.033).active, true);
     // Recovery frame resets miss counter.
-    assert.strictEqual(tracker.update(agentFrame.f, agentFrame.glyphs).active, true);
+    assert.strictEqual(tracker.update(agentFrame.f, agentFrame.glyphs, 3.066).active, true);
     // Two consecutive non-split frames drop cleanly out of Agent mode.
-    assert.strictEqual(tracker.update(plain.f, plain.glyphs).active, true);
-    assert.strictEqual(tracker.update(plain.f, plain.glyphs).active, false);
+    assert.strictEqual(tracker.update(plain.f, plain.glyphs, 3.1).active, true);
+    assert.strictEqual(tracker.update(plain.f, plain.glyphs, 3.133).active, false);
 }
 
 // 6. Optional real exported HTML page verification.
