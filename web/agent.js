@@ -14,10 +14,8 @@ const thAgent = () => {
     const isVert = ch => ch === '│' || ch === '┃' || ch === '║';
     const isPrompt = ch => ch === '>' || ch === '❯' || ch === '›';
     const MAX_HISTORY = 20000;
-    const MIN_CATCHUP_STEP = 0.0625;
-    const CATCHUP_BUDGET_MS = 40;
-    const MAX_CATCHUP_STEPS = 8000;
-    const FALLBACK_CATCHUP_SAMPLES = 120;
+    const SLICE = 240;
+    const BEAT_NS = 62500000;
 
     function cellText(f, glyphs, row, col) {
         const layers = f.s[f.active];
@@ -104,8 +102,8 @@ const thAgent = () => {
 
     // Hysteresis wrapper around detectSplit:
     //   - Entry: requires either footer structure confirmation or 2+ distinct
-    //     split-positive frames (different visible signature or >= 0.25 s apart)
-    //     so a single transient "─" redrawn twice in 33 ms never auto-enables.
+    //     split-positive frames at the SAME splitY (different visible signature
+    //     or >= 0.25 s apart) so a transient or scrolling "─" never auto-enables.
     //   - Active: tolerates a single redraw-glitch frame before dropping out.
     class SplitTracker {
         constructor() {
@@ -115,6 +113,7 @@ const thAgent = () => {
             this.layout = {active: false, topHeader: 0, splitY: 0, splitX: 0};
             this.hits = 0;
             this.misses = 0;
+            this.pendingY = 0;
             this.firstTime = -1;
             this.firstSig = '';
         }
@@ -124,6 +123,7 @@ const thAgent = () => {
                 this.misses = 0;
                 if (this.layout.active || hasFooterStructure(f, glyphs, raw)) {
                     this.hits++;
+                    this.pendingY = raw.splitY;
                     this.layout = raw;
                     return this.layout;
                 }
@@ -134,8 +134,9 @@ const thAgent = () => {
                     sig += extractRow(f, glyphs, r, maxCol).sig;
                 }
                 const t = typeof time === 'number' ? time : 0;
-                if (this.hits === 0) {
+                if (this.hits === 0 || raw.splitY !== this.pendingY) {
                     this.hits = 1;
+                    this.pendingY = raw.splitY;
                     this.firstTime = t;
                     this.firstSig = sig;
                 } else if (sig !== this.firstSig || (typeof time === 'number' && t - this.firstTime >= 0.25)) {
@@ -145,6 +146,7 @@ const thAgent = () => {
                 return this.layout;
             }
             this.hits = 0;
+            this.pendingY = 0;
             this.firstTime = -1;
             this.firstSig = '';
             if (this.layout.active) {
@@ -204,71 +206,153 @@ const thAgent = () => {
         return {runs, key: key.trimEnd(), sig};
     }
 
-    function sameVisible(a, b) {
-        if (a.length !== b.length) return false;
-        for (let i = 0; i < a.length; i++) {
-            if (a[i].sig !== b[i].sig) return false;
+    function locateTime(rec, seconds) {
+        const now = Math.max(0, seconds) * 1e9;
+        let ci = 0;
+        for (let i = 0; i < rec.starts.length; i++) {
+            if (rec.starts[i] <= now) ci = i;
+            else break;
         }
-        return true;
+        const index = rec.starts[ci];
+        let slice = 0, beat = -1;
+        if (index <= now) {
+            const whole = Math.floor((now - index) / BEAT_NS);
+            const slices = rec.chunk(index).offsets.length;
+            slice = Math.floor(whole / SLICE);
+            if (slice >= slices) {
+                slice = slices - 1;
+                beat = SLICE;
+            } else {
+                beat = whole % SLICE;
+            }
+        }
+        return {ci, index, slice, beat};
     }
 
-    // Count consecutive rows matching prevVisible[anchor + shift + d] === visible[anchor + d].
-    function matchRun(prev, cur, anchor, shift) {
-        let matched = 0, nonBlank = 0;
-        while (anchor + matched < cur.length && anchor + shift + matched < prev.length) {
-            const k = cur[anchor + matched].key;
-            if (prev[anchor + shift + matched].key !== k) break;
-            if (k) nonBlank++;
-            matched++;
-        }
-        return {matched, nonBlank};
-    }
-
-    // Tracks committed scrollback rows that scroll off the top of the
-    // conversation region during forward playback, and trims cleanly on
-    // backward seeks.
+    // Exact, lossless scrollback accumulator driven by Recording.onRowScroll
+    // (op 233 upward row moves) rather than overlap heuristics or clock sampling.
+    // Supports resumable, budgeted forward catch-up across chunks/slices and
+    // exact incremental trimming on backward seeks.
     class AgentHistory {
         constructor() {
             this.reset();
         }
         reset() {
             this.committed = [];
-            this.prevVisible = [];
             this.lastTime = -1;
+            this.lastLayout = null;
             this.version = 0;
             this.dropped = 0;
+            this.capturing = false;
+            this.catchingUp = false;
+            this.curChunk = 0;
+            this.curSlice = 0;
+            this.catchUpTarget = -1;
         }
-        // Sample intermediate recording moments on forward jumps (seeks, 4x+
-        // playback, or enabling Agent mode mid-recording) so scrollback is
-        // populated from intermediate frames rather than only drawn frames.
-        // Steps by 1 beat (0.0625 s) within a work budget, falling back to
-        // even spacing only for multi-hour seeks that would exceed the budget.
-        catchUp(rec, fromTime, toTime, prevLayout) {
-            let layout = prevLayout || null;
-            if (!rec || toTime - fromTime < MIN_CATCHUP_STEP) return layout;
+        attach(rec) {
+            if (!rec) return;
+            rec.onRowScroll = (top, bottom, k, at, f, glyphs) => {
+                this.onRowScroll(top, bottom, k, at, f, glyphs);
+            };
+        }
+        cancelCatchUp() {
+            this.catchingUp = false;
+            this.catchUpTarget = -1;
+        }
+        // Called by Recording right before an upward scroll (k > 0) shifts rows
+        // [top .. top + k - 1] off the top of [top .. bottom].
+        onRowScroll(top, bottom, k, atSeconds, f, glyphs) {
+            if (!this.capturing || k <= 0) return;
+            const lay = detectSplit(f, glyphs, this.lastLayout);
+            if (!lay.active) return;
+            if (top > lay.topHeader || bottom < lay.topHeader || bottom > lay.splitY) return;
+            this.lastLayout = lay;
+            const maxCol = lay.splitX > 0 ? lay.splitX : f.cols;
+            const endRow = Math.min(bottom, lay.topHeader + k - 1);
+            let added = 0;
+            for (let r = lay.topHeader; r <= endRow; r++) {
+                const row = extractRow(f, glyphs, r, maxCol);
+                const last = this.committed.length ? this.committed[this.committed.length - 1] : null;
+                if (!row.key && (!last || !last.key)) continue;
+                this.committed.push({time: atSeconds, runs: row.runs, key: row.key, sig: row.sig});
+                added++;
+            }
+            if (added) {
+                if (this.committed.length > MAX_HISTORY) {
+                    const excess = this.committed.length - MAX_HISTORY;
+                    this.committed.splice(0, excess);
+                    this.dropped += excess;
+                }
+                this.version++;
+            }
+        }
+        // Returns true if reaching targetSeconds requires stepping across
+        // chunk/slice boundaries or catching up from an uninitialized state.
+        needsCatchUp(rec, targetSeconds) {
+            if (!rec || !rec.starts || !rec.starts.length) return false;
+            if (this.lastTime < 0) return true;
+            if (targetSeconds < this.lastTime) return false;
+            const want = locateTime(rec, targetSeconds);
+            return rec.index !== want.index || rec.slice !== want.slice;
+        }
+        // Resumable, lossless catch-up: advances `rec` through every recorded
+        // slice/beat from `lastTime` to `targetSeconds` in exact order, firing
+        // onRowScroll for every move. Pauses after `budgetMs` and returns
+        // `{done: false}` so the caller can resume on the next animation frame
+        // without ever skipping rows or falling back to sampling.
+        catchUpStep(rec, targetSeconds, budgetMs = 20) {
+            if (!rec || !rec.starts || !rec.starts.length) {
+                this.cancelCatchUp();
+                return {done: true};
+            }
+            const target = locateTime(rec, targetSeconds);
+            if (!this.catchingUp) {
+                if (this.lastTime < 0) {
+                    this.capturing = false;
+                    rec.enter(rec.starts[0], 0);
+                    this.curChunk = 0;
+                    this.curSlice = 0;
+                } else {
+                    const cur = locateTime(rec, this.lastTime);
+                    if (rec.index !== cur.index || rec.slice !== cur.slice) {
+                        this.capturing = false;
+                        rec.show(this.lastTime, false);
+                    }
+                    this.curChunk = cur.ci;
+                    this.curSlice = cur.slice;
+                }
+                this.catchingUp = true;
+            }
+            this.catchUpTarget = targetSeconds;
+            this.capturing = true;
             const startMs = Date.now();
-            let step = MIN_CATCHUP_STEP;
-            let fallback = false;
-            if ((toTime - fromTime) / MIN_CATCHUP_STEP > MAX_CATCHUP_STEPS) {
-                step = Math.max(MIN_CATCHUP_STEP, (toTime - fromTime) / FALLBACK_CATCHUP_SAMPLES);
-                fallback = true;
-            }
-            let steps = 0;
-            for (let t = fromTime + step; t < toTime - 1e-6; t += step) {
-                const frame = rec.show(t, false);
-                const lay = detectSplit(frame, rec.glyphs, layout);
-                if (lay.active) {
-                    layout = lay;
-                    this.update(t, frame, rec.glyphs, lay);
+            for (;;) {
+                if (this.curChunk > target.ci ||
+                    (this.curChunk === target.ci && this.curSlice === target.slice)) {
+                    rec.to(target.beat, 1);
+                    this.lastTime = targetSeconds;
+                    this.cancelCatchUp();
+                    return {done: true};
                 }
-                steps++;
-                if (!fallback && (steps >= MAX_CATCHUP_STEPS ||
-                    ((steps & 15) === 0 && Date.now() - startMs >= CATCHUP_BUDGET_MS))) {
-                    step = Math.max(MIN_CATCHUP_STEP, (toTime - t) / FALLBACK_CATCHUP_SAMPLES);
-                    fallback = true;
+                // Replay all remaining moves in the current slice in exact order.
+                rec.to(SLICE, 1);
+                const slices = rec.chunk(rec.starts[this.curChunk]).offsets.length;
+                if (this.curSlice + 1 < slices) {
+                    this.curSlice++;
+                } else {
+                    this.curChunk++;
+                    this.curSlice = 0;
+                }
+                if (this.curChunk >= rec.starts.length) {
+                    this.lastTime = targetSeconds;
+                    this.cancelCatchUp();
+                    return {done: true};
+                }
+                rec.enter(rec.starts[this.curChunk], this.curSlice);
+                if (budgetMs > 0 && Date.now() - startMs >= budgetMs) {
+                    return {done: false};
                 }
             }
-            return layout;
         }
         update(time, f, glyphs, layout) {
             const maxCol = layout.splitX > 0 ? layout.splitX : f.cols;
@@ -284,60 +368,8 @@ const thAgent = () => {
                     this.committed.length = keep;
                     this.version++;
                 }
-                this.prevVisible = visible;
-                this.lastTime = time;
-                return visible;
             }
-            // Static visible frame: never commit scrollback rows.
-            if (this.prevVisible.length && sameVisible(this.prevVisible, visible)) {
-                this.lastTime = time;
-                return visible;
-            }
-            if (this.prevVisible.length && visible.length) {
-                let anchor = 0;
-                while (anchor < visible.length && !visible[anchor].key) anchor++;
-                if (anchor < visible.length) {
-                    // Check whether the top rows stayed in place (shift === 0).
-                    const avail0 = Math.min(visible.length - anchor, this.prevVisible.length - anchor);
-                    const min0 = visible.length >= 3 ? Math.min(3, avail0) : avail0;
-                    const atTop = avail0 > 0 ? matchRun(this.prevVisible, visible, anchor, 0) : {matched: 0, nonBlank: 0};
-                    const stayedAtTop = atTop.matched >= min0 && (visible.length < 3 || atTop.matched >= 2);
-                    if (!stayedAtTop) {
-                        let visibleNonBlank = 0;
-                        for (let i = 0; i < visible.length; i++) if (visible[i].key) visibleNonBlank++;
-                        const needNonBlank = visibleNonBlank <= 1 ? 1 : 2;
-                        const needle = visible[anchor].key;
-                        let shift = 0;
-                        for (let k = anchor + 1; k < this.prevVisible.length; k++) {
-                            if (this.prevVisible[k].key !== needle) continue;
-                            const s = k - anchor;
-                            const avail = Math.min(visible.length - anchor, this.prevVisible.length - k);
-                            if (visible.length >= 3 && avail < 2) continue;
-                            const need = visible.length >= 3 ? Math.min(3, avail) : avail;
-                            const run = matchRun(this.prevVisible, visible, anchor, s);
-                            if (run.matched >= need && run.nonBlank >= needNonBlank) {
-                                shift = s;
-                                break;
-                            }
-                        }
-                        if (shift > 0) {
-                            for (let i = 0; i < shift; i++) {
-                                const row = this.prevVisible[i];
-                                const last = this.committed.length ? this.committed[this.committed.length - 1] : null;
-                                if (!row.key && (!last || !last.key)) continue;
-                                this.committed.push({time, runs: row.runs, key: row.key, sig: row.sig});
-                            }
-                            if (this.committed.length > MAX_HISTORY) {
-                                const excess = this.committed.length - MAX_HISTORY;
-                                this.committed.splice(0, excess);
-                                this.dropped += excess;
-                            }
-                            this.version++;
-                        }
-                    }
-                }
-            }
-            this.prevVisible = visible;
+            this.lastLayout = layout;
             this.lastTime = time;
             return visible;
         }

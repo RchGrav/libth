@@ -139,6 +139,7 @@ const thRecording = inflate => {
             // What changed since the page last drew: every row, or these rows.
             this.all = true;
             this.rows = new Uint8Array(0);
+            this.onRowScroll = null;
         }
 
         chunk(index) {
@@ -270,6 +271,11 @@ const thRecording = inflate => {
             case 233: {
                 const top = rd.var(), bottom = rd.var(), k = rd.zig();
                 if (top > bottom || bottom >= f.rows || !k || Math.abs(k) > bottom - top + 1) throw bad('scroll');
+                if (this.onRowScroll && k > 0) {
+                    const beat = this.marks[this.marks.length - 1].beat;
+                    const at = (this.index + (this.slice * SLICE + beat) * BEAT_NS) / 1e9;
+                    this.onRowScroll(top, bottom, k, at, f, this.glyphs);
+                }
                 this.big.push({top, bottom, k, gone: this.scroll(top, bottom, k)});
                 this.note(f.active, N_BIG);
                 break;
