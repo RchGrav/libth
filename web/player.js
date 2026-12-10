@@ -217,6 +217,10 @@
             if (!all && !source.rows[row]) continue;
             source.rows[row] = 0;
             const y = edgeY(row), h = edgeY(row + 1) - y, first = row * cols;
+            // Opaque, whatever the last glyph drawn: a faint glyph's alpha
+            // left here would paint this row over the old one at 0.6, and
+            // the old text would show through it.
+            ctx.globalAlpha = 1;
             ctx.fillStyle = background;
             ctx.fillRect(0, y, pixelsWide, h);
             // Paint the row's backgrounds before its glyphs so a wide glyph
