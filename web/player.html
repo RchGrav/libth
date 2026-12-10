@@ -35,7 +35,16 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
 [data-th-recording] nav div { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
 [data-th-recording] output { margin-inline-start: auto; font-variant-numeric: tabular-nums }
 [data-th-recording] [data-size]:has(:disabled) { opacity: 0.5 }
-[data-th-recording] input { display: block; width: 100%; min-width: 0; margin: 0 }
+[data-th-recording] input[type=range] { display: block; width: 100%; min-width: 0; margin: 0 }
+[data-th-recording] [data-crt]:has(:disabled) { opacity: 0.5 }
+/* The CRT look (web/crt.js): the tube's canvas over the player's, in a dark bezel. */
+[data-th-recording] canvas[data-crt] { position: absolute; inset: 0 }
+[data-th-recording] [data-crt-on] {
+    border-radius: 3% / 4%;
+    overflow: hidden;
+    box-shadow: 0 0 0 10px #0a0a0a, 0 0 28px 12px #000;
+}
+[data-th-recording] [data-crt-on] [data-cursor] { display: none }
 </style>
 <figure>
     <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i></div>
@@ -64,6 +73,7 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
             <option value="24">24</option>
             <option value="28">28</option>
         </select></label>
+        <label data-crt title="Show the recording as on an old CRT monitor"><input type="checkbox" disabled> CRT</label>
         <output>0.00 / 0.00 s</output>
     </div>
     <input type="range" aria-label="Seek" min="0" value="0" step="any" disabled>

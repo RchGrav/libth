@@ -4,10 +4,18 @@
     'use strict';
     const root = document.currentScript.parentElement;
     const selectors = ['figure', '[data-frame]', 'canvas', '[data-cursor]', 'button',
-        'select', 'input', 'output', '[role=status]', '[data-size] select'];
-    const [stage, frame, canvas, cursor, button, speed, seek, time, status, size] =
+        'select', 'input[type=range]', 'output', '[role=status]', '[data-size] select', '[data-crt] input'];
+    const [stage, frame, canvas, cursor, button, speed, seek, time, status, size, crtBox] =
         selectors.map(selector => root.querySelector(selector));
     const ctx = canvas.getContext('2d');
+    // The CRT look (web/crt.js), when the browser has WebGL. A browser may
+    // restore the box's tick when the page reloads.
+    const crt = thCrt(frame, canvas);
+    crtBox.disabled = !crt;
+    if (crt) crtBox.onchange = () => {
+        crt.set(crtBox.checked);
+        if (source) drawCursor();
+    };
     const bytes = base64 => Uint8Array.from(atob(base64), character => character.charCodeAt(0));
     const cssColor = rgb => '#' + rgb.toString(16).padStart(6, '0');
     // The page says when the recording starts and ends, in seconds from
@@ -276,14 +284,16 @@
     // The cursor's flags: 1 shown, 2 blinks, and in the next two bits its
     // shape: 0 a block, 1 an underline, 2 a bar.
     function drawCursor() {
+        if (!source || !source.f) return;
         const {cols, rows, col, row, flags} = source.f, shape = flags >> 2;
         cursor.hidden = !(flags & 1) || col >= cols || row >= rows || (flags & 2 && elapsed % 1 >= 0.5);
+        const left = col / cols, top = (row + (shape === 1 ? 0.85 : 0)) / rows;
+        const width = (shape === 2 ? 0.15 : 1) / cols, height = (shape === 1 ? 0.15 : 1) / rows;
         Object.assign(cursor.style, {
-            left: 100 * col / cols + '%',
-            top: (row + (shape === 1 ? 0.85 : 0)) * 100 / rows + '%',
-            width: (shape === 2 ? 15 : 100) / cols + '%',
-            height: (shape === 1 ? 15 : 100) / rows + '%',
+            left: 100 * left + '%', top: 100 * top + '%', width: 100 * width + '%', height: 100 * height + '%',
         });
+        // With the CRT look the tube draws the cursor, so that it bends with the text.
+        if (crt) crt.draw([left, top, left + width, top + height], !cursor.hidden);
     }
 
     // While it plays, a beat's moves are spread across the beat's time, in
@@ -376,7 +386,11 @@
         try { update(); } catch (error) { fail(error); }
     };
     new ResizeObserver(() => {
-        if (!lines) return draw(true);
+        if (!lines) {
+            draw(true);
+            drawCursor();
+            return;
+        }
         resize();
         try { update(); } catch (error) { fail(error); }
     }).observe(stage);
@@ -410,6 +424,7 @@
         update();
         status.hidden = true;
         seek.disabled = speed.disabled = button.disabled = duration === 0;
+        if (crt && crtBox.checked) crtBox.onchange();
     } catch (error) {
         fail(error);
     }
