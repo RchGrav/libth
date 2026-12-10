@@ -152,9 +152,12 @@ th_status th_play_get_cell(const th_play *p, uint16_t row, uint16_t col, th_rec_
  * and the recording's screens for the rest. `theme`: 774 bytes (default
  * foreground, default background, 256 palette colors; each red, green,
  * blue), or null. from_ns == to_ns == 0: all of it. level < 0: keep the
- * chunks as the file has them, and compress the lines at level 9. */
+ * chunks as the file has them, and compress the lines at level 9.
+ * `crt`: true to open the page with the CRT view turned on.
+ * `cols`: terminal width in columns when no screen chunks exist, or 0. */
 th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, const char *title,
-                              const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level);
+                              const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level, bool crt,
+                              uint16_t cols);
 
 /* As th_play_export_html, to an open file, which stays open. progress,
  * when not null, is called with ctx and how much is done, 0 to 99 percent,
@@ -162,8 +165,8 @@ th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, 
  * compressing them can take many seconds. */
 typedef void (*th_progress_fn)(void *ctx, unsigned percent);
 th_status th_play_export_html_fd(th_play *p, th_reader *archive, int fd, const char *title,
-                                 const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level,
-                                 th_progress_fn progress, void *ctx);
+                                 const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level, bool crt,
+                                 uint16_t cols, th_progress_fn progress, void *ctx);
 /* Puts the screen of the last seek into `out`, for code that draws a
  * th_state. Its title is the recording's extra bytes. A second call with
  * the same `out` writes only the cells that changed. */

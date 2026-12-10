@@ -55,40 +55,46 @@ const thRecording = inflate => {
         while (i < end) {
             const n = rd.var(), v = rd.var();
             if (!n || n > end - i) throw bad('run');
-            a.fill(v, i, i + n);
+            if (a) a.fill(v, i, i + n);
             i += n;
         }
     }
 
-    // One keyframe. A difference needs the full keyframe it was made from.
-    function keyframe(rd, base) {
+    // One keyframe; with `skip`, skips the layers and returns `cols`.
+    function keyframe(rd, base, skip) {
         const flags = rd.byte();
-        const rows = rd.var(), cols = rd.var(), row = rd.var(), col = rd.var();
-        if (rows > 65535 || cols > 65535 || rows * cols > MAX_CELLS) throw bad('size');
-        let f;
-        if (flags & 1) f = blank(rows, cols);
-        else {
-            if (!base || base.rows !== rows || base.cols !== cols) throw bad('keyframe');
-            f = clone(base);
-        }
-        Object.assign(f, {active: flags >> 1 & 1, flags: flags >> 3 & 15, row, col});
-        if (flags & 4) f.extra = rd.take(rd.var()).slice();
-        for (const layers of f.s) for (const a of layers) {
-            if (flags & 1) {
-                runs(rd, a, 0, a.length);
-                continue;
+        const rows = rd.var(), cols = rd.var(), row = rd.var(), col = rd.var(), len = rows * cols;
+        if (rows > 65535 || cols > 65535 || len > MAX_CELLS) throw bad('size');
+        let f = null;
+        if (!skip) {
+            if (flags & 1) f = blank(rows, cols);
+            else {
+                if (!base || base.rows !== rows || base.cols !== cols) throw bad('keyframe');
+                f = clone(base);
             }
-            for (let pos = 0; pos < a.length;) {
+            Object.assign(f, {active: flags >> 1 & 1, flags: flags >> 3 & 15, row, col});
+        }
+        if (flags & 4) { const ex = rd.take(rd.var()); if (f) f.extra = ex.slice(); }
+        for (let k = 0; k < 2 * LAYERS; k++) {
+            const a = f ? f.s[k < LAYERS ? 0 : 1][k % LAYERS] : null;
+            if (flags & 1) { runs(rd, a, 0, len); continue; }
+            for (let pos = 0; pos < len;) {
                 pos += rd.var();
-                if (pos > a.length) throw bad('difference');
-                if (pos === a.length) break;
+                if (pos > len) throw bad('difference');
+                if (pos === len) break;
                 const n = rd.var();
-                if (!n || n > a.length - pos) throw bad('difference');
+                if (!n || n > len - pos) throw bad('difference');
                 runs(rd, a, pos, pos + n);
                 pos += n;
             }
         }
-        return f;
+        return f || cols;
+    }
+
+    function skipOp(rd, op) {
+        if (op === 237 || op === 242) rd.take(rd.var());
+        else if (op === 239 || op === 241) rd.byte();
+        else for (let k = op === 233 ? 3 : op === 226 || op === 238 ? 2 : op >= 228 && op <= 236 ? 1 : 0; k > 0; k--) rd.var();
     }
 
     // One chunk record: 32 bytes of lead-in, then the body and its trailer.
@@ -150,6 +156,38 @@ const thRecording = inflate => {
             }
             this.chunks.set(index, c);
             return c;
+        }
+
+        // Terminal width at `seconds`, caching each chunk's keyframes and
+        // resize moves on first read without seeking or altering state.
+        width(seconds = 0) {
+            if (!this.starts.length) return 0;
+            if (!this.widths) this.widths = new Map();
+            const now = Math.max(0, seconds) * 1e9;
+            let start = this.starts[0];
+            for (const s of this.starts) if (s <= now) start = s;
+            let list = this.widths.get(start);
+            if (!list) {
+                const c = this.chunk(start);
+                list = [];
+                for (let s = 0; s < c.offsets.length; s++) {
+                    const rd = new Rd(c.raw, c.offsets[s], s + 1 < c.offsets.length ? c.offsets[s + 1] : c.bodyLength);
+                    let beat = 0;
+                    list.push([start + s * SLICE * BEAT_NS, keyframe(rd, null, true)]);
+                    while (rd.i < rd.end) {
+                        const op = rd.byte();
+                        if (op === 243) break;
+                        if (op === 224) beat++;
+                        else if (op === 225) beat += rd.var();
+                        else if (op === 238) { rd.var(); list.push([start + (s * SLICE + beat) * BEAT_NS, rd.var()]); }
+                        else skipOp(rd, op);
+                    }
+                }
+                this.widths.set(start, list);
+            }
+            let w = list[0][1];
+            for (const [t, cols] of list) if (t <= now) w = cols;
+            return w;
         }
 
         // The full keyframe of a slice, kept: the keyframes after it are
@@ -343,9 +381,7 @@ const thRecording = inflate => {
                     if (inside) n++;
                     continue;
                 }
-                if (op === 237 || op === 242) rd.take(rd.var());
-                else if (op === 239 || op === 241) rd.byte();
-                else for (let k = op === 233 ? 3 : op === 226 || op === 238 ? 2 : op >= 228 && op <= 236 && op !== 233 ? 1 : 0; k > 0; k--) rd.var();
+                skipOp(rd, op);
                 if (!inside) n++;
             }
             return n;

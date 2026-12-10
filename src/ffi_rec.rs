@@ -437,7 +437,7 @@ pub type th_progress_fn = Option<unsafe extern "C" fn(ctx: *mut std::ffi::c_void
 /// `progress`, when not null, is called with `ctx` as the export goes.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)] // the C call's arguments
-pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, progress: th_progress_fn, ctx: *mut std::ffi::c_void) -> c_int {
+pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, crt: bool, cols: u16, progress: th_progress_fn, ctx: *mut std::ffi::c_void) -> c_int {
     use std::os::fd::FromRawFd;
     code((|| {
         let p = unique(p)?;
@@ -452,20 +452,20 @@ pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, archive: *mut t
                 f(ctx, percent)
             }
         };
-        export(p, archive, &mut out, title, theme, from_ns, to_ns, level, progress.is_some().then_some(&report as &dyn Fn(u32)))?;
+        export(p, archive, &mut out, title, theme, from_ns, to_ns, level, crt, cols, progress.is_some().then_some(&report as &dyn Fn(u32)))?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }
 
 #[allow(clippy::too_many_arguments)] // the C call's arguments, passed on
-unsafe fn export(p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, progress: Option<&dyn Fn(u32)>) -> Result<()> {
+unsafe fn export(p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, crt: bool, cols: u16, progress: Option<&dyn Fn(u32)>) -> Result<()> {
     let title = if title.is_null() { "" } else { CStr::from_ptr(title).to_str().map_err(|_| Error::InvalidArg)? };
     let mut colors = Theme::default();
     if !theme.is_null() {
         let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
         colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
     }
-    let what = Export { title, theme: &colors, range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)), level: (level >= 0).then_some(level), page: true, progress };
+    let what = Export { title, theme: &colors, range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)), level: (level >= 0).then_some(level), page: true, crt, cols: (cols > 0).then_some(cols), progress };
     match archive.as_mut() {
         Some(a) => p.recording.export_html_with_lines(&what, &mut a.r, out),
         None => p.recording.export_html(&what, out),
@@ -478,12 +478,15 @@ unsafe fn export(p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io
 /// foreground, the default background, then 256 palette colors, each red,
 /// green, blue), or null for the xterm palette. `from_ns == to_ns == 0`:
 /// all of it. `level < 0`: keep the chunks as the file has them.
+/// `crt`: true to open the page with the CRT view turned on. `cols`: terminal
+/// width in columns when no screen chunks exist, or 0 for none.
 #[no_mangle]
-pub unsafe extern "C" fn th_play_export_html(p: *mut th_play, archive: *mut th_reader, page: *const c_char, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int) -> c_int {
+#[allow(clippy::too_many_arguments)] // the C call's arguments
+pub unsafe extern "C" fn th_play_export_html(p: *mut th_play, archive: *mut th_reader, page: *const c_char, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, crt: bool, cols: u16) -> c_int {
     code((|| {
         let p = unique(p)?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path(page)?).map_err(|_| Error::Io)?);
-        export(p, archive, &mut out, title, theme, from_ns, to_ns, level, None)?;
+        export(p, archive, &mut out, title, theme, from_ns, to_ns, level, crt, cols, None)?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }

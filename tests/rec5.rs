@@ -419,7 +419,7 @@ fn the_page_reader_shows_what_the_rust_reader_shows() {
     // Between the parts the screen is the first part's last.
     assert_eq!(both.seek(later - 50_000_000_000, None).unwrap(), shots.last().unwrap().1);
     let mut page = Vec::new();
-    let what = Export { title: "a <test>", theme: &Theme::default(), range_ns: None, level: None, page: true, progress: None };
+    let what = Export { title: "a <test>", theme: &Theme::default(), range_ns: None, level: None, page: true, crt: false, cols: None, progress: None };
     Recording::open(&path).unwrap().export_html(&what, &mut page).unwrap();
     let (html, want) = (temp("page.html"), temp("page.want"));
     fs::write(&html, &page).unwrap();
@@ -447,4 +447,41 @@ fn the_page_reader_shows_what_the_rust_reader_shows() {
     for p in [path, html, want] {
         let _ = fs::remove_file(p);
     }
+}
+
+#[test]
+fn html_export_crt_checkbox_and_font_sizes() {
+    let path = temp("crt.th5");
+    let mut fr = FileRecorder::create(&path, 24, 80, 1_000, 1).unwrap();
+    fr.recorder().write(1_000, 0, 0, &[CellIn { text: b"hi", ..Default::default() }]).unwrap();
+    fr.finish(1_000 + BEAT_NS).unwrap();
+
+    let mut off_page = Vec::new();
+    let off = Export { title: "plain", theme: &Theme::default(), range_ns: None, level: None, page: true, crt: false, cols: None, progress: None };
+    Recording::open(&path).unwrap().export_html(&off, &mut off_page).unwrap();
+    let off_html = String::from_utf8(off_page).unwrap();
+    assert!(off_html.contains("<input type=\"checkbox\" disabled> CRT"));
+    assert!(!off_html.contains("<input type=\"checkbox\" checked disabled> CRT"));
+
+    let mut on_page = Vec::new();
+    let on = Export { title: "crt", theme: &Theme::default(), range_ns: None, level: None, page: true, crt: true, cols: None, progress: None };
+    Recording::open(&path).unwrap().export_html(&on, &mut on_page).unwrap();
+    let on_html = String::from_utf8(on_page).unwrap();
+    assert!(on_html.contains("<input type=\"checkbox\" checked disabled> CRT"));
+
+    for opt in [
+        "<option value=\"fit\">Fit</option>",
+        "<option value=\"14\" selected>14</option>",
+        "<option value=\"32\">32</option>",
+        "<option value=\"36\">36</option>",
+        "<option value=\"40\">40</option>",
+        "<option value=\"48\">48</option>",
+        "<option value=\"56\">56</option>",
+        "<option value=\"64\">64</option>",
+        "<option value=\"72\">72</option>",
+        "<option value=\"96\">96</option>",
+    ] {
+        assert!(on_html.contains(opt), "missing font size option: {opt}");
+    }
+    let _ = fs::remove_file(path);
 }

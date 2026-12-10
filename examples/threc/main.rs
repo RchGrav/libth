@@ -135,7 +135,7 @@ fn run() -> Result<i32, String> {
     recorder.finish(end).map_err(|e| format!("cannot write {}: {e:?}", file.display()))?;
 
     let title = format!("{} — terminal recording", command.join(" "));
-    let what = Export { title: &title, theme: &Theme::default(), range_ns: None, level: None, page: true, progress: None };
+    let what = Export { title: &title, theme: &Theme::default(), range_ns: None, level: None, page: true, crt: false, cols: None, progress: None };
     let mut out = std::io::BufWriter::new(std::fs::File::create(&page).map_err(|e| format!("cannot write {}: {e}", page.display()))?);
     let mut recording = Recording::open(&file).map_err(|e| format!("cannot read {}: {e:?}", file.display()))?;
     recording.export_html(&what, &mut out).map_err(|e| format!("cannot write {}: {e:?}", page.display()))?;

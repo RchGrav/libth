@@ -2064,6 +2064,39 @@ calls that read its files, shows what a refresh adds; the end that may be
 kept is the header while no chunk has closed, and after a clean finish it
 is the end of the chunk, before the list.
 
+### A24. HTML export CRT option and web player font sizes (`src/rec/html.rs`, `src/ffi_rec.rs`, `web/`)
+
+Reason. Callers exporting an HTML page need to choose whether the page opens
+with the CRT (cathode-ray tube) view turned on. Viewers playing line
+recordings on large screens also need larger font sizes and a Fit choice that
+scales the recording's own width to the player.
+
+HTML export. `Export` gains `crt: bool` and `cols: Option<u16>`. When `crt`
+is true, `export_html` and `export_html_with_lines` write the CRT checkbox
+with `checked`, so `web/player.js` turns on the CRT view at load when WebGL
+is available and leaves the plain view otherwise. `export_html` and
+`export_html_with_lines` also emit `"widths":[[seconds,cols],...]` in
+`data-th-head` from the exported chunks' keyframes and resize moves
+projected onto `[from, to]`, falling back to `cols` when no screen chunks
+exist. `th_play_export_html` and `th_play_export_html_fd` (`th_rec.h`) take
+`bool crt` and `uint16_t cols` (0 for none).
+
+Font sizes. The web player's font-size menu (`web/player.html`) adds `32`,
+`36`, `40`, `48`, `56`, `64`, `72`, and `96` plus `Fit`, keeping `14`
+selected by default. Fixed sizes stay fixed regardless of viewport width.
+`Fit` chooses the largest font size between 8 px and 96 px at which the
+terminal width in effect at the current playback time fills the player's
+width, and recomputes on viewport resize or terminal width change.
+`Recording.width(seconds)` caches each chunk's keyframe and resize widths
+without seeking; when neither `data-th-head` `widths` nor screen chunks give
+a width, `Fit` falls back to the widest line via `Lines.maxWidth`.
+
+Tests. `tests/rec5.rs`: exported HTML has the CRT checkbox `checked` with
+`crt: true` and unchecked with `crt: false`, carries the added font-size
+options, and records width changes across resizes, post-resize clips, and
+chunkless exports with or without `cols`. `tests/ffi_rec.c`: calls
+`th_play_export_html` with both `false` and `true`.
+
 ### Status of the build (§19.2)
 
 | Phase | What | State |

@@ -71,6 +71,11 @@ pub struct Export<'a> {
     pub level: Option<i32>,
     /// False: only the `<section>` that plays, to put in a page of your own.
     pub page: bool,
+    /// True: open the page with the CRT view turned on.
+    pub crt: bool,
+    /// Terminal width in columns when the recording has no screen chunks
+    /// (for example a plain shell recording); None leaves Fit to the widest line.
+    pub cols: Option<u16>,
     /// Called with how much of the export is done, 0 to 99 percent, as it
     /// rises; None for no report.
     pub progress: Option<&'a dyn Fn(u32)>,
@@ -130,18 +135,55 @@ impl Recording {
         let mut i = 0;
         while i < keep.len() {
             let record = self.record(keep[i])?;
-            if let Some((base, _)) = Chunk::parse(&record)?.0.base() {
+            let chunk = Chunk::parse(&record)?.0;
+            if let Some((base, _)) = chunk.base() {
                 if !keep.contains(&base) {
                     keep.push(base);
                 }
             }
-            records.push((keep[i], match what.level {
-                Some(level) => pack(&Chunk::parse(&record)?.0.record()?, level)?,
+            let widths = chunk.widths()?;
+            let packed = match what.level {
+                Some(level) => pack(&chunk.record()?, level)?,
                 None => record,
-            }));
+            };
+            records.push((keep[i], widths, packed));
             i += 1;
         }
         records.sort_by_key(|r| r.0);
+
+        // Project width changes onto [from, to], falling back to `what.cols`
+        // when no chunk covers the range start (e.g. a plain shell recording).
+        let mut initial = None;
+        let mut changes = Vec::new();
+        let mut first_chunk_cols = None;
+        for (_, ws, _) in &records {
+            for &(t, w) in ws {
+                if w == 0 {
+                    continue;
+                }
+                if first_chunk_cols.is_none() {
+                    first_chunk_cols = Some(w);
+                }
+                if t <= from {
+                    initial = Some(w);
+                } else if t <= to {
+                    changes.push((t, w));
+                }
+            }
+        }
+        let mut widths: Vec<(u64, u16)> = Vec::new();
+        let start_cols = initial.or_else(|| what.cols.filter(|&c| c > 0)).or(first_chunk_cols);
+        if let Some(w) = start_cols {
+            widths.push((from, w));
+        }
+        for (t, w) in changes {
+            if widths.last().is_some_and(|&(pt, _)| pt == t) {
+                widths.pop();
+            }
+            if widths.last().is_none_or(|&(_, prev)| prev != w) {
+                widths.push((t, w));
+            }
+        }
 
         let seconds = |ns: u64| (ns - origin) as f64 / 1e9;
         let mut theme = Vec::with_capacity(6 + 768);
@@ -151,11 +193,28 @@ impl Recording {
         if what.page {
             io(write!(out, "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<body data-th-standalone>\n", escape(what.title)))?;
         }
-        io(out.write_all(MARKUP.as_bytes()))?;
+        if what.crt {
+            let checked = MARKUP.replacen(
+                "<input type=\"checkbox\" disabled> CRT",
+                "<input type=\"checkbox\" checked disabled> CRT",
+                1,
+            );
+            io(out.write_all(checked.as_bytes()))?;
+        } else {
+            io(out.write_all(MARKUP.as_bytes()))?;
+        }
         io(write!(out, "<script type=\"application/json\" data-th-head>{{\"from\":{},\"to\":{},\"theme\":\"", seconds(from), seconds(to)))?;
         io(base64(out, &theme))?;
-        io(out.write_all(b"\"}</script>\n"))?;
-        for (start, record) in &records {
+        io(out.write_all(b"\""))?;
+        if !widths.is_empty() {
+            io(out.write_all(b",\"widths\":["))?;
+            for (idx, &(t, w)) in widths.iter().enumerate() {
+                io(write!(out, "{}[{},{}]", if idx == 0 { "" } else { "," }, seconds(t), w))?;
+            }
+            io(out.write_all(b"]"))?;
+        }
+        io(out.write_all(b"}</script>\n"))?;
+        for (start, _, record) in &records {
             // The chunk's start, in nanoseconds from the recording's first moment.
             io(write!(out, "<script type=\"application/octet-stream\" data-th-chunk=\"{}\">", start - origin))?;
             io(base64(out, record))?;

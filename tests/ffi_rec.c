@@ -175,7 +175,8 @@ int main(int argc, char **argv) {
     CHECK(th_state_get_cell(state, 0, 1, 10, &sc) == TH_OK && sc.role == TH_ROLE_EMPTY);
     th_state_destroy(state);
     CHECK(th_play_refresh(p) == TH_OK && th_play_seek(p, end, false) == TH_OK);
-    CHECK(th_play_export_html(p, NULL, page, "from C", NULL, 0, 0, 19) == TH_OK);
+    CHECK(th_play_export_html(p, NULL, page, "from C", NULL, 0, 0, 19, false, 0) == TH_OK);
+    CHECK(th_play_export_html(p, NULL, page, "from C", NULL, 0, 0, 19, true, 80) == TH_OK);
     th_play_close(p);
     if (spool(file) != 0 || through_calls(file) != 0) return 1;
     puts("ok");

@@ -150,6 +150,58 @@ impl Frame {
         }
         Ok(f)
     }
+
+    /// Skips one keyframe and returns its column count without allocating.
+    pub(crate) fn skip(rd: &mut Rd) -> Result<u16> {
+        let flags = rd.byte()?;
+        let full = flags & 1 != 0;
+        let rows = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+        let cols = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+        let _crow = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+        let _ccol = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+        let cells = usize::from(rows) * usize::from(cols);
+        if cells > MAX_CELLS {
+            return Err(Error::Corrupt);
+        }
+        if flags & 4 != 0 {
+            let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+            rd.take(n)?;
+        }
+        for _ in 0..2 * LAYERS {
+            if full {
+                skip_runs(rd, cells)?;
+            } else {
+                skip_diff(rd, cells)?;
+            }
+        }
+        Ok(cols)
+    }
+}
+
+fn skip_runs(rd: &mut Rd, len: usize) -> Result<()> {
+    let mut i = 0;
+    while i < len {
+        let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+        rd.var32()?;
+        i = i.checked_add(n).filter(|&e| n > 0 && e <= len).ok_or(Error::Corrupt)?;
+    }
+    Ok(())
+}
+
+fn skip_diff(rd: &mut Rd, len: usize) -> Result<()> {
+    let mut pos = 0;
+    while pos < len {
+        let skip = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+        pos = pos.checked_add(skip).filter(|&p| p <= len).ok_or(Error::Corrupt)?;
+        if pos == len {
+            break;
+        }
+        let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+        let end = pos.checked_add(n).filter(|&e| n > 0 && e <= len).ok_or(Error::Corrupt)?;
+        skip_runs(rd, n)?;
+        pos = end;
+    }
+    Ok(())
 }
 
 fn put_runs(out: &mut Vec<u8>, vals: &[u32]) {
