@@ -12,6 +12,7 @@
     // restore the box's tick when the page reloads.
     const crt = thCrt(frame, canvas);
     crtBox.disabled = !crt;
+    if (!crt) crtBox.checked = false;
     if (crt) crtBox.onchange = () => {
         crt.set(crtBox.checked);
         if (source) drawCursor();
@@ -32,7 +33,7 @@
     // The screens (web/reader.js) and, when the page has them, the lines
     // (web/lines.js); `source` is the one that shows the current moment.
     let recording, lines, source, shown, elapsed = 0, last = null, playing = false;
-    let animation = 0, scrub = 0;
+    let animation = 0, scrub = 0, lastFitCols = 0;
 
     // A color is 0 for the default, 1 to 256 for the palette, and above
     // that a red, green and blue value plus 257.
@@ -306,6 +307,7 @@
             {lines: false, at: head.from + elapsed};
         source = place.lines ? lines : recording;
         size.disabled = source !== lines;
+        if (source === lines && size.value === 'fit' && fitCols() !== lastFitCols) resize();
         source.show(place.at, playing);
         draw();
         drawCursor();
@@ -368,16 +370,36 @@
             try { update(); } catch (error) { fail(error); }
         });
     };
+    // Columns for Fit at the current playback time: the page's width table
+    // first, else the screen chunks' width without seeking, else widest line.
+    function fitCols() {
+        const at = head.from + elapsed;
+        if (head.widths && head.widths.length) {
+            let w = head.widths[0][1];
+            for (const [t, cols] of head.widths) if (t <= at) w = cols;
+            if (w > 0) return w;
+        }
+        const w = recording ? recording.width(at) : 0;
+        return w > 0 ? w : (lines ? lines.maxWidth() : 80);
+    }
     // Lines fill the player edge to edge: as many columns and rows of the
     // font size chosen as fit, laid out again when the player or the font
     // size changes. Screens keep their own size. The font size is read
     // from the menu, which a browser may restore when the page reloads.
+    // Fixed sizes stay fixed; Fit fits the recording's width within 8..96 px.
     function cellHeight() {
-        return Number(size.value) * 1.2;
+        if (size.value !== 'fit') return Number(size.value) * 1.2;
+        const cols = fitCols();
+        const fit = stage.clientWidth ? stage.clientWidth / (cols * cellRatio) : 14 * 1.2;
+        return Math.max(8 * 1.2, Math.min(96 * 1.2, fit, stage.clientHeight || fit));
     }
     function resize() {
+        const fit = size.value === 'fit' ? fitCols() : 0;
+        lastFitCols = fit;
         const height = cellHeight(), width = height * cellRatio;
-        const cols = Math.max(1, Math.floor(stage.clientWidth / width));
+        const cols = fit
+            ? Math.max(1, Math.min(fit, Math.floor(stage.clientWidth / width + 1e-6)))
+            : Math.max(1, Math.floor(stage.clientWidth / width));
         const rows = Math.max(1, Math.floor(stage.clientHeight / height));
         if (lines.cols !== cols || lines.height !== rows) lines.resize(cols, rows);
     }

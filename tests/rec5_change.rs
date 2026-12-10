@@ -111,7 +111,7 @@ fn the_page_shows_a_change_at_once_as_the_rust_reader_does() {
     record(fr.recorder());
     fr.finish(ORIGIN + 10 * BEAT_NS).unwrap();
     let mut page = Vec::new();
-    let what = Export { title: "one change", theme: &Theme::default(), range_ns: None, level: None, page: true, progress: None };
+    let what = Export { title: "one change", theme: &Theme::default(), range_ns: None, level: None, page: true, crt: false, cols: None, progress: None };
     Recording::open(&path).unwrap().export_html(&what, &mut page).unwrap();
     fs::write(&html, &page).unwrap();
     // Every 1/200 of beats 5, 7 and 8, as a playing player shows it.

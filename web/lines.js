@@ -120,6 +120,24 @@ const thLines = () => {
             this.shown = -1;
         }
 
+        // The widest line in the recording, in columns (at least 1). Used
+        // by Fit when the page holds lines with no stored terminal width.
+        maxWidth() {
+            if (this.widest !== undefined) return this.widest;
+            let max = 1;
+            for (let line = 0; line < this.lineEdits.length; line++) {
+                let glyphs = [];
+                for (const idx of this.lineEdits[line]) {
+                    const e = this.edits[idx];
+                    glyphs = replace(glyphs, e.start, e.removed, e.glyphs);
+                    let w = 0;
+                    for (let k = 0; k < glyphs.length; k++) w += this.width[glyphs[k]];
+                    if (w > max) max = w;
+                }
+            }
+            return (this.widest = max);
+        }
+
         // Where the beat holding `ns` begins: the lines' beats count from
         // the start of their run (src/played.rs, beat_start).
         beat(ns) {
