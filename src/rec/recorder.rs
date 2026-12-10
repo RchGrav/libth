@@ -137,9 +137,17 @@ impl Recorder {
         if same {
             return Ok(false);
         }
+        let chunk = self.open.as_ref().map(|o| o.index);
         self.at(now_ns)?;
         let o = self.open.as_mut().expect("at() opens a chunk");
+        // A chunk that opened here may have its own code page (`renumber`):
+        // the numbers looked up above are the old page's, so each is looked
+        // up again.
+        let opened = chunk != Some(o.index);
         for (cell, c) in self.cells.iter_mut().zip(cells) {
+            if opened && cell[L_GLYPH] != UNDEFINED {
+                cell[L_GLYPH] = self.glyphs.find(c.text).unwrap_or(UNDEFINED);
+            }
             if cell[L_GLYPH] == UNDEFINED {
                 cell[L_GLYPH] = match self.glyphs.find(c.text) {
                     Some(g) => g, // defined by an earlier cell of this write
