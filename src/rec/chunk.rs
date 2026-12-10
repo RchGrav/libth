@@ -349,3 +349,35 @@ impl Chunk {
         Ok(f)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rec::frame::Frame;
+    use crate::rec::moves::{Glyphs, MoveWriter};
+    use crate::rec::{Cell, L_GLYPH};
+
+    /// A chunk written before the recorder fix of 4d98304 could hold, in
+    /// its first write, a character number past its own code page. The
+    /// reader draws that cell empty and plays the rest of the chunk.
+    #[test]
+    fn a_number_past_the_code_page_plays_as_an_empty_cell() {
+        let glyphs = Glyphs::default();
+        let (mut frame, mut w, mut body) = (Frame::new(1, 4), MoveWriter::default(), Vec::new());
+        MoveWriter::slice_end(&mut body); // the definitions end
+        let offsets = [body.len() as u32];
+        frame.encode_full(&mut body);
+        let cell = |g: u32| -> Cell {
+            let mut c = Cell::default();
+            c[L_GLYPH] = g;
+            c
+        };
+        let a = glyphs.find(b"a").unwrap();
+        w.write(&mut body, &mut frame, 0, 0, &[cell(glyphs.len() + 17), cell(a)]).unwrap();
+        let bytes = seal(0, None, body, &offsets, 1, &glyphs).unwrap();
+        let (c, _) = Chunk::parse(&bytes).unwrap();
+        let f = c.seek(0, None, None).expect("the chunk reads");
+        let row: Vec<u32> = (0..4).map(|col| f.screens[0].cell(f.index(0, col))[L_GLYPH]).collect();
+        assert_eq!(row, vec![0, a, 0, 0]);
+    }
+}

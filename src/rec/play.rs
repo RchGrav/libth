@@ -226,9 +226,14 @@ impl Player {
     }
 
     fn put(&mut self, f: &mut Frame, glyphs: &Glyphs, g: u32, notes: &mut Option<&mut Vec<Note>>) -> Result<()> {
-        if g >= glyphs.len() || f.cursor.0 >= f.rows || f.cursor.1 >= f.cols {
+        if f.cursor.0 >= f.rows || f.cursor.1 >= f.cols {
             return Err(Error::Corrupt);
         }
+        // A recording made before the recorder fix of 4d98304 can carry, in
+        // the first write of a chunk that has its own code page, a number
+        // from the page before it. A number past this chunk's page is drawn
+        // as an empty cell, so the rest of the chunk still plays.
+        let g = if g < glyphs.len() { g } else { 0 };
         let mut cell = self.pen.set;
         cell[L_GLYPH] = g;
         let (s, i) = (usize::from(f.active), f.index(f.cursor.0, f.cursor.1));

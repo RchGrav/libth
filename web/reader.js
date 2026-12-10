@@ -215,7 +215,10 @@ const thRecording = inflate => {
 
         put(g) {
             const f = this.f;
-            if (g >= this.glyphs.length || f.row >= f.rows || f.col >= f.cols) throw bad('write');
+            if (f.row >= f.rows || f.col >= f.cols) throw bad('write');
+            // As in src/rec/play.rs: a number past this chunk's code page,
+            // left by the recorder before 4d98304, is drawn as an empty cell.
+            if (g >= this.glyphs.length) g = 0;
             const i = f.row * f.cols + f.col, layers = f.s[f.active], pen = this.pen;
             this.note(i, layers[0][i], layers[1][i], layers[2][i], layers[3][i], layers[4][i], layers[5][i], f.active);
             layers[0][i] = g;
