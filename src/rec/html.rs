@@ -22,7 +22,44 @@ const INFLATE: &str = include_str!("../../web/fzstd.js");
 const READER: &str = include_str!("../../web/reader.js");
 const LINES: &str = include_str!("../../web/lines.js");
 const CRT: &str = include_str!("../../web/crt.js");
+const JOG: &str = include_str!("../../web/jog.js");
 const PLAYER: &str = include_str!("../../web/player.js");
+
+/// Bitmask constants for visible HTML player controls.
+pub const HTML_CTRL_PLAYBACK: u32 = 1 << 0;
+pub const HTML_CTRL_SCRUB: u32 = 1 << 1;
+pub const HTML_CTRL_SPEED: u32 = 1 << 2;
+pub const HTML_CTRL_JOG: u32 = 1 << 3;
+pub const HTML_CTRL_FONT_SIZE: u32 = 1 << 4;
+pub const HTML_CTRL_TIME: u32 = 1 << 5;
+pub const HTML_CTRL_CRT: u32 = 1 << 6;
+pub const HTML_CTRL_ALL: u32 = 0x7f;
+
+/// Initial playback, control visibility, and terminal behavior metadata for HTML export.
+#[derive(Clone, Copy)]
+pub struct HtmlOptions {
+    pub initial_speed: f64,
+    pub initial_font: Option<u16>,
+    pub controls: u32,
+    pub autoplay: bool,
+    pub loop_playback: bool,
+    pub agent_harness: bool,
+    pub mouse_reporting: bool,
+}
+
+impl Default for HtmlOptions {
+    fn default() -> Self {
+        Self {
+            initial_speed: 1.0,
+            initial_font: None,
+            controls: HTML_CTRL_ALL,
+            autoplay: false,
+            loop_playback: false,
+            agent_harness: false,
+            mouse_reporting: false,
+        }
+    }
+}
 /// The Zstandard level of the lines when the export gives none. Why 9 and
 /// not 19, the level a chunk of moves is compressed at: a chunk is
 /// compressed once, as it closes, while the lines are compressed while
@@ -100,16 +137,26 @@ fn escape(text: &str) -> String {
 impl Recording {
     /// Writes the recording's screens as HTML.
     pub fn export_html(&mut self, what: &Export, out: &mut dyn Write) -> Result<()> {
-        self.export_page(what, None::<&mut Reader<MemStorage>>, out)
+        self.export_page(what, &HtmlOptions::default(), None::<&mut Reader<MemStorage>>, out)
     }
 
     /// Writes the recording as HTML with the lines of `archive`, the
     /// version 4 archive of the same terminal on the same clock.
     pub fn export_html_with_lines<S: Storage>(&mut self, what: &Export, archive: &mut Reader<S>, out: &mut dyn Write) -> Result<()> {
-        self.export_page(what, Some(archive), out)
+        self.export_page(what, &HtmlOptions::default(), Some(archive), out)
     }
 
-    fn export_page<S: Storage>(&mut self, what: &Export, mut archive: Option<&mut Reader<S>>, out: &mut dyn Write) -> Result<()> {
+    /// Writes the recording's screens as HTML with extended player options.
+    pub fn export_html_with_options(&mut self, what: &Export, opts: &HtmlOptions, out: &mut dyn Write) -> Result<()> {
+        self.export_page(what, opts, None::<&mut Reader<MemStorage>>, out)
+    }
+
+    /// Writes the recording and archive lines as HTML with extended player options.
+    pub fn export_html_with_lines_options<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions, archive: &mut Reader<S>, out: &mut dyn Write) -> Result<()> {
+        self.export_page(what, opts, Some(archive), out)
+    }
+
+    fn export_page<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions, mut archive: Option<&mut Reader<S>>, out: &mut dyn Write) -> Result<()> {
         let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
         let origin = self.origin_ns();
         let mut end = self.end_ns()?;
@@ -193,16 +240,51 @@ impl Recording {
         if what.page {
             io(write!(out, "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<body data-th-standalone>\n", escape(what.title)))?;
         }
+        let mut markup = MARKUP.replacen(
+            "<section data-th-recording>",
+            &format!(
+                "<section data-th-recording data-bmx-agent-harness=\"{}\" data-bmx-mouse-reporting=\"{}\">",
+                if opts.agent_harness { "yes" } else { "no" },
+                if opts.mouse_reporting { "on" } else { "off" },
+            ),
+            1,
+        );
         if what.crt {
-            let checked = MARKUP.replacen(
+            markup = markup.replacen(
                 "<input type=\"checkbox\" disabled> CRT",
                 "<input type=\"checkbox\" checked disabled> CRT",
                 1,
             );
-            io(out.write_all(checked.as_bytes()))?;
-        } else {
-            io(out.write_all(MARKUP.as_bytes()))?;
         }
+        let c = opts.controls & HTML_CTRL_ALL;
+        if c == 0 {
+            markup = markup.replacen("<nav aria-label=\"Recording controls\">", "<nav aria-label=\"Recording controls\" hidden>", 1);
+        }
+        if (c & (HTML_CTRL_PLAYBACK | HTML_CTRL_SPEED | HTML_CTRL_FONT_SIZE | HTML_CTRL_CRT | HTML_CTRL_TIME)) == 0 {
+            markup = markup.replacen("<div data-controls-row>", "<div data-controls-row hidden>", 1);
+        }
+        if (c & HTML_CTRL_PLAYBACK) == 0 {
+            markup = markup.replacen("<button type=\"button\" data-playback disabled>", "<button type=\"button\" data-playback hidden disabled>", 1);
+        }
+        if (c & HTML_CTRL_SPEED) == 0 {
+            markup = markup.replacen("<label data-speed>", "<label data-speed hidden>", 1);
+        }
+        if (c & HTML_CTRL_FONT_SIZE) == 0 {
+            markup = markup.replacen("<label data-size>", "<label data-size hidden>", 1);
+        }
+        if (c & HTML_CTRL_CRT) == 0 {
+            markup = markup.replacen("<label data-crt ", "<label data-crt hidden ", 1);
+        }
+        if (c & HTML_CTRL_TIME) == 0 {
+            markup = markup.replacen("<output data-time>", "<output data-time hidden>", 1);
+        }
+        if (c & HTML_CTRL_JOG) == 0 {
+            markup = markup.replacen("<div data-bmx-jog>", "<div data-bmx-jog hidden>", 1);
+        }
+        if (c & HTML_CTRL_SCRUB) == 0 {
+            markup = markup.replacen("<input type=\"range\" data-scrub ", "<input type=\"range\" data-scrub hidden ", 1);
+        }
+        io(out.write_all(markup.as_bytes()))?;
         io(write!(out, "<script type=\"application/json\" data-th-head>{{\"from\":{},\"to\":{},\"theme\":\"", seconds(from), seconds(to)))?;
         io(base64(out, &theme))?;
         io(out.write_all(b"\""))?;
@@ -212,6 +294,21 @@ impl Recording {
                 io(write!(out, "{}[{},{}]", if idx == 0 { "" } else { "," }, seconds(t), w))?;
             }
             io(out.write_all(b"]"))?;
+        }
+        let speed = if opts.initial_speed.is_finite() { opts.initial_speed.clamp(-1000.0, 1000.0) } else { 1.0 };
+        io(write!(out, ",\"speed\":{speed},\"controls\":{c}"))?;
+        if let Some(font) = opts.initial_font {
+            if font == 0 {
+                io(out.write_all(b",\"font\":\"fit\""))?;
+            } else {
+                io(write!(out, ",\"font\":{}", font.clamp(8, 128)))?;
+            }
+        }
+        if opts.autoplay {
+            io(out.write_all(b",\"autoplay\":true"))?;
+        }
+        if opts.loop_playback {
+            io(out.write_all(b",\"loop\":true"))?;
         }
         io(out.write_all(b"}</script>\n"))?;
         for (start, _, record) in &records {
@@ -244,6 +341,6 @@ impl Recording {
             io(base64(out, &bytes))?;
             io(out.write_all(b"</script>\n"))?;
         }
-        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{LINES}\n{CRT}\n{PLAYER}</script>\n</section>\n"))
+        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{LINES}\n{CRT}\n{JOG}\n{PLAYER}</script>\n</section>\n"))
     }
 }

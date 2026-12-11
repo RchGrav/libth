@@ -3,9 +3,10 @@
 (() => {
     'use strict';
     const root = document.currentScript.parentElement;
-    const selectors = ['figure', '[data-frame]', 'canvas', '[data-cursor]', 'button',
-        'select', 'input[type=range]', 'output', '[role=status]', '[data-size] select', '[data-crt] input'];
-    const [stage, frame, canvas, cursor, button, speed, seek, time, status, size, crtBox] =
+    const selectors = ['figure', '[data-frame]', 'canvas', '[data-cursor]', '[data-playback]',
+        '[data-speed] select', '[data-scrub]', '[data-time]', '[role=status]', '[data-size] select',
+        '[data-crt] input', '[data-jog]', '[data-jog-speed]'];
+    const [stage, frame, canvas, cursor, button, speed, seek, time, status, size, crtBox, jogSlider, jogSpeed] =
         selectors.map(selector => root.querySelector(selector));
     const ctx = canvas.getContext('2d');
     // The CRT look (web/crt.js), when the browser has WebGL. A browser may
@@ -30,10 +31,44 @@
     const background = rgb(3);
     root.style.setProperty('--terminal-bg', background);
     const duration = Math.max(0, head.to - head.from);
+    const loopPlayback = Boolean(head.loop);
+    const autoplay = Boolean(head.autoplay);
+    const mouseReporting = root.dataset.bmxMouseReporting === 'on';
+    const agentHarness = root.dataset.bmxAgentHarness === 'yes';
+    stage.addEventListener('wheel', event => {
+        if (mouseReporting || source !== lines || !duration) return;
+        const delta = Math.sign(event.deltaY) * (agentHarness ? 0.125 : 0.0625);
+        if (!delta) return;
+        stop();
+        elapsed = Math.max(0, Math.min(duration, elapsed + delta));
+        try { update(); } catch (error) { fail(error); }
+        event.preventDefault();
+    }, {passive: false});
     // The screens (web/reader.js) and, when the page has them, the lines
     // (web/lines.js); `source` is the one that shows the current moment.
     let recording, lines, source, shown, elapsed = 0, last = null, playing = false;
     let animation = 0, scrub = 0, lastFitCols = 0;
+    const jog = thJog(jogSlider, jogSpeed, speed, (rate, fromJog) => {
+        if (rate === 0) {
+            if (playing) stop();
+            return;
+        }
+        if (fromJog && !playing && duration > 0) start();
+    });
+    const initialSpeed = typeof head.speed === 'number' && Number.isFinite(head.speed) ? head.speed : 1;
+    jog.setRate(initialSpeed, false);
+    if (head.font === 0 || head.font === 'fit') {
+        size.value = 'fit';
+    } else if (typeof head.font === 'number' && head.font >= 8 && head.font <= 128) {
+        const key = String(Math.round(head.font));
+        if (![...size.options].some(o => o.value === key)) {
+            const opt = document.createElement('option');
+            opt.value = key;
+            opt.textContent = key;
+            size.appendChild(opt);
+        }
+        size.value = key;
+    }
 
     // A color is 0 for the default, 1 to 256 for the palette, and above
     // that a red, green and blue value plus 257.
@@ -315,6 +350,17 @@
         time.value = elapsed.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
     }
 
+    function start() {
+        const rate = jog.rate();
+        if (rate === 0 || duration === 0) return;
+        if (elapsed === duration && rate > 0) elapsed = 0;
+        if (elapsed === 0 && rate < 0) elapsed = duration;
+        last = null;
+        playing = true;
+        button.textContent = 'Pause';
+        animation = requestAnimationFrame(tick);
+    }
+
     function stop() {
         playing = false;
         cancelAnimationFrame(animation);
@@ -324,6 +370,7 @@
     function fail(error) {
         stop();
         seek.disabled = speed.disabled = button.disabled = size.disabled = true;
+        jog.setDisabled(true);
         status.hidden = false;
         status.textContent = 'Could not play this recording.';
         console.error(error);
@@ -334,13 +381,22 @@
             // A frame's time is when the frame began, which can be earlier
             // than the click that started playback, so the first frame sets
             // the clock.
-            const rate = Number(speed.value);
+            const rate = jog.rate();
+            if (rate === 0) {
+                stop();
+                return;
+            }
             elapsed = Math.max(0, Math.min(duration, elapsed + (now - (last ?? now)) / 1000 * rate));
             last = now;
             update();
             if (rate > 0 ? elapsed === duration : elapsed === 0) {
-                stop();
-                update(); // the whole of the last beat
+                if (loopPlayback && duration > 0) {
+                    elapsed = rate > 0 ? 0 : duration;
+                    last = now;
+                } else {
+                    stop();
+                    update(); // the whole of the last beat
+                }
             }
             if (playing) animation = requestAnimationFrame(tick);
         } catch (error) {
@@ -353,12 +409,8 @@
             stop();
             return;
         }
-        if (elapsed === duration && Number(speed.value) > 0) elapsed = 0;
-        if (elapsed === 0 && Number(speed.value) < 0) elapsed = duration;
-        last = null;
-        playing = true;
-        button.textContent = 'Pause';
-        animation = requestAnimationFrame(tick);
+        if (jog.rate() === 0) jog.setRate(1, false);
+        start();
     };
     // One seek a display frame, to where the slider is then: a drag sends
     // input events faster than a frame of a busy recording can be drawn.
@@ -386,12 +438,12 @@
     // font size chosen as fit, laid out again when the player or the font
     // size changes. Screens keep their own size. The font size is read
     // from the menu, which a browser may restore when the page reloads.
-    // Fixed sizes stay fixed; Fit fits the recording's width within 8..96 px.
+    // Fixed sizes stay fixed; Fit fits the recording's width within 8..128 px.
     function cellHeight() {
         if (size.value !== 'fit') return Number(size.value) * 1.2;
         const cols = fitCols();
         const fit = stage.clientWidth ? stage.clientWidth / (cols * cellRatio) : 14 * 1.2;
-        return Math.max(8 * 1.2, Math.min(96 * 1.2, fit, stage.clientHeight || fit));
+        return Math.max(8 * 1.2, Math.min(128 * 1.2, fit, stage.clientHeight || fit));
     }
     function resize() {
         const fit = size.value === 'fit' ? fitCols() : 0;
@@ -446,7 +498,9 @@
         update();
         status.hidden = true;
         seek.disabled = speed.disabled = button.disabled = duration === 0;
+        jog.setDisabled(duration === 0);
         if (crt && crtBox.checked) crtBox.onchange();
+        if (autoplay && duration > 0 && jog.rate() !== 0) start();
     } catch (error) {
         fail(error);
     }

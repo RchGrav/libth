@@ -36,7 +36,12 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
 [data-th-recording] output { margin-inline-start: auto; font-variant-numeric: tabular-nums }
 [data-th-recording] [data-size]:has(:disabled) { opacity: 0.5 }
 [data-th-recording] input[type=range] { display: block; width: 100%; min-width: 0; margin: 0 }
+[data-th-recording] [hidden] { display: none !important }
 [data-th-recording] [data-crt]:has(:disabled) { opacity: 0.5 }
+[data-th-recording] [data-bmx-jog] { display: grid; gap: 2px; min-width: 0 }
+[data-th-recording] [data-jog-head] { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #bbb }
+[data-th-recording] [data-jog-speed] { margin: 0; font-variant-numeric: tabular-nums; color: #eee }
+[data-th-recording] [data-jog-ticks] { display: flex; justify-content: space-between; font-size: 10px; color: #888; font-variant-numeric: tabular-nums; user-select: none }
 /* The CRT look (web/crt.js): the tube's canvas over the player's, in a dark bezel. */
 [data-th-recording] canvas[data-crt] { position: absolute; inset: 0 }
 [data-th-recording] [data-crt-on] {
@@ -52,9 +57,9 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
     <noscript>Enable JavaScript to play this recording.</noscript>
 </figure>
 <nav aria-label="Recording controls">
-    <div>
-        <button type="button" disabled>Play</button>
-        <label>Speed <select disabled>
+    <div data-controls-row>
+        <button type="button" data-playback disabled>Play</button>
+        <label data-speed>Speed <select disabled>
             <option value="-2">−2×</option>
             <option value="-1">−1×</option>
             <option value="0.25">0.25×</option>
@@ -65,6 +70,7 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
         </select></label>
         <label data-size>Font size <select disabled>
             <option value="fit">Fit</option>
+            <option value="8">8</option>
             <option value="10">10</option>
             <option value="12">12</option>
             <option value="14" selected>14</option>
@@ -81,9 +87,16 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
             <option value="64">64</option>
             <option value="72">72</option>
             <option value="96">96</option>
+            <option value="112">112</option>
+            <option value="128">128</option>
         </select></label>
         <label data-crt title="Show the recording as on an old CRT monitor"><input type="checkbox" disabled> CRT</label>
-        <output>0.00 / 0.00 s</output>
+        <output data-time>0.00 / 0.00 s</output>
     </div>
-    <input type="range" aria-label="Seek" min="0" value="0" step="any" disabled>
+    <div data-bmx-jog>
+        <div data-jog-head><span>Reverse</span><output data-jog-speed>Speed: +1.000×</output><span>Forward</span></div>
+        <input type="range" data-jog aria-label="Playback jog speed" min="-1" max="1" value="0.5" step="any" disabled>
+        <div data-jog-ticks aria-hidden="true"><span>−1000×</span><span>−100×</span><span>−10×</span><span>−1×</span><span>−.1×</span><span>−.01×</span><span>0</span><span>.01×</span><span>.1×</span><span>1×</span><span>10×</span><span>100×</span><span>1000×</span></div>
+    </div>
+    <input type="range" data-scrub aria-label="Seek" min="0" value="0" step="any" disabled>
 </nav>
