@@ -159,6 +159,29 @@ th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, 
                               const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level, bool crt,
                               uint16_t cols);
 
+/* Bitmask of visible controls in an exported HTML player. */
+#define TH_HTML_CTRL_PLAYBACK  (1u << 0)
+#define TH_HTML_CTRL_SCRUB     (1u << 1)
+#define TH_HTML_CTRL_SPEED     (1u << 2)
+#define TH_HTML_CTRL_JOG       (1u << 3)
+#define TH_HTML_CTRL_FONT_SIZE (1u << 4)
+#define TH_HTML_CTRL_TIME      (1u << 5)
+#define TH_HTML_CTRL_CRT       (1u << 6)
+#define TH_HTML_CTRL_ALL       0x7fu
+
+/* Export options for th_play_export_html_opts_fd. */
+typedef struct {
+    double initial_speed;  /* initial playback rate in [-1000, 1000] */
+    uint16_t initial_font; /* 0 for Fit, else 8..128 */
+    uint16_t cols;         /* fallback terminal width in columns, or 0 */
+    uint32_t controls;     /* bitmask of TH_HTML_CTRL_* */
+    bool crt;              /* open with CRT view enabled */
+    bool autoplay;         /* start playback automatically */
+    bool loop;             /* loop playback at end/start */
+    bool agent_harness;    /* data-bmx-agent-harness="yes"|"no" */
+    bool mouse_reporting;  /* data-bmx-mouse-reporting="on"|"off" */
+} th_html_export_opts;
+
 /* As th_play_export_html, to an open file, which stays open. progress,
  * when not null, is called with ctx and how much is done, 0 to 99 percent,
  * each call higher than the last: reading a busy terminal's lines and
@@ -167,6 +190,9 @@ typedef void (*th_progress_fn)(void *ctx, unsigned percent);
 th_status th_play_export_html_fd(th_play *p, th_reader *archive, int fd, const char *title,
                                  const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level, bool crt,
                                  uint16_t cols, th_progress_fn progress, void *ctx);
+th_status th_play_export_html_opts_fd(th_play *p, th_reader *archive, int fd, const char *title,
+                                      const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level,
+                                      const th_html_export_opts *opts, th_progress_fn progress, void *ctx);
 /* Puts the screen of the last seek into `out`, for code that draws a
  * th_state. Its title is the recording's extra bytes. A second call with
  * the same `out` writes only the cells that changed. */
