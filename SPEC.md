@@ -2097,6 +2097,40 @@ options, and records width changes across resizes, post-resize clips, and
 chunkless exports with or without `cols`. `tests/ffi_rec.c`: calls
 `th_play_export_html` with both `false` and `true`.
 
+### A25. HTML export options, configurable controls, font sizes to 128, exponential jog control, and terminal metadata (`src/rec/html.rs`, `src/ffi_html.rs`, `include/th_rec.h`, `web/`)
+
+Reason. Embedded HTML recordings need configurable initial playback state
+(speed, font size, autoplay, loop, and CRT view), independently hideable
+controls that take zero layout space when omitted, font sizes up to 128 px
+for high-DPI displays, continuous bidirectional exponential speed control,
+and neutral terminal behavior metadata for the player.
+
+C and Rust interfaces. `HtmlOptions` (`src/rec/html.rs`) and
+`th_html_export_opts` (`include/th_rec.h`, `src/ffi_html.rs`) carry
+`initial_speed` (`-1000.0..=1000.0`), `initial_font` (`0` for `Fit`, or
+`8..=128`), `cols`, a `controls` bitmask (`TH_HTML_CTRL_PLAYBACK`,
+`TH_HTML_CTRL_SCRUB`, `TH_HTML_CTRL_SPEED`, `TH_HTML_CTRL_JOG`,
+`TH_HTML_CTRL_FONT_SIZE`, `TH_HTML_CTRL_TIME`, `TH_HTML_CTRL_CRT`, and
+`TH_HTML_CTRL_ALL`), `crt`, `autoplay`, `loop`, `agent_harness`, and
+`mouse_reporting`. `th_play_export_html_opts_fd` exports to an open file
+descriptor using these options; `th_play_export_html` and
+`th_play_export_html_fd` keep their signatures and use defaults.
+
+Web player. `web/player.html` extends the font-size menu to `8..128` plus
+`Fit`, and `web/player.js` raises the `Fit` cap from 96 px to 128 px and
+inserts custom initial font sizes in sorted numeric order. Omitted controls
+receive the `hidden` attribute (`display: none !important`), and `<nav>` is
+hidden when all controls are omitted. `web/jog.js` adds a horizontal
+bidirectional exponential jog slider with `0` (pause) at center and
+`magnitude = 10 ^ (-3 + 6 * position)` outward for reverse (`-1000×` to
+`-0.001×`) and forward (`+0.001×` to `+1000×`) playback, synchronized with
+the speed dropdown. `<section data-th-recording>` carries neutral
+`data-agent-harness="yes|no"` and `data-mouse-reporting="on|off"` attributes.
+
+Tests. `web/check_jog.js` checks exponential jog math and control sync.
+`cargo test`, `cargo clippy --all-targets -- -D warnings`, and
+`cargo build --lib --target wasm32-unknown-unknown` verify the crate.
+
 ### Status of the build (§19.2)
 
 | Phase | What | State |

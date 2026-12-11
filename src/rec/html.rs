@@ -23,6 +23,7 @@ const READER: &str = include_str!("../../web/reader.js");
 const LINES: &str = include_str!("../../web/lines.js");
 const CRT: &str = include_str!("../../web/crt.js");
 const JOG: &str = include_str!("../../web/jog.js");
+const SHAPES: &str = include_str!("../../web/shapes.js");
 const PLAYER: &str = include_str!("../../web/player.js");
 
 /// Bitmask constants for visible HTML player controls.
@@ -243,7 +244,7 @@ impl Recording {
         let mut markup = MARKUP.replacen(
             "<section data-th-recording>",
             &format!(
-                "<section data-th-recording data-bmx-agent-harness=\"{}\" data-bmx-mouse-reporting=\"{}\">",
+                "<section data-th-recording data-agent-harness=\"{}\" data-mouse-reporting=\"{}\">",
                 if opts.agent_harness { "yes" } else { "no" },
                 if opts.mouse_reporting { "on" } else { "off" },
             ),
@@ -341,6 +342,6 @@ impl Recording {
             io(base64(out, &bytes))?;
             io(out.write_all(b"</script>\n"))?;
         }
-        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{LINES}\n{CRT}\n{JOG}\n{PLAYER}</script>\n</section>\n"))
+        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{LINES}\n{CRT}\n{JOG}\n{SHAPES}\n{PLAYER}</script>\n</section>\n"))
     }
 }

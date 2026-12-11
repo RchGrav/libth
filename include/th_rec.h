@@ -178,8 +178,8 @@ typedef struct {
     bool crt;              /* open with CRT view enabled */
     bool autoplay;         /* start playback automatically */
     bool loop;             /* loop playback at end/start */
-    bool agent_harness;    /* data-bmx-agent-harness="yes"|"no" */
-    bool mouse_reporting;  /* data-bmx-mouse-reporting="on"|"off" */
+    bool agent_harness;    /* data-agent-harness="yes"|"no" */
+    bool mouse_reporting;  /* data-mouse-reporting="on"|"off" */
 } th_html_export_opts;
 
 /* As th_play_export_html, to an open file, which stays open. progress,
