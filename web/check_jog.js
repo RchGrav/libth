@@ -15,7 +15,7 @@ const select = {
     options,
     onchange: null,
     querySelector(sel) {
-        if (sel === 'option[data-bmx-custom]') return this.options.find(o => o.dataset.bmxCustom) || null;
+        if (sel === 'option[data-th-custom]') return this.options.find(o => o.dataset.thCustom) || null;
         return null;
     },
     appendChild(opt) {
@@ -65,7 +65,7 @@ select.onchange();
 assert.strictEqual(jog.rate(), -2);
 assert(Math.abs(Number(slider.value) - jog.rateToPos(-2)) < 1e-9);
 assert.strictEqual(readout.value, 'Speed: -2.000\u00d7');
-assert.strictEqual(select.querySelector('option[data-bmx-custom]'), null);
+assert.strictEqual(select.querySelector('option[data-th-custom]'), null);
 
 // Center pauses at 0
 slider.value = '0';

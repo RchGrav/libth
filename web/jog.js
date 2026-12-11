@@ -26,21 +26,21 @@ function thJog(slider, readout, speedSelect, onRate) {
         if (!speedSelect) return;
         let matched = false;
         for (const opt of speedSelect.options) {
-            if (opt.dataset.bmxCustom) continue;
+            if (opt.dataset.thCustom) continue;
             if (Math.abs(Number(opt.value) - rate) < 1e-9) {
                 speedSelect.value = opt.value;
                 matched = true;
                 break;
             }
         }
-        let custom = speedSelect.querySelector('option[data-bmx-custom]');
+        let custom = speedSelect.querySelector('option[data-th-custom]');
         if (matched) {
             if (custom) custom.remove();
             return;
         }
         if (!custom) {
             custom = document.createElement('option');
-            custom.dataset.bmxCustom = '1';
+            custom.dataset.thCustom = '1';
             speedSelect.appendChild(custom);
         }
         custom.value = String(rate);
