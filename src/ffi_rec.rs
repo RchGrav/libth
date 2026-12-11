@@ -13,11 +13,9 @@ use std::path::Path;
 
 use crate::cell::{Cell, Cursor, RowMeta, ROW_SPATIAL};
 use crate::ffi::{code, shared, th_state, unique};
-use crate::ffi_reader::th_reader;
 use crate::style::{Color, Style};
 use crate::rec::file::{Calls, Recording};
 use crate::rec::frame::Frame;
-use crate::rec::html::{Export, HtmlOptions, Theme};
 use crate::rec::recorder::CellIn;
 use crate::rec::receive::Receiver;
 use crate::rec::save::{recover, FileRecorder};
@@ -45,14 +43,14 @@ pub struct th_rec_rx(Receiver);
 
 /// A recording opened to play, and the screen of its last seek.
 pub struct th_play {
-    recording: Recording,
+    pub(crate) recording: Recording,
     frame: Option<Frame>,
     /// What `th_play_fill_state` last wrote, and where: the next call
     /// writes only the cells that differ.
     filled: Option<(usize, u64, Frame)>,
 }
 
-unsafe fn path<'a>(p: *const c_char) -> Result<&'a Path> {
+pub(crate) unsafe fn path<'a>(p: *const c_char) -> Result<&'a Path> {
     if p.is_null() {
         return Err(Error::InvalidArg);
     }
@@ -426,124 +424,5 @@ pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state)
         s.set_title(&f.extra)?;
         p.filled = Some((key, shown, f.clone()));
         Ok(())
-    })())
-}
-
-/// A progress report: `ctx` as given, and how much is done, 0 to 99
-/// percent, each call higher than the last.
-pub type th_progress_fn = Option<unsafe extern "C" fn(ctx: *mut std::ffi::c_void, percent: u32)>;
-
-/// As `th_play_export_html`, to an open file. The file stays open.
-/// `progress`, when not null, is called with `ctx` as the export goes.
-#[no_mangle]
-#[allow(clippy::too_many_arguments)] // the C call's arguments
-pub unsafe extern "C" fn th_play_export_html_fd(p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, crt: bool, cols: u16, progress: th_progress_fn, ctx: *mut std::ffi::c_void) -> c_int {
-    use std::os::fd::FromRawFd;
-    code((|| {
-        let p = unique(p)?;
-        if fd < 0 {
-            return Err(Error::InvalidArg);
-        }
-        // The caller owns the descriptor: it must not close here.
-        let file = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
-        let mut out = std::io::BufWriter::new(&*file);
-        let report = |percent: u32| {
-            if let Some(f) = progress {
-                f(ctx, percent)
-            }
-        };
-        export(p, archive, &mut out, title, theme, from_ns, to_ns, level, crt, cols, progress.is_some().then_some(&report as &dyn Fn(u32)))?;
-        std::io::Write::flush(&mut out).map_err(|_| Error::Io)
-    })())
-}
-
-/// `th_html_export_opts`: extended options for `th_play_export_html_opts_fd`.
-#[repr(C)]
-pub struct th_html_export_opts {
-    pub initial_speed: f64,
-    pub initial_font: u16,
-    pub cols: u16,
-    pub controls: u32,
-    pub crt: bool,
-    pub autoplay: bool,
-    pub loop_playback: bool,
-    pub agent_harness: bool,
-    pub mouse_reporting: bool,
-}
-
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn th_play_export_html_opts_fd(
-    p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8,
-    from_ns: u64, to_ns: u64, level: c_int, opts: *const th_html_export_opts,
-    progress: th_progress_fn, ctx: *mut std::ffi::c_void,
-) -> c_int {
-    use std::os::fd::FromRawFd;
-    code((|| {
-        let p = unique(p)?;
-        let opts = shared(opts)?;
-        if fd < 0 {
-            return Err(Error::InvalidArg);
-        }
-        let file = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
-        let mut out = std::io::BufWriter::new(&*file);
-        let report = |percent: u32| {
-            if let Some(f) = progress {
-                f(ctx, percent)
-            }
-        };
-        let html_opts = HtmlOptions {
-            initial_speed: opts.initial_speed,
-            initial_font: Some(opts.initial_font),
-            controls: opts.controls,
-            autoplay: opts.autoplay,
-            loop_playback: opts.loop_playback,
-            agent_harness: opts.agent_harness,
-            mouse_reporting: opts.mouse_reporting,
-        };
-        export_opts(
-            p, archive, &mut out, title, theme, from_ns, to_ns, level, opts.crt, opts.cols,
-            &html_opts, progress.is_some().then_some(&report as &dyn Fn(u32)),
-        )?;
-        std::io::Write::flush(&mut out).map_err(|_| Error::Io)
-    })())
-}
-
-#[allow(clippy::too_many_arguments)] // the C call's arguments, passed on
-unsafe fn export(p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, crt: bool, cols: u16, progress: Option<&dyn Fn(u32)>) -> Result<()> {
-    export_opts(p, archive, out, title, theme, from_ns, to_ns, level, crt, cols, &HtmlOptions::default(), progress)
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn export_opts(p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io::Write, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, crt: bool, cols: u16, opts: &HtmlOptions, progress: Option<&dyn Fn(u32)>) -> Result<()> {
-    let title = if title.is_null() { "" } else { CStr::from_ptr(title).to_str().map_err(|_| Error::InvalidArg)? };
-    let mut colors = Theme::default();
-    if !theme.is_null() {
-        let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
-        colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
-    }
-    let what = Export { title, theme: &colors, range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)), level: (level >= 0).then_some(level), page: true, crt, cols: (cols > 0).then_some(cols), progress };
-    match archive.as_mut() {
-        Some(a) => p.recording.export_html_with_lines_options(&what, opts, &mut a.r, out),
-        None => p.recording.export_html_with_options(&what, opts, out),
-    }
-}
-
-/// Writes the recording as one HTML page. `archive`: the version 4 archive
-/// of the same terminal, whose lines the page plays where the archive holds
-/// lines of text, or null for screens only. `theme`: 774 bytes (the default
-/// foreground, the default background, then 256 palette colors, each red,
-/// green, blue), or null for the xterm palette. `from_ns == to_ns == 0`:
-/// all of it. `level < 0`: keep the chunks as the file has them.
-/// `crt`: true to open the page with the CRT view turned on. `cols`: terminal
-/// width in columns when no screen chunks exist, or 0 for none.
-#[no_mangle]
-#[allow(clippy::too_many_arguments)] // the C call's arguments
-pub unsafe extern "C" fn th_play_export_html(p: *mut th_play, archive: *mut th_reader, page: *const c_char, title: *const c_char, theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, crt: bool, cols: u16) -> c_int {
-    code((|| {
-        let p = unique(p)?;
-        let mut out = std::io::BufWriter::new(std::fs::File::create(path(page)?).map_err(|_| Error::Io)?);
-        export(p, archive, &mut out, title, theme, from_ns, to_ns, level, crt, cols, None)?;
-        std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }

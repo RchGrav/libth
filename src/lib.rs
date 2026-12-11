@@ -36,6 +36,8 @@ pub mod ffi_lines;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi_calls;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
+pub mod ffi_html;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod ffi_rec;
 pub mod gop;
 pub mod journal;
