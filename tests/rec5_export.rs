@@ -106,3 +106,10 @@ fn html_export_chunkless_fallback_cols() {
 
     let _ = fs::remove_file(path);
 }
+
+#[test]
+fn web_jog_control_math_and_sync() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node").arg(root.join("web/check_jog.js")).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}

@@ -280,7 +280,7 @@ impl Recording {
             markup = markup.replacen("<output data-time>", "<output data-time hidden>", 1);
         }
         if (c & HTML_CTRL_JOG) == 0 {
-            markup = markup.replacen("<div data-bmx-jog>", "<div data-bmx-jog hidden>", 1);
+            markup = markup.replacen("<div data-th-jog>", "<div data-th-jog hidden>", 1);
         }
         if (c & HTML_CTRL_SCRUB) == 0 {
             markup = markup.replacen("<input type=\"range\" data-scrub ", "<input type=\"range\" data-scrub hidden ", 1);

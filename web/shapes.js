@@ -1,6 +1,9 @@
 // Draws box-drawing, block-element, and Braille characters as crisp vector
 // shapes so neighbouring cells meet without font gaps.
 function thShapes(ctx) {
+    // Box drawing U+2500-257F: four digits per character, the weight of its
+    // line up, down, left and right (0 none, 1 light, 2 heavy, 3 double);
+    // dashes for the diagonals, which the font draws.
     const boxWeights =
         '0011002211002200001100221100220000110022110022000101010202010202' +
         '0110012002100220100110022001200210101020201020201101110221011201' +
@@ -13,6 +16,10 @@ function thShapes(ctx) {
 
     const fill = (x0, y0, x1, y1) => ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
 
+    // Straight box lines in the cell at (x, y), w by h device pixels; s is
+    // the light line's thickness. A light or heavy line ends at a double
+    // line across it: at the near line of a double line that runs on, at
+    // the far line of one that turns.
     function drawBox(weights, x, y, w, h, s) {
         const [up, down, left, right] = Array.from(weights, Number);
         const [U, D, L, R] = [up, down, left, right].map(weight => weight === 3);
@@ -48,6 +55,8 @@ function thShapes(ctx) {
         }
     }
 
+    // Rounded corners U+256D-2570: a quarter circle from the middle of one
+    // cell edge to the middle of the next, meeting the straight lines.
     function drawArc(code, x, y, w, h, s) {
         const right = code === 0x256D || code === 0x2570, down = code === 0x256D || code === 0x256E;
         const cx = x + Math.floor((w - s) / 2) + s / 2, cy = y + Math.floor((h - s) / 2) + s / 2;
@@ -61,6 +70,7 @@ function thShapes(ctx) {
         ctx.stroke();
     }
 
+    // Block elements U+2580-259F: eighths, halves, shades, and quadrants.
     function drawBlock(code, x, y, w, h) {
         const midX = x + Math.round(w / 2), midY = y + Math.round(h / 2);
         if (code === 0x2580) fill(x, y, x + w, midY);
@@ -83,6 +93,8 @@ function thShapes(ctx) {
         }
     }
 
+    // Braille U+2800-28FF: dots 1-3 down the left, 4-6 down the right, then
+    // 7 and 8 below them, each centred in a quarter of the cell's height.
     function drawBraille(dots, x, y, w, h) {
         const column = [0, 0, 0, 1, 1, 1, 0, 1], row = [0, 1, 2, 0, 1, 2, 3, 3];
         const radius = Math.max(0.75, w / 8);
@@ -96,6 +108,10 @@ function thShapes(ctx) {
         ctx.fill();
     }
 
+    // Draws text as a shape filling its cells when it is one box-drawing,
+    // block, or Braille character, so that lines and blocks in neighbouring
+    // cells join: a font's glyphs stop short of the cell edges. False for
+    // anything else, which the font draws.
     return function drawShape(text, x, y, w, h, s) {
         if (text.length !== 1) return false;
         const code = text.charCodeAt(0);

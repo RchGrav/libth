@@ -1,8 +1,8 @@
 //! The C interface for recording format 5: `include/th_rec.h`.
 //!
-//! A host records with `th_rec`, plays with `th_play`, and exports a page
-//! with `th_play_export_html`. Every call returns a `th_status`; a null
-//! pointer where one is needed is `TH_ERR_INVALID_ARG`, never a crash.
+//! A host records with `th_rec` and plays with `th_play`; HTML export lives
+//! in `ffi_html.rs`. Every call returns a `th_status`; a null pointer where
+//! one is needed is `TH_ERR_INVALID_ARG`, never a crash.
 
 #![allow(non_camel_case_types)]
 #![allow(clippy::missing_safety_doc)] // one rule for all of them: pointers are null or valid, as th_rec.h says

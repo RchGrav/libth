@@ -38,10 +38,13 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
 [data-th-recording] input[type=range] { display: block; width: 100%; min-width: 0; margin: 0 }
 [data-th-recording] [hidden] { display: none !important }
 [data-th-recording] [data-crt]:has(:disabled) { opacity: 0.5 }
-[data-th-recording] [data-bmx-jog] { display: grid; gap: 2px; min-width: 0 }
+[data-th-recording] [data-th-jog] { display: grid; gap: 2px; min-width: 0 }
 [data-th-recording] [data-jog-head] { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #bbb }
 [data-th-recording] [data-jog-speed] { margin: 0; font-variant-numeric: tabular-nums; color: #eee }
-[data-th-recording] [data-jog-ticks] { display: flex; justify-content: space-between; font-size: 10px; color: #888; font-variant-numeric: tabular-nums; user-select: none }
+[data-th-recording] [data-jog-ticks] { position: relative; height: 14px; font-size: 10px; color: #888; font-variant-numeric: tabular-nums; user-select: none }
+[data-th-recording] [data-jog-ticks] span { position: absolute; transform: translateX(-50%); white-space: nowrap }
+[data-th-recording] [data-jog-ticks] span:first-child { transform: none }
+[data-th-recording] [data-jog-ticks] span:last-child { transform: translateX(-100%) }
 /* The CRT look (web/crt.js): the tube's canvas over the player's, in a dark bezel. */
 [data-th-recording] canvas[data-crt] { position: absolute; inset: 0 }
 [data-th-recording] [data-crt-on] {
@@ -93,10 +96,10 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
         <label data-crt title="Show the recording as on an old CRT monitor"><input type="checkbox" disabled> CRT</label>
         <output data-time>0.00 / 0.00 s</output>
     </div>
-    <div data-bmx-jog>
-        <div data-jog-head><span>Reverse</span><output data-jog-speed>Speed: +1.000×</output><span>Forward</span></div>
+    <div data-th-jog>
+        <div data-jog-head><span>Reverse (−1000×..−.001×)</span><output data-jog-speed>Speed: +1.000×</output><span>Forward (.001×..1000×)</span></div>
         <input type="range" data-jog aria-label="Playback jog speed" min="-1" max="1" value="0.5" step="any" disabled>
-        <div data-jog-ticks aria-hidden="true"><span>−1000×</span><span>−100×</span><span>−10×</span><span>−1×</span><span>−.1×</span><span>−.01×</span><span>−.001×</span><span>0</span><span>.001×</span><span>.01×</span><span>.1×</span><span>1×</span><span>10×</span><span>100×</span><span>1000×</span></div>
+        <div data-jog-ticks aria-hidden="true"><span style="left:0%">−1000×</span><span style="left:8.33%">−100×</span><span style="left:16.67%">−10×</span><span style="left:25%">−1×</span><span style="left:33.33%">−.1×</span><span style="left:41.67%">−.01×</span><span style="left:50%">0</span><span style="left:58.33%">.01×</span><span style="left:66.67%">.1×</span><span style="left:75%">1×</span><span style="left:83.33%">10×</span><span style="left:91.67%">100×</span><span style="left:100%">1000×</span></div>
     </div>
     <input type="range" data-scrub aria-label="Seek" min="0" value="0" step="any" disabled>
 </nav>
