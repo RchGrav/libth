@@ -2,8 +2,8 @@
 //! part of a beat a player has reached, and stepping back from notes.
 
 use super::frame::Frame;
-use super::moves::{check_scroll, scroll_apply, Glyphs, Pen, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_ONE, OP_SCREEN, OP_SCROLL, OP_SET, OP_SLICE, PAGE};
-use super::{unzig, Cell, Rd, LAYERS, L_GLYPH};
+use super::moves::{check_scroll, scroll_apply, Glyphs, Pen, BLANK_SENTINEL, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_ONE, OP_SCREEN, OP_SCROLL, OP_SET, OP_SLICE, PAGE};
+use super::{unzig, Cell, Rd, LAYERS, L_BG, L_GLYPH};
 use crate::{Error, Result};
 
 /// What a player keeps to step backward: what each move replaced. It is
@@ -227,9 +227,14 @@ impl Player {
             OP_REPEAT => {
                 let g = self.pen.last.ok_or(Error::Corrupt)?;
                 for _ in 0..rd.var32()? {
-                    self.put(f, glyphs.len(), g, &mut notes)?;
+                    if g == BLANK_SENTINEL {
+                        self.put_blank(f, &mut notes)?;
+                    } else {
+                        self.put(f, glyphs.len(), g, &mut notes)?;
+                    }
                 }
             }
+            OP_BLANK => self.put_blank(f, &mut notes)?,
             OP_PAGE => self.pen.page = rd.var32()?,
             OP_GLYPH => {
                 let g = rd.var32()?;
@@ -263,6 +268,21 @@ impl Player {
             }
             _ => return Err(Error::Corrupt),
         }
+        Ok(())
+    }
+
+    fn put_blank(&mut self, f: &mut Frame, notes: &mut Option<&mut Vec<Note>>) -> Result<()> {
+        if f.cursor.0 >= f.rows || f.cursor.1 >= f.cols {
+            return Err(Error::Corrupt);
+        }
+        let cell = [0, 0, self.pen.set[L_BG], 0, 0, 0];
+        let (s, i) = (usize::from(f.active), f.index(f.cursor.0, f.cursor.1));
+        if let Some(v) = notes.as_deref_mut() {
+            v.push(Note::Cell { screen: f.active, index: i as u32, old: f.screens[s].cell(i) });
+        }
+        f.screens[s].set(i, &cell);
+        f.cursor.1 += 1;
+        self.pen.last = Some(BLANK_SENTINEL);
         Ok(())
     }
 

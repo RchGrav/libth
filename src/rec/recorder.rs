@@ -74,8 +74,12 @@ impl Recorder {
     /// `origin_ns`: when the recording starts. Chunks sit on a four-minute
     /// grid from there.
     pub fn new(rows: u16, cols: u16, origin_ns: u64) -> Recorder {
+        let frame = Frame::new(rows, cols);
+        let mut motion = MotionStage::new(rows, cols);
+        motion.enabled = true;
+        motion.hashes.recompute_from_frame(&frame);
         Recorder {
-            frame: Frame::new(rows, cols),
+            frame,
             glyphs: Glyphs::default(),
             w: MoveWriter::default(),
             origin_ns,
@@ -85,7 +89,7 @@ impl Recorder {
             closed: Vec::new(),
             cells: Vec::new(),
             one: One::No,
-            motion: MotionStage::new(rows, cols),
+            motion,
         }
     }
 

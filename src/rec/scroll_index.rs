@@ -72,6 +72,31 @@ impl ScrollIndex {
         out
     }
 
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut rd = super::Rd::new(bytes);
+        let count = usize::try_from(rd.var()?).map_err(|_| crate::Error::Corrupt)?;
+        let mut entries = Vec::with_capacity(count.min(65536));
+        let mut prev_ns = 0u64;
+        for _ in 0..count {
+            let dt = rd.var()?;
+            prev_ns = prev_ns.checked_add(dt).ok_or(crate::Error::Corrupt)?;
+            let move_index = rd.var32()?;
+            let flags = rd.byte()?;
+            let screen = flags & 1;
+            let explicit = (flags & 2) != 0;
+            let has_wrap = (flags & 4) != 0;
+            let top = u16::try_from(rd.var()?).map_err(|_| crate::Error::Corrupt)?;
+            let bottom = u16::try_from(rd.var()?).map_err(|_| crate::Error::Corrupt)?;
+            let k = i32::try_from(super::unzig(rd.var()?)).map_err(|_| crate::Error::Corrupt)?;
+            let wrap_bits = if has_wrap { rd.var()? } else { 0 };
+            entries.push(ScrollRef { time_ns: prev_ns, move_index, screen, top, bottom, k, explicit, wrap_bits });
+        }
+        if !rd.end() {
+            return Err(crate::Error::Corrupt);
+        }
+        Ok(Self { entries })
+    }
+
     pub fn encoded_sizes(&self, zstd_level: i32) -> Result<(usize, usize)> {
         let raw = self.encode();
         let comp = compress(&raw, zstd_level)?.map_or(raw.len(), |v| v.len());

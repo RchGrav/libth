@@ -13,8 +13,12 @@
 //! While nothing changes, nothing is written: no slice, no chunk.
 
 use super::frame::Frame;
-use super::moves::{Glyphs, FIRST_DEFINED, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SLICE};
+use super::moves::{Glyphs, FIRST_DEFINED, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SLICE};
 use super::play::{moves_in_beat, Note, Player};
+#[cfg(not(target_arch = "wasm32"))]
+use super::scroll_index::{ScrollIndex, ScrollRef};
+#[cfg(not(target_arch = "wasm32"))]
+use super::scrollback::scan_chunk_scrolls;
 use super::{put_var, Rd, CHUNK_SLICES, SLICE_BEATS};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::zstd_native::{compress, decompress};
@@ -22,7 +26,8 @@ use crate::zstd_native::{compress, decompress};
 use crate::zstd_web::decompress;
 use crate::{Error, Result, BEAT_NS};
 
-const MAGIC: &[u8; 4] = b"THK5";
+const MAGIC_V5: &[u8; 4] = b"THK5";
+const MAGIC_V6: &[u8; 4] = b"THK6";
 /// Magic, time, the base's time and slice, the map, the length
 /// uncompressed, the codec, the length stored.
 pub(crate) const LEAD_IN: usize = 4 + 8 + 8 + 1 + 2 + 4 + 1 + 4;
@@ -32,9 +37,14 @@ const ZSTD: u8 = 1;
 /// The largest chunk a reader accepts, uncompressed.
 const MAX_RAW: usize = 1 << 30;
 
-/// Makes the record of a finished chunk: the lead-in, then the body and
-/// its trailer, not compressed.
+/// Makes the record of a finished Format 6 (`THK6`) chunk: the lead-in,
+/// then the body and its trailer (glyphs, slice offsets, and scroll index),
+/// not compressed.
 pub(crate) fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], map: u16, glyphs: &Glyphs) -> Result<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let scroll_bytes = scan_chunk_scrolls(start_ns, &body, offsets).encode();
+    #[cfg(target_arch = "wasm32")]
+    let scroll_bytes: Vec<u8> = vec![0];
     let mut raw = body;
     let body_len = raw.len();
     put_var(&mut raw, u64::from(glyphs.len() - FIRST_DEFINED));
@@ -47,10 +57,12 @@ pub(crate) fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offset
     for off in offsets {
         raw.extend_from_slice(&off.to_le_bytes());
     }
+    raw.extend_from_slice(&u32::try_from(scroll_bytes.len()).map_err(|_| Error::BudgetExceeded)?.to_le_bytes());
+    raw.extend_from_slice(&scroll_bytes);
     raw.extend_from_slice(&u32::try_from(raw.len() - body_len).map_err(|_| Error::BudgetExceeded)?.to_le_bytes());
     let raw_len = u32::try_from(raw.len()).map_err(|_| Error::BudgetExceeded)?;
     let mut rec = Vec::with_capacity(LEAD_IN + raw.len());
-    rec.extend_from_slice(MAGIC);
+    rec.extend_from_slice(MAGIC_V6);
     rec.extend_from_slice(&start_ns.to_le_bytes());
     rec.extend_from_slice(&base.map_or(0, |(ns, _)| ns).to_le_bytes());
     rec.push(base.map_or(NO_BASE, |(_, slice)| slice));
@@ -85,6 +97,7 @@ pub fn pack(record: &[u8], level: i32) -> Result<Vec<u8>> {
 /// What a chunk's lead-in says, without reading the chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeadIn {
+    pub version: u8,
     pub start_ns: u64,
     pub base: Option<(u64, u8)>,
     /// Bit i is set when the keyframe of slice i is full.
@@ -108,9 +121,14 @@ impl LeadIn {
 
     pub fn parse(bytes: &[u8]) -> Result<LeadIn> {
         let mut rd = Rd::new(bytes);
-        if rd.take(4)? != MAGIC {
+        let magic = rd.take(4)?;
+        let version = if magic == MAGIC_V5 {
+            5
+        } else if magic == MAGIC_V6 {
+            6
+        } else {
             return Err(Error::Corrupt);
-        }
+        };
         let start_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
         let base_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
         let base = match rd.byte()? {
@@ -126,12 +144,13 @@ impl LeadIn {
         if raw_len > MAX_RAW || (map & 1 == 1) != base.is_none() {
             return Err(Error::Corrupt);
         }
-        Ok(LeadIn { start_ns, base, map, raw_len, codec, data_len })
+        Ok(LeadIn { version, start_ns, base, map, raw_len, codec, data_len })
     }
 }
 
 /// A closed chunk, read back.
 pub struct Chunk {
+    pub version: u8,
     /// The time of the chunk's first beat.
     pub start_ns: u64,
     base: Option<(u64, u8)>,
@@ -140,14 +159,27 @@ pub struct Chunk {
     offsets: Vec<u32>,
     map: u16,
     glyphs: Glyphs,
+    #[cfg(not(target_arch = "wasm32"))]
+    scrolls: ScrollIndex,
 }
 
 impl Chunk {
+    /// Format version of this chunk (`5` for `THK5`, `6` for `THK6`).
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// Spatially derived scroll index for this chunk.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn scrolls(&self) -> &[ScrollRef] {
+        &self.scrolls.entries
+    }
+
     /// Reads one chunk record from the front of `bytes`. Also gives the
     /// record's length, so the next record can be found.
     pub fn parse(bytes: &[u8]) -> Result<(Chunk, usize)> {
         let lead = LeadIn::parse(bytes)?;
-        let LeadIn { start_ns, base, map, raw_len, codec, .. } = lead;
+        let LeadIn { version, start_ns, base, map, raw_len, codec, .. } = lead;
         let data = bytes.get(LEAD_IN..lead.len()).ok_or(Error::Corrupt)?;
         let raw = match codec {
             STORED if data.len() == raw_len => data.to_vec(),
@@ -175,10 +207,36 @@ impl Chunk {
             }
             offsets.push(off);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let scrolls = if version >= 6 {
+            let slen = u32::from_le_bytes(t.take(4)?.try_into().expect("4 bytes")) as usize;
+            ScrollIndex::decode(t.take(slen)?)?
+        } else {
+            scan_chunk_scrolls(start_ns, &raw[..body_len], &offsets)
+        };
+        #[cfg(target_arch = "wasm32")]
+        if version >= 6 {
+            let slen = u32::from_le_bytes(t.take(4)?.try_into().expect("4 bytes")) as usize;
+            let _ = t.take(slen)?;
+        }
         if !t.end() || u32::from(map) >> n != 0 {
             return Err(Error::Corrupt);
         }
-        Ok((Chunk { start_ns, base, raw, body_len, offsets, map, glyphs }, lead.len()))
+        Ok((
+            Chunk {
+                version,
+                start_ns,
+                base,
+                raw,
+                body_len,
+                offsets,
+                map,
+                glyphs,
+                #[cfg(not(target_arch = "wasm32"))]
+                scrolls,
+            },
+            lead.len(),
+        ))
     }
 
     /// Reads a chunk that was never closed, from its bytes as they were
@@ -225,7 +283,20 @@ impl Chunk {
         }
         body.truncate(cut);
         let body_len = body.len();
-        Ok(Chunk { start_ns, base: leans, raw: body, body_len, offsets, map, glyphs })
+        #[cfg(not(target_arch = "wasm32"))]
+        let scrolls = scan_chunk_scrolls(start_ns, &body, &offsets);
+        Ok(Chunk {
+            version: 6,
+            start_ns,
+            base: leans,
+            raw: body,
+            body_len,
+            offsets,
+            map,
+            glyphs,
+            #[cfg(not(target_arch = "wasm32"))]
+            scrolls,
+        })
     }
 
     /// This chunk as a closed record, not compressed.
@@ -276,7 +347,7 @@ impl Chunk {
             let mut beat = 0u32;
             while !rd.end() {
                 match rd.byte()? {
-                    0..=223 | OP_NEXT_ROW | OP_BELL | OP_ONE => {}
+                    0..=223 | OP_NEXT_ROW | OP_BELL | OP_ONE | OP_BLANK => {}
                     OP_BEAT => beat = beat.checked_add(1).ok_or(Error::Corrupt)?,
                     OP_BEATS => beat = beat.checked_add(rd.var32()?).ok_or(Error::Corrupt)?,
                     OP_MOVE => {

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use super::frame::Frame;
-use super::{put_var, zig, Cell, LAYERS, L_GLYPH};
+use super::{put_var, zig, Cell, LAYERS, L_BG, L_GLYPH};
 use crate::{Error, Result};
 
 /// Characters in one page of the code page.
@@ -31,6 +31,8 @@ pub(super) const OP_SCREEN: u8 = 241; // + 0 primary, 1 alternate
 pub(super) const OP_EXTRA: u8 = 242; // + length, bytes: the state that is not cells
 pub(super) const OP_SLICE: u8 = 243; // the slice ends: a keyframe follows, or nothing
 pub(super) const OP_ONE: u8 = 244; // the moves up to the next 244 are one change
+pub(super) const OP_BLANK: u8 = 245; // normalized blank cell [0, 0, pen.bg, 0, 0, 0], preserving pen fg/attr
+pub(super) const BLANK_SENTINEL: u32 = u32::MAX;
 
 /// The longest text of one cell, as in the 33-byte cell it replaces.
 pub const MAX_TEXT: usize = 4096;
@@ -127,6 +129,7 @@ impl MoveWriter {
     fn flush(&mut self, out: &mut Vec<u8>, rep: &mut u32) {
         match (*rep, self.pen.last) {
             (0, _) | (_, None) => {}
+            (1, Some(BLANK_SENTINEL)) => out.push(OP_BLANK),
             (1, Some(g)) if g / PAGE == self.pen.page => out.push((g % PAGE) as u8),
             (n, _) => {
                 out.push(OP_REPEAT);
@@ -165,6 +168,24 @@ impl MoveWriter {
             let mut rep = 0u32;
             for k in i..end {
                 let c = &cells[k];
+                let norm_blank = c[L_GLYPH] == 0 && c[1] == 0 && c[3] == 0 && c[4] == 0 && c[5] == 0;
+                if norm_blank {
+                    if c[L_BG] != self.pen.set[L_BG] {
+                        self.flush(out, &mut rep);
+                        out.push(OP_SET + L_BG as u8 - 1);
+                        put_var(out, u64::from(c[L_BG]));
+                        self.pen.set[L_BG] = c[L_BG];
+                    }
+                    if self.pen.last == Some(BLANK_SENTINEL) {
+                        rep += 1;
+                    } else {
+                        self.flush(out, &mut rep);
+                        out.push(OP_BLANK);
+                        self.pen.last = Some(BLANK_SENTINEL);
+                    }
+                    f.screens[s].set(base + k, c);
+                    continue;
+                }
                 #[allow(clippy::needless_range_loop)] // l names the layer in three places
                 for l in 1..LAYERS {
                     if c[l] != self.pen.set[l] {

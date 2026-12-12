@@ -98,8 +98,12 @@ const thRecording = inflate => {
     }
 
     // One chunk record: 32 bytes of lead-in, then the body and its trailer.
+    // Accepts both Format 5 (THK5) and Format 6 (THK6, with scroll index trailer).
+    const BLANK_VISIBLE_ATTR = 16 | 64 | (7 << 8);
     function parseChunk(rec) {
-        if (rec.length < 32 || utf8.decode(rec.subarray(0, 4)) !== 'THK5') throw bad('chunk');
+        const magic = rec.length >= 4 ? utf8.decode(rec.subarray(0, 4)) : '';
+        if (rec.length < 32 || (magic !== 'THK5' && magic !== 'THK6')) throw bad('chunk');
+        const version = magic === 'THK6' ? 6 : 5;
         const view = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
         const start = view.getBigUint64(4, true);
         const base = rec[20] === 255 ? null : {ns: view.getBigUint64(12, true), slice: rec[20]};
@@ -122,8 +126,13 @@ const thRecording = inflate => {
             if (offset > bodyLength) throw bad('trailer');
             offsets.push(offset);
         }
+        if (version >= 6) {
+            const slen = end.getUint32(t.i, true);
+            t.take(4);
+            t.take(slen);
+        }
         if (!offsets.length || offsets.length > 16 || t.i !== t.end) throw bad('trailer');
-        return {start, base, map, raw, bodyLength, offsets, glyphs};
+        return {version, start, base, map, raw, bodyLength, offsets, glyphs};
     }
 
     // Tags of the notes: what a move replaced, kept to step backward. A
@@ -222,7 +231,7 @@ const thRecording = inflate => {
                 this.rd = new Rd(c.raw, c.offsets[slice], end);
                 this.f = keyframe(this.rd, full.frame);
             }
-            Object.assign(this, {c, index, slice, glyphs: c.glyphs, pen: [0, 0, 0, 0, 0, 0], page: 0, last: -1});
+            Object.assign(this, {c, index, slice, v6: c.version >= 6, glyphs: c.glyphs, pen: [0, 0, 0, 0, 0, 0], page: 0, last: -1});
             this.notes = new Uint32Array(1024);
             this.n = 0;
             this.big = [];
@@ -249,6 +258,22 @@ const thRecording = inflate => {
                 this.notes = next;
             }
             for (const w of words) this.notes[this.n++] = w;
+        }
+
+        putBlank() {
+            const f = this.f;
+            if (f.row >= f.rows || f.col >= f.cols) throw bad('write');
+            const i = f.row * f.cols + f.col, layers = f.s[f.active], pen = this.pen;
+            this.note(i, layers[0][i], layers[1][i], layers[2][i], layers[3][i], layers[4][i], layers[5][i], f.active);
+            layers[0][i] = 0;
+            layers[1][i] = 0;
+            layers[2][i] = pen[2];
+            layers[3][i] = 0;
+            layers[4][i] = 0;
+            layers[5][i] = 0;
+            f.col++;
+            this.last = -2;
+            this.rows[f.row] = 1;
         }
 
         put(g) {
@@ -316,8 +341,11 @@ const thRecording = inflate => {
                 break;
             }
             case 234:
-                if (this.last < 0) throw bad('repeat');
-                for (let n = rd.var(); n > 0; n--) this.put(this.last);
+                if (this.last === -1) throw bad('repeat');
+                for (let n = rd.var(); n > 0; n--) {
+                    if (this.last === -2) this.putBlank();
+                    else this.put(this.last);
+                }
                 break;
             case 235:
                 this.page = rd.var();
@@ -362,6 +390,9 @@ const thRecording = inflate => {
                 break;
             case 244: // one change begins or ends
                 this.inside = !this.inside;
+                break;
+            case 245: // Format 6 normalized blank cell preserving pen fg/attr
+                this.putBlank();
                 break;
             default:
                 throw bad('move ' + op);

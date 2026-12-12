@@ -203,6 +203,9 @@ th_status th_play_export_html_opts_fd(th_play *p, th_reader *archive, int fd, co
 th_status th_play_fill_state(th_play *p, th_state *out);
 /* Reopens the file when it has grown, or calls io again. */
 th_status th_play_refresh(th_play *p);
+/* Spatially derived scrollback over the active application's history. */
+th_status th_play_scrollback_count(th_play *p, uint64_t *rows_out);
+th_status th_play_scrollback_view(th_play *p, uint64_t scroll_up, uint32_t rows, uint32_t cols, th_state *out);
 
 #ifdef __cplusplus
 }

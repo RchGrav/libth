@@ -458,6 +458,15 @@ impl Recording {
         self.live.iter().chain(&self.cache).find(|c| c.start_ns == start_ns)
     }
 
+    pub(crate) fn chunk_for_time(&self, time_ns: u64) -> Option<&Chunk> {
+        self.live
+            .iter()
+            .chain(&self.cache)
+            .filter(|c| c.start_ns <= time_ns)
+            .max_by_key(|c| c.start_ns)
+            .or_else(|| self.live.first().or_else(|| self.cache.first()))
+    }
+
     /// Returns the code page (`Glyphs`) for the chunk covering `time_ns`.
     pub fn glyphs_at(&mut self, time_ns: u64) -> Result<&super::moves::Glyphs> {
         let start = self.prepare_chunk(time_ns)?;

@@ -20,6 +20,7 @@ use crate::rec::playhead::Playhead;
 use crate::rec::recorder::CellIn;
 use crate::rec::receive::Receiver;
 use crate::rec::save::{recover, FileRecorder};
+use crate::rec::scrollback::SpatialScrollback;
 use crate::rec::L_GLYPH;
 use crate::{Error, Result};
 
@@ -46,6 +47,7 @@ pub struct th_rec_rx(Receiver);
 pub struct th_play {
     pub(crate) recording: Recording,
     playhead: Playhead,
+    scrollback: SpatialScrollback,
     /// What `th_play_fill_state` last wrote, and where: the next call
     /// writes only the cells that differ.
     filled: Option<(usize, u64, Frame)>,
@@ -260,7 +262,12 @@ pub unsafe extern "C" fn th_rec_recover(file: *const c_char, level: c_int, recov
 pub unsafe extern "C" fn th_play_open(file: *const c_char, out: *mut *mut th_play) -> c_int {
     code((|| {
         let out = unique(out)?;
-        *out = Box::into_raw(Box::new(th_play { recording: Recording::open(path(file)?)?, playhead: Playhead::default(), filled: None }));
+        *out = Box::into_raw(Box::new(th_play {
+            recording: Recording::open(path(file)?)?,
+            playhead: Playhead::default(),
+            scrollback: SpatialScrollback::default(),
+            filled: None,
+        }));
         Ok(())
     })())
 }
@@ -279,7 +286,12 @@ pub unsafe extern "C" fn th_play_open_io(io: *const th_play_io, out: *mut *mut t
         let io = shared(io)?;
         let calls = Calls { ctx: io.ctx, size: io.size.ok_or(Error::InvalidArg)?, read_at: io.read_at.ok_or(Error::InvalidArg)? };
         let out = unique(out)?;
-        *out = Box::into_raw(Box::new(th_play { recording: Recording::from_calls(calls)?, playhead: Playhead::default(), filled: None }));
+        *out = Box::into_raw(Box::new(th_play {
+            recording: Recording::from_calls(calls)?,
+            playhead: Playhead::default(),
+            scrollback: SpatialScrollback::default(),
+            filled: None,
+        }));
         Ok(())
     })())
 }
@@ -325,6 +337,7 @@ pub unsafe extern "C" fn th_play_refresh(p: *mut th_play) -> c_int {
         let p = unique(p)?;
         if p.recording.refresh_changed()? {
             p.playhead.reset();
+            p.scrollback.reset();
             p.filled = None;
         }
         Ok(())
@@ -427,5 +440,30 @@ pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state)
         s.set_title(&f.extra)?;
         p.filled = Some((key, shown, f.clone()));
         Ok(())
+    })())
+}
+
+/// Number of spatially derived scrollback rows available to scroll upward
+/// within the active application's launch boundary.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_scrollback_count(p: *mut th_play, rows_out: *mut u64) -> c_int {
+    code((|| {
+        let p = unique(p)?;
+        p.scrollback.ensure_built(&mut p.recording, &mut p.playhead)?;
+        *unique(rows_out)? = p.scrollback.evicted_count();
+        Ok(())
+    })())
+}
+
+/// Renders the active application screen scrolled upward by `scroll_up` rows
+/// into `out`, preserving fixed headers and footers/input areas from the live screen.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_scrollback_view(
+    p: *mut th_play, scroll_up: u64, rows: u32, cols: u32, out: *mut th_state,
+) -> c_int {
+    code((|| {
+        let p = unique(p)?;
+        let s = &mut unique(out)?.state;
+        p.scrollback.fill_viewport(&mut p.recording, &mut p.playhead, scroll_up, rows, cols, s)
     })())
 }
