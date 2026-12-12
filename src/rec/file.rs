@@ -19,6 +19,8 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
 
 use super::chunk::{Chunk, LeadIn, LEAD_IN};
 use super::frame::Frame;
@@ -120,6 +122,29 @@ pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(suffix);
     PathBuf::from(s)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileStamp {
+    fn of(path: &Path) -> FileStamp {
+        match fs::metadata(path) {
+            Ok(m) => FileStamp { exists: true, len: m.len(), mtime: m.modified().ok() },
+            Err(_) => FileStamp { exists: false, len: 0, mtime: None },
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stat_all(path: &Path) -> [FileStamp; 3] {
+    [FileStamp::of(path), FileStamp::of(&beside(path, ".closing")), FileStamp::of(&beside(path, ".tail"))]
 }
 
 /// One chunk of a file: its time, where its record begins, and its map.
@@ -277,6 +302,9 @@ pub struct Recording {
     /// The file's name, to read it again when it has grown.
     #[cfg(not(target_arch = "wasm32"))]
     path: Option<PathBuf>,
+    /// Stat snapshots of `NAME`, `NAME.closing`, and `NAME.tail` at open.
+    #[cfg(not(target_arch = "wasm32"))]
+    stamps: Option<[FileStamp; 3]>,
     /// The calls it is read through, to read it again the same way.
     #[cfg(not(target_arch = "wasm32"))]
     calls: Option<Calls>,
@@ -287,9 +315,11 @@ impl Recording {
     /// still being compressed and recorded.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Recording> {
+        let stamps = stat_all(path);
         let (closing, tail) = (fs::read(beside(path, ".closing")).ok(), fs::read(beside(path, ".tail")).ok());
         let mut r = Recording::new(Src::File(io(File::open(path))?), closing.as_deref(), tail.as_deref())?;
         r.path = Some(path.to_owned());
+        r.stamps = Some(stamps);
         Ok(r)
     }
 
@@ -302,16 +332,28 @@ impl Recording {
         Ok(r)
     }
 
-    /// Reads the file again: a recording that is still being made has
-    /// grown. The screen of the last seek is no longer held; seek again.
+    /// Reads the file again if `NAME`, `NAME.closing`, or `NAME.tail` changed.
+    /// Returns `true` when reloaded, `false` when unchanged (keeping `cache`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn refresh_changed(&mut self) -> Result<bool> {
+        if let Some(path) = self.path.clone() {
+            if self.stamps == Some(stat_all(&path)) {
+                return Ok(false);
+            }
+            *self = Recording::open(&path)?;
+            return Ok(true);
+        }
+        if let Some(calls) = self.calls {
+            *self = Recording::from_calls(calls)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Reads the file again when it has grown.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn refresh(&mut self) -> Result<()> {
-        if let Some(path) = self.path.clone() {
-            *self = Recording::open(&path)?;
-        } else if let Some(calls) = self.calls {
-            *self = Recording::from_calls(calls)?;
-        }
-        Ok(())
+        self.refresh_changed().map(|_| ())
     }
 
     /// Opens a finished recording held in memory.
@@ -333,6 +375,8 @@ impl Recording {
             shown: None,
             #[cfg(not(target_arch = "wasm32"))]
             path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            stamps: None,
             #[cfg(not(target_arch = "wasm32"))]
             calls: None,
         })
@@ -405,7 +449,12 @@ impl Recording {
         Ok(record)
     }
 
-    fn chunk(&self, start_ns: u64) -> Option<&Chunk> {
+    /// Number of decompressed closed chunks currently held in memory.
+    pub fn cached_chunks(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub(crate) fn chunk(&self, start_ns: u64) -> Option<&Chunk> {
         self.live.iter().chain(&self.cache).find(|c| c.start_ns == start_ns)
     }
 
@@ -420,6 +469,19 @@ impl Recording {
         }
         self.cache.push(c);
         Ok(())
+    }
+
+    pub(crate) fn prepare_chunk(&mut self, time_ns: u64) -> Result<u64> {
+        let starts = || self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns));
+        let start = starts().rfind(|&s| s <= time_ns).or_else(|| starts().next()).ok_or(Error::NotFound)?;
+        self.fetch(start)?;
+        if let Some((ns, _)) = self.chunk(start).expect("fetched").base() {
+            self.fetch(ns)?;
+            // Fetching the base may have pushed the chunk out.
+            self.fetch(start)?;
+        }
+        self.shown = Some(start);
+        Ok(start)
     }
 
     /// The screen at a time. Before the first change it is the screen the
@@ -437,15 +499,7 @@ impl Recording {
     }
 
     fn seek_at(&mut self, time_ns: u64, spread: bool, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
-        let starts = || self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns));
-        let start = starts().rfind(|&s| s <= time_ns).or_else(|| starts().next()).ok_or(Error::NotFound)?;
-        self.fetch(start)?;
-        if let Some((ns, _)) = self.chunk(start).expect("fetched").base() {
-            self.fetch(ns)?;
-            // Fetching the base may have pushed the chunk out.
-            self.fetch(start)?;
-        }
-        self.shown = Some(start);
+        let start = self.prepare_chunk(time_ns)?;
         let c = self.chunk(start).expect("fetched");
         let base = c.base().and_then(|(ns, _)| self.chunk(ns));
         if time_ns < start {

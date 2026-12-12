@@ -20,6 +20,7 @@ pub mod frame;
 pub mod html;
 pub mod moves;
 pub mod play;
+pub mod playhead;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod page_lines;
 #[cfg(not(target_arch = "wasm32"))]

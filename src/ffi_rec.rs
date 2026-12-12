@@ -16,6 +16,7 @@ use crate::ffi::{code, shared, th_state, unique};
 use crate::style::{Color, Style};
 use crate::rec::file::{Calls, Recording};
 use crate::rec::frame::Frame;
+use crate::rec::playhead::Playhead;
 use crate::rec::recorder::CellIn;
 use crate::rec::receive::Receiver;
 use crate::rec::save::{recover, FileRecorder};
@@ -41,10 +42,10 @@ pub struct th_rec(FileRecorder);
 /// A recording made in spool mode on another machine, put together here.
 pub struct th_rec_rx(Receiver);
 
-/// A recording opened to play, and the screen of its last seek.
+/// A recording opened to play, and its stateful playhead.
 pub struct th_play {
     pub(crate) recording: Recording,
-    frame: Option<Frame>,
+    playhead: Playhead,
     /// What `th_play_fill_state` last wrote, and where: the next call
     /// writes only the cells that differ.
     filled: Option<(usize, u64, Frame)>,
@@ -259,7 +260,7 @@ pub unsafe extern "C" fn th_rec_recover(file: *const c_char, level: c_int, recov
 pub unsafe extern "C" fn th_play_open(file: *const c_char, out: *mut *mut th_play) -> c_int {
     code((|| {
         let out = unique(out)?;
-        *out = Box::into_raw(Box::new(th_play { recording: Recording::open(path(file)?)?, frame: None, filled: None }));
+        *out = Box::into_raw(Box::new(th_play { recording: Recording::open(path(file)?)?, playhead: Playhead::default(), filled: None }));
         Ok(())
     })())
 }
@@ -278,7 +279,7 @@ pub unsafe extern "C" fn th_play_open_io(io: *const th_play_io, out: *mut *mut t
         let io = shared(io)?;
         let calls = Calls { ctx: io.ctx, size: io.size.ok_or(Error::InvalidArg)?, read_at: io.read_at.ok_or(Error::InvalidArg)? };
         let out = unique(out)?;
-        *out = Box::into_raw(Box::new(th_play { recording: Recording::from_calls(calls)?, frame: None, filled: None }));
+        *out = Box::into_raw(Box::new(th_play { recording: Recording::from_calls(calls)?, playhead: Playhead::default(), filled: None }));
         Ok(())
     })())
 }
@@ -312,19 +313,21 @@ pub unsafe extern "C" fn th_play_range(p: *mut th_play, origin_ns_out: *mut u64,
 pub unsafe extern "C" fn th_play_seek(p: *mut th_play, time_ns: u64, spread: bool) -> c_int {
     code((|| {
         let p = unique(p)?;
-        p.frame = None;
-        p.frame = Some(if spread { p.recording.seek_spread(time_ns, None)? } else { p.recording.seek(time_ns, None)? });
+        p.playhead.seek(&mut p.recording, time_ns, spread)?;
         Ok(())
     })())
 }
 
-/// Reads the file again when it has grown. Seek again afterwards.
+/// Reads the file again when it has grown.
 #[no_mangle]
 pub unsafe extern "C" fn th_play_refresh(p: *mut th_play) -> c_int {
     code((|| {
         let p = unique(p)?;
-        p.frame = None;
-        p.recording.refresh()
+        if p.recording.refresh_changed()? {
+            p.playhead.reset();
+            p.filled = None;
+        }
+        Ok(())
     })())
 }
 
@@ -342,7 +345,7 @@ pub struct th_play_screen {
 #[no_mangle]
 pub unsafe extern "C" fn th_play_get_screen(p: *const th_play, out: *mut th_play_screen) -> c_int {
     code((|| {
-        let f = shared(p)?.frame.as_ref().ok_or(Error::NotFound)?;
+        let f = shared(p)?.playhead.frame().ok_or(Error::NotFound)?;
         *unique(out)? = th_play_screen { rows: f.rows, cols: f.cols, cursor_row: f.cursor.0, cursor_col: f.cursor.1, cursor_flags: f.cursor_flags, alternate: f.active };
         Ok(())
     })())
@@ -354,7 +357,7 @@ pub unsafe extern "C" fn th_play_get_screen(p: *const th_play, out: *mut th_play
 pub unsafe extern "C" fn th_play_get_cell(p: *const th_play, row: u16, col: u16, out: *mut th_rec_cell) -> c_int {
     code((|| {
         let p = shared(p)?;
-        let f = p.frame.as_ref().ok_or(Error::NotFound)?;
+        let f = p.playhead.frame().ok_or(Error::NotFound)?;
         if row >= f.rows || col >= f.cols {
             return Err(Error::InvalidArg);
         }
@@ -393,7 +396,7 @@ pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state)
     code((|| {
         let (p, key) = (unique(p)?, out as usize);
         let s = &mut unique(out)?.state;
-        let f = p.frame.as_ref().ok_or(Error::NotFound)?;
+        let f = p.playhead.frame().ok_or(Error::NotFound)?;
         let shown = p.recording.shown().ok_or(Error::NotFound)?;
         let (rows, cols) = (u32::from(f.rows), u32::from(f.cols));
         let old = p.filled.take().filter(|o| o.0 == key && o.1 == shown && (o.2.rows, o.2.cols, o.2.active) == (f.rows, f.cols, f.active) && s.dims() == (cols, rows));

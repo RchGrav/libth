@@ -1,0 +1,231 @@
+//! Stateful playhead with a `Note` undo stack for Format 5 recordings.
+//!
+//! Mirrors the stateful reader in `web/reader.js`:
+//! - caches the decoded base full keyframe for the current chain of diff slices;
+//! - resumes forward within the active slice from `rd_pos`;
+//! - unwinds backward within the active slice via `play::undo` in O(moves undone);
+//! - handles both whole-beat (`spread = false`) and sub-beat (`spread = true`) seeks.
+
+use super::chunk::Chunk;
+use super::file::Recording;
+use super::frame::Frame;
+use super::moves::{Pen, OP_BEAT, OP_BEATS, OP_SLICE};
+use super::play::{moves_in_beat, undo, Note, Player};
+use super::{Rd, CHUNK_BEATS, SLICE_BEATS};
+use crate::{Error, Result, BEAT_NS};
+
+#[derive(Clone)]
+struct BeatMark {
+    beat: u32,
+    rd_pos: usize,
+    note_len: usize,
+    pen: Pen,
+    total: Option<usize>,
+}
+
+struct SliceState {
+    chunk_start: u64,
+    slice: usize,
+    frame: Frame,
+    rd_pos: usize,
+    player: Player,
+    marks: Vec<BeatMark>,
+    notes: Vec<Note>,
+}
+
+/// Stateful playback cursor over a `Recording`.
+#[derive(Default)]
+pub struct Playhead {
+    /// Cached decoded full keyframe: `(chunk_start, slice, frame, moves_start)`.
+    full: Option<(u64, usize, Frame, usize)>,
+    /// Active slice playback state and undo stack.
+    state: Option<SliceState>,
+}
+
+impl Playhead {
+    /// Drops cached playback state (call after `Recording::refresh_changed()` returns `true`).
+    pub fn reset(&mut self) {
+        self.full = None;
+        self.state = None;
+    }
+
+    /// The screen at the last successful `seek`, if any.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.state.as_ref().map(|s| &s.frame)
+    }
+
+    /// Seeks to `time_ns`, reusing the current slice state when possible.
+    /// Produces a `Frame` bit-identical to `Recording::seek` (`spread = false`)
+    /// or `Recording::seek_spread` (`spread = true`).
+    pub fn seek(&mut self, rec: &mut Recording, time_ns: u64, spread: bool) -> Result<&Frame> {
+        match self.seek_inner(rec, time_ns, spread) {
+            Ok(()) => Ok(&self.state.as_ref().expect("set by seek_inner").frame),
+            Err(e) => {
+                self.state = None;
+                Err(e)
+            }
+        }
+    }
+
+    fn seek_inner(&mut self, rec: &mut Recording, time_ns: u64, spread: bool) -> Result<()> {
+        let start = rec.prepare_chunk(time_ns)?;
+        let c = rec.chunk(start).expect("fetched");
+        let (slice, target_beat, part) = if time_ns < start {
+            (0usize, -1i32, 1.0)
+        } else {
+            let beats = (time_ns - start) / BEAT_NS;
+            let part = if spread && beats < CHUNK_BEATS {
+                ((time_ns - start) % BEAT_NS) as f64 / BEAT_NS as f64
+            } else {
+                1.0
+            };
+            let beat = beats.min(CHUNK_BEATS - 1) as u32;
+            let slice = ((beat / SLICE_BEATS) as usize).min(c.slices() - 1);
+            let past = (beat / SLICE_BEATS) as usize > slice;
+            let target_beat = if past { SLICE_BEATS as i32 } else { (beat % SLICE_BEATS) as i32 };
+            let target_part = if past { 1.0 } else { part };
+            (slice, target_beat, target_part)
+        };
+
+        let same_slice = self.state.as_ref().is_some_and(|s| s.chunk_start == start && s.slice == slice);
+        if !same_slice {
+            let base = c.base().and_then(|(ns, _)| rec.chunk(ns));
+            self.enter(c, base, slice)?;
+        }
+        let state = self.state.as_mut().expect("entered");
+        to(state, c, target_beat, part)
+    }
+
+    fn enter(&mut self, c: &Chunk, base: Option<&Chunk>, slice: usize) -> Result<()> {
+        let (frame, rd_pos) = match (0..=slice).rev().find(|&i| c.map() >> i & 1 == 1) {
+            Some(full_slice) => {
+                if !self.full.as_ref().is_some_and(|f| f.0 == c.start_ns && f.1 == full_slice) {
+                    let (f, pos) = c.full_at_with_pos(full_slice)?;
+                    self.full = Some((c.start_ns, full_slice, f, pos));
+                }
+                let (_, _, full_frame, full_pos) = self.full.as_ref().expect("cached");
+                if full_slice == slice {
+                    (full_frame.clone(), *full_pos)
+                } else {
+                    c.diff_at_with_pos(slice, full_frame)?
+                }
+            }
+            None => {
+                let (base_ns, base_slice) = c.base().ok_or(Error::Corrupt)?;
+                if !self.full.as_ref().is_some_and(|f| f.0 == base_ns && f.1 == base_slice) {
+                    let base_chunk = base.filter(|b| b.start_ns == base_ns).ok_or(Error::NotFound)?;
+                    let (f, pos) = base_chunk.full_at_with_pos(base_slice)?;
+                    self.full = Some((base_ns, base_slice, f, pos));
+                }
+                let (_, _, full_frame, _) = self.full.as_ref().expect("cached");
+                c.diff_at_with_pos(slice, full_frame)?
+            }
+        };
+        let mark0 = BeatMark {
+            beat: 0,
+            rd_pos,
+            note_len: 0,
+            pen: Pen::default(),
+            total: None,
+        };
+        self.state = Some(SliceState {
+            chunk_start: c.start_ns,
+            slice,
+            frame,
+            rd_pos,
+            player: Player::default(),
+            marks: vec![mark0],
+            notes: Vec::new(),
+        });
+        Ok(())
+    }
+}
+
+fn rewind(state: &mut SliceState, mark: &BeatMark) {
+    undo(&mut state.frame, &mut state.notes, mark.note_len);
+    state.rd_pos = mark.rd_pos;
+    state.player.pen = mark.pen.clone();
+    state.player.beat = mark.beat;
+    state.player.done = 0;
+    state.player.inside = false;
+}
+
+fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, part: f64) -> Result<()> {
+    if target_beat < 0 {
+        state.marks.truncate(1);
+        let m0 = state.marks[0].clone();
+        rewind(state, &m0);
+        return Ok(());
+    }
+    let target = target_beat as u32;
+    if state.marks.last().expect("non-empty").beat > target {
+        while state.marks.len() > 1 && state.marks.last().expect("non-empty").beat > target {
+            state.marks.pop();
+        }
+        let top = state.marks.last().expect("non-empty").clone();
+        rewind(state, &top);
+    }
+
+    let raw = chunk.slice_bytes(state.slice);
+    let glyphs = chunk.glyphs();
+    loop {
+        let top_idx = state.marks.len() - 1;
+        let top_beat = state.marks[top_idx].beat;
+        if top_beat > target {
+            return Ok(());
+        }
+        if top_beat == target && part < 1.0 && !state.player.inside {
+            let total = match state.marks[top_idx].total {
+                Some(t) => t,
+                None => {
+                    let t = moves_in_beat(raw, state.marks[top_idx].rd_pos)?;
+                    state.marks[top_idx].total = Some(t);
+                    t
+                }
+            };
+            let want = (part.max(0.0) * total as f64) as usize;
+            if state.player.done > want {
+                let top = state.marks[top_idx].clone();
+                rewind(state, &top);
+            }
+            if state.player.done >= want {
+                return Ok(());
+            }
+        }
+        if state.rd_pos >= raw.len() {
+            return Ok(());
+        }
+        let at = state.rd_pos;
+        let mut rd = Rd { b: raw, i: at };
+        let op = rd.byte()?;
+        if op == OP_BEAT || op == OP_BEATS {
+            let n = if op == OP_BEAT { 1 } else { rd.var32()? };
+            let next = top_beat.checked_add(n).ok_or(Error::Corrupt)?;
+            if next > target {
+                return Ok(());
+            }
+            state.rd_pos = rd.i;
+            state.player.beat = next;
+            state.player.done = 0;
+            state.player.inside = false;
+            if next > top_beat {
+                state.marks.push(BeatMark {
+                    beat: next,
+                    rd_pos: state.rd_pos,
+                    note_len: state.notes.len(),
+                    pen: state.player.pen.clone(),
+                    total: None,
+                });
+            }
+        } else if op == OP_SLICE {
+            state.player.inside = false;
+            return Ok(());
+        } else {
+            if !state.player.inside {
+                state.player.done += 1;
+            }
+            state.player.apply(op, &mut rd, &mut state.frame, glyphs, Some(&mut state.notes))?;
+            state.rd_pos = rd.i;
+        }
+    }
+}
