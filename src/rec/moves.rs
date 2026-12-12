@@ -95,7 +95,7 @@ pub(super) struct Pen {
 }
 
 /// Writes moves, and keeps `Frame` as the moves leave it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MoveWriter {
     pen: Pen,
 }

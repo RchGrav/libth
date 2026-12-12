@@ -458,6 +458,12 @@ impl Recording {
         self.live.iter().chain(&self.cache).find(|c| c.start_ns == start_ns)
     }
 
+    /// Returns the code page (`Glyphs`) for the chunk covering `time_ns`.
+    pub fn glyphs_at(&mut self, time_ns: u64) -> Result<&super::moves::Glyphs> {
+        let start = self.prepare_chunk(time_ns)?;
+        Ok(self.chunk(start).ok_or(Error::NotFound)?.glyphs())
+    }
+
     fn fetch(&mut self, start_ns: u64) -> Result<()> {
         if self.chunk(start_ns).is_some() {
             return Ok(());

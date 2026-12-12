@@ -27,6 +27,18 @@ pub struct th_html_export_opts {
     pub loop_playback: bool,
     pub agent_harness: bool,
     pub mouse_reporting: bool,
+    pub crt_profile: *const c_char,
+    pub crt_params_json: *const c_char,
+    pub control_visibility: *const c_char,
+    pub presentation_json: *const c_char,
+}
+
+unsafe fn opt_cstr(ptr: *const c_char) -> Result<Option<String>> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let s = CStr::from_ptr(ptr).to_str().map_err(|_| Error::InvalidArg)?;
+    Ok((!s.is_empty()).then(|| s.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,6 +129,10 @@ pub unsafe extern "C" fn th_play_export_html_opts_fd(
             loop_playback: opts.loop_playback,
             agent_harness: opts.agent_harness,
             mouse_reporting: opts.mouse_reporting,
+            crt_profile: opt_cstr(opts.crt_profile)?,
+            crt_params_json: opt_cstr(opts.crt_params_json)?,
+            control_visibility: opt_cstr(opts.control_visibility)?,
+            presentation_json: opt_cstr(opts.presentation_json)?,
         };
         export_opts(
             p, archive, &mut out, title, theme, from_ns, to_ns, level, opts.crt, opts.cols,

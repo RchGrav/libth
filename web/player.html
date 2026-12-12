@@ -10,8 +10,9 @@
     color: #eee;
     background: var(--terminal-bg);
     font: 14px system-ui, sans-serif;
+    position: relative;
 }
-body[data-th-standalone] { margin: 0 }
+body[data-th-standalone] { margin: 0; background: #000 }
 body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
 [data-th-recording] figure {
     position: relative;
@@ -31,45 +32,147 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
     mix-blend-mode: difference;
 }
 [data-th-recording] [role=status] { position: absolute; margin: 1rem; text-align: center }
-[data-th-recording] nav { background: #111; display: grid; gap: 6px; padding: 8px; min-width: 0 }
-[data-th-recording] nav div { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
+[data-th-recording] [data-show-controls] {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    z-index: 20;
+    padding: 6px 12px;
+    border: 1px solid rgba(255,255,255,0.22);
+    border-radius: 6px;
+    background: rgba(17,17,17,0.82);
+    color: #eee;
+    font: 12px system-ui, sans-serif;
+    cursor: pointer;
+    backdrop-filter: blur(4px);
+}
+[data-th-recording] [data-show-controls]:hover { background: rgba(34,34,34,0.94) }
+[data-th-recording] nav {
+    background: #111;
+    display: grid;
+    gap: 6px;
+    padding: 8px 10px;
+    min-width: 0;
+    border-top: 1px solid #222;
+}
+[data-th-recording] nav [data-controls-row] {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
 [data-th-recording] output { margin-inline-start: auto; font-variant-numeric: tabular-nums }
-[data-th-recording] [data-size]:has(:disabled) { opacity: 0.5 }
+[data-th-recording] [data-size]:has(:disabled),
+[data-th-recording] [data-crt]:has(:disabled) { opacity: 0.5 }
 [data-th-recording] input[type=range] { display: block; width: 100%; min-width: 0; margin: 0 }
 [data-th-recording] [hidden] { display: none !important }
-[data-th-recording] [data-crt]:has(:disabled) { opacity: 0.5 }
-[data-th-recording] [data-th-jog] { display: grid; gap: 2px; min-width: 0 }
-[data-th-recording] [data-jog-head] { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #bbb }
-[data-th-recording] [data-jog-speed] { margin: 0; font-variant-numeric: tabular-nums; color: #eee }
-[data-th-recording] [data-jog-ticks] { position: relative; height: 14px; font-size: 10px; color: #888; font-variant-numeric: tabular-nums; user-select: none }
+/* Compact, narrow, horizontally centered jog control */
+[data-th-recording] [data-th-jog] {
+    display: grid;
+    gap: 2px;
+    width: min(100%, 240px);
+    margin-inline: auto;
+    min-width: 0;
+}
+[data-th-recording] [data-jog-head] {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: #999;
+}
+[data-th-recording] [data-jog-speed] {
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: #eee;
+}
+[data-th-recording] [data-jog-ticks] {
+    position: relative;
+    height: 12px;
+    font-size: 9px;
+    color: #777;
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+}
 [data-th-recording] [data-jog-ticks] span { position: absolute; transform: translateX(-50%); white-space: nowrap }
 [data-th-recording] [data-jog-ticks] span:first-child { transform: none }
 [data-th-recording] [data-jog-ticks] span:last-child { transform: translateX(-100%) }
-/* The CRT look (web/crt.js): the tube's canvas over the player's, in a dark bezel. */
-[data-th-recording] canvas[data-crt] { position: absolute; inset: 0 }
-[data-th-recording] [data-crt-on] {
-    border-radius: 3% / 4%;
-    overflow: hidden;
-    box-shadow: 0 0 0 10px #0a0a0a, 0 0 28px 12px #000;
+[data-th-recording] [data-scrub-row] { display: flex; align-items: center; gap: 8px; min-width: 0 }
+[data-th-recording] [data-scrub] { flex: 1 1 auto }
+/* CRT controls and collapsible tuning overlay */
+[data-th-recording] [data-crt-group] { display: inline-flex; align-items: center; gap: 6px }
+[data-th-recording] [data-crt-panel] {
+    position: absolute;
+    right: 10px;
+    bottom: 56px;
+    z-index: 30;
+    width: min(320px, calc(100% - 20px));
+    max-height: min(65vh, 420px);
+    overflow-y: auto;
+    padding: 10px 12px;
+    background: rgba(16, 18, 22, 0.94);
+    border: 1px solid #333;
+    border-radius: 8px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.65);
+    display: grid;
+    gap: 6px;
+    font-size: 12px;
 }
+[data-th-recording] [data-crt-panel-head] {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid #2a2d34;
+}
+[data-th-recording] [data-crt-sliders] { display: grid; gap: 5px }
+[data-th-recording] [data-crt-sliders] label {
+    display: grid;
+    grid-template-columns: 1fr 44px;
+    gap: 2px 8px;
+    align-items: center;
+    color: #ccc;
+}
+[data-th-recording] [data-crt-sliders] input[type=range] { grid-column: 1 / -1 }
+[data-th-recording] [data-crt-sliders] output {
+    margin: 0;
+    text-align: right;
+    color: #999;
+    font-size: 11px;
+}
+/* The CRT tube canvas overlays the terminal canvas without taking layout space. */
+[data-th-recording] canvas[data-crt] { position: absolute; inset: 0; pointer-events: none }
 [data-th-recording] [data-crt-on] [data-cursor] { display: none }
 </style>
 <figure>
     <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i></div>
     <p role="status">Loading recording…</p>
+    <button type="button" data-show-controls hidden>Show Controls</button>
     <noscript>Enable JavaScript to play this recording.</noscript>
 </figure>
+<div data-crt-panel hidden role="dialog" aria-label="CRT display settings">
+    <div data-crt-panel-head>
+        <strong>CRT Display Settings</strong>
+        <span>
+            <button type="button" data-crt-reset>Reset</button>
+            <button type="button" data-crt-close aria-label="Close CRT settings">×</button>
+        </span>
+    </div>
+    <div data-crt-sliders></div>
+</div>
 <nav aria-label="Recording controls">
     <div data-controls-row>
         <button type="button" data-playback disabled>Play</button>
         <label data-speed>Speed <select disabled>
-            <option value="-2">−2×</option>
-            <option value="-1">−1×</option>
             <option value="0.25">0.25×</option>
             <option value="0.5">0.5×</option>
             <option value="1" selected>1×</option>
             <option value="2">2×</option>
             <option value="4">4×</option>
+            <option value="8">8×</option>
+            <option value="16">16×</option>
         </select></label>
         <label data-size>Font size <select disabled>
             <option value="fit">Fit</option>
@@ -93,13 +196,19 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
             <option value="112">112</option>
             <option value="128">128</option>
         </select></label>
-        <label data-crt title="Show the recording as on an old CRT monitor"><input type="checkbox" disabled> CRT</label>
+        <span data-crt-group>
+            <label data-crt title="Enable CRT display emulation"><input type="checkbox" disabled> CRT</label>
+            <select data-crt-profile aria-label="CRT display profile" disabled hidden></select>
+            <button type="button" data-crt-tune title="Adjust CRT display effects" disabled hidden>Tune</button>
+        </span>
         <output data-time>0.00 / 0.00 s</output>
     </div>
     <div data-th-jog>
-        <div data-jog-head><span>Reverse (−1000×..−.001×)</span><output data-jog-speed>Speed: +1.000×</output><span>Forward (.001×..1000×)</span></div>
+        <div data-jog-head><span>−100×</span><output data-jog-speed>+1.00×</output><span>+100×</span></div>
         <input type="range" data-jog aria-label="Playback jog speed" min="-1" max="1" value="0.5" step="any" disabled>
-        <div data-jog-ticks aria-hidden="true"><span style="left:0%">−1000×</span><span style="left:8.33%">−100×</span><span style="left:16.67%">−10×</span><span style="left:25%">−1×</span><span style="left:33.33%">−.1×</span><span style="left:41.67%">−.01×</span><span style="left:50%">0</span><span style="left:58.33%">.01×</span><span style="left:66.67%">.1×</span><span style="left:75%">1×</span><span style="left:83.33%">10×</span><span style="left:91.67%">100×</span><span style="left:100%">1000×</span></div>
+        <div data-jog-ticks aria-hidden="true"><span style="left:0%">−100</span><span style="left:25%">−1</span><span style="left:50%">0</span><span style="left:75%">+1</span><span style="left:100%">+100</span></div>
     </div>
-    <input type="range" data-scrub aria-label="Seek" min="0" value="0" step="any" disabled>
+    <div data-scrub-row>
+        <input type="range" data-scrub aria-label="Seek timeline" min="0" value="0" step="any" disabled>
+    </div>
 </nav>

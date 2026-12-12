@@ -7,6 +7,8 @@
 
 use super::chunk::seal;
 use super::frame::Frame;
+use super::motion::MotionStats;
+use super::motion_stage::{InferredScroll, MotionStage};
 use super::moves::{Glyphs, MoveWriter, FIRST_DEFINED};
 use super::{Cell, CHUNK_BEATS, L_GLYPH, SLICE_BEATS};
 use crate::{Error, Result, BEAT_NS};
@@ -65,18 +67,59 @@ pub struct Recorder {
     closed: Vec<Vec<u8>>,
     cells: Vec<Cell>,
     one: One,
+    motion: MotionStage,
 }
 
 impl Recorder {
     /// `origin_ns`: when the recording starts. Chunks sit on a four-minute
     /// grid from there.
     pub fn new(rows: u16, cols: u16, origin_ns: u64) -> Recorder {
-        Recorder { frame: Frame::new(rows, cols), glyphs: Glyphs::default(), w: MoveWriter::default(), origin_ns, open: None, full: None, base_glyphs: FIRST_DEFINED, closed: Vec::new(), cells: Vec::new(), one: One::No }
+        Recorder {
+            frame: Frame::new(rows, cols),
+            glyphs: Glyphs::default(),
+            w: MoveWriter::default(),
+            origin_ns,
+            open: None,
+            full: None,
+            base_glyphs: FIRST_DEFINED,
+            closed: Vec::new(),
+            cells: Vec::new(),
+            one: One::No,
+            motion: MotionStage::new(rows, cols),
+        }
+    }
+
+    /// Enables or disables experimental vertical motion compensation at
+    /// `begin_change()` / `end_change()` boundaries.
+    pub fn set_motion_compensation(&mut self, enabled: bool) {
+        self.motion.enabled = enabled;
+        if enabled {
+            self.motion.hashes.recompute_from_frame(&self.frame);
+        } else {
+            self.motion.clear_stage();
+        }
+    }
+
+    pub fn motion_stats(&self) -> MotionStats {
+        self.motion.stats
+    }
+
+    pub fn motion_inferred_scrolls(&self) -> &[InferredScroll] {
+        &self.motion.inferred
+    }
+
+    pub fn motion_memory_bytes(&self) -> usize {
+        self.motion.memory_bytes()
     }
 
     /// The screen as recorded so far. It is the only copy the recorder keeps.
     pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    /// The current chunk's glyph code page.
+    pub fn glyphs(&self) -> &Glyphs {
+        &self.glyphs
     }
 
     /// The chunk being written, uncompressed, for a host that saves it as
@@ -112,15 +155,51 @@ impl Recorder {
     }
 
     pub fn end_change(&mut self) {
+        let _ = self.flush_motion(true);
         if self.one == One::Begun {
             MoveWriter::one(&mut self.open.as_mut().expect("a change is begun in the open chunk").body);
         }
         self.one = One::No;
     }
 
+    fn flush_motion(&mut self, restore_cursor: bool) -> Result<()> {
+        if !self.motion.has_staged() {
+            return Ok(());
+        }
+        if !self.motion.has_net_changes(&self.frame) {
+            self.motion.clear_stage();
+            return Ok(());
+        }
+        let staged_ns = self.motion.staged_ns();
+        let target_chunk = staged_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS / CHUNK_BEATS;
+        let may_open_chunk = self.open.as_ref().is_none_or(|o| o.index < target_chunk);
+        let old_glyphs = if may_open_chunk { Some(self.glyphs.clone()) } else { None };
+        let prev_chunk = self.open.as_ref().map(|o| o.index);
+        self.at(staged_ns)?;
+        let opened = prev_chunk != self.open.as_ref().map(|o| o.index);
+        let renumbered = opened && self.open.as_ref().is_some_and(|o| o.base.is_none());
+        let o = self.open.as_mut().expect("at() opens a chunk");
+        self.motion.commit(
+            &mut o.body,
+            &mut self.w,
+            &mut self.frame,
+            &mut self.glyphs,
+            if renumbered { old_glyphs.as_ref() } else { None },
+            restore_cursor,
+        )
+    }
+
     pub fn write(&mut self, now_ns: u64, row: u16, col: u16, cells: &[CellIn]) -> Result<bool> {
         if row >= self.frame.rows || usize::from(col) + cells.len() > usize::from(self.frame.cols) {
             return Err(Error::InvalidArg);
+        }
+        if self.motion.enabled && self.one != One::No {
+            let beat = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
+            if self.motion.has_staged() && beat > self.motion.staged_beat() {
+                self.flush_motion(true)?;
+            }
+            self.motion.stage_write(&self.frame, &self.glyphs, now_ns, beat, row, col, cells);
+            return Ok(true);
         }
         // A write that changes nothing must not open a chunk. Each text is
         // looked up once; UNDEFINED marks one the code page lacks so far.
@@ -158,11 +237,23 @@ impl Recorder {
                 };
             }
         }
+        if self.motion.enabled {
+            let active = self.frame.active;
+            for (i, new_cell) in self.cells.iter().enumerate() {
+                let old_cell = self.frame.screens[s].cell(base + i);
+                if old_cell != *new_cell {
+                    self.motion.hashes.update_cell(active, row, col + i as u16, &old_cell, new_cell);
+                }
+            }
+        }
         self.w.write(&mut o.body, &mut self.frame, row, col, &self.cells)
     }
 
     /// Where the cursor rests.
     pub fn cursor(&mut self, now_ns: u64, row: u16, col: u16) -> Result<()> {
+        if self.motion.has_staged() {
+            self.flush_motion(false)?;
+        }
         if row >= self.frame.rows || col > self.frame.cols {
             return Err(Error::InvalidArg);
         }
@@ -174,25 +265,41 @@ impl Recorder {
     }
 
     pub fn scroll(&mut self, now_ns: u64, top: u16, bottom: u16, k: i32) -> Result<()> {
+        if self.motion.has_staged() {
+            self.flush_motion(true)?;
+        }
         if top > bottom || bottom >= self.frame.rows || k == 0 || i64::from(k).abs() > i64::from(bottom - top) + 1 {
             return Err(Error::InvalidArg);
         }
         self.at(now_ns)?;
-        self.w.scroll(&mut self.open.as_mut().expect("open").body, &mut self.frame, top, bottom, k)
+        self.w.scroll(&mut self.open.as_mut().expect("open").body, &mut self.frame, top, bottom, k)?;
+        if self.motion.enabled {
+            self.motion.hashes.apply_scroll(self.frame.active, top, bottom, k);
+        }
+        Ok(())
     }
 
     pub fn resize(&mut self, now_ns: u64, rows: u16, cols: u16) -> Result<()> {
+        if self.motion.has_staged() {
+            self.flush_motion(true)?;
+        }
         if rows == 0 || cols == 0 {
             return Err(Error::InvalidArg);
         }
         if (rows, cols) != (self.frame.rows, self.frame.cols) {
             self.at(now_ns)?;
             self.w.resize(&mut self.open.as_mut().expect("open").body, &mut self.frame, rows, cols);
+            if self.motion.enabled {
+                self.motion.hashes.recompute_from_frame(&self.frame);
+            }
         }
         Ok(())
     }
 
     pub fn cursor_flags(&mut self, now_ns: u64, flags: u8) -> Result<()> {
+        if self.motion.has_staged() {
+            self.flush_motion(true)?;
+        }
         if self.frame.cursor_flags != flags & 15 {
             self.at(now_ns)?;
             self.w.cursor_flags(&mut self.open.as_mut().expect("open").body, &mut self.frame, flags);
@@ -201,6 +308,9 @@ impl Recorder {
     }
 
     pub fn screen(&mut self, now_ns: u64, alternate: bool) -> Result<()> {
+        if self.motion.has_staged() {
+            self.flush_motion(true)?;
+        }
         if self.frame.active != u8::from(alternate) {
             self.at(now_ns)?;
             self.w.screen(&mut self.open.as_mut().expect("open").body, &mut self.frame, alternate);
@@ -209,6 +319,9 @@ impl Recorder {
     }
 
     pub fn extra(&mut self, now_ns: u64, bytes: &[u8]) -> Result<()> {
+        if self.motion.has_staged() {
+            self.flush_motion(true)?;
+        }
         if self.frame.extra != bytes {
             self.at(now_ns)?;
             self.w.extra(&mut self.open.as_mut().expect("open").body, &mut self.frame, bytes);
@@ -229,6 +342,9 @@ impl Recorder {
     }
 
     pub fn bell(&mut self, now_ns: u64) -> Result<()> {
+        if self.motion.has_staged() {
+            self.flush_motion(true)?;
+        }
         self.at(now_ns)?;
         self.w.bell(&mut self.open.as_mut().expect("open").body);
         Ok(())
@@ -342,6 +458,9 @@ impl Recorder {
             }
         }
         self.glyphs = next;
+        if self.motion.enabled {
+            self.motion.hashes.recompute_from_frame(&self.frame);
+        }
     }
 
     fn close(&mut self) -> Result<()> {

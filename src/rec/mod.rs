@@ -18,15 +18,43 @@ pub mod file;
 pub mod frame;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod html;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod motion;
+#[cfg(not(target_arch = "wasm32"))]
+mod motion_stage;
 pub mod moves;
 pub mod play;
 pub mod playhead;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod page_lines;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod presentation;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod recorder;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod replay;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod save;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod scroll_index;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod v6_dict;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod v6_fx;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod v6_hybrid;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod v6_hybrid_play;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod v6_residuals;
+#[cfg(not(target_arch = "wasm32"))]
+mod v6_space_pen;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod v6_system;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod v6_track_ab;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod v6_track_cde;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod receive;
 

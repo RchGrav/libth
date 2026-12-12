@@ -58,7 +58,7 @@ impl Playhead {
     /// Produces a `Frame` bit-identical to `Recording::seek` (`spread = false`)
     /// or `Recording::seek_spread` (`spread = true`).
     pub fn seek(&mut self, rec: &mut Recording, time_ns: u64, spread: bool) -> Result<&Frame> {
-        match self.seek_inner(rec, time_ns, spread) {
+        match self.seek_inner(rec, time_ns, spread, None) {
             Ok(()) => Ok(&self.state.as_ref().expect("set by seek_inner").frame),
             Err(e) => {
                 self.state = None;
@@ -67,24 +67,40 @@ impl Playhead {
         }
     }
 
-    fn seek_inner(&mut self, rec: &mut Recording, time_ns: u64, spread: bool) -> Result<()> {
+    /// Seeks to the beat containing `time_ns` and stops after exactly
+    /// `move_index` top-level moves in that beat (0 = right before the first
+    /// move of the beat). Used for exact sub-beat scrollback reconstruction.
+    pub fn seek_move(&mut self, rec: &mut Recording, time_ns: u64, move_index: usize) -> Result<&Frame> {
+        match self.seek_inner(rec, time_ns, false, Some(move_index)) {
+            Ok(()) => Ok(&self.state.as_ref().expect("set by seek_inner").frame),
+            Err(e) => {
+                self.state = None;
+                Err(e)
+            }
+        }
+    }
+
+    fn seek_inner(&mut self, rec: &mut Recording, time_ns: u64, spread: bool, exact_move: Option<usize>) -> Result<()> {
         let start = rec.prepare_chunk(time_ns)?;
         let c = rec.chunk(start).expect("fetched");
-        let (slice, target_beat, part) = if time_ns < start {
-            (0usize, -1i32, 1.0)
+        let (slice, target_beat, sub) = if time_ns < start {
+            (0usize, -1i32, SubBeat::End)
         } else {
             let beats = (time_ns - start) / BEAT_NS;
-            let part = if spread && beats < CHUNK_BEATS {
-                ((time_ns - start) % BEAT_NS) as f64 / BEAT_NS as f64
-            } else {
-                1.0
-            };
             let beat = beats.min(CHUNK_BEATS - 1) as u32;
             let slice = ((beat / SLICE_BEATS) as usize).min(c.slices() - 1);
             let past = (beat / SLICE_BEATS) as usize > slice;
             let target_beat = if past { SLICE_BEATS as i32 } else { (beat % SLICE_BEATS) as i32 };
-            let target_part = if past { 1.0 } else { part };
-            (slice, target_beat, target_part)
+            let sub = if past {
+                SubBeat::End
+            } else if let Some(m) = exact_move {
+                SubBeat::ExactMove(m)
+            } else if spread && beats < CHUNK_BEATS {
+                SubBeat::Fraction(((time_ns - start) % BEAT_NS) as f64 / BEAT_NS as f64)
+            } else {
+                SubBeat::End
+            };
+            (slice, target_beat, sub)
         };
 
         let same_slice = self.state.as_ref().is_some_and(|s| s.chunk_start == start && s.slice == slice);
@@ -93,7 +109,7 @@ impl Playhead {
             self.enter(c, base, slice)?;
         }
         let state = self.state.as_mut().expect("entered");
-        to(state, c, target_beat, part)
+        to(state, c, target_beat, sub)
     }
 
     fn enter(&mut self, c: &Chunk, base: Option<&Chunk>, slice: usize) -> Result<()> {
@@ -150,7 +166,14 @@ fn rewind(state: &mut SliceState, mark: &BeatMark) {
     state.player.inside = false;
 }
 
-fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, part: f64) -> Result<()> {
+#[derive(Clone, Copy)]
+enum SubBeat {
+    End,
+    Fraction(f64),
+    ExactMove(usize),
+}
+
+fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, sub: SubBeat) -> Result<()> {
     if target_beat < 0 {
         state.marks.truncate(1);
         let m0 = state.marks[0].clone();
@@ -174,22 +197,31 @@ fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, part: f64) -> Res
         if top_beat > target {
             return Ok(());
         }
-        if top_beat == target && part < 1.0 && !state.player.inside {
-            let total = match state.marks[top_idx].total {
-                Some(t) => t,
-                None => {
-                    let t = moves_in_beat(raw, state.marks[top_idx].rd_pos)?;
-                    state.marks[top_idx].total = Some(t);
-                    t
+        if top_beat == target && !state.player.inside {
+            let want = match sub {
+                SubBeat::End => None,
+                SubBeat::Fraction(p) if p < 1.0 => {
+                    let total = match state.marks[top_idx].total {
+                        Some(t) => t,
+                        None => {
+                            let t = moves_in_beat(raw, state.marks[top_idx].rd_pos)?;
+                            state.marks[top_idx].total = Some(t);
+                            t
+                        }
+                    };
+                    Some((p.max(0.0) * total as f64) as usize)
                 }
+                SubBeat::Fraction(_) => None,
+                SubBeat::ExactMove(m) => Some(m),
             };
-            let want = (part.max(0.0) * total as f64) as usize;
-            if state.player.done > want {
-                let top = state.marks[top_idx].clone();
-                rewind(state, &top);
-            }
-            if state.player.done >= want {
-                return Ok(());
+            if let Some(want) = want {
+                if state.player.done > want {
+                    let top = state.marks[top_idx].clone();
+                    rewind(state, &top);
+                }
+                if state.player.done >= want {
+                    return Ok(());
+                }
             }
         }
         if state.rd_pos >= raw.len() {

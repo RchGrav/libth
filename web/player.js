@@ -1,47 +1,130 @@
-// Draws a recording that web/reader.js reads, and gives it controls.
-// The page holds the recording beside this script: see src/rec/html.rs.
+// Draws a recording (or multi-segment presentation) from web/reader.js and web/lines.js,
+// drives the WebGL CRT renderer (web/crt.js), and runs optional presentation orchestration
+// (web/orchestrator.js). Embedded by crates/libth/src/rec/html.rs.
 (() => {
     'use strict';
     const root = document.currentScript.parentElement;
-    const selectors = ['figure', '[data-frame]', 'canvas', '[data-cursor]', '[data-playback]',
-        '[data-speed] select', '[data-scrub]', '[data-time]', '[role=status]', '[data-size] select',
-        '[data-crt] input', '[data-jog]', '[data-jog-speed]'];
-    const [stage, frame, canvas, cursor, button, speed, seek, time, status, size, crtBox, jogSlider, jogSpeed] =
-        selectors.map(selector => root.querySelector(selector));
+    const $ = (sel) => root.querySelector(sel);
+    const stage = $('figure'), frame = $('[data-frame]'), canvas = $('canvas');
+    const cursor = $('[data-cursor]'), button = $('[data-playback]'), speed = $('[data-speed] select');
+    const seek = $('[data-scrub]'), time = $('[data-time]'), status = $('[role=status]');
+    const size = $('[data-size] select'), crtBox = $('[data-crt] input');
+    const crtProfileSel = $('[data-crt-profile]'), crtTuneBtn = $('[data-crt-tune]');
+    const crtPanel = $('[data-crt-panel]'), crtSlidersEl = $('[data-crt-sliders]');
+    const crtResetBtn = $('[data-crt-reset]'), crtCloseBtn = $('[data-crt-close]');
+    const jogSlider = $('[data-jog]'), jogSpeed = $('[data-jog-speed]');
+    const nav = $('nav'), showControlsBtn = $('[data-show-controls]');
     const ctx = canvas.getContext('2d');
-    // The CRT look (web/crt.js), when the browser has WebGL. A browser may
-    // restore the box's tick when the page reloads.
+    const crtProfiles = typeof thCrtProfiles !== 'undefined' ? thCrtProfiles : null;
     const crt = thCrt(frame, canvas);
-    crtBox.disabled = !crt;
-    if (!crt) crtBox.checked = false;
-    if (crt) crtBox.onchange = () => {
-        crt.set(crtBox.checked);
-        if (source) drawCursor();
-    };
-    const bytes = base64 => Uint8Array.from(atob(base64), character => character.charCodeAt(0));
-    const cssColor = rgb => '#' + rgb.toString(16).padStart(6, '0');
-    // The page says when the recording starts and ends, in seconds from
-    // its first moment, and gives the colors: the default foreground and
-    // background, then the 256 of the palette.
-    const head = JSON.parse(root.querySelector('[data-th-head]').textContent);
-    const theme = bytes(head.theme);
-    const rgb = i => cssColor((theme[i] << 16) | (theme[i + 1] << 8) | theme[i + 2]);
-    const palette = Array.from({length: 256}, (_, i) => rgb(6 + i * 3));
-    const foreground = rgb(0);
-    const background = rgb(3);
-    root.style.setProperty('--terminal-bg', background);
-    const duration = Math.max(0, head.to - head.from);
-    const loopPlayback = Boolean(head.loop);
+
+    const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const cssColor = (rgb) => '#' + rgb.toString(16).padStart(6, '0');
+    const head = JSON.parse($('[data-th-head]').textContent);
+
+    let theme, palette, foreground, background;
+    function applyTheme(b64) {
+        theme = bytes(b64);
+        const rgb = (i) => cssColor((theme[i] << 16) | (theme[i + 1] << 8) | theme[i + 2]);
+        palette = Array.from({length: 256}, (_, i) => rgb(6 + i * 3));
+        foreground = rgb(0);
+        background = rgb(3);
+        root.style.setProperty('--terminal-bg', background);
+    }
+    applyTheme(head.theme);
+
+    let segFrom = head.from || 0, segTo = head.to || 0, segWidths = head.widths || [];
+    let duration = Math.max(0, segTo - segFrom);
+    let loopPlayback = Boolean(head.loop);
     const autoplay = Boolean(head.autoplay);
-    // The screens (web/reader.js) and, when the page has them, the lines
-    // (web/lines.js); `source` is the one that shows the current moment.
-    let recording, lines, source, shown, elapsed = 0, last = null, playing = false;
-    let animation = 0, scrub = 0, lastFitCols = 0;
-    const jog = thJog(jogSlider, jogSpeed, speed, (rate, fromJog) => {
-        if (rate === 0) {
-            if (playing) stop();
-            return;
+
+    let recording, lines, source, shown, elapsed = 0, playing = false;
+    let rafId = 0, lastFrameTime = null, scrub = 0, lastFitCols = 0;
+    let lastCursorBox = null, lastCursorShown = false;
+    let currentProfileId = head.crtProfile || (crtBox && crtBox.checked ? 'classic' : 'modern');
+    let orchestrator = null;
+    const sliderInputs = new Map();
+
+    // Populate CRT profile dropdown and collapsible tuning drawer.
+    function syncSlidersFromCrt() {
+        if (!crt) return;
+        const p = crt.getParams();
+        for (const [key, pair] of sliderInputs) {
+            if (key in p) {
+                pair.input.value = String(p[key]);
+                pair.out.value = Number(p[key]).toFixed(2);
+            }
         }
+    }
+    function applyCrtProfile(id, customParams) {
+        if (!crt || !crtProfiles) return;
+        const nextId = crtProfiles.hasProfile(id) ? id : 'classic';
+        currentProfileId = nextId;
+        const resolved = customParams ? crtProfiles.mergeParams(customParams) : crtProfiles.resolveProfile(nextId);
+        crt.setParams(resolved);
+        crt.set(resolved.enabled);
+        if (crtBox) crtBox.checked = resolved.enabled;
+        if (crtProfileSel) crtProfileSel.value = nextId;
+        syncSlidersFromCrt();
+        if (source) drawCursor(0);
+        ensureLoop();
+    }
+    if (crt && crtProfiles) {
+        for (const prof of crtProfiles.PROFILES) {
+            const opt = document.createElement('option');
+            opt.value = prof.id;
+            opt.textContent = prof.label;
+            crtProfileSel.appendChild(opt);
+        }
+        const crtCtrlHidden = $('[data-crt]').hidden;
+        crtProfileSel.hidden = crtCtrlHidden;
+        crtTuneBtn.hidden = crtCtrlHidden;
+        crtProfileSel.disabled = false;
+        crtTuneBtn.disabled = false;
+        crtBox.disabled = false;
+        for (const def of crtProfiles.SLIDERS) {
+            const label = document.createElement('label');
+            const name = document.createElement('span');
+            name.textContent = def.label;
+            const out = document.createElement('output');
+            const input = document.createElement('input');
+            input.type = 'range';
+            input.min = String(def.min);
+            input.max = String(def.max);
+            input.step = String(def.step);
+            input.oninput = () => {
+                const v = Number(input.value);
+                out.value = v.toFixed(2);
+                if (!crt.on) { crt.set(true); crtBox.checked = true; }
+                crt.setParams({[def.key]: v, enabled: true});
+                if (source) drawCursor(0);
+                ensureLoop();
+            };
+            label.append(name, out, input);
+            crtSlidersEl.appendChild(label);
+            sliderInputs.set(def.key, {input, out});
+        }
+        crtBox.onchange = () => {
+            if (crtBox.checked) {
+                if (currentProfileId === 'modern') currentProfileId = 'classic';
+                applyCrtProfile(currentProfileId);
+            } else {
+                crt.set(false);
+                if (crtProfileSel) crtProfileSel.value = 'modern';
+                if (source) drawCursor(0);
+            }
+        };
+        crtProfileSel.onchange = () => applyCrtProfile(crtProfileSel.value);
+        crtTuneBtn.onclick = () => { crtPanel.hidden = !crtPanel.hidden; syncSlidersFromCrt(); };
+        crtCloseBtn.onclick = () => { crtPanel.hidden = true; };
+        crtResetBtn.onclick = () => applyCrtProfile(currentProfileId);
+    } else if (crtBox) {
+        crtBox.disabled = true;
+        crtBox.checked = false;
+    }
+
+    const jog = thJog(jogSlider, jogSpeed, speed, (rate, fromJog) => {
+        if (rate === 0) { if (playing) stop(); return; }
         if (fromJog && !playing && duration > 0) start();
     });
     const initialSpeed = typeof head.speed === 'number' && Number.isFinite(head.speed) ? head.speed : 1;
@@ -49,23 +132,20 @@
     if (head.font === 0 || head.font === 'fit') {
         size.value = 'fit';
     } else if (typeof head.font === 'number' && head.font >= 8 && head.font <= 128) {
-        const px = Math.round(head.font);
-        const key = String(px);
-        if (![...size.options].some(o => o.value === key)) {
+        const px = Math.round(head.font), key = String(px);
+        if (![...size.options].some((o) => o.value === key)) {
             const opt = document.createElement('option');
             opt.value = key;
             opt.textContent = key;
-            const before = [...size.options].find(o => o.value !== 'fit' && Number(o.value) > px);
+            const before = [...size.options].find((o) => o.value !== 'fit' && Number(o.value) > px);
             size.insertBefore(opt, before || null);
         }
         size.value = key;
     }
 
-    // A color is 0 for the default, 1 to 256 for the palette, and above
-    // that a red, green and blue value plus 257.
     const colors = new Map();
-    function color(value, defaultColor) {
-        if (value === 0) return defaultColor;
+    function color(value, def) {
+        if (value === 0) return def;
         if (value <= 256) return palette[value - 1];
         let css = colors.get(value);
         if (!css) {
@@ -75,37 +155,23 @@
         return css;
     }
 
-    // Fonts on the viewer's system; the export embeds none. Text fonts come
-    // first: Segoe UI Emoji also holds Latin letters and digits, so a text
-    // font listed after it loses them to it. Characters that no text font
-    // has fall through to the symbol and color emoji fonts.
     const fonts = '"Iosevka Term", "DejaVu Sans Mono", "Cascadia Mono", Consolas, Menlo, ' +
         '"Liberation Mono", "Noto Sans Mono", "Symbols Nerd Font Mono", "Noto Sans Symbols 2", ' +
         '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", monospace';
     ctx.font = '100px ' + fonts;
     const cellRatio = ctx.measureText('M').width / 120;
-
     const fill = (x0, y0, x1, y1) => ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
     const drawShape = thShapes(ctx);
-
-    // Color emoji are drawn with one fill color, the default foreground.
-    // Their colors are the font's, not the cell's, and Chrome draws a color
-    // emoji again for each new fill color: a screen of emoji in as many
-    // colors took most of a second a frame. On a system without a color
-    // emoji font they are drawn in the default foreground.
     const colorEmoji = /\p{Emoji_Presentation}|\uFE0F/u;
 
-    // Draws the rows that changed since the last call, or every row.
     function draw(everything) {
         const f = source && source.f;
         if (!f) return;
         const {cols, rows} = f, layers = f.s[f.active], glyphs = source.glyphs;
-        // Lines are drawn at the font size chosen; a screen scales to fit.
         const height = source === lines ? cellHeight() :
             Math.min(stage.clientHeight / rows, stage.clientWidth / (cols * cellRatio));
         if (!height) return;
-        const width = height * cellRatio;
-        const ratio = window.devicePixelRatio || 1;
+        const width = height * cellRatio, ratio = window.devicePixelRatio || 1;
         frame.style.width = cols * width + 'px';
         frame.style.height = rows * height + 'px';
         const pixelsWide = Math.max(1, Math.round(cols * width * ratio));
@@ -117,10 +183,8 @@
             all = true;
         }
         shown = f;
-        // Drawn in device pixels with every cell edge on a whole pixel, so
-        // that neighbouring cells meet without a seam.
-        const edgeX = column => Math.round(column * pixelsWide / cols);
-        const edgeY = row => Math.round(row * pixelsHigh / rows);
+        const edgeX = (c) => Math.round(c * pixelsWide / cols);
+        const edgeY = (r) => Math.round(r * pixelsHigh / rows);
         const line = Math.max(1, Math.round(pixelsHigh / rows / 16));
         const fontSize = pixelsHigh / rows / 1.2;
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -131,24 +195,16 @@
             if (!all && !source.rows[row]) continue;
             source.rows[row] = 0;
             const y = edgeY(row), h = edgeY(row + 1) - y, first = row * cols;
-            // Opaque, whatever the last glyph drawn: a faint glyph's alpha
-            // left here would paint this row over the old one at 0.6, and
-            // the old text would show through it.
             ctx.globalAlpha = 1;
             ctx.fillStyle = background;
             ctx.fillRect(0, y, pixelsWide, h);
-            // Paint the row's backgrounds before its glyphs so a wide glyph
-            // can draw across the cell after it.
             for (let column = 0; column < cols;) {
                 const i = first + column, reverse = layers[3][i] & 16;
                 const bg = reverse ? color(layers[1][i], foreground) : color(layers[2][i], background);
                 let end = column + 1;
-                while (end < cols && layers[2][first + end] === layers[2][i] && layers[1][first + end] === layers[1][i] &&
-                    (layers[3][first + end] & 16) === reverse) end++;
-                if (bg !== background) {
-                    ctx.fillStyle = bg;
-                    fill(edgeX(column), y, edgeX(end), y + h);
-                }
+                while (end < cols && layers[2][first + end] === layers[2][i] &&
+                    layers[1][first + end] === layers[1][i] && (layers[3][first + end] & 16) === reverse) end++;
+                if (bg !== background) { ctx.fillStyle = bg; fill(edgeX(column), y, edgeX(end), y + h); }
                 column = end;
             }
             for (let column = 0; column < cols; column++) {
@@ -163,15 +219,11 @@
                 if (text && text !== ' ' && !drawShape(text, x, y, w, h, line)) {
                     const next = `${flags & 4 ? 'italic ' : ''}${flags & 1 ? 'bold ' : ''}${fontSize}px ${fonts}`;
                     if (next !== font) ctx.font = font = next;
-                    // Centred in its cells. An ASCII character is as wide as a
-                    // cell (cellRatio); other text is squeezed to fit when wider.
-                    // Why not squeeze all: a width limit makes every call
-                    // measure its text first.
                     if (text.length === 1 && text < '\x7f') ctx.fillText(text, x + w / 2, y + h / 2);
                     else {
                         if (colorEmoji.test(text)) ctx.fillStyle = foreground;
                         ctx.fillText(text, x + w / 2, y + h / 2, w);
-                        ctx.fillStyle = fg; // for the lines below
+                        ctx.fillStyle = fg;
                     }
                 }
                 if (underline) {
@@ -187,9 +239,7 @@
         source.all = false;
     }
 
-    // The cursor's flags: 1 shown, 2 blinks, and in the next two bits its
-    // shape: 0 a block, 1 an underline, 2 a bar.
-    function drawCursor() {
+    function drawCursor(dtSec) {
         if (!source || !source.f) return;
         const {cols, rows, col, row, flags} = source.f, shape = flags >> 2;
         cursor.hidden = !(flags & 1) || col >= cols || row >= rows || (flags & 2 && elapsed % 1 >= 0.5);
@@ -198,47 +248,49 @@
         Object.assign(cursor.style, {
             left: 100 * left + '%', top: 100 * top + '%', width: 100 * width + '%', height: 100 * height + '%',
         });
-        // With the CRT look the tube draws the cursor, so that it bends with the text.
-        if (crt) crt.draw([left, top, left + width, top + height], !cursor.hidden);
+        lastCursorBox = [left, top, left + width, top + height];
+        lastCursorShown = !cursor.hidden;
+        if (crt) crt.draw(lastCursorBox, lastCursorShown, dtSec);
     }
 
-    // While it plays, a beat's moves are spread across the beat's time, in
-    // the order they were recorded. Paused, the screen is the whole beat.
-    // A moment the archive holds as lines of text shows the lines. The
-    // font size applies to lines only: on a screen, which keeps its own
-    // terminal size and scales to fit, it is greyed out and keeps its choice.
-    function update() {
-        const place = lines ? lines.place(head.from + elapsed, recording ? recording.starts : []) :
-            {lines: false, at: head.from + elapsed};
+    function update(dtSec) {
+        const at = segFrom + elapsed;
+        const place = lines ? lines.place(at, recording ? recording.starts : []) : {lines: false, at};
         source = place.lines ? lines : recording;
         size.disabled = source !== lines;
         if (source === lines && size.value === 'fit' && fitCols() !== lastFitCols) resize();
         source.show(place.at, playing);
         draw();
-        drawCursor();
+        drawCursor(dtSec || 0);
         seek.value = elapsed;
         time.value = elapsed.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
     }
 
+    function shouldLoop() {
+        return playing || (orchestrator && orchestrator.isActive()) || (crt && crt.needsContinuousRender());
+    }
+    function ensureLoop() {
+        if (!rafId && shouldLoop()) {
+            lastFrameTime = null;
+            rafId = requestAnimationFrame(tick);
+        }
+    }
     function start() {
         const rate = jog.rate();
         if (rate === 0 || duration === 0) return;
         if (elapsed === duration && rate > 0) elapsed = 0;
         if (elapsed === 0 && rate < 0) elapsed = duration;
-        last = null;
         playing = true;
         button.textContent = 'Pause';
-        animation = requestAnimationFrame(tick);
+        ensureLoop();
     }
-
     function stop() {
         playing = false;
-        cancelAnimationFrame(animation);
         button.textContent = 'Play';
     }
-
     function fail(error) {
         stop();
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         seek.disabled = speed.disabled = button.disabled = size.disabled = true;
         jog.setDisabled(true);
         status.hidden = false;
@@ -247,68 +299,62 @@
     }
 
     function tick(now) {
+        rafId = 0;
         try {
-            // A frame's time is when the frame began, which can be earlier
-            // than the click that started playback, so the first frame sets
-            // the clock.
-            const rate = jog.rate();
-            if (rate === 0) {
-                stop();
-                return;
-            }
-            elapsed = Math.max(0, Math.min(duration, elapsed + (now - (last ?? now)) / 1000 * rate));
-            last = now;
-            update();
-            if (rate > 0 ? elapsed === duration : elapsed === 0) {
-                if (loopPlayback && duration > 0) {
-                    elapsed = rate > 0 ? 0 : duration;
-                    last = now;
-                } else {
+            const dt = lastFrameTime === null ? 0 : Math.max(0, Math.min(0.25, (now - lastFrameTime) / 1000));
+            lastFrameTime = now;
+            if (orchestrator && orchestrator.isActive()) orchestrator.tick(dt);
+            if (playing) {
+                const rate = jog.rate();
+                if (rate === 0) {
                     stop();
-                    update(); // the whole of the last beat
+                } else {
+                    elapsed = Math.max(0, Math.min(duration, elapsed + dt * rate));
+                    update(dt);
+                    if (rate > 0 ? elapsed === duration : elapsed === 0) {
+                        const handled = orchestrator && orchestrator.isActive() && orchestrator.onSegmentEnded();
+                        if (!handled) {
+                            if (loopPlayback && duration > 0) {
+                                elapsed = rate > 0 ? 0 : duration;
+                            } else {
+                                stop();
+                                update(0);
+                            }
+                        }
+                    }
                 }
+            } else if (crt && crt.on && lastCursorBox) {
+                crt.draw(lastCursorBox, lastCursorShown, dt);
             }
-            if (playing) animation = requestAnimationFrame(tick);
+            if (shouldLoop()) rafId = requestAnimationFrame(tick);
         } catch (error) {
             fail(error);
         }
     }
 
     button.onclick = () => {
-        if (playing) {
-            stop();
-            return;
-        }
+        if (playing) { stop(); return; }
         if (jog.rate() === 0) jog.setRate(1, false);
         start();
     };
-    // One seek a display frame, to where the slider is then: a drag sends
-    // input events faster than a frame of a busy recording can be drawn.
     seek.oninput = () => {
         stop();
         elapsed = Number(seek.value);
         if (!scrub) scrub = requestAnimationFrame(() => {
             scrub = 0;
-            try { update(); } catch (error) { fail(error); }
+            try { update(0); } catch (error) { fail(error); }
         });
     };
-    // Columns for Fit at the current playback time: the page's width table
-    // first, else the screen chunks' width without seeking, else widest line.
     function fitCols() {
-        const at = head.from + elapsed;
-        if (head.widths && head.widths.length) {
-            let w = head.widths[0][1];
-            for (const [t, cols] of head.widths) if (t <= at) w = cols;
+        const at = segFrom + elapsed;
+        if (segWidths && segWidths.length) {
+            let w = segWidths[0][1];
+            for (const [t, cols] of segWidths) if (t <= at) w = cols;
             if (w > 0) return w;
         }
         const w = recording ? recording.width(at) : 0;
         return w > 0 ? w : (lines ? lines.maxWidth() : 80);
     }
-    // Lines fill the player edge to edge: as many columns and rows of the
-    // font size chosen as fit, laid out again when the player or the font
-    // size changes. Screens keep their own size. The font size is read
-    // from the menu, which a browser may restore when the page reloads.
-    // Fixed sizes stay fixed; Fit fits the recording's width within 8..128 px.
     function cellHeight() {
         if (size.value !== 'fit') return Number(size.value) * 1.2;
         const cols = fitCols();
@@ -316,6 +362,7 @@
         return Math.max(8 * 1.2, Math.min(128 * 1.2, fit, stage.clientHeight || fit));
     }
     function resize() {
+        if (!lines) return;
         const fit = size.value === 'fit' ? fitCols() : 0;
         lastFitCols = fit;
         const height = cellHeight(), width = height * cellRatio;
@@ -325,52 +372,107 @@
         const rows = Math.max(1, Math.floor(stage.clientHeight / height));
         if (lines.cols !== cols || lines.height !== rows) lines.resize(cols, rows);
     }
-    size.onchange = () => {
-        resize();
-        try { update(); } catch (error) { fail(error); }
-    };
+    size.onchange = () => { resize(); try { update(0); } catch (e) { fail(e); } };
     new ResizeObserver(() => {
-        if (!lines) {
-            draw(true);
-            drawCursor();
-            return;
-        }
+        if (!lines) { draw(true); drawCursor(0); return; }
         resize();
-        try { update(); } catch (error) { fail(error); }
+        try { update(0); } catch (e) { fail(e); }
     }).observe(stage);
     root.tabIndex = 0;
-    root.onkeydown = event => {
+    root.onkeydown = (event) => {
         if (event.target !== root && event.target !== document.body) return;
         const step = {ArrowLeft: -0.0625, ArrowRight: 0.0625}[event.key];
         if (event.key === ' ') button.click();
         else if (step) {
             stop();
             elapsed = Math.max(0, Math.min(duration, (Math.round(elapsed / 0.0625) * 0.0625) + step));
-            try { update(); } catch (error) { fail(error); }
+            try { update(0); } catch (e) { fail(e); }
         } else return;
         event.preventDefault();
     };
 
-    try {
-        // One block of the page for each chunk, read when it is played.
-        const blocks = new Map();
-        for (const block of root.querySelectorAll('[data-th-chunk]')) blocks.set(Number(block.dataset.thChunk), block);
-        const Recording = thRecording(fzstd.decompress);
-        if (blocks.size) recording = new Recording([...blocks.keys()].sort((a, b) => a - b), start => bytes(blocks.get(start).textContent));
-        const block = root.querySelector('[data-th-lines]');
-        if (block) {
-            const raw = bytes(block.textContent);
-            lines = new (thLines())(block.dataset.thLines === 'zstd' ? fzstd.decompress(raw) : raw);
-            resize();
+    const Recording = thRecording(fzstd.decompress);
+    const segmentCache = new Map();
+    function loadSegmentData(idx, segMeta) {
+        let entry = segmentCache.get(idx);
+        if (!entry) {
+            const blocks = new Map();
+            const sel = idx === 0 && !root.querySelector('[data-th-seg]')
+                ? '[data-th-chunk]' : `[data-th-chunk][data-th-seg="${idx}"]`;
+            for (const b of root.querySelectorAll(sel)) blocks.set(Number(b.dataset.thChunk), b);
+            const rec = blocks.size
+                ? new Recording([...blocks.keys()].sort((a, b) => a - b), (s) => bytes(blocks.get(s).textContent))
+                : null;
+            const lineSel = idx === 0 && !root.querySelector('[data-th-seg]')
+                ? '[data-th-lines]' : `[data-th-lines][data-th-seg="${idx}"]`;
+            const lb = root.querySelector(lineSel);
+            const ln = lb ? new (thLines())(lb.dataset.thLines === 'zstd' ? fzstd.decompress(bytes(lb.textContent)) : bytes(lb.textContent)) : null;
+            entry = {rec, ln};
+            segmentCache.set(idx, entry);
         }
-        if (!recording && !lines) throw new Error('the page holds no recording');
+        recording = entry.rec;
+        lines = entry.ln;
+        if (!recording && !lines) throw new Error('segment holds no recording');
+        const meta = (head.segments && head.segments[idx]) || head;
+        if (meta.theme) applyTheme(meta.theme);
+        segFrom = segMeta && segMeta.startSec != null ? (meta.from || 0) + Number(segMeta.startSec) : (meta.from || 0);
+        segTo = segMeta && segMeta.endSec != null ? (meta.from || 0) + Number(segMeta.endSec) : (meta.to || 0);
+        segWidths = meta.widths || [];
+        duration = Math.max(0, segTo - segFrom);
+        elapsed = 0;
+        shown = null;
+        if (lines) resize();
         seek.max = duration;
-        update();
-        status.hidden = true;
         seek.disabled = speed.disabled = button.disabled = duration === 0;
         jog.setDisabled(duration === 0);
-        if (crt && crtBox.checked) crtBox.onchange();
-        if (autoplay && duration > 0 && jog.rate() !== 0) start();
+        update(0);
+    }
+
+    try {
+        loadSegmentData(0, null);
+        status.hidden = true;
+        if (crt && crtProfiles) {
+            if (head.crtProfile || head.crtParams || crtBox.checked) {
+                const initId = head.crtProfile || (crtBox.checked ? 'classic' : 'modern');
+                const merged = crtProfiles.resolveProfile(initId, head.crtParams);
+                applyCrtProfile(initId, merged);
+            }
+        }
+        const presEl = root.querySelector('[data-th-presentation]');
+        const presCfg = presEl ? JSON.parse(presEl.textContent) : (head.presentation || null);
+        if (presCfg && typeof thOrchestrator !== 'undefined') {
+            const host = {
+                play: () => start(),
+                pause: () => stop(),
+                setSpeed: (r) => jog.setRate(r, false),
+                setJog: (r) => { jog.setRate(r, false); if (r !== 0 && !playing && duration > 0) start(); },
+                seekSec: (s) => { elapsed = Math.max(0, Math.min(duration, s)); update(0); },
+                setControlsVisible: (v) => { nav.hidden = !v; if (!v) crtPanel.hidden = true; },
+                setShowControlsButton: (v) => { showControlsBtn.hidden = !v; },
+                isCrtEnabled: () => Boolean(crt && crt.on),
+                setCrtEnabled: (v) => { if (crt) { crt.set(v); crtBox.checked = v; if (source) drawCursor(0); ensureLoop(); } },
+                getCrtParams: () => (crt ? crt.getParams() : {}),
+                setCrtParams: (p) => { if (crt) { crt.setParams(p); syncSlidersFromCrt(); ensureLoop(); } },
+                setCrtProfile: (id, p) => applyCrtProfile(id, p),
+                loadSegment: (i, seg) => loadSegmentData(i, seg),
+            };
+            orchestrator = thOrchestrator(presCfg, host, crtProfiles);
+            showControlsBtn.onclick = () => orchestrator.takeControl();
+            orchestrator.start();
+            ensureLoop();
+        } else {
+            const vis = head.controlVisibility || (nav.hidden ? 'hidden' : 'always');
+            if (vis === 'button') {
+                nav.hidden = true;
+                showControlsBtn.hidden = false;
+                showControlsBtn.onclick = () => { nav.hidden = false; showControlsBtn.hidden = true; };
+            } else if (vis === 'hidden' || vis === 'on-complete') {
+                nav.hidden = true;
+                showControlsBtn.hidden = true;
+            }
+            if (autoplay && duration > 0 && jog.rate() !== 0) start();
+            ensureLoop();
+        }
     } catch (error) {
         fail(error);
     }

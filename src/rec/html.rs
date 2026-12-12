@@ -21,8 +21,10 @@ const MARKUP: &str = include_str!("../../web/player.html");
 const INFLATE: &str = include_str!("../../web/fzstd.js");
 const READER: &str = include_str!("../../web/reader.js");
 const LINES: &str = include_str!("../../web/lines.js");
+const CRT_PROFILES: &str = include_str!("../../web/crt_profiles.js");
 const CRT: &str = include_str!("../../web/crt.js");
 const JOG: &str = include_str!("../../web/jog.js");
+const ORCHESTRATOR: &str = include_str!("../../web/orchestrator.js");
 const SHAPES: &str = include_str!("../../web/shapes.js");
 const PLAYER: &str = include_str!("../../web/player.js");
 
@@ -36,8 +38,8 @@ pub const HTML_CTRL_TIME: u32 = 1 << 5;
 pub const HTML_CTRL_CRT: u32 = 1 << 6;
 pub const HTML_CTRL_ALL: u32 = 0x7f;
 
-/// Initial playback, control visibility, and terminal behavior metadata for HTML export.
-#[derive(Clone, Copy)]
+/// Initial playback, control visibility, CRT, and presentation metadata for HTML export.
+#[derive(Clone)]
 pub struct HtmlOptions {
     pub initial_speed: f64,
     pub initial_font: Option<u16>,
@@ -46,6 +48,14 @@ pub struct HtmlOptions {
     pub loop_playback: bool,
     pub agent_harness: bool,
     pub mouse_reporting: bool,
+    /// Optional CRT display profile identifier (e.g. `"classic"`, `"green"`, `"vga"`, `"modern"`).
+    pub crt_profile: Option<String>,
+    /// Optional JSON object overriding individual CRT parameters.
+    pub crt_params_json: Option<String>,
+    /// Optional control visibility mode: `"always"`, `"button"`, `"on-complete"`, or `"hidden"`.
+    pub control_visibility: Option<String>,
+    /// Optional JSON presentation timeline (see `rec::presentation`).
+    pub presentation_json: Option<String>,
 }
 
 impl Default for HtmlOptions {
@@ -58,17 +68,17 @@ impl Default for HtmlOptions {
             loop_playback: false,
             agent_harness: false,
             mouse_reporting: false,
+            crt_profile: None,
+            crt_params_json: None,
+            control_visibility: None,
+            presentation_json: None,
         }
     }
 }
-/// The Zstandard level of the lines when the export gives none. Why 9 and
-/// not 19, the level a chunk of moves is compressed at: a chunk is
-/// compressed once, as it closes, while the lines are compressed while
-/// the person waits. On 79 MB of lines (2026-12-08) level 19 took 31.6 s
-/// for 8.9 MB, 12 took 1.8 s for 9.8 MB, and 9 took 0.9 s for 10.0 MB.
-const LINES_LEVEL: i32 = 9;
-/// Of the export's progress, the part that reading the lines takes; the
-/// rest is compressing them. Both scale with the lines; reading is slower.
+
+/// The Zstandard level of the lines when the export gives none.
+pub(crate) const LINES_LEVEL: i32 = 9;
+/// Of the export's progress, the part that reading the lines takes.
 const READING_PERCENT: u64 = 90;
 
 /// The colors a page draws with.
@@ -96,31 +106,36 @@ impl Default for Theme {
     }
 }
 
+impl Theme {
+    pub(crate) fn pack_bytes(&self) -> Vec<u8> {
+        let mut theme = Vec::with_capacity(6 + 768);
+        theme.extend_from_slice(&self.foreground);
+        theme.extend_from_slice(&self.background);
+        theme.extend(self.palette.iter().flatten());
+        theme
+    }
+}
+
 /// What to export.
 pub struct Export<'a> {
     /// The page's title.
     pub title: &'a str,
     pub theme: &'a Theme,
-    /// The part of the recording to show; None for all of it. The page
-    /// holds whole chunks, so it may hold a little more than it shows.
+    /// The part of the recording to show; None for all of it.
     pub range_ns: Option<(u64, u64)>,
-    /// Compress each chunk again at this Zstandard level; None keeps
-    /// already-compressed chunks as the file has them and compresses
-    /// uncompressed chunks (such as a live `.tail` chunk) at level 9.
+    /// Compress each chunk again at this Zstandard level; None keeps existing chunks.
     pub level: Option<i32>,
     /// False: only the `<section>` that plays, to put in a page of your own.
     pub page: bool,
     /// True: open the page with the CRT view turned on.
     pub crt: bool,
-    /// Terminal width in columns when the recording has no screen chunks
-    /// (for example a plain shell recording); None leaves Fit to the widest line.
+    /// Terminal width in columns when the recording has no screen chunks.
     pub cols: Option<u16>,
-    /// Called with how much of the export is done, 0 to 99 percent, as it
-    /// rises; None for no report.
+    /// Called with export progress 0..=99 percent; None for no report.
     pub progress: Option<&'a dyn Fn(u32)>,
 }
 
-fn base64(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn base64(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
     const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut line = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
@@ -132,8 +147,203 @@ fn base64(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
     out.write_all(&line)
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+pub(crate) fn safe_json_script(json: &str) -> String {
+    json.replace("</", "<\\/")
+}
+
+pub(crate) fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn write_page_open(out: &mut dyn Write, page: bool, title: &str) -> Result<()> {
+    if page {
+        write!(
+            out,
+            "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+             <title>{}</title>\n<body data-th-standalone>\n",
+            escape(title),
+        )
+        .map_err(|_| Error::Io)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -> Result<()> {
+    let mut markup = MARKUP.replacen(
+        "<section data-th-recording>",
+        &format!(
+            "<section data-th-recording data-agent-harness=\"{}\" data-mouse-reporting=\"{}\">",
+            if opts.agent_harness { "yes" } else { "no" },
+            if opts.mouse_reporting { "on" } else { "off" },
+        ),
+        1,
+    );
+    let crt_on = crt || opts.crt_profile.as_deref().is_some_and(|p| p != "modern");
+    if crt_on {
+        markup = markup.replacen(
+            "<input type=\"checkbox\" disabled> CRT",
+            "<input type=\"checkbox\" checked disabled> CRT",
+            1,
+        );
+    }
+    let c = opts.controls & HTML_CTRL_ALL;
+    let hide_nav = c == 0
+        || matches!(
+            opts.control_visibility.as_deref(),
+            Some("hidden" | "button" | "on-complete")
+        );
+    if hide_nav {
+        markup = markup.replacen(
+            "<nav aria-label=\"Recording controls\">",
+            "<nav aria-label=\"Recording controls\" hidden>",
+            1,
+        );
+    }
+    if (c & (HTML_CTRL_PLAYBACK | HTML_CTRL_SPEED | HTML_CTRL_FONT_SIZE | HTML_CTRL_CRT | HTML_CTRL_TIME)) == 0 {
+        markup = markup.replacen("<div data-controls-row>", "<div data-controls-row hidden>", 1);
+    }
+    if (c & HTML_CTRL_PLAYBACK) == 0 {
+        markup = markup.replacen("<button type=\"button\" data-playback disabled>", "<button type=\"button\" data-playback hidden disabled>", 1);
+    }
+    if (c & HTML_CTRL_SPEED) == 0 {
+        markup = markup.replacen("<label data-speed>", "<label data-speed hidden>", 1);
+    }
+    if (c & HTML_CTRL_FONT_SIZE) == 0 {
+        markup = markup.replacen("<label data-size>", "<label data-size hidden>", 1);
+    }
+    if (c & HTML_CTRL_CRT) == 0 {
+        markup = markup.replacen("<label data-crt ", "<label data-crt hidden ", 1);
+    }
+    if (c & HTML_CTRL_TIME) == 0 {
+        markup = markup.replacen("<output data-time>", "<output data-time hidden>", 1);
+    }
+    if (c & HTML_CTRL_JOG) == 0 {
+        markup = markup.replacen("<div data-th-jog>", "<div data-th-jog hidden>", 1);
+    }
+    if (c & HTML_CTRL_SCRUB) == 0 {
+        markup = markup.replacen("<input type=\"range\" data-scrub ", "<input type=\"range\" data-scrub hidden ", 1);
+    }
+    out.write_all(markup.as_bytes()).map_err(|_| Error::Io)
+}
+
+pub(crate) fn write_scripts(out: &mut dyn Write) -> Result<()> {
+    write!(
+        out,
+        "<script>\n{INFLATE}\n{READER}\n{LINES}\n{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{PLAYER}</script>\n</section>\n"
+    )
+    .map_err(|_| Error::Io)
+}
+
+pub(crate) struct ExtractedSegment {
+    pub origin: u64,
+    pub from: u64,
+    pub to: u64,
+    pub records: Vec<(u64, Vec<u8>)>,
+    pub widths: Vec<(u64, u16)>,
+}
+
+pub(crate) fn extract_segment(
+    rec: &mut Recording,
+    range_ns: Option<(u64, u64)>,
+    level: Option<i32>,
+    cols: Option<u16>,
+    extra_end_ns: Option<u64>,
+) -> Result<ExtractedSegment> {
+    let origin = rec.origin_ns();
+    let mut end = rec.end_ns()?;
+    if let Some(e) = extra_end_ns {
+        end = end.max(e);
+    }
+    let (from, to) = match range_ns {
+        Some((a, b)) => (a.clamp(origin, end), b.clamp(origin, end)),
+        None => (origin, end),
+    };
+    if from > to {
+        return Err(Error::InvalidArg);
+    }
+    let starts = rec.starts();
+    let before = starts.iter().copied().rfind(|&s| s <= from);
+    let mut keep: Vec<u64> = starts
+        .iter()
+        .copied()
+        .filter(|&s| Some(s) == before || (s > from && s <= to))
+        .collect();
+    if keep.is_empty() {
+        keep.extend(starts.first());
+    }
+    let mut raw_records = Vec::new();
+    let mut i = 0;
+    while i < keep.len() {
+        let record = rec.record(keep[i])?;
+        let chunk = Chunk::parse(&record)?.0;
+        if let Some((base, _)) = chunk.base() {
+            if !keep.contains(&base) {
+                keep.push(base);
+            }
+        }
+        let widths = chunk.widths()?;
+        let packed = match level {
+            Some(lvl) => pack(&chunk.record()?, lvl)?,
+            None if LeadIn::parse(&record)?.is_compressed() => record,
+            None => pack(&record, LINES_LEVEL)?,
+        };
+        raw_records.push((keep[i], widths, packed));
+        i += 1;
+    }
+    raw_records.sort_by_key(|r| r.0);
+
+    let mut initial = None;
+    let mut changes = Vec::new();
+    let mut first_chunk_cols = None;
+    for (_, ws, _) in &raw_records {
+        for &(t, w) in ws {
+            if w == 0 {
+                continue;
+            }
+            if first_chunk_cols.is_none() {
+                first_chunk_cols = Some(w);
+            }
+            if t <= from {
+                initial = Some(w);
+            } else if t <= to {
+                changes.push((t, w));
+            }
+        }
+    }
+    let mut widths: Vec<(u64, u16)> = Vec::new();
+    let start_cols = initial.or_else(|| cols.filter(|&c| c > 0)).or(first_chunk_cols);
+    if let Some(w) = start_cols {
+        widths.push((from, w));
+    }
+    for (t, w) in changes {
+        if widths.last().is_some_and(|&(pt, _)| pt == t) {
+            widths.pop();
+        }
+        if widths.last().is_none_or(|&(_, prev)| prev != w) {
+            widths.push((t, w));
+        }
+    }
+    let records = raw_records.into_iter().map(|(s, _, p)| (s, p)).collect();
+    Ok(ExtractedSegment { origin, from, to, records, widths })
 }
 
 impl Recording {
@@ -142,8 +352,7 @@ impl Recording {
         self.export_page(what, &HtmlOptions::default(), None::<&mut Reader<MemStorage>>, out)
     }
 
-    /// Writes the recording as HTML with the lines of `archive`, the
-    /// version 4 archive of the same terminal on the same clock.
+    /// Writes the recording as HTML with the lines of `archive`.
     pub fn export_html_with_lines<S: Storage>(&mut self, what: &Export, archive: &mut Reader<S>, out: &mut dyn Write) -> Result<()> {
         self.export_page(what, &HtmlOptions::default(), Some(archive), out)
     }
@@ -160,145 +369,26 @@ impl Recording {
 
     fn export_page<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions, mut archive: Option<&mut Reader<S>>, out: &mut dyn Write) -> Result<()> {
         let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
-        let origin = self.origin_ns();
-        let mut end = self.end_ns()?;
-        if let Some(a) = archive.as_deref_mut() {
-            end = end.max(a.committed_through_ns());
-        }
-        let (from, to) = match what.range_ns {
-            Some((a, b)) => (a.clamp(origin, end), b.clamp(origin, end)),
-            None => (origin, end),
-        };
-        if from > to {
-            return Err(Error::InvalidArg);
-        }
-        // The chunks the range touches, the chunk that holds the screen as
-        // the range begins, and the chunks those lean on.
-        let starts = self.starts();
-        let before = starts.iter().copied().rfind(|&s| s <= from);
-        let mut keep: Vec<u64> = starts.iter().copied().filter(|&s| Some(s) == before || (s > from && s <= to)).collect();
-        if keep.is_empty() {
-            keep.extend(starts.first());
-        }
-        let mut records = Vec::new();
-        let mut i = 0;
-        while i < keep.len() {
-            let record = self.record(keep[i])?;
-            let chunk = Chunk::parse(&record)?.0;
-            if let Some((base, _)) = chunk.base() {
-                if !keep.contains(&base) {
-                    keep.push(base);
-                }
-            }
-            let widths = chunk.widths()?;
-            let packed = match what.level {
-                Some(level) => pack(&chunk.record()?, level)?,
-                None if LeadIn::parse(&record)?.is_compressed() => record,
-                None => pack(&record, LINES_LEVEL)?,
-            };
-            records.push((keep[i], widths, packed));
-            i += 1;
-        }
-        records.sort_by_key(|r| r.0);
+        let extra_end = archive.as_deref_mut().map(|a| a.committed_through_ns());
+        let seg = extract_segment(self, what.range_ns, what.level, what.cols, extra_end)?;
+        let seconds = |ns: u64| (ns - seg.origin) as f64 / 1e9;
+        let theme = what.theme.pack_bytes();
 
-        // Project width changes onto [from, to], falling back to `what.cols`
-        // when no chunk covers the range start (e.g. a plain shell recording).
-        let mut initial = None;
-        let mut changes = Vec::new();
-        let mut first_chunk_cols = None;
-        for (_, ws, _) in &records {
-            for &(t, w) in ws {
-                if w == 0 {
-                    continue;
-                }
-                if first_chunk_cols.is_none() {
-                    first_chunk_cols = Some(w);
-                }
-                if t <= from {
-                    initial = Some(w);
-                } else if t <= to {
-                    changes.push((t, w));
-                }
-            }
-        }
-        let mut widths: Vec<(u64, u16)> = Vec::new();
-        let start_cols = initial.or_else(|| what.cols.filter(|&c| c > 0)).or(first_chunk_cols);
-        if let Some(w) = start_cols {
-            widths.push((from, w));
-        }
-        for (t, w) in changes {
-            if widths.last().is_some_and(|&(pt, _)| pt == t) {
-                widths.pop();
-            }
-            if widths.last().is_none_or(|&(_, prev)| prev != w) {
-                widths.push((t, w));
-            }
-        }
+        write_page_open(out, what.page, what.title)?;
+        write_markup(out, what.crt, opts)?;
 
-        let seconds = |ns: u64| (ns - origin) as f64 / 1e9;
-        let mut theme = Vec::with_capacity(6 + 768);
-        theme.extend_from_slice(&what.theme.foreground);
-        theme.extend_from_slice(&what.theme.background);
-        theme.extend(what.theme.palette.iter().flatten());
-        if what.page {
-            io(write!(out, "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<body data-th-standalone>\n", escape(what.title)))?;
-        }
-        let mut markup = MARKUP.replacen(
-            "<section data-th-recording>",
-            &format!(
-                "<section data-th-recording data-agent-harness=\"{}\" data-mouse-reporting=\"{}\">",
-                if opts.agent_harness { "yes" } else { "no" },
-                if opts.mouse_reporting { "on" } else { "off" },
-            ),
-            1,
-        );
-        if what.crt {
-            markup = markup.replacen(
-                "<input type=\"checkbox\" disabled> CRT",
-                "<input type=\"checkbox\" checked disabled> CRT",
-                1,
-            );
-        }
-        let c = opts.controls & HTML_CTRL_ALL;
-        if c == 0 {
-            markup = markup.replacen("<nav aria-label=\"Recording controls\">", "<nav aria-label=\"Recording controls\" hidden>", 1);
-        }
-        if (c & (HTML_CTRL_PLAYBACK | HTML_CTRL_SPEED | HTML_CTRL_FONT_SIZE | HTML_CTRL_CRT | HTML_CTRL_TIME)) == 0 {
-            markup = markup.replacen("<div data-controls-row>", "<div data-controls-row hidden>", 1);
-        }
-        if (c & HTML_CTRL_PLAYBACK) == 0 {
-            markup = markup.replacen("<button type=\"button\" data-playback disabled>", "<button type=\"button\" data-playback hidden disabled>", 1);
-        }
-        if (c & HTML_CTRL_SPEED) == 0 {
-            markup = markup.replacen("<label data-speed>", "<label data-speed hidden>", 1);
-        }
-        if (c & HTML_CTRL_FONT_SIZE) == 0 {
-            markup = markup.replacen("<label data-size>", "<label data-size hidden>", 1);
-        }
-        if (c & HTML_CTRL_CRT) == 0 {
-            markup = markup.replacen("<label data-crt ", "<label data-crt hidden ", 1);
-        }
-        if (c & HTML_CTRL_TIME) == 0 {
-            markup = markup.replacen("<output data-time>", "<output data-time hidden>", 1);
-        }
-        if (c & HTML_CTRL_JOG) == 0 {
-            markup = markup.replacen("<div data-th-jog>", "<div data-th-jog hidden>", 1);
-        }
-        if (c & HTML_CTRL_SCRUB) == 0 {
-            markup = markup.replacen("<input type=\"range\" data-scrub ", "<input type=\"range\" data-scrub hidden ", 1);
-        }
-        io(out.write_all(markup.as_bytes()))?;
-        io(write!(out, "<script type=\"application/json\" data-th-head>{{\"from\":{},\"to\":{},\"theme\":\"", seconds(from), seconds(to)))?;
+        io(write!(out, "<script type=\"application/json\" data-th-head>{{\"from\":{},\"to\":{},\"theme\":\"", seconds(seg.from), seconds(seg.to)))?;
         io(base64(out, &theme))?;
         io(out.write_all(b"\""))?;
-        if !widths.is_empty() {
+        if !seg.widths.is_empty() {
             io(out.write_all(b",\"widths\":["))?;
-            for (idx, &(t, w)) in widths.iter().enumerate() {
+            for (idx, &(t, w)) in seg.widths.iter().enumerate() {
                 io(write!(out, "{}[{},{}]", if idx == 0 { "" } else { "," }, seconds(t), w))?;
             }
             io(out.write_all(b"]"))?;
         }
-        let speed = if opts.initial_speed.is_finite() { opts.initial_speed.clamp(-1000.0, 1000.0) } else { 1.0 };
+        let c = opts.controls & HTML_CTRL_ALL;
+        let speed = if opts.initial_speed.is_finite() { opts.initial_speed.clamp(-100.0, 100.0) } else { 1.0 };
         io(write!(out, ",\"speed\":{speed},\"controls\":{c}"))?;
         if let Some(font) = opts.initial_font {
             if font == 0 {
@@ -313,10 +403,21 @@ impl Recording {
         if opts.loop_playback {
             io(out.write_all(b",\"loop\":true"))?;
         }
+        if let Some(ref prof) = opts.crt_profile {
+            io(write!(out, ",\"crtProfile\":{}", json_string(prof)))?;
+        }
+        if let Some(ref params_json) = opts.crt_params_json {
+            io(write!(out, ",\"crtParams\":{}", safe_json_script(params_json)))?;
+        }
+        if let Some(ref vis) = opts.control_visibility {
+            io(write!(out, ",\"controlVisibility\":{}", json_string(vis)))?;
+        }
         io(out.write_all(b"}</script>\n"))?;
-        for (start, _, record) in &records {
-            // The chunk's start, in nanoseconds from the recording's first moment.
-            io(write!(out, "<script type=\"application/octet-stream\" data-th-chunk=\"{}\">", start - origin))?;
+        if let Some(ref pres_json) = opts.presentation_json {
+            io(writeln!(out, "<script type=\"application/json\" data-th-presentation>{}</script>", safe_json_script(pres_json)))?;
+        }
+        for (start, record) in &seg.records {
+            io(write!(out, "<script type=\"application/octet-stream\" data-th-chunk=\"{}\">", start - seg.origin))?;
             io(base64(out, record))?;
             io(out.write_all(b"</script>\n"))?;
         }
@@ -331,7 +432,7 @@ impl Recording {
                     }
                 }
             };
-            let block = page_lines(a, origin, from, to, &mut |done, total| report(done * READING_PERCENT / total.max(1)))?;
+            let block = page_lines(a, seg.origin, seg.from, seg.to, &mut |done, total| report(done * READING_PERCENT / total.max(1)))?;
             let level = what.level.unwrap_or(LINES_LEVEL);
             let squeezed = compress_stepped(&block, level, &mut |done, total| {
                 report(READING_PERCENT + (done as u64) * (100 - READING_PERCENT) / (total.max(1) as u64))
@@ -344,6 +445,6 @@ impl Recording {
             io(base64(out, &bytes))?;
             io(out.write_all(b"</script>\n"))?;
         }
-        io(write!(out, "<script>\n{INFLATE}\n{READER}\n{LINES}\n{CRT}\n{JOG}\n{SHAPES}\n{PLAYER}</script>\n</section>\n"))
+        write_scripts(out)
     }
 }

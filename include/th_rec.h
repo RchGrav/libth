@@ -171,15 +171,19 @@ th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, 
 
 /* Export options for th_play_export_html_opts_fd. */
 typedef struct {
-    double initial_speed;  /* initial playback rate in [-1000, 1000] */
-    uint16_t initial_font; /* 0 for Fit, else 8..128 */
-    uint16_t cols;         /* fallback terminal width in columns, or 0 */
-    uint32_t controls;     /* bitmask of TH_HTML_CTRL_* */
-    bool crt;              /* open with CRT view enabled */
-    bool autoplay;         /* start playback automatically */
-    bool loop;             /* loop playback at end/start */
-    bool agent_harness;    /* data-agent-harness="yes"|"no" */
-    bool mouse_reporting;  /* data-mouse-reporting="on"|"off" */
+    double initial_speed;           /* initial playback rate in [-100, 100] */
+    uint16_t initial_font;          /* 0 for Fit, else 8..128 */
+    uint16_t cols;                  /* fallback terminal width in columns, or 0 */
+    uint32_t controls;              /* bitmask of TH_HTML_CTRL_* */
+    bool crt;                       /* open with CRT view enabled */
+    bool autoplay;                  /* start playback automatically */
+    bool loop;                      /* loop playback at end/start */
+    bool agent_harness;             /* data-agent-harness="yes"|"no" */
+    bool mouse_reporting;           /* data-mouse-reporting="on"|"off" */
+    const char *crt_profile;        /* optional CRT profile id, or NULL */
+    const char *crt_params_json;    /* optional JSON object of CRT overrides, or NULL */
+    const char *control_visibility; /* optional: "always", "button", "on-complete", "hidden", or NULL */
+    const char *presentation_json;  /* optional JSON presentation timeline, or NULL */
 } th_html_export_opts;
 
 /* As th_play_export_html, to an open file, which stays open. progress,
