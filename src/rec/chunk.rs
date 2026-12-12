@@ -101,6 +101,11 @@ impl LeadIn {
         LEAD_IN + self.data_len
     }
 
+    /// True when the chunk payload is stored compressed (not `STORED`).
+    pub fn is_compressed(&self) -> bool {
+        self.codec != STORED
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<LeadIn> {
         let mut rd = Rd::new(bytes);
         if rd.take(4)? != MAGIC {
@@ -195,7 +200,7 @@ impl Chunk {
             let mut rd = Rd::new(&body);
             let mut scratch = Frame::new(1, 1);
             let mut p = Player::default();
-            let defined = p.run(&mut rd, &mut scratch, &mut glyphs, false, 0, None).unwrap_or(false);
+            let defined = p.run_defining(&mut rd, &mut scratch, &mut glyphs, 0, None).unwrap_or(false);
             if defined && rd.i > 0 && rd.b[rd.i - 1] == 243 {
                 cut = rd.i;
                 while !rd.end() && offsets.len() < CHUNK_SLICES {
@@ -207,7 +212,7 @@ impl Chunk {
                     }
                     offsets.push(at as u32);
                     let mut p = Player::default();
-                    let whole = p.run(&mut rd, &mut f, &mut glyphs, false, u32::MAX, None).is_ok();
+                    let whole = p.run_defining(&mut rd, &mut f, &mut glyphs, u32::MAX, None).is_ok();
                     cut = p.good;
                     if !whole {
                         break;
@@ -245,8 +250,7 @@ impl Chunk {
         }
         let mut f = Frame::decode(&mut rd, Some(&Frame::new(rows, cols)))?;
         let mut p = Player::default();
-        let mut glyphs = self.glyphs.clone();
-        p.run(&mut rd, &mut f, &mut glyphs, true, u32::MAX, None)?;
+        p.run(&mut rd, &mut f, &self.glyphs, u32::MAX, None)?;
         Ok(last as u32 * SLICE_BEATS + p.beat + 1)
     }
 
@@ -328,13 +332,33 @@ impl Chunk {
         self.base.map(|(ns, slice)| (ns, usize::from(slice)))
     }
 
-    fn full_at(&self, slice: usize) -> Result<Frame> {
+    pub(crate) fn full_at_with_pos(&self, slice: usize) -> Result<(Frame, usize)> {
         if slice >= self.slices() || self.map >> slice & 1 == 0 {
             return Err(Error::Corrupt);
         }
         let mut rd = Rd::new(&self.raw[..self.body_len]);
         rd.i = self.offsets[slice] as usize;
-        Frame::decode(&mut rd, None)
+        let f = Frame::decode(&mut rd, None)?;
+        Ok((f, rd.i))
+    }
+
+    fn full_at(&self, slice: usize) -> Result<Frame> {
+        Ok(self.full_at_with_pos(slice)?.0)
+    }
+
+    pub(crate) fn diff_at_with_pos(&self, slice: usize, base_full: &Frame) -> Result<(Frame, usize)> {
+        if slice >= self.slices() {
+            return Err(Error::Corrupt);
+        }
+        let mut rd = Rd::new(&self.raw[..self.body_len]);
+        rd.i = self.offsets[slice] as usize;
+        let f = Frame::decode(&mut rd, Some(base_full))?;
+        Ok((f, rd.i))
+    }
+
+    pub(crate) fn slice_bytes(&self, slice: usize) -> &[u8] {
+        let end = self.offsets.get(slice + 1).map_or(self.body_len, |&o| o as usize);
+        &self.raw[..end]
     }
 
     /// The keyframe of a slice, and where its moves begin. `base`: the
@@ -386,23 +410,21 @@ impl Chunk {
         let past = (beat / SLICE_BEATS) as usize > slice;
         let until = if past { SLICE_BEATS } else { beat % SLICE_BEATS };
         let (mut f, start) = self.keyframe(slice, base)?;
-        let end = self.offsets.get(slice + 1).map_or(self.body_len, |&o| o as usize);
-        let mut rd = Rd::new(&self.raw[..end]);
+        let mut rd = Rd::new(self.slice_bytes(slice));
         rd.i = start;
-        let mut glyphs = self.glyphs.clone();
         let mut p = Player::default();
         if !past && part < 1.0 {
             // To the beat's first move, then as many of its moves as the
             // part reaches.
             p.limit = Some(0);
-            p.run(&mut rd, &mut f, &mut glyphs, true, until, notes.as_deref_mut())?;
+            p.run(&mut rd, &mut f, &self.glyphs, until, notes.as_deref_mut())?;
             if p.beat != until {
                 return Ok(f); // the beat has no moves
             }
             let total = moves_in_beat(rd.b, rd.i)?;
             p.limit = Some((part.max(0.0) * total as f64) as usize);
         }
-        p.run(&mut rd, &mut f, &mut glyphs, true, until, notes)?;
+        p.run(&mut rd, &mut f, &self.glyphs, until, notes)?;
         Ok(f)
     }
 }

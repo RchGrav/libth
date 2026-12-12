@@ -113,3 +113,75 @@ fn web_jog_control_math_and_sync() {
     let out = std::process::Command::new("node").arg(root.join("web/check_jog.js")).output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
+
+fn decode_base64(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = input.bytes().filter(|&b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let a = val(chunk[0]).unwrap();
+        let b = val(chunk[1]).unwrap();
+        out.push((a << 2) | (b >> 4));
+        if chunk.len() > 2 && chunk[2] != b'=' {
+            let c = val(chunk[2]).unwrap();
+            out.push((b << 4) | (c >> 2));
+            if chunk.len() > 3 && chunk[3] != b'=' {
+                let d = val(chunk[3]).unwrap();
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn html_export_compresses_live_tail_when_level_none() {
+    use th::rec::chunk::{Chunk, LeadIn};
+
+    let path = temp("live-tail.th5");
+    let origin = 500_000u64;
+    let mut fr = FileRecorder::create(&path, 24, 80, origin, 3).unwrap();
+    // Write repetitive lines across multiple beats into the open `.tail` chunk
+    // without calling `finish()`, so the chunk only exists uncompressed in `.tail`.
+    for beat in 0..80u64 {
+        let t = origin + beat * BEAT_NS;
+        let row = (beat % 24) as u16;
+        let line: Vec<CellIn> = (0..80).map(|c| CellIn { text: if c % 2 == 0 { b"A" } else { b"B" }, ..Default::default() }).collect();
+        fr.recorder().write(t, row, 0, &line).unwrap();
+    }
+    fr.flush().unwrap();
+
+    let mut html_bytes = Vec::new();
+    let what = Export { title: "live", theme: &Theme::default(), range_ns: None, level: None, page: true, crt: false, cols: None, progress: None };
+    Recording::open(&path).unwrap().export_html(&what, &mut html_bytes).unwrap();
+    let html = String::from_utf8(html_bytes).unwrap();
+
+    let marker = "data-th-chunk=\"0\">";
+    let start = html.find(marker).expect("embedded chunk") + marker.len();
+    let end = start + html[start..].find("</script>").expect("closing tag");
+    let record = decode_base64(&html[start..end]);
+
+    let lead = LeadIn::parse(&record).unwrap();
+    assert!(lead.is_compressed(), "live .tail chunk must be compressed when level is None");
+    assert!(lead.data_len * 4 < lead.raw_len, "expected strong compression: data_len={} raw_len={}", lead.data_len, lead.raw_len);
+
+    // Ensure the compressed chunk parses and plays back cleanly.
+    let (chunk, _) = Chunk::parse(&record).unwrap();
+    let frame = chunk.seek(79, None, None).unwrap();
+    let g = frame.screens[0].cell(frame.index(0, 0))[th::rec::L_GLYPH];
+    assert_eq!(chunk.glyphs().text(g), Some(&b"A"[..]));
+
+    drop(fr);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{}.tail", path.display()));
+    let _ = fs::remove_file(format!("{}.closing", path.display()));
+}

@@ -9,7 +9,7 @@
 
 use std::io::Write;
 
-use super::chunk::{pack, Chunk};
+use super::chunk::{pack, Chunk, LeadIn};
 use super::file::Recording;
 use super::page_lines::page_lines;
 use crate::io::{MemStorage, Storage};
@@ -104,8 +104,9 @@ pub struct Export<'a> {
     /// The part of the recording to show; None for all of it. The page
     /// holds whole chunks, so it may hold a little more than it shows.
     pub range_ns: Option<(u64, u64)>,
-    /// Compress each chunk again at this Zstandard level; None keeps the
-    /// chunks as the file has them.
+    /// Compress each chunk again at this Zstandard level; None keeps
+    /// already-compressed chunks as the file has them and compresses
+    /// uncompressed chunks (such as a live `.tail` chunk) at level 9.
     pub level: Option<i32>,
     /// False: only the `<section>` that plays, to put in a page of your own.
     pub page: bool,
@@ -192,7 +193,8 @@ impl Recording {
             let widths = chunk.widths()?;
             let packed = match what.level {
                 Some(level) => pack(&chunk.record()?, level)?,
-                None => record,
+                None if LeadIn::parse(&record)?.is_compressed() => record,
+                None => pack(&record, LINES_LEVEL)?,
             };
             records.push((keep[i], widths, packed));
             i += 1;
