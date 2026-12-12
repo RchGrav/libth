@@ -83,8 +83,7 @@ impl<S: Storage> Reader<S> {
     /// How far into the line versions a player is at `at_ns`, a time
     /// `beat_time` gave: every version of the beats before, and the first
     /// of the beat's own, as large a part of them as the time is of the
-    /// beat. With `spread` false, all of the beat's, as a paused player
-    /// shows the whole beat.
+    /// beat. With `spread` false, include the entire beat.
     pub fn played_cut(&mut self, at_ns: u64, spread: bool) -> Result<Cut> {
         let beat = self.beat_start(at_ns)?;
         let end = beat + BEAT_NS;
@@ -110,5 +109,71 @@ impl<S: Storage> Reader<S> {
     pub fn layout_played(&mut self, width: u32, height: u32, at_ns: u64, spread: bool) -> Result<State> {
         let cut = self.played_cut(at_ns, spread)?;
         self.layout_by(0, 0, width, height, cut)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Logical playback uses (line id, glyph) as the durable identity of the
+/// first visible row. Rebuild only the suffix touched between two cuts.
+#[derive(Default)]
+pub(crate) struct LineViewport {
+    rows: Vec<(u64, u64)>,
+    anchor: Option<(u64, u64)>,
+    cut: Option<Cut>,
+    width: u32,
+    max: usize,
+    top: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LineViewport {
+    pub fn wheel(&mut self, delta: i32) -> bool {
+        let next = self.top.saturating_add_signed(-(delta as i64) as isize).min(self.max);
+        self.anchor = if next == self.max { None } else { Some(self.rows[next]) };
+        let changed = next != self.top;
+        self.top = next;
+        changed
+    }
+
+    pub fn scrollbar(&self) -> (u64, u64) {
+        (self.max as u64, (self.max - self.top) as u64)
+    }
+
+    pub fn layout<S: Storage>(&mut self, r: &mut Reader<S>, width: u32, height: u32, cut: Cut) -> Result<State> {
+        let Some((first, _)) = r.line_range()? else { return State::new(width, height) };
+        let mut changed = first;
+        if let Some(prev) = self.cut.filter(|_| width == self.width) {
+            let (mut a, mut b) = ((prev.time_ns, prev.ordinal), (cut.time_ns, cut.ordinal));
+            if a > b { std::mem::swap(&mut a, &mut b); }
+            changed = u64::MAX;
+            if a < b {
+                r.text_timeline().scan(&r.io, r.end, a, &mut |e| {
+                    if e.key > b { return false; }
+                    if e.key > a { changed = changed.min(e.aux); }
+                    true
+                })?;
+            }
+        }
+        if changed != u64::MAX {
+            self.rows.truncate(self.rows.partition_point(|&(id, _)| id < changed));
+            if let Some(last) = r.last_line_by(cut)? {
+                for id in changed..=last {
+                    let v = r.line_version_by(id, cut)?;
+                    self.rows.extend(r.line_rows(&v, width)?.into_iter().map(|g| (id, g)));
+                }
+            }
+        }
+        self.cut = Some(cut);
+        self.width = width;
+        self.max = self.rows.len().saturating_sub(height as usize);
+        self.top = self.anchor.map_or(self.max, |a| self.rows.partition_point(|&k| k <= a)
+            .saturating_sub(1).min(self.max));
+        if self.top == self.max { return r.layout_by(0, 0, width, height, cut); }
+        let (line, glyph) = self.rows[self.top];
+        let mut view = r.layout_by(line, glyph, width, height, cut)?;
+        let mut cursor = view.cursor(0)?;
+        cursor.visible = false;
+        view.set_cursor(0, &cursor)?;
+        Ok(view)
     }
 }

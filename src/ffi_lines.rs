@@ -266,3 +266,24 @@ pub unsafe extern "C" fn th_layout_played(r: *mut th_reader, width: u32, height:
         Ok(())
     })())
 }
+
+/// Layout and scrollbar at the same temporal cut.
+#[no_mangle]
+pub unsafe extern "C" fn th_layout_playback(r: *mut th_reader, width: u32, height: u32, time_ns: u64, spread: bool,
+    out: *mut th_state, count: *mut u64, up: *mut u64) -> c_int {
+    code((|| {
+        let r = unique(r)?;
+        let cut = r.r.played_cut(time_ns, spread)?;
+        unique(out)?.state = r.viewport.layout(&mut r.r, width, height, cut)?;
+        (*unique(count)?, *unique(up)?) = r.viewport.scrollbar();
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_play_lines_wheel(r: *mut th_reader, delta: i32, changed: *mut bool) -> c_int {
+    code((|| {
+        *unique(changed)? = unique(r)?.viewport.wheel(delta);
+        Ok(())
+    })())
+}

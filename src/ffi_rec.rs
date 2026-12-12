@@ -1,9 +1,4 @@
-//! The C interface for recording format 5: `include/th_rec.h`.
-//!
-//! A host records with `th_rec` and plays with `th_play`; HTML export lives
-//! in `ffi_html.rs`. Every call returns a `th_status`; a null pointer where
-//! one is needed is `TH_ERR_INVALID_ARG`, never a crash.
-
+//! Native recording and playback. See `include/th_rec.h` for the C interface.
 #![allow(non_camel_case_types)]
 #![allow(clippy::missing_safety_doc)] // one rule for all of them: pointers are null or valid, as th_rec.h says
 
@@ -11,9 +6,9 @@ use std::ffi::{c_char, c_int, CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::cell::{Cell, Cursor, RowMeta, ROW_SPATIAL};
+use crate::cell::{Cursor, RowMeta, ROW_SPATIAL};
 use crate::ffi::{code, shared, th_state, unique};
-use crate::style::{Color, Style};
+use crate::rec::{regions::Regions, scrollback::state_cell};
 use crate::rec::file::{Calls, Recording};
 use crate::rec::frame::Frame;
 use crate::rec::playhead::Playhead;
@@ -48,6 +43,7 @@ pub struct th_play {
     pub(crate) recording: Recording,
     playhead: Playhead,
     scrollback: SpatialScrollback,
+    regions: Regions,
     /// What `th_play_fill_state` last wrote, and where: the next call
     /// writes only the cells that differ.
     filled: Option<(usize, u64, Frame)>,
@@ -193,7 +189,15 @@ pub unsafe extern "C" fn th_rec_screen(r: *mut th_rec, now_ns: u64, alternate: c
 
 #[no_mangle]
 pub unsafe extern "C" fn th_rec_extra(r: *mut th_rec, now_ns: u64, data: *const u8, len: usize) -> c_int {
-    code((|| unique(r)?.0.recorder().extra(now_ns, bytes(data, len)?))())
+    code((|| {
+        let (w, b) = (unique(r)?.0.recorder(), bytes(data, len)?);
+        if b.len() == 7 && b.starts_with(b"\0BM6A") { w.marker(now_ns, b) } else { w.extra(now_ns, b) }
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_region(r: *mut th_rec, now: u64, change: *const crate::rec::regions::RegionChange) -> c_int {
+    code((|| unique(r)?.0.recorder().region(now, shared(change)?))())
 }
 
 #[no_mangle]
@@ -271,6 +275,7 @@ pub unsafe extern "C" fn th_play_open(file: *const c_char, out: *mut *mut th_pla
             recording: Recording::open(path(file)?)?,
             playhead: Playhead::default(),
             scrollback: SpatialScrollback::default(),
+            regions: Regions::default(),
             filled: None,
         }));
         Ok(())
@@ -295,6 +300,7 @@ pub unsafe extern "C" fn th_play_open_io(io: *const th_play_io, out: *mut *mut t
             recording: Recording::from_calls(calls)?,
             playhead: Playhead::default(),
             scrollback: SpatialScrollback::default(),
+            regions: Regions::default(),
             filled: None,
         }));
         Ok(())
@@ -343,6 +349,7 @@ pub unsafe extern "C" fn th_play_refresh(p: *mut th_play) -> c_int {
         if p.recording.refresh_changed()? {
             p.playhead.reset();
             p.scrollback.reset();
+            p.regions.refresh();
             p.filled = None;
         }
         Ok(())
@@ -386,26 +393,6 @@ pub unsafe extern "C" fn th_play_get_cell(p: *const th_play, row: u16, col: u16,
     })())
 }
 
-fn color(v: u32) -> Color {
-    match v {
-        0 => Color::default(),
-        1..=256 => Color::indexed((v - 1) as u8),
-        _ => Color { kind: crate::style::COLOR_RGB, value: v - 257 },
-    }
-}
-
-/// One cell of a frame as a `th_state` cell. `before`: the cell to its left.
-fn state_cell(p: &th_play, c: &[u32; 6], before: Option<&[u32; 6]>) -> Result<Cell> {
-    let style = |c: &[u32; 6]| Style { flags: c[3] & 255, underline: (c[3] >> 8 & 7) as u8, fg: color(c[1]), bg: color(c[2]), underline_color: color(c[4]), hyperlink_id: 0 };
-    let text = p.recording.text(c[L_GLYPH]).ok_or(Error::Corrupt)?;
-    Ok(match (text.is_empty(), before) {
-        (false, _) => Cell { role: crate::cell::ROLE_LEADING, width: if c[3] >> 12 & 3 == 2 { 2 } else { 1 }, meaningful: true, style: style(c), text: text.to_vec() },
-        // The second half of a wide character carries the first half's style.
-        (true, Some(b)) if b[3] >> 12 & 3 == 2 && b[L_GLYPH] != 0 => Cell::continuation(style(b)),
-        _ => Cell { style: Style { bg: color(c[2]), ..Style::default() }, ..Cell::empty() },
-    })
-}
-
 /// Puts the screen of the last seek into `out`, for code that draws a
 /// `th_state`. The title is the recording's extra bytes. A second call
 /// with the same `out` writes only the cells that changed.
@@ -437,18 +424,23 @@ pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state)
                         continue;
                     }
                 }
-                s.set_cell(f.active, u32::from(row), u32::from(col), &state_cell(p, &c, before.as_ref())?)?;
+                s.set_cell(f.active, u32::from(row), u32::from(col), &state_cell(&p.recording, &c, before.as_ref())?)?;
             }
         }
         let cursor = Cursor { row: u32::from(f.cursor.0), column: u32::from(f.cursor.1.min(f.cols - 1)), shape: f.cursor_flags >> 2 & 3, blink: f.cursor_flags & 2 != 0, visible: f.cursor_flags & 1 != 0, wrap_pending: false };
         s.set_cursor(f.active, &cursor)?;
         let title = match f.extra.strip_prefix(b"\0BM6") {
             Some([b'T', _, title @ ..]) => title,
-            Some([b'A', _, _]) => &[],
+            Some([b'A', _, _] | [b'R', ..]) => &[],
             _ => &f.extra[..],
         };
         s.set_title(title)?;
-        p.filled = Some((key, shown, f.clone()));
+        p.regions.select(&mut p.recording, &p.playhead)?;
+        if p.regions.active() {
+            p.regions.overlay(&mut p.recording, &p.playhead, s)?;
+        } else {
+            p.filled = Some((key, shown, f.clone()));
+        }
         Ok(())
     })())
 }
@@ -484,5 +476,25 @@ pub unsafe extern "C" fn th_play_scrollback_view(
         let p = unique(p)?;
         let s = &mut unique(out)?.state;
         p.scrollback.fill_viewport(&mut p.recording, &mut p.playhead, scroll_up, rows, cols, s)
+    })())
+}
+
+/// Scroll the region under a zero-based terminal cell in the last seek.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_wheel(p: *mut th_play, row: u16, col: u16, delta: i32, changed: *mut bool) -> c_int {
+    code((|| {
+        let p = unique(p)?;
+        *unique(changed)? = p.regions.wheel(&mut p.recording, &p.playhead, row, col, delta)?;
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_play_scrollbar(p: *const th_play, count: *mut u64, up: *mut u64) -> c_int {
+    code((|| {
+        let (n, offset) = shared(p)?.regions.scrollbar();
+        *unique(count)? = n as u64;
+        *unique(up)? = offset as u64;
+        Ok(())
     })())
 }

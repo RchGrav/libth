@@ -114,6 +114,7 @@ const thLines = () => {
 
         // Lays the lines out at `cols` by `rows` from the next show.
         resize(cols, rows) {
+            this.plan = [];
             this.cols = cols;
             this.height = rows;
             this.rows = new Uint8Array(rows); // the rows to draw again: see `all`
@@ -232,18 +233,23 @@ const thLines = () => {
             const f = {rows: ROWS, cols: COLS, active: 0, row: 0, col: 0, flags: 0, extra: new Uint8Array(0),
                 s: [0, 1].map(() => Array.from({length: LAYERS}, () => new Uint32Array(ROWS * COLS)))};
             const layers = f.s[0];
-            // Newest line first, back until the rows are full.
-            const lines = [], plan = [];
-            let count = 0;
-            for (let line = lower(this.begun, n) - 1; count < ROWS && line >= 0; line--) {
+            // Reflow only the suffix affected by edits in either direction.
+            let line = this.shown < 0 ? 0 : lower(this.begun, n);
+            for (let i = Math.min(this.shown, n); i >= 0 && i < Math.max(this.shown, n); i++)
+                line = Math.min(line, this.edits[i].line);
+            const rows = this.plan;
+            while (rows.length && rows.at(-1).line >= line) rows.pop();
+            for (const end = lower(this.begun, n); line < end; line++) {
                 const c = this.content(line, n), starts = this.rowStarts(c.glyphs);
-                lines.push(c);
-                count += starts.length;
-                // Only a line's last rows can be on screen.
-                const rows = starts.map((start, i) => ({c, start, end: starts[i + 1] ?? c.glyphs.length, last: i + 1 === starts.length}));
-                plan.unshift(...rows.slice(-ROWS));
+                starts.forEach((start, i) => rows.push({line, start,
+                    end: starts[i + 1] ?? c.glyphs.length, last: i + 1 === starts.length}));
             }
-            plan.splice(0, Math.max(0, plan.length - ROWS));
+            this.max = Math.max(0, rows.length - ROWS);
+            const a = this.anchor;
+            const pos = a ? rows.findLastIndex(r => r.line === a.line && r.start <= a.start) : -1;
+            this.top = pos < 0 ? this.max : Math.min(pos, this.max);
+            const plan = rows.slice(this.top, this.top + ROWS).map(r => ({...r, c: this.content(r.line, n)}));
+            const lines = [...new Set(plan.map(r => r.c))].reverse();
             // The cursor is the last one found on screen, newest line first,
             // as the archive reader finds it.
             for (const c of lines) plan.forEach((r, row) => {
@@ -273,13 +279,23 @@ const thLines = () => {
                     Object.assign(f, {row, col: Math.min(before, COLS - 1), flags: 3}); // shown, blinking
                 }
             });
+            if (this.top < this.max) f.flags = 0;
             return f;
+        }
+
+        bar() { return {count: this.max, up: this.max - this.top}; }
+
+        wheel(y, x, delta) {
+            const top = Math.max(0, Math.min(this.max, this.top - delta));
+            this.anchor = top === this.max ? null : this.plan[top];
+            return this.dirty = top !== this.top;
         }
 
         // Shows the lines at `seconds` after the recording began, in `this.f`.
         show(seconds, smooth) {
             const n = this.count(seconds, smooth);
-            if (n !== this.shown) {
+            if (n !== this.shown || this.dirty) {
+                this.dirty = false;
                 this.f = this.layout(n);
                 this.shown = n;
                 this.all = true;

@@ -2,7 +2,7 @@
 //     node web/check.js PAGE.html WANT
 // WANT has a line for each moment: seconds, the number the Rust reader's
 // screen makes, and 1 if a playing player shows the part of the beat the
-// moment has reached (0: the whole beat, as paused). The moments are visited forward, backward and in
+// moment has reached (0: the whole beat). The moments are visited forward, backward and in
 // a scattered order, with a part of a beat shown in between, so stepping
 // backward from notes is checked as well as playing forward.
 'use strict';

@@ -34,7 +34,7 @@
     applyTheme(head.theme);
 
     let segFrom = head.from || 0, segTo = head.to || 0, segWidths = head.widths || [];
-    let duration = Math.max(0, segTo - segFrom);
+    let duration = Math.max(0, segTo - segFrom), clipped = false;
     let loopPlayback = Boolean(head.loop);
     const autoplay = Boolean(head.autoplay);
 
@@ -254,33 +254,23 @@
     }
 
     const originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
-    let history = null, up = 0, selected = 0;
-    stage.addEventListener('wheel', event => {
-        if (!recording || source === lines || !event.deltaY || event.ctrlKey) return;
-        event.preventDefault();
-        try {
-            if (playing) { stop(); update(0); }
-            if (!history) history = thHistory(recording, selected);
-            const next = Math.max(0, Math.min(history.count, up - Math.sign(event.deltaY) * 3));
-            if (next === up) return;
-            up = next;
-            source = up ? history.view(up) : recording;
-            draw(true);
-            drawCursor(0);
-        } catch (error) { fail(error); }
-    }, {passive: false});
+    thWheel(stage, frame, () => [source?.f, source === lines ? lines : recording?.history],
+        () => update(0), fail);
 
     function update(dtSec) {
-        history = null;
-        up = 0;
         const at = segFrom + elapsed;
         const place = lines ? lines.place(at, recording ? recording.starts : []) : {lines: false, at};
         source = place.lines ? lines : recording;
         size.disabled = source !== lines;
         if (source === lines && size.value === 'fit' && fitCols() !== lastFitCols) resize();
-        selected = place.at;
-        source.show(place.at, playing);
+        source.show(place.at, elapsed < duration || (source === recording && clipped));
         thTerminalModes(root, source === recording && recording.f.extra, place.lines, originalAgent, originalMouse);
+        if (source === recording) {
+            recording.history ??= thHistory(recording);
+            recording.history.select(root.dataset.mouseReporting === 'on');
+            source = recording.history.view();
+        }
+        thScrollBar(root, source === lines ? lines.bar() : recording.history.bar(), source.f.rows);
         draw();
         drawCursor(dtSec || 0);
         seek.value = elapsed;
@@ -438,6 +428,7 @@
         if (meta.theme) applyTheme(meta.theme);
         segFrom = segMeta && segMeta.startSec != null ? (meta.from || 0) + Number(segMeta.startSec) : (meta.from || 0);
         segTo = segMeta && segMeta.endSec != null ? (meta.from || 0) + Number(segMeta.endSec) : (meta.to || 0);
+        clipped = meta.clipped || segTo < meta.to;
         segWidths = meta.widths || [];
         duration = Math.max(0, segTo - segFrom);
         elapsed = 0;

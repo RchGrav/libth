@@ -401,11 +401,17 @@ th_status th_layout_viewport(th_reader *r, uint64_t anchor_line_id, uint64_t anc
  * of the beat. Give the time to th_layout_played or th_play_seek.
  * th_layout_played: the lines at that time, laid out at width x height as
  * th_layout_viewport lays them out with anchor line 0. spread: the beat's
- * line versions are shown across the beat, as while playing; false: all
- * of them, as while paused. */
+ * line versions are shown across the beat. With spread false, the
+ * result includes the entire beat. */
 th_status th_reader_beat_time(th_reader *r, uint64_t playhead_ns, uint64_t *time_out);
 th_status th_layout_played(th_reader *r, uint32_t width, uint32_t height, uint64_t time_ns, bool spread,
                            th_state *viewport_out);
+
+/* Logical playback anchored by line and glyph. The reported count excludes
+ * the visible rows. Positive wheel deltas move toward earlier content. */
+th_status th_layout_playback(th_reader *r, uint32_t width, uint32_t height, uint64_t time_ns, bool spread,
+                             th_state *out, uint64_t *count, uint64_t *up);
+th_status th_play_lines_wheel(th_reader *r, int32_t rows_up, bool *changed);
 
 /* Independently encode or decode one broker output block. */
 int th_compress_output(const char *src, size_t len, char *dst, size_t cap, size_t *written);

@@ -259,6 +259,7 @@ pub(crate) struct ExtractedSegment {
     pub origin: u64,
     pub from: u64,
     pub to: u64,
+    pub clipped: bool,
     pub records: Vec<(u64, Vec<u8>)>,
     pub widths: Vec<(u64, u16)>,
 }
@@ -345,7 +346,7 @@ pub(crate) fn extract_segment(
         }
     }
     let records = raw_records.into_iter().map(|(s, _, p)| (s, p)).collect();
-    Ok(ExtractedSegment { origin, from, to, records, widths })
+    Ok(ExtractedSegment { origin, from, to, clipped: to < end, records, widths })
 }
 
 impl Recording {
@@ -382,6 +383,9 @@ impl Recording {
         io(write!(out, "<script type=\"application/json\" data-th-head>{{\"from\":{},\"to\":{},\"theme\":\"", seconds(seg.from), seconds(seg.to)))?;
         io(base64(out, &theme))?;
         io(out.write_all(b"\""))?;
+        if seg.clipped {
+            io(out.write_all(b",\"clipped\":true"))?;
+        }
         if !seg.widths.is_empty() {
             io(out.write_all(b",\"widths\":["))?;
             for (idx, &(t, w)) in seg.widths.iter().enumerate() {

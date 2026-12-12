@@ -2202,3 +2202,52 @@ individual seeks agreed on all 284 displaced rows. On that run the mean
 seek and comparison took 51 microseconds per upward scroll. The dense
 40 by 100 cell regression test checks a first change under 9,000 bytes
 and an early chunk boundary within 40 beats.
+
+### A27. Playback viewports
+
+The playhead selects the same operation when playing, paused or seeking.
+At the recording end, include the last beat in full. This supersedes the
+paused display rule in A19. The whole-beat reader calls remain available.
+Pausing within a beat used to reveal output and scrolls from later in
+that beat.
+
+After th_play_seek, th_play_fill_state composes the frame and its
+viewports. th_play_wheel takes a zero-based row and column. Positive
+deltas move toward older content. th_play_scrollbar reports the number
+of displaced rows and the distance from the selected frame. When bit 1
+of the BM6T flags is set, the application controls scrolling. Both
+scrollbar values are zero and each region has its own position. Hit
+testing chooses the smallest matching rectangle, then the most recently
+created one on a tie. Otherwise the terminal scrolls as a unit. The agent
+flag is independent. th_layout_playback and th_play_lines_wheel use a
+logical line and glyph position for text.
+
+An anchor names the displaced row by beat, operation and row within the
+source frame. Equal text can occur at different positions. Replaying the
+references up to the playhead reconstructs the rows available there.
+Downward motion removes rows from that region's history. If the anchor
+is unavailable, show the selected frame. A viewer can return to the
+edge to resume following output. A second playhead reads the cells before
+each displacement. The index contains no cell copies.
+
+th_rec_region uses the existing Format 6 OP_EXTRA and ScrollIndex
+encodings. The 20-byte payload starts with NUL and BM6R. The next byte
+selects a move or definition (0), removal (1), discard of all history
+(2) or discard of one region's history (3). Five little-endian u16
+values give the identity, top, bottom, left and right. Bounds are
+inclusive. A signed little-endian i32 gives the rows moved upward.
+Identity zero matches by bounds. A nonzero identity can change bounds.
+The host reports cell damage separately. The marker and restoration of
+the previous extra are atomic.
+
+A zero displacement with bottom 65534 points by opcode byte offset to a
+region marker or OP_RESIZE. For a resize, top gives the previous last
+row so a region that reached the bottom can follow the edge. A discard
+of all history uses the existing boundary with bottom 65535 and top 0.
+The archive header and move opcodes are unchanged.
+
+On Linux x86-64, a 100-column, 30-row recording of 100 atomic redraws
+of a 50-column, 28-row rectangle occupied 396 bytes without region
+markers and 664 bytes with one marker per redraw at Zstandard level 12.
+The release build took a mean of 1.10 ms to compose the region three
+rows back over 1,000 calls to Regions::overlay on that recording.

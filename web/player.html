@@ -23,6 +23,8 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
     min-height: 0;
     overflow: hidden;
 }
+[data-th-recording] [data-history-track] { position:absolute; inset:0 0 0 auto; width:6px; z-index:5; background:#8884; pointer-events:none }
+[data-th-recording] [data-history-track] i { position:absolute; width:100%; background:#adbacacc; border-radius:3px }
 [data-th-recording] [data-frame] { position: relative; line-height: 0 }
 [data-th-recording] canvas { display: block; width: 100%; height: 100% }
 [data-th-recording] [data-cursor] {
@@ -147,7 +149,7 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
 [data-th-recording] [data-crt-on] [data-cursor] { display: none }
 </style>
 <figure>
-    <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i></div>
+    <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i><span data-history-track hidden><i></i></span></div>
     <p role="status">Loading recording…</p>
     <button type="button" data-show-controls hidden>Show Controls</button>
     <noscript>Enable JavaScript to play this recording.</noscript>

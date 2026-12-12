@@ -54,6 +54,15 @@ impl Playhead {
         self.state.as_ref().map(|s| &s.frame)
     }
 
+    /// Exclusive read position of the displayed frame. A partial repeat
+    /// cannot contain a scroll. An atomic change advances in one step.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn position(&self) -> Result<(u64, u64, usize, usize)> {
+        let s = self.state.as_ref().ok_or(Error::NotFound)?;
+        let beat = s.slice as u64 * u64::from(SLICE_BEATS) + u64::from(s.player.beat);
+        Ok((s.chunk_start, s.chunk_start + beat * BEAT_NS, s.player.ordinal, s.rd_pos))
+    }
+
     /// Seeks to `time_ns`, reusing the current slice state when possible.
     /// Produces a `Frame` bit-identical to `Recording::seek` (`spread = false`)
     /// or `Recording::seek_spread` (`spread = true`).

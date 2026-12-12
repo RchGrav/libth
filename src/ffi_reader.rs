@@ -23,6 +23,7 @@ pub struct th_seek_result {
 
 pub struct th_reader {
     pub(crate) r: Reader<HostIo>,
+    pub(crate) viewport: crate::played::LineViewport,
     /// Whether the last seek landed on a screen, which `th_get_state`
     /// lends: the reader's own working screen, not a copy (A16).
     at: bool,
@@ -40,7 +41,7 @@ pub unsafe extern "C" fn th_reader_open(out: *mut *mut th_reader, io: *const th_
         let (out, io) = (unique(out)?, *shared(io)?);
         *out = Box::into_raw(Box::new(th_reader {
             r: Reader::open(HostIo::new(io)?)?, at: false, position: None, fraction_ns: 0.0,
-            lent: Vec::new(),
+            lent: Vec::new(), viewport: Default::default(),
         }));
         Ok(())
     })())

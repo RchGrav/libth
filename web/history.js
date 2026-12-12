@@ -25,69 +25,171 @@ function thScrollIndex(bytes, start) {
     return refs;
 }
 
-// Use a separate reader for historical rows so undo and the selected
-// playback frame remain unchanged. Each chunk has its own glyph numbers.
-function thHistory(rec, seconds) {
-    const groups = new Map(), live = rec.f, now = Math.round(seconds * 1e9);
-    let skip = 0, top = 0, bottom = live.rows - 1;
-    for (const index of rec.starts) {
-        if (index > now) break;
-        const c = rec.chunk(index);
-        if (!c.refs) c.refs = thScrollIndex(c.scrollBytes, c.start);
-        for (const e of c.refs) {
-            if (e.screen !== live.active || index + e.offset > now) continue;
-            if (!e.k) {
-                groups.clear();
+// The index points to metadata in the move stream, including rectangles
+// that share the same rows. Keep all coordinates in terminal cells.
+function thRegionEvent(c, index, ref, Rd) {
+    const e = {...ref, index, at: index + ref.offset, left: 0, right: 65535, id: 0, action: ref.k ? 0 : 2};
+    if (ref.k || ref.bottom !== 65534) return e;
+    const rd = new Rd(c.raw, ref.move - 0x80000000, c.bodyLength);
+    const op = rd.byte();
+    if (op === 238) return {...e, action: 4, bottom: rd.var(), right: rd.var()};
+    if (op !== 242 || rd.var() !== 20) throw Error('Invalid region reference');
+    const b = rd.take(20), words = new DataView(b.buffer, b.byteOffset, b.length);
+    if (words.getUint32(0) !== 0x00424d36 || b[4] !== 82 || b[5] > 3) throw Error('Invalid region marker');
+    const word = i => words.getUint16(i, true);
+    Object.assign(e, {action: b[5], id: word(6), top: word(8), bottom: word(10),
+        left: word(12), right: word(14), k: words.getInt32(16, true)});
+    if (e.top > e.bottom || e.left > e.right || Math.abs(e.k) > e.bottom - e.top + 1)
+        throw Error('Invalid region bounds');
+    return e;
+}
+
+function thHistory(rec) {
+    const reader = new rec.constructor(rec.starts, rec.fetch);
+    const anchors = new Map(), events = [];
+    let cached;
+    let loaded = 0, revision, regions = [], mouse = false;
+    const rect = e => ({top: e.top, bottom: e.bottom, left: e.left, right: e.right});
+    const area = r => (r.bottom - r.top + 1) * (r.right - r.left + 1);
+    const contains = (r, y, x) => r.top <= y && y <= r.bottom && r.left <= x && x <= r.right;
+    function select(ownsMouse) {
+        const f = rec.f;
+        while (loaded < rec.starts.length && rec.starts[loaded] <= rec.index) {
+            const index = rec.starts[loaded], c = rec.chunk(index);
+            for (const ref of thScrollIndex(c.scrollBytes, c.start))
+                events.push(thRegionEvent(c, index, ref, rec.rd.constructor));
+            loaded++;
+        }
+        const beat = rec.index + (rec.slice * 240 + rec.marks.at(-1).beat) * 62500000;
+        let lo = 0, hi = events.length;
+        while (lo < hi) {
+            const mid = Math.floor((lo + hi) / 2), e = events[mid];
+            const applied = e.move >= 0x80000000 ? e.move - 0x80000000 < rec.rd.i : e.move < rec.ordinal;
+            if (e.at < beat || (e.at === beat && applied)) lo = mid + 1;
+            else hi = mid;
+        }
+        const key = [lo, f.rows, f.cols, f.active, ownsMouse].join('/');
+        if (key === revision) return;
+        cached = null;
+        revision = key;
+        mouse = ownsMouse;
+        regions = [];
+        let skip = 0, boundary = -1;
+        let first = lo;
+        while (first && !(events[first - 1].action === 2 && events[first - 1].screen === f.active)) first--;
+        for (let i = Math.max(0, first - 1); i < lo; i++) {
+            const e = events[i];
+            if (e.action === 4) {
+                regions = regions.filter(r => r.top < e.bottom && r.left < e.right);
+                for (const r of regions) {
+                    r.bottom = !r.id && r.bottom === e.top ? e.bottom - 1 : Math.min(r.bottom, e.bottom - 1);
+                    if (r.right !== 65535) r.right = Math.min(r.right, e.right - 1);
+                }
+                continue;
+            }
+            if (e.screen !== f.active) continue;
+            if (e.action === 2) {
+                regions = [];
+                boundary = i;
                 skip = e.bottom === 65535 ? e.top : 0;
-            } else if (e.k < 0) {
-                const group = groups.get(e.top);
-                if (group && group.bottom === e.bottom)
-                    group.rows.length = Math.max(0, group.rows.length + e.k);
-            } else {
-                top = e.top;
-                bottom = e.bottom;
-                const rows = groups.get(top)?.rows || [];
-                groups.set(top, {rows, bottom});
-                for (let r = 0; r < e.k; r++) {
-                    if (skip > top) skip--;
-                    else rows.push({index, e, r});
+                continue;
+            }
+            const matches = r => e.id ? r.id === e.id :
+                r.top === e.top && r.bottom === e.bottom && r.left === e.left && r.right === e.right;
+            if (e.action === 1 || e.action === 3) {
+                regions = regions.filter(r => !matches(r));
+                if (e.action === 1) continue;
+            }
+            let r = regions.find(matches);
+            if (!r) {
+                r = {key: i, id: e.id, rows: [], skip: Math.max(0, skip - e.top)};
+                regions.push(r);
+            }
+            Object.assign(r, rect(e));
+            if (e.k < 0) r.rows.length = Math.max(0, r.rows.length + e.k);
+            else {
+                if (!e.top && e.right === 65535) skip = Math.max(0, skip - e.k);
+                for (let n = 0; n < e.k; n++) {
+                    if (r.skip) r.skip--;
+                    else r.rows.push({e, i, n});
                 }
             }
         }
+        if (!mouse) {
+            const rows = regions.flatMap(r => r.rows).sort((a, b) => a.i - b.i);
+            regions = [{key: 'terminal/' + boundary, top: 0, left: 0, bottom: f.rows - 1, right: f.cols - 1, rows}];
+        }
+        regions = regions.filter(r => r.top < f.rows && r.left < f.cols);
+        for (const r of regions) {
+            r.bottom = Math.min(r.bottom, f.rows - 1);
+            r.right = Math.min(r.right, f.cols - 1);
+            const a = anchors.get(r.key);
+            const pos = a ? r.rows.findIndex(row => row.i === a.i && row.n === a.n) : -1;
+            r.up = pos < 0 ? 0 : r.rows.length - pos;
+        }
+        regions.sort((a, b) => area(b) - area(a));
     }
-    const rows = groups.get(top)?.rows || [];
-    const reader = new rec.constructor(rec.starts, rec.fetch);
-    top = Math.min(top, live.rows - 1);
-    bottom = Math.min(bottom, live.rows - 1);
-    return {
-        count: rows.length,
-        view(up) {
-            const f = {...live, s: live.s.slice(), flags: 0};
-            const dst = f.s[f.active] = live.s[f.active].map(a => a.slice());
-            const glyphs = rec.glyphs.slice(), cols = f.cols;
-            for (let y = top; y <= bottom; y++) {
-                const row = rows[rows.length - up + y - top];
-                let src = live, from = y - up;
+
+    function wheel(y, x, delta) {
+        const r = regions.findLast(r => contains(r, y, x));
+        if (!r) return false;
+        const up = Math.max(0, Math.min(r.rows.length, r.up + delta));
+        if (!up) anchors.delete(r.key);
+        else anchors.set(r.key, r.rows[r.rows.length - up]);
+        if (up === r.up) return false;
+        cached = null;
+        r.up = up;
+        return true;
+    }
+
+    function view() {
+        if (!regions.some(r => r.up)) return rec;
+        // Reuse an unchanged composition during an idle interval.
+        const cut = [rec.index, rec.slice, rec.rd.i, rec.done].join('/');
+        if (cached?.cut === cut && cached.frame === rec.f) return cached.result;
+        const live = rec.f, f = {...live, s: live.s.slice()}, cols = f.cols;
+        const dst = f.s[f.active] = live.s[f.active].map(a => a.slice());
+        const glyphs = rec.glyphs.slice();
+        for (const r of regions) {
+            if (contains(r, live.row, live.col)) f.flags = r.up ? 0 : live.flags;
+            for (let y = r.top; y <= r.bottom; y++) {
+                const row = r.rows[r.rows.length - r.up + y - r.top];
+                let src = live, from = y - r.up, x = r.left, right = r.right;
                 if (row) {
-                    const beat = row.e.offset / 62500000;
-                    reader.enter(row.index, Math.floor(beat / 240));
-                    reader.to(beat % 240, 0, row.e.move);
+                    const e = row.e, beat = e.offset / 62500000;
+                    const slice = Math.floor(beat / 240);
+                    if (reader.index !== e.index || reader.slice !== slice || (reader.inside && e.move < 0x80000000) ||
+                        (e.move >= 0x80000000 && reader.rd.i > e.move - 0x80000000)) reader.enter(e.index, slice);
+                    reader.to(beat % 240, 0, e.move);
                     src = reader.f;
-                    from = row.e.top + row.r;
+                    from = e.top + row.n;
+                    if (mouse) { x = e.left; right = e.right; }
                 }
+                const begin = from * src.cols + x, start = y * cols + r.left;
+                const count = Math.max(0, Math.min(r.right - r.left + 1, src.cols - x, right - x + 1));
                 for (let l = 0; l < dst.length; l++) {
-                    const a = src.s[f.active][l];
-                    const begin = from * src.cols;
-                    dst[l].fill(0, y * cols, (y + 1) * cols);
-                    dst[l].set(a.subarray(begin, begin + Math.min(cols, src.cols)), y * cols);
+                    dst[l].fill(0, start, y * cols + r.right + 1);
+                    dst[l].set(src.s[f.active][l].subarray(begin, begin + count), start);
                 }
-                if (row) for (let i = y * cols; i < (y + 1) * cols; i++) {
+                if (row) for (let i = start; i < start + count; i++) {
                     if (dst[0][i] >= 96) dst[0][i] = glyphs.push(reader.glyphs[dst[0][i]]) - 1;
                 }
             }
-            return {f, glyphs, all: true, rows: new Uint8Array(f.rows)};
         }
-    };
+        const result = {f, glyphs, all: true, rows: new Uint8Array(f.rows)};
+        cached = {cut, frame: rec.f, result};
+        return result;
+    }
+    return {select, wheel, view, bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
+}
+
+function thScrollBar(root, bar, rows) {
+    const track = root.querySelector('[data-history-track]');
+    track.hidden = !bar?.count;
+    if (track.hidden) return;
+    const height = Math.max(1 / rows, rows / (rows + bar.count));
+    track.firstElementChild.style.height = height * 100 + '%';
+    track.firstElementChild.style.top = (1 - height) * (1 - bar.up / bar.count) * 100 + '%';
 }
 
 // The page defaults apply to files without per-frame metadata.
@@ -97,3 +199,19 @@ function thTerminalModes(root, meta, lines, originalAgent, originalMouse) {
     root.dataset.agentHarness = lines ? 'no' : flags === null ? originalAgent : flags & 1 ? 'yes' : 'no';
     root.dataset.mouseReporting = lines ? 'off' : flags === null ? originalMouse : flags & 2 ? 'on' : 'off';
 }
+
+function thWheel(stage, frame, current, render, fail) {
+    stage.addEventListener('wheel', event => {
+        const [f, history] = current();
+        if (!f || !history || !event.deltaY || event.ctrlKey) return;
+        const box = frame.getBoundingClientRect();
+        const y = Math.floor((event.clientY - box.top) * f.rows / box.height);
+        const x = Math.floor((event.clientX - box.left) * f.cols / box.width);
+        if (!(x >= 0 && x < f.cols && y >= 0 && y < f.rows)) return;
+        event.preventDefault();
+        try {
+            if (history.wheel(y, x, -Math.sign(event.deltaY) * 3)) render();
+        } catch (error) { fail(error); }
+    }, {passive: false});
+}
+if (typeof module !== 'undefined') module.exports = thHistory;

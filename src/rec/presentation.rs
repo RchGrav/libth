@@ -383,6 +383,9 @@ pub fn export_presentation_html(
         io(write!(out, "{}{{\"from\":{},\"to\":{},\"theme\":\"", if idx == 0 { "" } else { "," }, s(seg.from), s(seg.to)))?;
         io(base64(out, th))?;
         io(out.write_all(b"\""))?;
+        if seg.clipped {
+            io(out.write_all(b",\"clipped\":true"))?;
+        }
         if !seg.widths.is_empty() {
             io(out.write_all(b",\"widths\":["))?;
             for (wi, &(t, w)) in seg.widths.iter().enumerate() {

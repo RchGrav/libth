@@ -31,6 +31,9 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
         rd.i = off as usize;
         let init_flags = body.get(off as usize).copied().unwrap_or(0);
         let mut screen = (init_flags >> 1) & 1;
+        let Some(header) = body.get(rd.i + 1..end) else { break };
+        let mut head = Rd::new(header);
+        let Ok(mut height) = head.var() else { break };
         if Frame::skip(&mut rd).is_err() {
             break;
         }
@@ -38,7 +41,7 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
         let mut beat = 0u32;
         let mut move_idx = 0u32;
         let mut inside = false;
-        let mut one_start_move = 0u32;
+
         while !rd.end() {
             let pos = rd.i;
             let Ok(op) = rd.byte() else { break };
@@ -57,7 +60,7 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                 OP_SLICE => break,
                 OP_ONE => {
                     if !inside {
-                        one_start_move = move_idx;
+
                         inside = true;
                     } else {
                         inside = false;
@@ -92,7 +95,7 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                     // Mark screen transition (k = 0) as an application launch boundary.
                     entries.push(ScrollRef {
                         time_ns: slice_ns + u64::from(beat) * BEAT_NS,
-                        move_index: if inside { one_start_move } else { move_idx },
+                        move_index: if inside { (1 << 31) | pos as u32 } else { move_idx },
                         screen,
                         top: 0,
                         bottom: 0,
@@ -119,6 +122,8 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                     let Ok(data) = rd.take(len) else { break };
                     if op == OP_EXTRA && data.starts_with(b"\0BM6") {
                         let (top, bottom, k) = match data[4..] {
+                            [b'R', 2, ..] => (0, u16::MAX, 0),
+                            [b'R', ..] if data.len() == 20 => (0, 65534, 0),
                             [b'A', lo, hi] => (u16::from_le_bytes([lo, hi]), u16::MAX, 0),
                             [b'M', a, b, c, d, e, f, g, h] => (
                                 u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]),
@@ -131,7 +136,7 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                         };
                         entries.push(ScrollRef {
                             time_ns: slice_ns + u64::from(beat) * BEAT_NS,
-                            move_index: if inside { (1 << 31) | pos as u32 } else { move_idx },
+                            move_index: if inside || bottom == 65534 { (1 << 31) | pos as u32 } else { move_idx },
                             screen, top, bottom, k, explicit: false, wrap_bits: 0,
                         });
                     }
@@ -140,8 +145,14 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                     }
                 }
                 OP_MOVE | OP_RESIZE => {
-                    if rd.var().is_err() || rd.var().is_err() {
-                        break;
+                    let (Ok(row), Ok(_)) = (rd.var(), rd.var()) else { break };
+                    if op == OP_RESIZE {
+                        entries.push(ScrollRef {
+                            time_ns: slice_ns + u64::from(beat) * BEAT_NS,
+                            move_index: (1 << 31) | pos as u32,
+                            screen, top: height.saturating_sub(1) as u16, bottom: 65534, k: 0, explicit: true, wrap_bits: 0,
+                        });
+                        height = row;
                     }
                     if !inside {
                         move_idx = move_idx.saturating_add(1);
@@ -231,7 +242,8 @@ impl SpatialScrollback {
             if start > end_ns { break; }
             rec.prepare_chunk(start)?;
             let chunk = rec.chunk(start).ok_or(Error::Corrupt)?;
-            all_events.extend(chunk.scrolls().iter().copied().filter(|e| e.time_ns <= end_ns));
+            all_events.extend(chunk.scrolls().iter().copied().filter(|e| e.time_ns <= end_ns &&
+                !(e.k == 0 && e.bottom == 65534)));
         }
 
         // Locate the active application's launch boundary: the most recent screen
@@ -432,4 +444,16 @@ fn copy_frame_row(
         prev = Some(cell);
     }
     Ok(())
+}
+
+/// One cell of a frame as a `th_state` cell. `before`: the cell to its left.
+pub(crate) fn state_cell(rec: &Recording, c: &[u32; 6], before: Option<&[u32; 6]>) -> Result<StateCell> {
+    let style = |c: &[u32; 6]| Style { flags: c[3] & 255, underline: (c[3] >> 8 & 7) as u8, fg: decode_color(c[1]), bg: decode_color(c[2]), underline_color: decode_color(c[4]), hyperlink_id: 0 };
+    let text = rec.text(c[L_GLYPH]).ok_or(Error::Corrupt)?;
+    Ok(match (text.is_empty(), before) {
+        (false, _) => StateCell { role: crate::cell::ROLE_LEADING, width: if c[3] >> 12 & 3 == 2 { 2 } else { 1 }, meaningful: true, style: style(c), text: text.to_vec() },
+        // The second half of a wide character carries the first half's style.
+        (true, Some(b)) if b[3] >> 12 & 3 == 2 && b[L_GLYPH] != 0 => StateCell::continuation(style(b)),
+        _ => StateCell { style: Style { bg: decode_color(c[2]), ..Style::default() }, ..StateCell::empty() },
+    })
 }

@@ -43,6 +43,8 @@ pub mod scroll_index;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod scrollback;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod regions;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod v6_dict;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod v6_fx;

@@ -150,12 +150,11 @@ impl Recorder {
     /// A change still going on as its beat ends goes on as one change of
     /// the next beat. Without a change reported, nothing is written.
     pub fn begin_change(&mut self) {
-        if self.one == One::No {
-            self.one = One::Asked;
-        }
+        if self.one == One::No { self.one = One::Asked; }
     }
 
     pub fn end_change(&mut self) { let _ = self.try_end_change(); }
+    pub(super) fn changing(&self) -> bool { self.one != One::No }
 
     pub fn try_end_change(&mut self) -> Result<()> {
         self.flush_motion(true)?;

@@ -61,6 +61,15 @@ th_status th_rec_cursor_flags(th_rec *r, uint64_t now_ns, uint8_t flags);
  * rows that open are empty. */
 th_status th_rec_scroll_rows(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up, uint64_t wraps);
 th_status th_rec_scroll(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up);
+/* Annotate the following cell damage. Bounds are inclusive. With id zero,
+ * bounds identify the region. A stable id follows a region across resizes. */
+enum { TH_REGION_MOVE, TH_REGION_REMOVE, TH_REGION_CLEAR_ALL, TH_REGION_CLEAR };
+typedef struct {
+    uint16_t id, top, bottom, left, right;
+    int32_t rows_up;
+    uint8_t action;
+} th_region_change;
+th_status th_rec_region(th_rec *r, uint64_t now_ns, const th_region_change *change);
 th_status th_rec_resize(th_rec *r, uint64_t now_ns, uint16_t rows, uint16_t cols);
 th_status th_rec_screen(th_rec *r, uint64_t now_ns, int alternate);
 /* State that is not cells, such as a title: the host's own bytes. */
@@ -204,6 +213,12 @@ th_status th_play_export_html_opts_fd(th_play *p, th_reader *archive, int fd, co
 th_status th_play_fill_state(th_play *p, th_state *out);
 /* Reopens the file when it has grown, or calls io again. */
 th_status th_play_refresh(th_play *p);
+/* Scroll the region at a zero-based cell of the last seek. Positive rows
+ * show older output. th_play_fill_state composes the selected viewports. */
+th_status th_play_wheel(th_play *p, uint16_t row, uint16_t col, int32_t rows_up, bool *changed);
+/* Terminal history rows and distance from the selected frame. Both
+ * values are zero while the application owns the mouse. */
+th_status th_play_scrollbar(const th_play *p, uint64_t *count, uint64_t *up);
 /* Spatially derived scrollback over the active application's history. */
 th_status th_play_scrollback_at(th_play *p, uint64_t at_ns); /* zero selects the tail */
 th_status th_play_scrollback_count(th_play *p, uint64_t *rows_out);

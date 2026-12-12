@@ -106,7 +106,12 @@ pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, t
             Err(Error::NotFound) => break,
             Err(e) => return Err(e),
         };
-        let end = if s.end_ns == STILL_OPEN { to_ns } else { s.end_ns.min(to_ns) };
+        // A clip boundary does not shorten the beat of a spatial move.
+        let end = if s.representation == REPR_LOGICAL {
+            s.end_ns.min(to_ns)
+        } else if s.end_ns == STILL_OPEN {
+            to_ns.saturating_add(crate::BEAT_NS)
+        } else { s.end_ns };
         if s.start_ns <= to_ns && end >= from_ns {
             spans.push((rel(s.start_ns), rel(end).saturating_sub(rel(s.start_ns)), u8::from(s.representation != REPR_LOGICAL)));
         }
