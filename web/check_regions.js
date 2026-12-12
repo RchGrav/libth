@@ -53,3 +53,22 @@ at(11, 1);
 assert(h.wheel(4, 1, -1));
 at(8, 1);
 assert(h.wheel(3, 1, -1));
+at(12, 1);
+assert(h.wheel(6, 3, 1));
+const held = Array.from({length: 7}, (_, y) => row(y));
+for (const beat of [14, 13, 12, 14]) {
+    r.to(beat - 1, 1);
+    h.select(false);
+    assert.deepEqual(Array.from({length: 7}, (_, y) => row(y)), held);
+    assert.deepEqual(h.bar(), beat === 14 ? {count: 3, up: 2} : {count: 2, up: 1});
+}
+assert(h.wheel(6, 3, -2));
+assert.equal(row(0), 'XXXX');
+r.to(12, 0.75);
+h.select(false);
+const prefix = row(0);
+assert.match(prefix, /^X+A+$/);
+assert(h.wheel(6, 3, 1));
+r.to(13, 1);
+h.select(false);
+assert.equal(row(1), prefix);

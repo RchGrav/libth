@@ -130,13 +130,38 @@ function thHistory(rec) {
         regions.sort((a, b) => area(b) - area(a));
     }
 
+    // The eviction references describe the upper part of a scrolled
+    // viewport. The remaining cells come from the frame at wheel time.
+    function bookmark(r) {
+        const mark = rec.marks.at(-1);
+        return {...rect(r), last: r.rows.at(-1), index: rec.index, slice: rec.slice, beat: mark.beat,
+            ordinal: rec.ordinal, done: rec.done, part: rec.partial ? (rec.done + 0.5) / mark.total : null};
+    }
+
+    function split(r, up, a) {
+        if (!up || !a || a.top !== r.top || a.bottom !== r.bottom || a.left !== r.left || a.right !== r.right)
+            return 0;
+        const now = bookmark(r);
+        for (const key of ['index', 'slice', 'beat', 'ordinal', 'done']) {
+            if (a[key] > now[key]) return 0;
+            if (a[key] < now[key]) break;
+        }
+        const first = r.rows.length - up;
+        const last = r.rows.findIndex(row => row.i === a.last.i && row.n === a.last.n);
+        return last < first ? 0 : last - first + 1;
+    }
+
     function wheel(y, x, delta) {
         const r = regions.findLast(r => contains(r, y, x));
         if (!r) return false;
         const up = Math.max(0, Math.min(r.rows.length, r.up + delta));
         if (!up) anchors.delete(r.key);
-        else anchors.set(r.key, r.rows[r.rows.length - up]);
         if (up === r.up) return false;
+        if (up) {
+            const old = anchors.get(r.key), first = r.rows[r.rows.length - up];
+            const a = split(r, up, old) ? old : bookmark(r);
+            anchors.set(r.key, {...a, i: first.i, n: first.n});
+        }
         cached = null;
         r.up = up;
         return true;
@@ -152,8 +177,10 @@ function thHistory(rec) {
         const glyphs = rec.glyphs.slice();
         for (const r of regions) {
             if (contains(r, live.row, live.col)) f.flags = r.up ? 0 : live.flags;
+            const a = anchors.get(r.key), tail = split(r, r.up, a);
             for (let y = r.top; y <= r.bottom; y++) {
-                const row = r.rows[r.rows.length - r.up + y - r.top];
+                const pinned = tail && y - r.top >= tail;
+                const row = !pinned && r.rows[r.rows.length - r.up + y - r.top];
                 let src = live, from = y - r.up, x = r.left, right = r.right;
                 if (row) {
                     const e = row.e, beat = e.offset / 62500000;
@@ -164,6 +191,14 @@ function thHistory(rec) {
                     src = reader.f;
                     from = e.top + row.n;
                     if (mouse) { x = e.left; right = e.right; }
+                } else if (pinned) {
+                    if (y - r.top === tail) {
+                        reader.enter(a.index, a.slice);
+                        if (a.part === null) reader.to(a.beat, 0, a.ordinal);
+                        else reader.to(a.beat, a.part);
+                    }
+                    src = reader.f;
+                    from = y - tail;
                 }
                 const begin = from * src.cols + x, start = y * cols + r.left;
                 const count = Math.max(0, Math.min(r.right - r.left + 1, src.cols - x, right - x + 1));
@@ -171,7 +206,7 @@ function thHistory(rec) {
                     dst[l].fill(0, start, y * cols + r.right + 1);
                     dst[l].set(src.s[f.active][l].subarray(begin, begin + count), start);
                 }
-                if (row) for (let i = start; i < start + count; i++) {
+                if (row || pinned) for (let i = start; i < start + count; i++) {
                     if (dst[0][i] >= 96) dst[0][i] = glyphs.push(reader.glyphs[dst[0][i]]) - 1;
                 }
             }

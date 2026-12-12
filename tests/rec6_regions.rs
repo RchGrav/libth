@@ -77,7 +77,10 @@ fn pointer_history_at_each_move() {
     w.region(10 * B, &change).unwrap();
     change.action = 1;
     w.region(11 * B, &change).unwrap();
-    file.finish(12 * B).unwrap();
+    w.extra(12 * B, b"\0BM6T\x00").unwrap();
+    w.write(13 * B, 0, 0, &[CellIn { text: b"X", ..Default::default() }; 4]).unwrap();
+    w.scroll(14 * B, 1, 2, 1).unwrap();
+    file.finish(15 * B).unwrap();
 
     let mut rec = Recording::open(&path).unwrap();
     let mut ph = Playhead::default();
@@ -151,6 +154,28 @@ fn pointer_history_at_each_move() {
     assert!(wheel!(4, 1, -1));
     at!(8, 1);
     assert!(wheel!(3, 1, -1));
+    at!(12, 1);
+    assert!(wheel!(6, 3, 1));
+    for beat in [14, 13, 12, 14] {
+        ph.seek(&mut rec, beat * B, false).unwrap();
+        state = blank();
+        h.overlay(&mut rec, &ph, &mut state).unwrap();
+        assert_eq!(cell(&state, 1, 0), b'A');
+        assert_eq!(h.scrollbar(), if beat == 14 { (3, 2) } else { (2, 1) });
+    }
+    assert!(wheel!(6, 3, -2));
+    assert!(!h.active());
+    // A wheel event can land inside a repeat, before the rest of the row.
+    let frame = ph.seek(&mut rec, 13 * B + B * 3 / 4, true).unwrap();
+    let prefix: Vec<_> = (0..4)
+        .map(|i| rec.text(frame.screens[0].cell(i)[0]).unwrap()[0])
+        .collect();
+    assert!(prefix.contains(&b'X') && prefix.contains(&b'A'));
+    assert!(wheel!(6, 3, 1));
+    ph.seek(&mut rec, 14 * B, false).unwrap();
+    state = blank();
+    h.overlay(&mut rec, &ph, &mut state).unwrap();
+    assert_eq!((0..4).map(|x| cell(&state, 1, x)).collect::<Vec<_>>(), prefix);
     if Command::new("node").arg("--version").output().is_ok() {
         let chunk = rec.record(B).unwrap();
         let input = path.with_extension("chunk");
@@ -210,7 +235,13 @@ fn anchored_terminal_across_chunks_resize_and_screen_switch() {
             assert_eq!(view.cell(0, 0, 0).unwrap().text, "同".as_bytes());
             assert_eq!(view.cell(0, 0, 0).unwrap().width, 2);
             assert_eq!(view.cell(0, 0, 0).unwrap().style.fg.value, 0xff0102);
-            assert_eq!(view.cell(0, 1, 0).unwrap().text, "三".as_bytes());
+            // At wheel time the row below the anchor was blank. The
+            // next write cannot enter that viewport until it is resized.
+            if time == later {
+                assert!(view.cell(0, 1, 0).unwrap().text.is_empty());
+            } else {
+                assert_eq!(view.cell(0, 1, 0).unwrap().text, "三".as_bytes());
+            }
             assert_eq!(view.row_meta(0, 0).unwrap().ending, th::cell::ROW_SOFT_WRAP);
         }
     }

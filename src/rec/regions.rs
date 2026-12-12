@@ -7,6 +7,7 @@ use crate::{
     Error, Result,
 };
 use std::collections::HashMap;
+use super::playhead::Bookmark;
 
 const BYTE: u32 = 1 << 31;
 type Origin = (u64, u32);
@@ -128,10 +129,26 @@ struct Region {
     order: usize,
 }
 
+// The last eviction and the exact frame at the wheel event describe
+// the visible rows that had not yet scrolled into history.
+struct Anchor {
+    first: (Origin, u16),
+    last: (Origin, u16),
+    frame: Bookmark,
+    rect: Rect,
+}
+
+impl Anchor {
+    fn split(&self, r: &Region, up: usize, now: Bookmark) -> Option<usize> {
+        if up == 0 || self.frame > now || self.rect != r.rect { return None; }
+        r.rows[r.rows.len() - up..].iter().position(|row| (row.at, row.y) == self.last).map(|n| n + 1)
+    }
+}
+
 #[derive(Default)]
 pub struct Regions {
     // An anchor names an occurrence, including equal rows from one scroll.
-    anchors: HashMap<(bool, Origin), (Origin, u16)>,
+    anchors: HashMap<(bool, Origin), Anchor>,
     mouse: bool,
     revision: Option<(usize, u16, u16, u8, bool)>,
     events: Vec<Event>,
@@ -325,7 +342,16 @@ impl Regions {
             return Ok(false);
         }
         let anchor = &r.rows[r.rows.len() - next];
-        self.anchors.insert(key, (anchor.at, anchor.y));
+        let first = (anchor.at, anchor.y);
+        let frame = ph.bookmark()?;
+        if let Some(old) = self.anchors.get_mut(&key) {
+            if old.split(r, next, frame).is_some() {
+                old.first = first;
+                return Ok(true);
+            }
+        }
+        let last = r.rows.last().ok_or(Error::Corrupt)?;
+        self.anchors.insert(key, Anchor { first, last: (last.at, last.y), frame, rect: r.rect });
         Ok(true)
     }
 
@@ -338,7 +364,7 @@ impl Regions {
         r.rows
             .iter()
             .rev()
-            .position(|row| (row.at, row.y) == *anchor)
+            .position(|row| (row.at, row.y) == anchor.first)
             .map_or(0, |i| i + 1)
     }
 
@@ -350,6 +376,7 @@ impl Regions {
         let base = out.clone();
         let screen = base.active_buffer();
         let mut reader = Playhead::default();
+        let now = ph.bookmark()?;
         let mut cursor = base.cursor(screen)?;
         for region in &self.regions {
             let bounds = region.rect;
@@ -357,24 +384,28 @@ impl Regions {
             if bounds.contains(cursor.row as u16, cursor.column as u16) {
                 cursor.visible = up == 0 && base.cursor(screen)?.visible;
             }
+            let pin = self.anchors.get(&(self.mouse, region.origin))
+                .and_then(|a| a.split(region, up, now).map(|n| (a.frame, n)));
+            let tail = pin.map_or(up, |(_, n)| n);
             for y in bounds.top..=bounds.bottom {
                 let rel = usize::from(y - bounds.top);
-                let row = region.rows.get(region.rows.len() - up + rel);
+                let row = (rel < tail).then(|| &region.rows[region.rows.len() - up + rel]);
                 let src = if let Some(row) = row {
-                    Some(reader.seek_move(rec, row.at.0, row.at.1 as usize)?)
-                } else {
-                    None
-                };
+                    Some((reader.seek_move(rec, row.at.0, row.at.1 as usize)?, row.y, row.left, row.right))
+                } else if let Some((frame, _)) = pin {
+                    if rel == tail { reader.restore(rec, frame)?; }
+                    Some((reader.frame().ok_or(Error::NotFound)?, y - tail as u16, bounds.left, bounds.right))
+                } else { None };
                 for x in bounds.left..=bounds.right {
                     let col = u32::from(x);
-                    let cell = if let (Some(row), Some(frame)) = (row, src) {
-                        let sx = row.left.saturating_add(x - bounds.left);
-                        if sx > row.right || sx >= frame.cols || row.y >= frame.rows {
+                    let cell = if let Some((frame, sy, left, right)) = src {
+                        let sx = left.saturating_add(x - bounds.left);
+                        if sx > right || sx >= frame.cols || sy >= frame.rows {
                             Cell::empty()
                         } else {
                             let s = &frame.screens[screen as usize];
-                            let i = frame.index(row.y, sx);
-                            let prev = (sx > row.left).then(|| s.cell(i - 1));
+                            let i = frame.index(sy, sx);
+                            let prev = (sx > left).then(|| s.cell(i - 1));
                             super::scrollback::state_cell(rec, &s.cell(i), prev.as_ref())?
                         }
                     } else {
@@ -395,7 +426,7 @@ impl Regions {
                             ..RowMeta::default()
                         }
                     } else {
-                        base.row_meta(screen, u32::from(y) - up as u32)?
+                        base.row_meta(screen, u32::from(y) - tail as u32)?
                     };
                     out.set_row_meta(screen, u32::from(y), &meta)?;
                 }

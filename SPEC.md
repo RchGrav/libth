@@ -2251,3 +2251,17 @@ of a 50-column, 28-row rectangle occupied 396 bytes without region
 markers and 664 bytes with one marker per redraw at Zstandard level 12.
 The release build took a mean of 1.10 ms to compose the region three
 rows back over 1,000 calls to Regions::overlay on that recording.
+
+### A28. Rows still on screen when scrolling starts
+
+A scrolled viewport can include both evicted rows and rows still on
+screen at the wheel event. An anchor on the first row alone lets later
+output replace the lower rows when a partial region scrolls or redraws.
+Keep the last available eviction and the selected frame position with
+the anchor. Resolve the lower rows from that frame, including the cell
+position inside a repeated write. This requires no new recording bytes.
+
+The scrollbar continues to use the current history. Each region keeps
+its own frame position. At an earlier playhead position, after a change
+of bounds, or when the last eviction is unavailable, use the selected
+frame for the lower rows. Returning to the edge releases the anchor.
