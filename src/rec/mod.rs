@@ -13,7 +13,10 @@
 // The web build only reads: the recorder is not in it.
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 
+mod seed;
+mod bitmap;
 pub mod chunk;
+mod file_index;
 pub mod file;
 pub mod frame;
 #[cfg(not(target_arch = "wasm32"))]

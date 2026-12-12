@@ -32,10 +32,8 @@ pub(crate) const FILE_MAGIC: &[u8; 8] = b"THREC005";
 pub(crate) const HEADER: u64 = 16;
 pub(crate) const TAIL_MAGIC: &[u8; 4] = b"THT5";
 pub(crate) const TAIL_HEADER: usize = 4 + 8 + 8 + 1;
-const INDEX_MAGIC: &[u8; 4] = b"THIX";
-const INDEX_ENTRY: usize = 8 + 8 + 2;
-/// After the entries: the end time, the count, the magic again.
-const INDEX_END: usize = 8 + 4 + 4;
+pub use super::file_index::Entry;
+pub(crate) use super::file_index::{index_bytes, scan, Scan};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn io<T>(r: std::io::Result<T>) -> Result<T> {
@@ -147,100 +145,15 @@ fn stat_all(path: &Path) -> [FileStamp; 3] {
     [FileStamp::of(path), FileStamp::of(&beside(path, ".closing")), FileStamp::of(&beside(path, ".tail"))]
 }
 
-/// One chunk of a file: its time, where its record begins, and its map.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub start_ns: u64,
-    pub offset: u64,
-    /// Bit i is set when the keyframe of slice i is full. Zero: the chunk
-    /// holds no full keyframe and leans on an earlier chunk.
-    pub map: u16,
-}
-
-/// The list that ends a finished file.
-pub(crate) fn index_bytes(entries: &[Entry], end_ns: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + entries.len() * INDEX_ENTRY + INDEX_END);
-    out.extend_from_slice(INDEX_MAGIC);
-    for e in entries {
-        out.extend_from_slice(&e.start_ns.to_le_bytes());
-        out.extend_from_slice(&e.offset.to_le_bytes());
-        out.extend_from_slice(&e.map.to_le_bytes());
-    }
-    out.extend_from_slice(&end_ns.to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    out.extend_from_slice(INDEX_MAGIC);
-    out
-}
-
-/// The list at the end of a file that finished cleanly: the chunks, where
-/// they end, and the time the recording ended.
-fn read_index(src: &mut Src, len: u64) -> Option<(Vec<Entry>, u64, u64)> {
-    let mut end = [0u8; INDEX_END];
-    src.read_at(len.checked_sub(INDEX_END as u64)?, &mut end).ok()?;
-    if &end[12..] != INDEX_MAGIC {
-        return None;
-    }
-    let end_ns = u64::from_le_bytes(end[..8].try_into().expect("8 bytes"));
-    let n = u32::from_le_bytes(end[8..12].try_into().expect("4 bytes")) as u64;
-    let at = len.checked_sub(4 + n * INDEX_ENTRY as u64 + INDEX_END as u64).filter(|&at| at >= HEADER)?;
-    let mut raw = vec![0u8; 4 + n as usize * INDEX_ENTRY];
-    src.read_at(at, &mut raw).ok()?;
-    if &raw[..4] != INDEX_MAGIC {
-        return None;
-    }
-    let mut entries: Vec<Entry> = Vec::with_capacity(n as usize);
-    for e in raw[4..].as_chunks::<INDEX_ENTRY>().0 {
-        let start_ns = u64::from_le_bytes(e[..8].try_into().expect("8 bytes"));
-        let offset = u64::from_le_bytes(e[8..16].try_into().expect("8 bytes"));
-        let ordered = entries.last().is_none_or(|p| p.start_ns < start_ns && p.offset < offset);
-        if !ordered || offset < HEADER || offset >= at {
-            return None;
-        }
-        entries.push(Entry { start_ns, offset, map: u16::from_le_bytes([e[16], e[17]]) });
-    }
-    Some((entries, at, end_ns))
-}
-
-pub(crate) struct Scan {
-    pub(crate) origin_ns: u64,
-    pub(crate) entries: Vec<Entry>,
-    /// Where the last whole record ends.
-    pub(crate) end: u64,
-    /// The end time, when the file finished cleanly.
-    pub(crate) end_ns: Option<u64>,
-}
-
-pub(crate) fn scan(src: &mut Src) -> Result<Scan> {
-    let len = src.len()?;
-    let mut head = [0u8; HEADER as usize];
-    src.read_at(0, &mut head)?;
-    if &head[..8] != FILE_MAGIC {
-        return Err(Error::Corrupt);
-    }
-    let origin_ns = u64::from_le_bytes(head[8..].try_into().expect("8 bytes"));
-    if let Some((entries, end, end_ns)) = read_index(src, len) {
-        return Ok(Scan { origin_ns, entries, end, end_ns: Some(end_ns) });
-    }
-    let (mut entries, mut pos) = (Vec::new(), HEADER);
-    let mut lead = [0u8; LEAD_IN];
-    while pos + LEAD_IN as u64 <= len {
-        src.read_at(pos, &mut lead)?;
-        let Ok(l) = LeadIn::parse(&lead) else { break };
-        if pos + l.len() as u64 > len || entries.last().is_some_and(|e: &Entry| e.start_ns >= l.start_ns) {
-            break;
-        }
-        entries.push(Entry { start_ns: l.start_ns, offset: pos, map: l.map });
-        pos += l.len() as u64;
-    }
-    Ok(Scan { origin_ns, entries, end: pos, end_ns: None })
-}
-
 pub(crate) fn load(src: &mut Src, e: &Entry) -> Result<Chunk> {
     let mut lead = [0u8; LEAD_IN];
     src.read_at(e.offset, &mut lead)?;
     let l = LeadIn::parse(&lead)?;
     let mut rec = vec![0u8; l.len()];
     src.read_at(e.offset, &mut rec)?;
+    if l.codec == super::seed::SEEDED {
+        rec = super::seed::expand(&rec, &super::seed::first(src)?)?;
+    }
     Ok(Chunk::parse(&rec)?.0)
 }
 
@@ -436,8 +349,8 @@ impl Recording {
         self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns)).collect()
     }
 
-    /// The record of one chunk, as the file has it.
-    pub(crate) fn record(&mut self, start_ns: u64) -> Result<Vec<u8>> {
+    /// A standalone record. Expand any reference to the file dictionary.
+    pub fn record(&mut self, start_ns: u64) -> Result<Vec<u8>> {
         if let Some(c) = self.live.iter().find(|c| c.start_ns == start_ns) {
             return c.record();
         }
@@ -446,6 +359,9 @@ impl Recording {
         self.src.read_at(e.offset, &mut lead)?;
         let mut record = vec![0u8; LeadIn::parse(&lead)?.len()];
         self.src.read_at(e.offset, &mut record)?;
+        if LeadIn::parse(&lead)?.codec == super::seed::SEEDED {
+            return super::seed::expand(&record, &super::seed::first(&mut self.src)?);
+        }
         Ok(record)
     }
 

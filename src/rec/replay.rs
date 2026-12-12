@@ -12,7 +12,7 @@ use super::file::{FILE_MAGIC, HEADER};
 use super::frame::Frame;
 use super::moves::{
     Glyphs, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE,
-    OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SLICE,
+    OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SLICE,
 };
 use super::play::Player;
 use super::recorder::{CellIn, Recorder};
@@ -65,13 +65,18 @@ pub fn load_chunk_records(path: &Path) -> Result<(u64, Vec<Vec<u8>>)> {
         let origin_ns = u64::from_le_bytes(data[8..16].try_into().unwrap());
         let mut pos = HEADER as usize;
         let mut recs = Vec::new();
-        while pos + 4 <= data.len() && &data[pos..pos + 4] == b"THK5" {
+        while pos + 4 <= data.len() && matches!(&data[pos..pos + 4], b"THK5" | b"THK6") {
             let lead = LeadIn::parse(&data[pos..])?;
             let end = pos + lead.len();
             if end > data.len() {
                 break;
             }
-            recs.push(data[pos..end].to_vec());
+            let record = &data[pos..end];
+            let bytes = if lead.codec == super::seed::SEEDED {
+                let seed = super::seed::dictionary(&data[HEADER as usize..])?;
+                super::seed::expand(record, &seed)?
+            } else { record.to_vec() };
+            recs.push(bytes);
             pos = end;
         }
         return Ok((origin_ns, recs));
@@ -89,7 +94,7 @@ pub fn load_chunk_records(path: &Path) -> Result<(u64, Vec<Vec<u8>>)> {
         let Some(end_rel) = text[body_start..].find("</script>") else { break };
         let b64 = &text[body_start..body_start + end_rel];
         let raw = decode_base64(b64)?;
-        if raw.len() >= 4 && &raw[..4] == b"THK5" {
+        if raw.len() >= 4 && matches!(&raw[..4], b"THK5" | b"THK6") {
             let lead = LeadIn::parse(&raw)?;
             if origin_ns.is_none() {
                 origin_ns = Some(lead.start_ns);
@@ -227,7 +232,18 @@ pub fn extract_replay(path: &Path) -> Result<LoadedRecording> {
                             events.push(ReplayEvent::EndChange);
                         }
                     }
-                    0..=223 | OP_REPEAT | OP_GLYPH => {
+                    super::bitmap::OP_BITMAP_GS => {
+                        flush_pending(&mut events, &mut pending_write);
+                        p.apply(op, &mut rd, &mut f, glyphs, None)?;
+                        for row in 0..f.rows {
+                            let cells = (0..f.cols).map(|col| {
+                                owned_cell(&f.screens[usize::from(f.active)].cell(f.index(row, col)), glyphs)
+                            }).collect();
+                            events.push(ReplayEvent::Write { now_ns, row, col: 0, cells });
+                        }
+                        events.push(ReplayEvent::Cursor { now_ns, row: f.cursor.0, col: f.cursor.1 });
+                    }
+                    0..=223 | OP_REPEAT | OP_GLYPH | super::moves::OP_BLANK => {
                         let start_row = f.cursor.0;
                         let start_col = f.cursor.1;
                         p.apply(op, &mut rd, &mut f, glyphs, None)?;
@@ -262,7 +278,7 @@ pub fn extract_replay(path: &Path) -> Result<LoadedRecording> {
                             events.push(ReplayEvent::Cursor { now_ns, row: f.cursor.0, col: f.cursor.1 });
                         }
                     }
-                    OP_SCROLL => {
+                    OP_SCROLL | OP_SCROLL_ROWS => {
                         flush_pending(&mut events, &mut pending_write);
                         let saved = rd.i;
                         let top = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
@@ -407,7 +423,7 @@ pub fn replay_into(rec: &mut Recorder, events: &[ReplayEvent]) -> Result<()> {
     for ev in events {
         match ev {
             ReplayEvent::BeginChange => rec.begin_change(),
-            ReplayEvent::EndChange => rec.end_change(),
+            ReplayEvent::EndChange => rec.try_end_change()?,
             ReplayEvent::Write { now_ns, row, col, cells } => {
                 buf.clear();
                 for c in cells {

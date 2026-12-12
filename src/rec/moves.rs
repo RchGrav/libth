@@ -19,6 +19,7 @@ pub(super) const OP_BEATS: u8 = 225; // + n: the beat n beats on begins
 pub(super) const OP_MOVE: u8 = 226; // + rows, columns, both signed
 pub(super) const OP_NEXT_ROW: u8 = 227; // to column 0 of the next row
 pub(super) const OP_SET: u8 = 228; // 228..=232 set layer 1..=5, + value
+pub(super) const OP_SCROLL_ROWS: u8 = 247; // explicit scroll with soft-wrap bits
 pub(super) const OP_SCROLL: u8 = 233; // + top, bottom, rows (signed; positive is up)
 pub(super) const OP_REPEAT: u8 = 234; // + n: the last character n more times
 pub(super) const OP_PAGE: u8 = 235; // + page
@@ -226,11 +227,16 @@ impl MoveWriter {
     /// Rows `top..=bottom` move by `k` rows, up when positive. The rows that
     /// arrive are empty.
     pub fn scroll(&mut self, out: &mut Vec<u8>, f: &mut Frame, top: u16, bottom: u16, k: i32) -> Result<()> {
+        self.scroll_rows(out, f, (top, bottom), k, None)
+    }
+
+    pub(super) fn scroll_rows(&mut self, out: &mut Vec<u8>, f: &mut Frame, (top, bottom): (u16, u16), k: i32, wraps: Option<u64>) -> Result<()> {
         check_scroll(f, top, bottom, k)?;
-        out.push(OP_SCROLL);
+        out.push(if wraps.is_some() { OP_SCROLL_ROWS } else { OP_SCROLL });
         put_var(out, u64::from(top));
         put_var(out, u64::from(bottom));
         put_var(out, zig(i64::from(k)));
+        if let Some(bits) = wraps { put_var(out, bits); }
         scroll_apply(f, top, bottom, k);
         Ok(())
     }

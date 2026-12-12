@@ -59,6 +59,7 @@ th_status th_rec_cursor(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col);
 th_status th_rec_cursor_flags(th_rec *r, uint64_t now_ns, uint8_t flags);
 /* Rows top..=bottom move up by rows_up, or down when it is negative. The
  * rows that open are empty. */
+th_status th_rec_scroll_rows(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up, uint64_t wraps);
 th_status th_rec_scroll(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up);
 th_status th_rec_resize(th_rec *r, uint64_t now_ns, uint16_t rows, uint16_t cols);
 th_status th_rec_screen(th_rec *r, uint64_t now_ns, int alternate);
@@ -204,6 +205,7 @@ th_status th_play_fill_state(th_play *p, th_state *out);
 /* Reopens the file when it has grown, or calls io again. */
 th_status th_play_refresh(th_play *p);
 /* Spatially derived scrollback over the active application's history. */
+th_status th_play_scrollback_at(th_play *p, uint64_t at_ns); /* zero selects the tail */
 th_status th_play_scrollback_count(th_play *p, uint64_t *rows_out);
 th_status th_play_scrollback_view(th_play *p, uint64_t scroll_up, uint32_t rows, uint32_t cols, th_state *out);
 

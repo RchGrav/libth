@@ -1,7 +1,7 @@
-//! Chunks: four minutes of recording.
+//! A chunk covers up to four minutes.
 //!
-//! A chunk is written uncompressed as it happens, and compressed once, as
-//! one piece, when it closes. Its lead-in holds its time. Its body is 16
+//! Compression runs after the chunk closes. Its lead-in holds its time.
+//! A chunk holds up to 16
 //! slices of 15 seconds; each slice is a keyframe, then the moves of its
 //! 240 beats. A two-byte map says which keyframes are full. A keyframe that
 //! is not full is the difference from the most recent full one before it,
@@ -12,8 +12,10 @@
 //!
 //! While nothing changes, nothing is written: no slice, no chunk.
 
+mod widths;
+use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
-use super::moves::{Glyphs, FIRST_DEFINED, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SLICE};
+use super::moves::{Glyphs, FIRST_DEFINED, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SLICE};
 use super::play::{moves_in_beat, Note, Player};
 #[cfg(not(target_arch = "wasm32"))]
 use super::scroll_index::{ScrollIndex, ScrollRef};
@@ -21,9 +23,11 @@ use super::scroll_index::{ScrollIndex, ScrollRef};
 use super::scrollback::scan_chunk_scrolls;
 use super::{put_var, Rd, CHUNK_SLICES, SLICE_BEATS};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::zstd_native::{compress, decompress};
+use crate::zstd_native::compress;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use crate::zstd_native::decompress;
 #[cfg(target_arch = "wasm32")]
-use crate::zstd_web::decompress;
+pub(super) use crate::zstd_web::decompress;
 use crate::{Error, Result, BEAT_NS};
 
 const MAGIC_V5: &[u8; 4] = b"THK5";
@@ -323,63 +327,6 @@ impl Chunk {
         let mut p = Player::default();
         p.run(&mut rd, &mut f, &self.glyphs, u32::MAX, None)?;
         Ok(last as u32 * SLICE_BEATS + p.beat + 1)
-    }
-
-    /// Terminal widths across this chunk as `(time_ns, cols)` pairs, from
-    /// each slice's keyframe and every resize move, without decoding frames.
-    pub(crate) fn widths(&self) -> Result<Vec<(u64, u16)>> {
-        let mut out: Vec<(u64, u16)> = Vec::new();
-        let push = |out: &mut Vec<(u64, u16)>, t: u64, cols: u16| {
-            if out.last().is_some_and(|&(pt, _)| pt == t) {
-                out.pop();
-            }
-            if out.last().is_none_or(|&(_, w)| w != cols) {
-                out.push((t, cols));
-            }
-        };
-        for slice in 0..self.slices() {
-            let end = self.offsets.get(slice + 1).map_or(self.body_len, |&o| o as usize);
-            let mut rd = Rd::new(&self.raw[..end]);
-            rd.i = self.offsets[slice] as usize;
-            let cols = Frame::skip(&mut rd)?;
-            let slice_ns = self.start_ns + slice as u64 * u64::from(SLICE_BEATS) * BEAT_NS;
-            push(&mut out, slice_ns, cols);
-            let mut beat = 0u32;
-            while !rd.end() {
-                match rd.byte()? {
-                    0..=223 | OP_NEXT_ROW | OP_BELL | OP_ONE | OP_BLANK => {}
-                    OP_BEAT => beat = beat.checked_add(1).ok_or(Error::Corrupt)?,
-                    OP_BEATS => beat = beat.checked_add(rd.var32()?).ok_or(Error::Corrupt)?,
-                    OP_MOVE => {
-                        rd.var()?;
-                        rd.var()?;
-                    }
-                    228..=232 | OP_REPEAT | OP_PAGE | OP_GLYPH => {
-                        rd.var()?;
-                    }
-                    OP_SCROLL => {
-                        for _ in 0..3 {
-                            rd.var()?;
-                        }
-                    }
-                    OP_DEFINE | OP_EXTRA => {
-                        let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
-                        rd.take(n)?;
-                    }
-                    OP_RESIZE => {
-                        let _rows = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
-                        let cols = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
-                        push(&mut out, slice_ns + u64::from(beat) * BEAT_NS, cols);
-                    }
-                    OP_CURSOR | OP_SCREEN => {
-                        rd.byte()?;
-                    }
-                    OP_SLICE => break,
-                    _ => return Err(Error::Corrupt),
-                }
-            }
-        }
-        Ok(out)
     }
 
     /// The slices this chunk holds: 1 to 16.

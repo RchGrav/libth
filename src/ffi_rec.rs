@@ -177,6 +177,11 @@ pub unsafe extern "C" fn th_rec_scroll(r: *mut th_rec, now_ns: u64, top: u16, bo
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn th_rec_scroll_rows(r: *mut th_rec, now_ns: u64, top: u16, bottom: u16, k: i32, wraps: u64) -> c_int {
+    code(unique(r).and_then(|r| r.0.recorder().scroll_rows(now_ns, top, bottom, k, Some(wraps))))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn th_rec_resize(r: *mut th_rec, now_ns: u64, rows: u16, cols: u16) -> c_int {
     code(unique(r).and_then(|r| r.0.recorder().resize(now_ns, rows, cols)))
 }
@@ -205,7 +210,7 @@ pub unsafe extern "C" fn th_rec_change_begin(r: *mut th_rec) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn th_rec_change_end(r: *mut th_rec) -> c_int {
-    code(unique(r).map(|r| r.0.recorder().end_change()))
+    code(unique(r).and_then(|r| r.0.recorder().try_end_change()))
 }
 
 /// The last moment of the beat before the one `now_ns` falls in, or
@@ -437,8 +442,22 @@ pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state)
         }
         let cursor = Cursor { row: u32::from(f.cursor.0), column: u32::from(f.cursor.1.min(f.cols - 1)), shape: f.cursor_flags >> 2 & 3, blink: f.cursor_flags & 2 != 0, visible: f.cursor_flags & 1 != 0, wrap_pending: false };
         s.set_cursor(f.active, &cursor)?;
-        s.set_title(&f.extra)?;
+        let title = match f.extra.strip_prefix(b"\0BM6") {
+            Some([b'T', _, title @ ..]) => title,
+            Some([b'A', _, _]) => &[],
+            _ => &f.extra[..],
+        };
+        s.set_title(title)?;
         p.filled = Some((key, shown, f.clone()));
+        Ok(())
+    })())
+}
+
+/// Select the last beat visible to scrollback. Zero selects the live tail.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_scrollback_at(p: *mut th_play, at: u64) -> c_int {
+    code((|| {
+        unique(p)?.scrollback.select((at != 0).then_some(at));
         Ok(())
     })())
 }

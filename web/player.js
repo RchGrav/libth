@@ -76,7 +76,7 @@
             opt.textContent = prof.label;
             crtProfileSel.appendChild(opt);
         }
-        const crtCtrlHidden = $('[data-crt]').hidden;
+        const crtCtrlHidden = $('label[data-crt]').hidden;
         crtProfileSel.hidden = crtCtrlHidden;
         crtTuneBtn.hidden = crtCtrlHidden;
         crtProfileSel.disabled = false;
@@ -253,13 +253,34 @@
         if (crt) crt.draw(lastCursorBox, lastCursorShown, dtSec);
     }
 
+    const originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
+    let history = null, up = 0, selected = 0;
+    stage.addEventListener('wheel', event => {
+        if (!recording || source === lines || !event.deltaY || event.ctrlKey) return;
+        event.preventDefault();
+        try {
+            if (playing) { stop(); update(0); }
+            if (!history) history = thHistory(recording, selected);
+            const next = Math.max(0, Math.min(history.count, up - Math.sign(event.deltaY) * 3));
+            if (next === up) return;
+            up = next;
+            source = up ? history.view(up) : recording;
+            draw(true);
+            drawCursor(0);
+        } catch (error) { fail(error); }
+    }, {passive: false});
+
     function update(dtSec) {
+        history = null;
+        up = 0;
         const at = segFrom + elapsed;
         const place = lines ? lines.place(at, recording ? recording.starts : []) : {lines: false, at};
         source = place.lines ? lines : recording;
         size.disabled = source !== lines;
         if (source === lines && size.value === 'fit' && fitCols() !== lastFitCols) resize();
+        selected = place.at;
         source.show(place.at, playing);
+        thTerminalModes(root, source === recording && recording.f.extra, place.lines, originalAgent, originalMouse);
         draw();
         drawCursor(dtSec || 0);
         seek.value = elapsed;
@@ -299,7 +320,7 @@
     }
 
     function tick(now) {
-        rafId = 0;
+        // Keep the frame registered while presentation cues call ensureLoop().
         try {
             const dt = lastFrameTime === null ? 0 : Math.max(0, Math.min(0.25, (now - lastFrameTime) / 1000));
             lastFrameTime = now;
@@ -326,7 +347,7 @@
             } else if (crt && crt.on && lastCursorBox) {
                 crt.draw(lastCursorBox, lastCursorShown, dt);
             }
-            if (shouldLoop()) rafId = requestAnimationFrame(tick);
+            rafId = shouldLoop() ? requestAnimationFrame(tick) : 0;
         } catch (error) {
             fail(error);
         }

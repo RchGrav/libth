@@ -163,6 +163,8 @@ fn rewind(state: &mut SliceState, mark: &BeatMark) {
     state.player.pen = mark.pen.clone();
     state.player.beat = mark.beat;
     state.player.done = 0;
+    state.player.ordinal = 0;
+    state.player.partial = false;
     state.player.inside = false;
 }
 
@@ -191,12 +193,22 @@ fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, sub: SubBeat) -> 
 
     let raw = chunk.slice_bytes(state.slice);
     let glyphs = chunk.glyphs();
+    let byte = match sub {
+        SubBeat::ExactMove(m) if m & (1 << 31) != 0 => Some(m & 0x7fff_ffff),
+        _ => None,
+    };
+    if state.player.partial || byte.is_some_and(|pos| state.rd_pos > pos) || (state.player.inside && byte.is_none()) {
+        let mark = state.marks.last().expect("beat").clone();
+        rewind(state, &mark);
+    }
     loop {
+        if byte == Some(state.rd_pos) { return Ok(()); }
         let top_idx = state.marks.len() - 1;
         let top_beat = state.marks[top_idx].beat;
         if top_beat > target {
             return Ok(());
         }
+        state.player.limit = None;
         if top_beat == target && !state.player.inside {
             let want = match sub {
                 SubBeat::End => None,
@@ -215,11 +227,13 @@ fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, sub: SubBeat) -> 
                 SubBeat::ExactMove(m) => Some(m),
             };
             if let Some(want) = want {
-                if state.player.done > want {
+                let exact = matches!(sub, SubBeat::ExactMove(_));
+                if !exact { state.player.limit = Some(want); }
+                if (if exact { state.player.ordinal } else { state.player.done }) > want {
                     let top = state.marks[top_idx].clone();
                     rewind(state, &top);
                 }
-                if state.player.done >= want {
+                if (if exact { state.player.ordinal } else { state.player.done }) >= want {
                     return Ok(());
                 }
             }
@@ -239,6 +253,7 @@ fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, sub: SubBeat) -> 
             state.rd_pos = rd.i;
             state.player.beat = next;
             state.player.done = 0;
+            state.player.ordinal = 0;
             state.player.inside = false;
             if next > top_beat {
                 state.marks.push(BeatMark {
@@ -253,9 +268,7 @@ fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, sub: SubBeat) -> 
             state.player.inside = false;
             return Ok(());
         } else {
-            if !state.player.inside {
-                state.player.done += 1;
-            }
+            state.player.advance(op);
             state.player.apply(op, &mut rd, &mut state.frame, glyphs, Some(&mut state.notes))?;
             state.rd_pos = rd.i;
         }

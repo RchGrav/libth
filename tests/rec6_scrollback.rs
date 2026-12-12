@@ -244,3 +244,121 @@ fn zero_history_app_leaves_display_unchanged() {
 
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn multiple_evictions_in_one_primary_update_survive_seek_and_reopen() {
+    let path = temp("held.th5");
+    let t = 1_000_000_000;
+    let mut file = FileRecorder::create(&path, 5, 16, t, 12).unwrap();
+    write_row(&mut file, t, 0, 16, "shell", 1);
+    file.recorder().scroll(t, 0, 4, 1).unwrap();
+    file.recorder().extra(t, b"\0BM6A\x01\0").unwrap();
+    let at = t + 250 * BEAT_NS;
+    file.recorder().begin_change();
+    for label in ["parent", "first", "twice", "twice", "fourth"] {
+        write_row(&mut file, at, 0, 16, label, 3);
+        file.recorder().scroll(at, 0, 3, 1).unwrap();
+    }
+    write_row(&mut file, at, 4, 16, "fixed", 2);
+    file.recorder().end_change();
+    file.flush().unwrap();
+    let verify = || {
+        let mut rec = Recording::open(&path).unwrap();
+        let mut ph = Playhead::default();
+        let mut sb = SpatialScrollback::default();
+        let mut view = State::new(16, 5).unwrap();
+        for (position, count) in [(at, 4), (t, 0), (at, 4)] {
+            sb.select(Some(position));
+            sb.fill_viewport(&mut rec, &mut ph, 99, 5, 16, &mut view).unwrap();
+            assert_eq!(sb.evicted_count(), count);
+            if count == 4 {
+                for (row, label) in ["first", "twice", "twice", "fourth", "fixed"].iter().enumerate() {
+                    assert_eq!(row_text(&view, row as u32), *label);
+                }
+            }
+        }
+    };
+    verify();
+    file.finish(at + BEAT_NS).unwrap();
+    verify();
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn repeat_uses_cell_time_and_keeps_move_addresses() {
+    let path = temp("weight.th5");
+    let t = 1_000_000_000;
+    let mut file = FileRecorder::create(&path, 3, 16, t, 12).unwrap();
+    write_row(&mut file, t, 0, 12, "aaaaaaaaaaaa", 42);
+    file.finish(t + BEAT_NS).unwrap();
+    let mut rec = Recording::open(&path).unwrap();
+    let mut ph = Playhead::default();
+    for n in [6, 3, 9, 12] {
+        let at = t + BEAT_NS * n / 12;
+        let f = ph.seek(&mut rec, at, true).unwrap();
+        assert_eq!(u64::from(f.cursor.1), n);
+        assert_eq!(rec.seek_spread(at, None).unwrap().cursor, f.cursor);
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn dense_changes_split_before_the_time_limit_and_reopen() {
+    let path = temp("dense");
+    let t = 1_000_000_000;
+    let mut file = FileRecorder::create(&path, 40, 100, t, 12).unwrap();
+    for beat in 0..40 {
+        let row: Vec<_> = (0..100).map(|x| CellIn {
+            text: if beat % 2 == 0 { b"A" } else { b"B" },
+            fg: 10 + x % 17,
+            ..Default::default()
+        }).collect();
+        let r = file.recorder();
+        r.begin_change();
+        for y in 0..40 {
+            r.write(t + beat * BEAT_NS, y, 0, &row).unwrap();
+        }
+        r.end_change();
+        if beat == 0 {
+            let body = r.tail().unwrap().body;
+            assert!(body.contains(&246) && body.len() < 9000);
+        }
+    }
+    file.finish(t + 40 * BEAT_NS).unwrap();
+    let mut rec = Recording::open(&path).unwrap();
+    assert!(rec.chunks().len() > 1);
+    let mut ph = Playhead::default();
+    for beat in [39, 0, 37, 2] {
+        let f = ph.seek(&mut rec, t + beat * BEAT_NS, false).unwrap();
+        let cell = f.screens[0].cell(3999);
+        assert_eq!(cell[1], 10 + 99 % 17);
+        assert_eq!(cell[0], if beat % 2 == 0 { 34 } else { 35 });
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn seeded_chunks_are_independent_on_export() {
+    use th::rec::chunk::{LeadIn, Chunk};
+    let path = temp("seed");
+    let t = 1_000_000_000;
+    let mut file = FileRecorder::create(&path, 4, 20, t, 12).unwrap();
+    let mut word = 1u32;
+    let data: Vec<_> = (0..8192).map(|_| {
+        word = word.wrapping_mul(1664525).wrapping_add(1013904223);
+        (word >> 24) as u8
+    }).collect();
+    for at in [t, t + 240_000_000_000] {
+        file.recorder().extra(at, &data).unwrap();
+        file.recorder().extra(at + BEAT_NS, b"").unwrap();
+    }
+    file.finish(t + 241_000_000_000).unwrap();
+    let mut rec = Recording::open(&path).unwrap();
+    let e = rec.chunks().last().unwrap();
+    let start = e.start_ns;
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(LeadIn::parse(&bytes[e.offset as usize..]).unwrap().codec, 2);
+    Chunk::parse(&rec.record(start).unwrap()).unwrap();
+    assert_eq!(Playhead::default().seek(&mut rec, start, false).unwrap().extra, data);
+    fs::remove_file(path).unwrap();
+}

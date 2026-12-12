@@ -1,4 +1,4 @@
-// Reads recording format 5 and plays it forward and backward.
+// Reads recording formats 5 and 6 and plays it forward and backward.
 //
 // This is the same reader as src/rec, for a browser. It has no access to a
 // page: web/player.js draws what it reads. tests/rec5.rs checks it against
@@ -10,130 +10,8 @@ const thRecording = inflate => {
     'use strict';
     const SLICE = 240, LAYERS = 6, PAGE = 224;
     const BEAT_NS = 62500000, MAX_CELLS = 1 << 22;
-    const utf8 = new TextDecoder();
-    const bad = what => new Error('Recording: ' + what);
-
-    // Every read is checked: the bytes are not trusted.
-    class Rd {
-        constructor(b, i, end) {
-            this.b = b;
-            this.i = i;
-            this.end = end;
-        }
-        byte() {
-            if (this.i >= this.end) throw bad('short');
-            return this.b[this.i++];
-        }
-        var() {
-            let v = 0, m = 1;
-            for (;;) {
-                const x = this.byte();
-                v += (x & 127) * m;
-                if (x < 128) return v;
-                m *= 128;
-                if (m > 2 ** 49) throw bad('number');
-            }
-        }
-        zig() {
-            const v = this.var();
-            return v % 2 ? -(v + 1) / 2 : v / 2;
-        }
-        take(n) {
-            if (n > this.end - this.i) throw bad('short');
-            this.i += n;
-            return this.b.subarray(this.i - n, this.i);
-        }
-    }
-
-    const blank = (rows, cols) => ({
-        rows, cols, active: 0, row: 0, col: 0, flags: 1, extra: new Uint8Array(0),
-        s: [0, 1].map(() => Array.from({length: LAYERS}, () => new Uint32Array(rows * cols))),
-    });
-    const clone = f => ({...f, s: f.s.map(layers => layers.map(a => a.slice()))});
-
-    function runs(rd, a, i, end) {
-        while (i < end) {
-            const n = rd.var(), v = rd.var();
-            if (!n || n > end - i) throw bad('run');
-            if (a) a.fill(v, i, i + n);
-            i += n;
-        }
-    }
-
-    // One keyframe; with `skip`, skips the layers and returns `cols`.
-    function keyframe(rd, base, skip) {
-        const flags = rd.byte();
-        const rows = rd.var(), cols = rd.var(), row = rd.var(), col = rd.var(), len = rows * cols;
-        if (rows > 65535 || cols > 65535 || len > MAX_CELLS) throw bad('size');
-        let f = null;
-        if (!skip) {
-            if (flags & 1) f = blank(rows, cols);
-            else {
-                if (!base || base.rows !== rows || base.cols !== cols) throw bad('keyframe');
-                f = clone(base);
-            }
-            Object.assign(f, {active: flags >> 1 & 1, flags: flags >> 3 & 15, row, col});
-        }
-        if (flags & 4) { const ex = rd.take(rd.var()); if (f) f.extra = ex.slice(); }
-        for (let k = 0; k < 2 * LAYERS; k++) {
-            const a = f ? f.s[k < LAYERS ? 0 : 1][k % LAYERS] : null;
-            if (flags & 1) { runs(rd, a, 0, len); continue; }
-            for (let pos = 0; pos < len;) {
-                pos += rd.var();
-                if (pos > len) throw bad('difference');
-                if (pos === len) break;
-                const n = rd.var();
-                if (!n || n > len - pos) throw bad('difference');
-                runs(rd, a, pos, pos + n);
-                pos += n;
-            }
-        }
-        return f || cols;
-    }
-
-    function skipOp(rd, op) {
-        if (op === 237 || op === 242) rd.take(rd.var());
-        else if (op === 239 || op === 241) rd.byte();
-        else for (let k = op === 233 ? 3 : op === 226 || op === 238 ? 2 : op >= 228 && op <= 236 ? 1 : 0; k > 0; k--) rd.var();
-    }
-
-    // One chunk record: 32 bytes of lead-in, then the body and its trailer.
-    // Accepts both Format 5 (THK5) and Format 6 (THK6, with scroll index trailer).
-    const BLANK_VISIBLE_ATTR = 16 | 64 | (7 << 8);
-    function parseChunk(rec) {
-        const magic = rec.length >= 4 ? utf8.decode(rec.subarray(0, 4)) : '';
-        if (rec.length < 32 || (magic !== 'THK5' && magic !== 'THK6')) throw bad('chunk');
-        const version = magic === 'THK6' ? 6 : 5;
-        const view = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
-        const start = view.getBigUint64(4, true);
-        const base = rec[20] === 255 ? null : {ns: view.getBigUint64(12, true), slice: rec[20]};
-        const map = view.getUint16(21, true), rawLength = view.getUint32(23, true);
-        const data = rec.subarray(32, 32 + view.getUint32(28, true));
-        const raw = rec[27] === 1 ? inflate(data) : rec[27] === 0 ? data : null;
-        if (!raw || raw.length !== rawLength || rawLength < 4) throw bad('chunk');
-        const end = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-        const bodyLength = rawLength - 4 - end.getUint32(rawLength - 4, true);
-        if (bodyLength < 0) throw bad('trailer');
-        const t = new Rd(raw, bodyLength, rawLength - 4);
-        // Number 0 is the empty cell; 1 to 95 are ASCII 0x20 to 0x7e.
-        const glyphs = [''];
-        for (let c = 0x20; c < 0x7f; c++) glyphs.push(String.fromCharCode(c));
-        for (let n = t.var(); n > 0; n--) glyphs.push(utf8.decode(t.take(t.var())));
-        const offsets = [];
-        for (let n = t.byte(); n > 0; n--) {
-            const offset = end.getUint32(t.i, true);
-            t.take(4);
-            if (offset > bodyLength) throw bad('trailer');
-            offsets.push(offset);
-        }
-        if (version >= 6) {
-            const slen = end.getUint32(t.i, true);
-            t.take(4);
-            t.take(slen);
-        }
-        if (!offsets.length || offsets.length > 16 || t.i !== t.end) throw bad('trailer');
-        return {version, start, base, map, raw, bodyLength, offsets, glyphs};
-    }
+    const decode = typeof thChunk === 'undefined' ? require('./chunk.js') : thChunk;
+    const {Rd, bad, blank, clone, keyframe, skipOp, parseChunk, observable} = decode(inflate, LAYERS, MAX_CELLS);
 
     // Tags of the notes: what a move replaced, kept to step backward. A
     // note is words on a stack with its tag last. Tags 0 and 1 are a cell
@@ -235,7 +113,8 @@ const thRecording = inflate => {
             this.notes = new Uint32Array(1024);
             this.n = 0;
             this.big = [];
-            this.done = 0;
+            this.done = this.ordinal = 0;
+            this.partial = false;
             this.inside = false;
             this.marks = [this.mark(0)];
             this.damage();
@@ -333,8 +212,9 @@ const thRecording = inflate => {
             case 228: case 229: case 230: case 231: case 232:
                 this.pen[op - 227] = rd.var();
                 break;
-            case 233: {
+            case 233: case 247: {
                 const top = rd.var(), bottom = rd.var(), k = rd.zig();
+                if (op === 247) rd.wrapBits();
                 if (top > bottom || bottom >= f.rows || !k || Math.abs(k) > bottom - top + 1) throw bad('scroll');
                 this.big.push({top, bottom, k, gone: this.scroll(top, bottom, k)});
                 this.note(f.active, N_BIG);
@@ -342,7 +222,13 @@ const thRecording = inflate => {
             }
             case 234:
                 if (this.last === -1) throw bad('repeat');
-                for (let n = rd.var(); n > 0; n--) {
+                let count = rd.var();
+                if (!this.inside) {
+                    this.partial = this.done + count > this.limit;
+                    count = Math.min(count, this.limit - this.done);
+                    this.done += count;
+                }
+                for (let n = count; n > 0; n--) {
                     if (this.last === -2) this.putBlank();
                     else this.put(this.last);
                 }
@@ -391,6 +277,31 @@ const thRecording = inflate => {
             case 244: // one change begins or ends
                 this.inside = !this.inside;
                 break;
+            case 246: {
+                const bytes = rd.take(rd.var()), data = new Rd(bytes, 0, bytes.length);
+                const stride = Math.ceil(f.cols / 8), mask = data.take(stride * f.rows);
+                const styles = [], cells = [], n = data.var();
+                if (n > f.cols * f.rows) throw bad('bitmap');
+                for (let i = 0; i < n; i++) styles.push(Array.from({length: 5}, () => data.var()));
+                this.big.push({frame: clone(f)});
+                this.note(0, N_BIG);
+                const layers = f.s[f.active];
+                for (let i = 0; i < mask.length; i++) for (let b = 0; b < 8; b++) {
+                    if (!(mask[i] & (1 << b))) continue;
+                    const x = (i % stride) * 8 + b, y = Math.floor(i / stride);
+                    if (x >= f.cols) throw bad('bitmap');
+                    cells.push(y * f.cols + x);
+                }
+                for (const i of cells) layers[0][i] = data.var();
+                for (const i of cells) {
+                    const style = styles[data.var()];
+                    if (!style || layers[0][i] >= this.glyphs.length) throw bad('bitmap');
+                    for (let l = 1; l < 6; l++) layers[l][i] = style[l - 1];
+                }
+                if (data.i !== data.end) throw bad('bitmap');
+                this.all = true;
+                break;
+            }
             case 245: // Format 6 normalized blank cell preserving pen fg/attr
                 this.putBlank();
                 break;
@@ -412,8 +323,9 @@ const thRecording = inflate => {
                     if (inside) n++;
                     continue;
                 }
+                if (!inside && op === 234) { n += rd.var(); continue; }
                 skipOp(rd, op);
-                if (!inside) n++;
+                if (!inside && observable(op)) n++;
             }
             return n;
         }
@@ -453,28 +365,34 @@ const thRecording = inflate => {
                 }
             }
             this.rd.i = mark.pos;
-            Object.assign(this, {pen: mark.pen.slice(), page: mark.page, last: mark.last, done: 0, inside: false});
+            Object.assign(this, {pen: mark.pen.slice(), page: mark.page, last: mark.last, done: 0, ordinal: 0, partial: false, inside: false});
         }
 
         // Brings the slice to a beat: every move of the beats before it,
         // and the first `part` (0 to 1) of the moves of the beat itself, so
         // that a player can spread a beat's moves across the beat's time.
         // It never stops within one change.
-        to(beat, part) {
+        to(beat, part, exact) {
             const marks = this.marks;
+            const byte = exact >= 0x80000000 ? exact - 0x80000000 : -1;
+            if (this.partial) this.rewind(marks[marks.length - 1]);
             if (marks[marks.length - 1].beat > beat) {
                 while (marks.length > 1 && marks[marks.length - 1].beat > beat) marks.pop();
                 this.rewind(marks[marks.length - 1]);
             }
             const rd = this.rd;
             for (;;) {
+                if (this.rd.i === byte) return;
                 const top = marks[marks.length - 1];
                 if (top.beat > beat) return;
+                this.limit = Infinity;
                 if (top.beat === beat && part < 1 && !this.inside) {
                     if (top.total < 0) top.total = this.count(top.pos);
-                    const want = Math.floor(part * top.total);
-                    if (this.done > want) this.rewind(top);
-                    if (this.done >= want) return;
+                    const want = exact ?? Math.floor(part * top.total);
+                    if (exact === undefined) this.limit = want;
+                    const done = () => exact === undefined ? this.done : this.ordinal;
+                    if (done() > want) this.rewind(top);
+                    if (done() >= want) return;
                 }
                 if (rd.i >= rd.end) return;
                 const at = rd.i, op = rd.byte();
@@ -485,13 +403,16 @@ const thRecording = inflate => {
                         return;
                     }
                     marks.push(this.mark(next));
-                    this.done = 0;
+                    this.done = this.ordinal = 0;
                     this.inside = false;
                 } else if (op === 243) { // the slice ends
                     rd.i = at;
                     return;
                 } else {
-                    if (!this.inside) this.done++; // one change counts once
+                    if (!this.inside) {
+                        this.ordinal++;
+                        if (observable(op) && op !== 234) this.done++;
+                    }
                     this.apply(op);
                 }
             }

@@ -1,9 +1,8 @@
 //! The recorder: a host reports each change to the terminal as it
 //! happens, and the recorder writes the chunk that is open.
 //!
-//! It keeps one copy of the screen. A write that changes nothing is not
-//! recorded, and while nothing changes nothing is written: no beat, no
-//! slice, no chunk.
+//! A change stages incoming rows against the committed screen.
+//! Unchanged cells require no writes.
 
 use super::chunk::seal;
 use super::frame::Frame;
@@ -93,7 +92,7 @@ impl Recorder {
         }
     }
 
-    /// Enables or disables experimental vertical motion compensation at
+    /// Enables or disables vertical motion compensation at
     /// `begin_change()` / `end_change()` boundaries.
     pub fn set_motion_compensation(&mut self, enabled: bool) {
         self.motion.enabled = enabled;
@@ -107,7 +106,7 @@ impl Recorder {
     pub fn motion_stats(&self) -> MotionStats {
         self.motion.stats
     }
-
+    /// Verified displacements in the open chunk.
     pub fn motion_inferred_scrolls(&self) -> &[InferredScroll] {
         &self.motion.inferred
     }
@@ -116,7 +115,7 @@ impl Recorder {
         self.motion.memory_bytes()
     }
 
-    /// The screen as recorded so far. It is the only copy the recorder keeps.
+    /// The committed screen, before any staged change.
     pub fn frame(&self) -> &Frame {
         &self.frame
     }
@@ -129,20 +128,18 @@ impl Recorder {
     /// The chunk being written, uncompressed, for a host that saves it as
     /// it grows so that a crash loses nothing.
     pub fn tail(&self) -> Option<Tail<'_>> {
-        let time = |index: u64| self.origin_ns + index * CHUNK_BEATS * BEAT_NS;
+        let time = |index: u64| self.origin_ns + index * BEAT_NS;
         self.open.as_ref().map(|o| Tail { start_ns: time(o.index), base: o.base.map(|(chunk, slice)| (time(chunk), slice)), body: &o.body })
     }
 
-    /// The chunks closed since the last call, each a whole record, not
-    /// yet compressed: closing costs the recording thread no more than a
-    /// copy. `pack` compresses a record, on any thread, at any later time.
+    /// Closed, indexed chunks ready for asynchronous compression.
     pub fn take_chunks(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.closed)
     }
 
     /// Closes the open chunk.
     pub fn finish(&mut self) -> Result<()> {
-        self.end_change();
+        self.try_end_change()?;
         self.close()
     }
 
@@ -158,12 +155,15 @@ impl Recorder {
         }
     }
 
-    pub fn end_change(&mut self) {
-        let _ = self.flush_motion(true);
+    pub fn end_change(&mut self) { let _ = self.try_end_change(); }
+
+    pub fn try_end_change(&mut self) -> Result<()> {
+        self.flush_motion(true)?;
         if self.one == One::Begun {
             MoveWriter::one(&mut self.open.as_mut().expect("a change is begun in the open chunk").body);
         }
         self.one = One::No;
+        Ok(())
     }
 
     fn flush_motion(&mut self, restore_cursor: bool) -> Result<()> {
@@ -175,7 +175,7 @@ impl Recorder {
             return Ok(());
         }
         let staged_ns = self.motion.staged_ns();
-        let target_chunk = staged_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS / CHUNK_BEATS;
+        let target_chunk = self.chunk_start(staged_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS);
         let may_open_chunk = self.open.as_ref().is_none_or(|o| o.index < target_chunk);
         let old_glyphs = if may_open_chunk { Some(self.glyphs.clone()) } else { None };
         let prev_chunk = self.open.as_ref().map(|o| o.index);
@@ -269,6 +269,10 @@ impl Recorder {
     }
 
     pub fn scroll(&mut self, now_ns: u64, top: u16, bottom: u16, k: i32) -> Result<()> {
+        self.scroll_rows(now_ns, top, bottom, k, None)
+    }
+
+    pub fn scroll_rows(&mut self, now_ns: u64, top: u16, bottom: u16, k: i32, wraps: Option<u64>) -> Result<()> {
         if self.motion.has_staged() {
             self.flush_motion(true)?;
         }
@@ -276,7 +280,7 @@ impl Recorder {
             return Err(Error::InvalidArg);
         }
         self.at(now_ns)?;
-        self.w.scroll(&mut self.open.as_mut().expect("open").body, &mut self.frame, top, bottom, k)?;
+        self.w.scroll_rows(&mut self.open.as_mut().expect("open").body, &mut self.frame, (top, bottom), k, wraps)?;
         if self.motion.enabled {
             self.motion.hashes.apply_scroll(self.frame.active, top, bottom, k);
         }
@@ -356,7 +360,7 @@ impl Recorder {
 
     /// The beat the stream has reached, counted from the recording's start.
     fn reached(&self) -> Option<u64> {
-        self.open.as_ref().map(|o| o.index * CHUNK_BEATS + o.offsets.len().saturating_sub(1) as u64 * u64::from(SLICE_BEATS) + u64::from(o.beat))
+        self.open.as_ref().map(|o| o.index + o.offsets.len().saturating_sub(1) as u64 * u64::from(SLICE_BEATS) + u64::from(o.beat))
     }
 
     /// Brings the stream to `now` for a move: the right chunk, slice and
@@ -375,10 +379,25 @@ impl Recorder {
         Ok(())
     }
 
+    // End a large slice at the next beat. Starting another chunk keeps
+    // existing slice offsets valid and leaves atomic changes intact.
+    fn chunk_start(&self, beats: u64) -> u64 {
+        let grid = beats / CHUNK_BEATS * CHUNK_BEATS;
+        let Some(o) = &self.open else { return grid };
+        if grid > o.index { return grid; }
+        let start = o.offsets.last().copied().unwrap_or(0) as usize;
+        if o.body.len() - start >= 256 * 1024 && self.reached().is_some_and(|prev| beats > prev) {
+            beats
+        } else {
+            o.index
+        }
+    }
+
     /// Brings the stream to `now`: the right chunk, slice and beat.
     fn go(&mut self, now_ns: u64) -> Result<()> {
         let beats = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
-        let (index, within) = (beats / CHUNK_BEATS, (beats % CHUNK_BEATS) as u32);
+        let index = self.chunk_start(beats);
+        let within = beats.saturating_sub(index) as u32;
         let (slice, beat) = ((within / SLICE_BEATS) as usize, within % SLICE_BEATS);
         if self.open.as_ref().is_some_and(|o| o.index < index) {
             self.close()?;
@@ -468,8 +487,9 @@ impl Recorder {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.motion.inferred.clear();
         let Some(o) = self.open.take() else { return Ok(()) };
-        let time = |index: u64| self.origin_ns + index * CHUNK_BEATS * BEAT_NS;
+        let time = |index: u64| self.origin_ns + index * BEAT_NS;
         let base = o.base.map(|(chunk, slice)| (time(chunk), slice));
         if self.full.as_ref().is_some_and(|f| f.1 == o.index) {
             self.base_glyphs = self.glyphs.len();

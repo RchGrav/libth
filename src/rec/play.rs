@@ -1,8 +1,9 @@
 //! Playing terminal moves (`moves`) onto a frame, a whole beat or the
 //! part of a beat a player has reached, and stepping back from notes.
 
+use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
-use super::moves::{check_scroll, scroll_apply, Glyphs, Pen, BLANK_SENTINEL, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_ONE, OP_SCREEN, OP_SCROLL, OP_SET, OP_SLICE, PAGE};
+use super::moves::{check_scroll, scroll_apply, Glyphs, Pen, BLANK_SENTINEL, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_ONE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SET, OP_SLICE, PAGE};
 use super::{unzig, Cell, Rd, LAYERS, L_BG, L_GLYPH};
 use crate::{Error, Result};
 
@@ -52,29 +53,34 @@ pub fn undo(f: &mut Frame, notes: &mut Vec<Note>, keep: usize) {
     }
 }
 
-/// The moves from `at` to the end of their beat: to the next beat, or to
+fn observable(op: u8) -> bool {
+    !matches!(op, 228..=232 | OP_PAGE | OP_DEFINE)
+}
+
+/// The observable changes from `at` to the end of their beat: to the next beat, or to
 /// the end of the slice or of `b`. The moves of one change count as one.
 /// web/reader.js `count` counts the same.
 pub(crate) fn moves_in_beat(b: &[u8], at: usize) -> Result<usize> {
     let mut rd = Rd { b, i: at };
-    let (mut n, mut inside) = (0, false);
+    let (mut n, mut inside) = (0usize, false);
     while !rd.end() {
-        match rd.byte()? {
+        let op = rd.byte()?;
+        match op {
             OP_BEAT | OP_BEATS | OP_SLICE => break,
             OP_ONE => {
                 inside = !inside;
                 n += usize::from(inside);
                 continue;
             }
-            OP_DEFINE | OP_EXTRA => {
+            OP_DEFINE | OP_EXTRA | OP_BITMAP_GS => {
                 let len = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                 rd.take(len)?;
             }
             OP_CURSOR | OP_SCREEN => {
                 rd.byte()?;
             }
-            OP_SCROLL => {
-                for _ in 0..3 {
+            OP_SCROLL | OP_SCROLL_ROWS => {
+                for _ in 0..if op == OP_SCROLL_ROWS { 4 } else { 3 } {
                     rd.var()?;
                 }
             }
@@ -82,12 +88,17 @@ pub(crate) fn moves_in_beat(b: &[u8], at: usize) -> Result<usize> {
                 rd.var()?;
                 rd.var()?;
             }
-            228..=232 | OP_REPEAT | OP_PAGE | OP_GLYPH => {
+            OP_REPEAT => {
+                let cells = rd.var32()? as usize;
+                if !inside { n = n.checked_add(cells).ok_or(Error::Corrupt)?; }
+                continue;
+            }
+            228..=232 | OP_PAGE | OP_GLYPH => {
                 rd.var()?;
             }
             _ => {}
         }
-        n += usize::from(!inside);
+        n += usize::from(!inside && observable(op));
     }
     Ok(n)
 }
@@ -106,6 +117,8 @@ pub struct Player {
     pub(crate) limit: Option<usize>,
     /// The moves played of the beat being played; one change counts as one.
     pub(crate) done: usize,
+    pub(crate) ordinal: usize,
+    pub(crate) partial: bool,
     /// Within one change: no limit stops the player until it ends.
     pub(crate) inside: bool,
 }
@@ -132,6 +145,13 @@ impl GlyphTable<'_> {
 }
 
 impl Player {
+    pub(super) fn advance(&mut self, op: u8) {
+        if !self.inside {
+            self.ordinal += 1;
+            self.done += usize::from(observable(op) && op != OP_REPEAT);
+        }
+    }
+
     /// Plays until the slice or the bytes end (true) or the next move belongs to a beat
     /// after `until`, or would pass `limit` (false). The code page is already complete,
     /// so `OP_DEFINE` in the stream is passed over without cloning `glyphs`.
@@ -160,7 +180,7 @@ impl Player {
             }
             let op = rd.byte()?;
             if !matches!(op, OP_BEAT | OP_BEATS | OP_SLICE) && !self.inside {
-                self.done += 1;
+                self.advance(op);
             }
             match op {
                 OP_BEAT | OP_BEATS => {
@@ -172,13 +192,19 @@ impl Player {
                     }
                     self.beat = next;
                     self.done = 0;
+                    self.ordinal = 0;
                     self.inside = false;
                 }
                 OP_SLICE => {
                     self.inside = false;
                     break;
                 }
-                _ => self.apply_inner(op, rd, f, &mut glyphs, notes.as_deref_mut())?,
+                _ => {
+                    let limit = self.limit;
+                    if self.beat != until { self.limit = None; }
+                    self.apply_inner(op, rd, f, &mut glyphs, notes.as_deref_mut())?;
+                    self.limit = limit;
+                }
             }
         }
         self.good = rd.i;
@@ -216,23 +242,35 @@ impl Player {
                 f.cursor = (f.cursor.0 + 1, 0);
             }
             228..=232 => self.pen.set[usize::from(op - OP_SET) + 1] = rd.var32()?,
-            OP_SCROLL => {
+            OP_SCROLL | OP_SCROLL_ROWS => {
                 let top = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                 let bottom = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                 let k = i32::try_from(unzig(rd.var()?)).map_err(|_| Error::Corrupt)?;
+                if op == OP_SCROLL_ROWS { rd.var()?; }
                 check_scroll(f, top, bottom, k).map_err(|_| Error::Corrupt)?;
                 let gone = scroll_apply(f, top, bottom, k);
                 note!(Note::Scroll { screen: f.active, top, bottom, k, gone });
             }
             OP_REPEAT => {
                 let g = self.pen.last.ok_or(Error::Corrupt)?;
-                for _ in 0..rd.var32()? {
+                let mut n = rd.var32()? as usize;
+                if !self.inside {
+                    let remaining = self.limit.unwrap_or(usize::MAX).saturating_sub(self.done);
+                    self.partial = n > remaining;
+                    n = n.min(remaining);
+                    self.done += n;
+                }
+                for _ in 0..n {
                     if g == BLANK_SENTINEL {
                         self.put_blank(f, &mut notes)?;
                     } else {
                         self.put(f, glyphs.len(), g, &mut notes)?;
                     }
                 }
+            }
+            OP_BITMAP_GS => {
+                note!(Note::Whole(Box::new(f.clone())));
+                super::bitmap::apply(rd, f, glyphs.len())?;
             }
             OP_BLANK => self.put_blank(f, &mut notes)?,
             OP_PAGE => self.pen.page = rd.var32()?,

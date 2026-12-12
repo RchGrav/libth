@@ -2146,3 +2146,59 @@ Tests. `web/check_jog.js` checks exponential jog math and control sync.
 | 5 | The host adapter in backmux | Built for screens and lines (`src/console/record.c`, `record_text.c`); see A8, A9, A14. Resize backfill (Appendix A item 4) is not built. Tests in backmux's `tests/test_record.sh` |
 | | The C interface (`th.h`) | Built for what exists above (`src/ffi.rs`, `src/ffi_lines.rs`, `include/th.h`); tests in `tests/ffi.rs`. The header lists what §17 names that is not in it |
 | | Recording format 5 | Built in Rust (`src/rec`, `web/`, `examples/threc`); see A17, A20, A21 and A23. Tests in `tests/rec5.rs`, `tests/rec5_change.rs`, `tests/rec5_spool.rs` and `tests/ffi_rec.rs`. C interface in `th_rec.h` |
+
+### A26. Format 6 screen history and playback
+
+The spatial file retains the THREC005 envelope. New chunks carry THK6.
+Readers accept THK5 and earlier THK6 chunks. This extension applies to
+the move stream, independently of the THST archive version.
+
+A beat lasts 62.5 ms. Move ordinals preserve stream order. For playback
+within a beat, pen, page and glyph definitions take no time. Repeated
+writes advance by cell count. OP_ONE encloses a single observable change,
+including any scrolls within it. A slice normally spans 240 beats. After
+256 KiB in one slice the next active beat starts another chunk, so the
+limit does not split a change. A chunk may still refer to a full keyframe
+in an earlier chunk.
+
+* OP_BITMAP_GS (246) has a varint byte length followed by a mask of
+  ceil(columns / 8) bytes per row, low bit first. A varint counts styles.
+  Each style contains the five non-glyph layers as varints. In row order,
+  each set bit has one glyph number in the glyph stream and one zero-based
+  style number in the following style stream. The cursor and pen do not
+  move. The writer compares this representation with sparse writes.
+* OP_SCROLL_ROWS (247) has the operands of OP_SCROLL followed by an
+  unsigned varint. Bit i indicates a soft wrap after displaced row i.
+  The C entry point th_rec_scroll_rows accepts this mask. The original
+  th_rec_scroll remains available.
+* Codec 2 uses a raw Zstandard dictionary of the first 32 KiB of the
+  first chunk's uncompressed payload, or the whole payload if shorter.
+  The first chunk is independent. A writer selects codec 2 only when it
+  saves space. Backmux uses level 12. Recording::record expands dependent
+  records for standalone use, including HTML export.
+
+The trailer includes the byte length of ScrollIndex as a little-endian
+u32 followed by its bytes before the final trailer length. Each reference
+identifies a beat, move, screen, region and displacement. With bit 31 set,
+the lower 31 bits of the move identify an opcode byte offset from the
+chunk body start. This addresses an eviction inside OP_ONE without
+exposing an intermediate frame during playback. th_play_scrollback_at
+selects a playback timestamp for count and view. Zero selects the tail.
+
+Backmux reserves OP_EXTRA payloads beginning with NUL and BM6. A followed
+by a little-endian u16 marks a foreground boundary and counts inherited
+rows to skip. T precedes a flags byte and UTF-8 title. Bits 0, 1 and 2
+indicate an agent harness, mouse reporting and application scope.
+M precedes little-endian top and bottom u16 values and a signed i32
+displacement when motion was detected but sparse writes cost less.
+The previous extra value is restored in that change. Index entries with
+zero displacement mark boundaries. Bottom 65535 identifies a foreground
+boundary. Displaced cells are read from the frame before the move.
+
+A Linux x86-64 capture of Gemini CLI help, Vim and a partial scrolling
+region at 100 columns by 30 rows produced 270 references in a 20,615-byte
+chunk before compression and 6,491 bytes at level 12. Forward replay and
+individual seeks agreed on all 284 displaced rows. On that run the mean
+seek and comparison took 51 microseconds per upward scroll. The dense
+40 by 100 cell regression test checks a first change under 9,000 bytes
+and an early chunk boundary within 40 beats.

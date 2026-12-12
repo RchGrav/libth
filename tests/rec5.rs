@@ -347,7 +347,8 @@ fn a_file_plays_back_while_it_grows_after_it_ends_and_after_a_crash() {
     let entries = Recording::open(&path).unwrap().chunks().to_vec();
     let (cut, k) = (temp("closing.th5"), entries.len() - 2);
     fs::write(&cut, &bytes[..entries[k].offset as usize]).unwrap();
-    let (c, _) = Chunk::parse(&bytes[entries[k].offset as usize..]).unwrap();
+    let standalone = Recording::open(&path).unwrap().record(entries[k].start_ns).unwrap();
+    let (c, _) = Chunk::parse(&standalone).unwrap();
     fs::write(closing_of(&cut), c.record().unwrap()).unwrap();
     assert!(recover(&cut, 3).unwrap());
     assert!(!closing_of(&cut).exists());

@@ -320,6 +320,15 @@ impl MotionStage {
             if use_scroll {
                 Some(c)
             } else {
+                // Keep the displacement inside the same atomic change even
+                // when writing the cells in place costs fewer bytes.
+                let mut mark = b"\0BM6M".to_vec();
+                mark.extend(c.top.to_le_bytes());
+                mark.extend(c.bottom.to_le_bytes());
+                mark.extend(c.k.to_le_bytes());
+                let old = std::mem::take(&mut frame.extra);
+                w.extra(body, frame, &mark);
+                w.extra(body, frame, &old);
                 self.stats.scrolls_rejected_bytes += 1;
                 None
             }
@@ -354,6 +363,9 @@ impl MotionStage {
             self.stats.scrolls_emitted += 1;
             self.stats.displaced_rows += u64::from(c.matched_rows);
         } else {
+            let bitmap = super::bitmap::candidate(frame, &self.staged_rows);
+            let start = body.len();
+            let saved = bitmap.as_ref().map(|_| (w.clone(), frame.cursor));
             for r in 0..nrows {
                 if !self.dirty[r] {
                     continue;
@@ -364,6 +376,14 @@ impl MotionStage {
                         w.write(body, frame, r as u16, lo, &row[usize::from(lo)..usize::from(hi)])?;
                     }
                     self.hashes.hashes[s][r] = self.staged_hashes[r];
+                }
+            }
+            if let (Some(bytes), Some((writer, cursor))) = (bitmap, saved) {
+                if bytes.len() < body.len() - start {
+                    body.truncate(start);
+                    body.extend(bytes);
+                    *w = writer;
+                    frame.cursor = cursor;
                 }
             }
         }

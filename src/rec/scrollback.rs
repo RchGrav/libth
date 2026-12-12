@@ -6,10 +6,11 @@
 //! fixed interface regions (headers and footers/input areas) from the live screen.
 
 use super::file::Recording;
+use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
 use super::moves::{
     Glyphs, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE,
-    OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SLICE,
+    OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SLICE,
 };
 use super::playhead::Playhead;
 use super::scroll_index::{ScrollIndex, ScrollRef};
@@ -39,6 +40,7 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
         let mut inside = false;
         let mut one_start_move = 0u32;
         while !rd.end() {
+            let pos = rd.i;
             let Ok(op) = rd.byte() else { break };
             match op {
                 OP_BEAT => {
@@ -62,12 +64,14 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                         move_idx = move_idx.saturating_add(1);
                     }
                 }
-                OP_SCROLL => {
+                OP_SCROLL | OP_SCROLL_ROWS => {
                     let (Ok(top), Ok(bottom), Ok(kz)) = (rd.var(), rd.var(), rd.var()) else { break };
                     let (Ok(top), Ok(bottom), Ok(k)) = (u16::try_from(top), u16::try_from(bottom), i32::try_from(unzig(kz))) else {
                         break;
                     };
-                    let m = if inside { one_start_move } else { move_idx };
+                    // An atomic redraw can contain many explicit evictions.
+                    // Address the scroll itself without splitting playback.
+                    let m = if inside { (1 << 31) | pos as u32 } else { move_idx };
                     entries.push(ScrollRef {
                         time_ns: slice_ns + u64::from(beat) * BEAT_NS,
                         move_index: m,
@@ -75,8 +79,8 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                         top,
                         bottom,
                         k,
-                        explicit: !inside,
-                        wrap_bits: 0,
+                        explicit: !inside || op == OP_SCROLL_ROWS,
+                        wrap_bits: if op == OP_SCROLL_ROWS { let Ok(bits) = rd.var() else { break }; bits } else { 0 },
                     });
                     if !inside {
                         move_idx = move_idx.saturating_add(1);
@@ -108,12 +112,28 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                         move_idx = move_idx.saturating_add(1);
                     }
                 }
-                OP_DEFINE | OP_EXTRA => {
+                OP_DEFINE | OP_EXTRA | OP_BITMAP_GS => {
                     let Ok(len) = rd.var().and_then(|v| usize::try_from(v).map_err(|_| Error::Corrupt)) else {
                         break;
                     };
-                    if rd.take(len).is_err() {
-                        break;
+                    let Ok(data) = rd.take(len) else { break };
+                    if op == OP_EXTRA && data.starts_with(b"\0BM6") {
+                        let (top, bottom, k) = match data[4..] {
+                            [b'A', lo, hi] => (u16::from_le_bytes([lo, hi]), u16::MAX, 0),
+                            [b'M', a, b, c, d, e, f, g, h] => (
+                                u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]),
+                                i32::from_le_bytes([e, f, g, h]),
+                            ),
+                            _ => {
+                                if !inside { move_idx = move_idx.saturating_add(1); }
+                                continue;
+                            }
+                        };
+                        entries.push(ScrollRef {
+                            time_ns: slice_ns + u64::from(beat) * BEAT_NS,
+                            move_index: if inside { (1 << 31) | pos as u32 } else { move_idx },
+                            screen, top, bottom, k, explicit: false, wrap_bits: 0,
+                        });
                     }
                     if !inside {
                         move_idx = move_idx.saturating_add(1);
@@ -154,6 +174,7 @@ struct EvictedRowRef {
     move_index: u32,
     row: u16,
     screen: u8,
+    wrapped: bool,
 }
 
 /// Cached spatially derived scrollback index scoped to the active application.
@@ -166,6 +187,7 @@ pub struct SpatialScrollback {
     region_bottom: u16,
     end_ns: u64,
     built: bool,
+    position: Option<u64>,
 }
 
 impl SpatialScrollback {
@@ -177,13 +199,18 @@ impl SpatialScrollback {
         self.region_bottom = 0;
         self.end_ns = 0;
         self.built = false;
+        self.position = None;
+    }
+
+    pub fn select(&mut self, position: Option<u64>) {
+        self.position = position;
     }
 
     /// Rebuilds the application-scoped virtual row index from all chunks in `rec`.
     /// Only upward evictions on the active screen after the most recent application
     /// launch boundary (screen transition) are included.
     pub fn ensure_built(&mut self, rec: &mut Recording, playhead: &mut Playhead) -> Result<()> {
-        let end_ns = rec.end_ns()?;
+        let end_ns = self.position.unwrap_or(rec.end_ns()?);
         if self.built && self.end_ns == end_ns {
             return Ok(());
         }
@@ -201,31 +228,48 @@ impl SpatialScrollback {
         let mut all_events: Vec<ScrollRef> = Vec::new();
         let starts = rec.starts();
         for start in starts {
-            if rec.prepare_chunk(start).is_err() {
-                continue;
-            }
-            let Some(chunk) = rec.chunk(start) else { continue };
-            all_events.extend_from_slice(chunk.scrolls());
+            if start > end_ns { break; }
+            rec.prepare_chunk(start)?;
+            let chunk = rec.chunk(start).ok_or(Error::Corrupt)?;
+            all_events.extend(chunk.scrolls().iter().copied().filter(|e| e.time_ns <= end_ns));
         }
 
         // Locate the active application's launch boundary: the most recent screen
-        // switch (`k == 0`) entering `latest_active`.
+        // switch or foreground launch on this screen.
         let launch_idx = all_events
             .iter()
             .rposition(|e| e.k == 0 && e.screen == latest_active)
             .map_or(0, |i| i + 1);
 
+        let mut inherited = launch_idx.checked_sub(1).map_or(0, |i| {
+            let mark = all_events[i];
+            if mark.bottom == u16::MAX { mark.top } else { 0 }
+        });
         let mut last_region: Option<(u16, u16)> = None;
+        // A transient menu can scroll independently of the enclosing terminal.
+        let active_top = all_events[launch_idx..].iter().rev()
+            .find(|e| e.screen == latest_active && e.k > 0).map(|e| e.top);
         for e in &all_events[launch_idx..] {
-            if e.k <= 0 || e.screen != latest_active {
+            if Some(e.top) != active_top { continue; }
+            if e.screen != latest_active || e.k == 0 || e.bottom < e.top { continue; }
+            if e.k < 0 {
+                if last_region == Some((e.top, e.bottom)) {
+                    self.evicted.truncate(self.evicted.len().saturating_sub(e.k.unsigned_abs() as usize));
+                }
                 continue;
             }
+            if e.k as u32 > u32::from(e.bottom - e.top) + 1 { return Err(Error::Corrupt); }
             let span = (e.bottom.saturating_sub(e.top) as usize + 1).min(e.k as usize);
             for offset in 0..span {
+                if e.top < inherited {
+                    inherited -= 1;
+                    continue;
+                }
                 self.evicted.push(EvictedRowRef {
                     time_ns: e.time_ns,
                     move_index: e.move_index,
                     row: e.top + offset as u16,
+                    wrapped: offset < 64 && e.wrap_bits & (1 << offset) != 0,
                     screen: e.screen,
                 });
             }
@@ -319,6 +363,11 @@ impl SpatialScrollback {
                 let frame = playhead.frame().ok_or(Error::NotFound)?;
                 if let Some(g) = rec.chunk_for_time(r.time_ns).map(|c| c.glyphs()) {
                     copy_frame_row(frame, g, r.screen, r.row, vy, view_cols, out)?;
+                    if r.wrapped {
+                        out.set_row_meta(0, vy, &RowMeta {
+                            ending: crate::cell::ROW_SOFT_WRAP, used_columns: view_cols, ..RowMeta::default()
+                        })?;
+                    }
                 }
             } else if let Some(ref g) = live_glyphs {
                 let live_row = top + (stream_idx - evicted_len) as u32;

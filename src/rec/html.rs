@@ -19,6 +19,8 @@ use crate::{Error, Result};
 
 const MARKUP: &str = include_str!("../../web/player.html");
 const INFLATE: &str = include_str!("../../web/fzstd.js");
+const CHUNK: &str = include_str!("../../web/chunk.js");
+const HISTORY: &str = include_str!("../../web/history.js");
 const READER: &str = include_str!("../../web/reader.js");
 const LINES: &str = include_str!("../../web/lines.js");
 const CRT_PROFILES: &str = include_str!("../../web/crt_profiles.js");
@@ -77,7 +79,7 @@ impl Default for HtmlOptions {
 }
 
 /// The Zstandard level of the lines when the export gives none.
-pub(crate) const LINES_LEVEL: i32 = 9;
+pub(crate) const LINES_LEVEL: i32 = 12;
 /// Of the export's progress, the part that reading the lines takes.
 const READING_PERCENT: u64 = 90;
 
@@ -248,7 +250,7 @@ pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -
 pub(crate) fn write_scripts(out: &mut dyn Write) -> Result<()> {
     write!(
         out,
-        "<script>\n{INFLATE}\n{READER}\n{LINES}\n{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{PLAYER}</script>\n</section>\n"
+        "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{PLAYER}</script>\n</section>\n"
     )
     .map_err(|_| Error::Io)
 }

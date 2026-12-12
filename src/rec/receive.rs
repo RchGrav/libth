@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use super::chunk::{pack, LeadIn};
+use super::chunk::LeadIn;
 use super::file::{beside, index_bytes, io, scan, Entry, Scan, Src, TAIL_MAGIC};
 use super::save::private;
 use crate::Result;
@@ -24,6 +24,7 @@ pub struct Receiver {
     entries: Vec<Entry>,
     pos: u64,
     level: i32,
+    seed: Vec<u8>,
 }
 
 impl Receiver {
@@ -34,11 +35,12 @@ impl Receiver {
     pub fn open(path: &Path, level: i32) -> Result<Receiver> {
         let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
         let Scan { entries, end, .. } = scan(&mut src)?;
+        let seed = if entries.is_empty() { Vec::new() } else { super::seed::first(&mut src)? };
         let Src::File(mut main) = src else { unreachable!("opened as a file") };
         // A list that ended the file goes: chunks may still come.
         io(main.set_len(end))?;
         io(main.seek(SeekFrom::Start(end)))?;
-        let mut rx = Receiver { main, path: path.to_owned(), entries, pos: end, level };
+        let mut rx = Receiver { main, seed, path: path.to_owned(), entries, pos: end, level };
         let closing = beside(path, ".closing");
         if let Ok(record) = fs::read(&closing) {
             rx.put(&record)?;
@@ -81,7 +83,7 @@ impl Receiver {
     }
 
     fn put(&mut self, record: &[u8]) -> Result<()> {
-        let packed = pack(record, self.level)?;
+        let packed = super::seed::pack(record, self.level, &mut self.seed)?;
         let lead = LeadIn::parse(&packed)?;
         if self.holds(lead.start_ns) {
             return Ok(());

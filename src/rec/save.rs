@@ -86,11 +86,14 @@ impl FileRecorder {
     }
 
     fn start(main: File, path: &Path, rec: Recorder, entries: Vec<Entry>, pos: u64, level: i32) -> Result<FileRecorder> {
+        let mut seed = if entries.is_empty() { Vec::new() } else {
+            super::seed::first(&mut Src::File(io(File::open(path))?))?
+        };
         let (jobs, work) = channel::<Vec<u8>>();
         let (out, done) = channel();
         io(std::thread::Builder::new().name("th-compress".into()).spawn(move || {
             for record in work {
-                if out.send(pack(&record, level)).is_err() {
+                if out.send(super::seed::pack(&record, level, &mut seed)).is_err() {
                     break;
                 }
             }
