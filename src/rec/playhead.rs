@@ -89,6 +89,35 @@ impl Playhead {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn search_fraction(&self, rec: &Recording) -> Result<f64> {
+        let s = self.state.as_ref().ok_or(Error::NotFound)?;
+        let c = rec.chunk(s.chunk_start).ok_or(Error::NotFound)?;
+        let pos = s.marks.last().ok_or(Error::Corrupt)?.rd_pos;
+        let total = moves_in_beat(c.slice_bytes(s.slice), pos)?;
+        Ok(s.player.done as f64 / total.max(1) as f64)
+    }
+
+    /// Positions before cursor jumps and atomic replacements in a beat.
+    #[cfg(unix)]
+    pub(super) fn changes(&mut self, rec: &mut Recording, beat: u64) -> Result<Vec<usize>> {
+        use super::moves::*;
+        self.seek_move(rec, beat, 0)?;
+        let (start, time, _, pos) = self.position()?;
+        if time != beat {return Ok(Vec::new())}
+        let mut stops = Vec::new();
+        let c = rec.chunk(start).ok_or(Error::Corrupt)?;
+        let mut written = false;
+        super::play::walk_beat(c.slice_bytes(self.state.as_ref().ok_or(Error::Corrupt)?.slice), pos, |op, ordinal| {
+            if matches!(op, OP_MOVE | OP_NEXT_ROW | OP_SCREEN | OP_ONE | OP_RESIZE) {
+                if written {stops.push(ordinal);}
+                written = false;
+            }
+            written |= matches!(op, 0..=223 | OP_ONE | OP_REPEAT | OP_BLANK | OP_GLYPH);
+        })?;
+        Ok(stops)
+    }
+
     /// An exact position can fall inside a repeated run of cells.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn bookmark(&self) -> Result<Bookmark> {

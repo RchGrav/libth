@@ -41,12 +41,12 @@ pub struct th_rec_rx(Receiver);
 /// A recording opened to play, and its stateful playhead.
 pub struct th_play {
     pub(crate) recording: Recording,
-    playhead: Playhead,
+    pub(crate) playhead: Playhead,
     scrollback: SpatialScrollback,
-    regions: Regions,
+    pub(crate) regions: Regions,
     /// What `th_play_fill_state` last wrote, and where: the next call
     /// writes only the cells that differ.
-    filled: Option<(usize, u64, Frame)>,
+    pub(crate) filled: Option<(usize, u64, Frame)>,
 }
 
 pub(crate) unsafe fn path<'a>(p: *const c_char) -> Result<&'a Path> {

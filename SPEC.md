@@ -2265,3 +2265,31 @@ The scrollbar continues to use the current history. Each region keeps
 its own frame position. At an earlier playhead position, after a change
 of bounds, or when the last eviction is unavailable, use the selected
 frame for the lower rows. Returning to the edge releases the anchor.
+
+### A29. Search results and exact playback positions
+
+A search result identifies one recorded occurrence. Equal rows at different
+positions remain distinct. A logical result carries its line, observation
+time and version ordinal. A screen result carries its row, beat and move
+ordinal or operation byte offset. The two largest unsigned 64-bit operation
+values select a spread frame and a complete beat, respectively.
+
+The C interface in `include/th_search.h` opens a private local archive
+reader. A negative row selects a time range. A cell selects the region
+under the pointer at the specified time. Regions use A27 and A28.
+The worker signals a new page through a socket. An edit carries the caller's
+generation number. The done flag reports exhaustion independently of
+page size. A failed scan can have partial results.
+
+A query is a case-sensitive substring. Each refinement tests the previous
+refinement's candidates. Backspace restores the references removed at that
+step. Exclusions apply after text matching. The profile keeps up to 64
+distinct lowercase hashes of ASCII alphanumeric words of at least two
+characters. The hash is 32-bit FNV-1a. Two nonempty profiles match when
+twice the intersection size divided by the sum of their sizes reaches 0.45.
+
+Enter reconstructs the exact cut. Subsequent playback uses the corresponding
+fraction of the beat. This distinction matters because several events can
+share a timestamp. HTML embeds the worker and archive decoders in the
+player script. The page metadata includes the recording origin in milliseconds
+for timestamp display. The archive and screen encodings are unchanged.

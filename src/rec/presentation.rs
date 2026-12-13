@@ -125,6 +125,11 @@ pub enum PresentationAction {
     Glitch { duration_sec: f64 },
     StaticBurst { duration_sec: f64 },
     Segment(usize),
+    SearchOpen(Option<(u16,u16)>),
+    SearchType(String),
+    SearchKey(String),
+    SearchSelect(u64),
+    SearchClose,
     Handoff,
 }
 
@@ -183,6 +188,14 @@ impl PresentationCue {
             PresentationAction::Segment(idx) => {
                 s.push_str(&format!(",\"action\":\"segment\",\"index\":{idx}"));
             }
+            PresentationAction::SearchOpen(cell) => {
+                s.push_str(",\"action\":\"search-open\"");
+                if let Some((row,col)) = cell { s.push_str(&format!(",\"row\":{row},\"col\":{col}")); }
+            }
+            PresentationAction::SearchType(text) => s.push_str(&format!(",\"action\":\"search-type\",\"text\":{}",json_string(text))),
+            PresentationAction::SearchKey(key) => s.push_str(&format!(",\"action\":\"search-key\",\"key\":{}",json_string(key))),
+            PresentationAction::SearchSelect(line) => s.push_str(&format!(",\"action\":\"search-select\",\"line\":{line}")),
+            PresentationAction::SearchClose => s.push_str(",\"action\":\"search-close\""),
             PresentationAction::Handoff => s.push_str(",\"action\":\"handoff\""),
         }
         s.push('}');
@@ -380,7 +393,7 @@ pub fn export_presentation_html(
     io(out.write_all(b"\",\"segments\":["))?;
     for (idx, (seg, th)) in extracted.iter().enumerate() {
         let s = |ns: u64| (ns - seg.origin) as f64 / 1e9;
-        io(write!(out, "{}{{\"from\":{},\"to\":{},\"theme\":\"", if idx == 0 { "" } else { "," }, s(seg.from), s(seg.to)))?;
+        io(write!(out, "{}{{\"originMs\":{},\"from\":{},\"to\":{},\"theme\":\"", if idx == 0 { "" } else { "," }, seg.origin / 1_000_000, s(seg.from), s(seg.to)))?;
         io(base64(out, th))?;
         io(out.write_all(b"\""))?;
         if seg.clipped {

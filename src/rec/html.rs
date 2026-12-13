@@ -28,6 +28,8 @@ const CRT: &str = include_str!("../../web/crt.js");
 const JOG: &str = include_str!("../../web/jog.js");
 const ORCHESTRATOR: &str = include_str!("../../web/orchestrator.js");
 const SHAPES: &str = include_str!("../../web/shapes.js");
+const SEARCH_WORKER: &str = include_str!("../../web/search_worker.js");
+const SEARCH: &str = include_str!("../../web/search.js");
 const PLAYER: &str = include_str!("../../web/player.js");
 
 /// Bitmask constants for visible HTML player controls.
@@ -250,7 +252,7 @@ pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -
 pub(crate) fn write_scripts(out: &mut dyn Write) -> Result<()> {
     write!(
         out,
-        "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{PLAYER}</script>\n</section>\n"
+        "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{SEARCH_WORKER}\n/* end worker */\n{SEARCH}\n{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{PLAYER}</script>\n</section>\n"
     )
     .map_err(|_| Error::Io)
 }
@@ -380,7 +382,7 @@ impl Recording {
         write_page_open(out, what.page, what.title)?;
         write_markup(out, what.crt, opts)?;
 
-        io(write!(out, "<script type=\"application/json\" data-th-head>{{\"from\":{},\"to\":{},\"theme\":\"", seconds(seg.from), seconds(seg.to)))?;
+        io(write!(out, "<script type=\"application/json\" data-th-head>{{\"originMs\":{},\"from\":{},\"to\":{},\"theme\":\"", seg.origin / 1_000_000, seconds(seg.from), seconds(seg.to)))?;
         io(base64(out, &theme))?;
         io(out.write_all(b"\""))?;
         if seg.clipped {

@@ -487,3 +487,6 @@ impl super::recorder::Recorder {
         Ok(())
     }
 }
+
+#[cfg(unix)]
+pub(crate) mod search;

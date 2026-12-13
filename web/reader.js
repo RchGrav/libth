@@ -312,12 +312,13 @@ const thRecording = inflate => {
 
         // How many moves a beat holds, from where it begins. The moves of
         // one change count as one.
-        count(pos) {
+        count(pos, visit) {
             const rd = new Rd(this.rd.b, pos, this.rd.end);
-            let n = 0, inside = false;
+            let n = 0, inside = false, ordinal = 0;
             while (rd.i < rd.end) {
                 const op = rd.byte();
                 if (op === 224 || op === 225 || op === 243) break;
+                if (!inside && visit) visit(op, ordinal++);
                 if (op === 244) {
                     inside = !inside;
                     if (inside) n++;

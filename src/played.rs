@@ -104,6 +104,19 @@ impl<S: Storage> Reader<S> {
         Ok(Cut { time_ns, ordinal })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn search_fraction(&self, cut: Cut) -> Result<f64> {
+        let beat = self.beat_start(cut.time_ns)?;
+        let (mut seen, mut total) = (0usize, 0usize);
+        self.text_timeline().scan(&self.io, self.end, (beat, 0), &mut |entry| {
+            if entry.key.0 >= beat + BEAT_NS { return false; }
+            total += 1;
+            seen += usize::from(cut.holds(entry.key.0, entry.key.1));
+            true
+        })?;
+        Ok(seen as f64 / total.max(1) as f64)
+    }
+
     /// The lines a player shows at `at_ns`, a time `beat_time` gave, laid
     /// out as `layout_viewport` lays them out with anchor 0.
     pub fn layout_played(&mut self, width: u32, height: u32, at_ns: u64, spread: bool) -> Result<State> {

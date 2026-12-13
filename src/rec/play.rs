@@ -61,10 +61,19 @@ fn observable(op: u8) -> bool {
 /// the end of the slice or of `b`. The moves of one change count as one.
 /// web/reader.js `count` counts the same.
 pub(crate) fn moves_in_beat(b: &[u8], at: usize) -> Result<usize> {
+    walk_beat(b, at, |_, _| {})
+}
+
+pub(super) fn walk_beat(b: &[u8], at: usize, mut visit: impl FnMut(u8, usize)) -> Result<usize> {
+    let mut ordinal = 0;
     let mut rd = Rd { b, i: at };
     let (mut n, mut inside) = (0usize, false);
     while !rd.end() {
         let op = rd.byte()?;
+        if !inside {
+            visit(op, ordinal);
+            ordinal += 1;
+        }
         match op {
             OP_BEAT | OP_BEATS | OP_SLICE => break,
             OP_ONE => {

@@ -1,6 +1,4 @@
-// Draws a recording (or multi-segment presentation) from web/reader.js and web/lines.js,
-// drives the WebGL CRT renderer (web/crt.js), and runs optional presentation orchestration
-// (web/orchestrator.js). Embedded by crates/libth/src/rec/html.rs.
+// Embedded by src/rec/html.rs.
 (() => {
     'use strict';
     const root = document.currentScript.parentElement;
@@ -168,7 +166,7 @@
         const f = source && source.f;
         if (!f) return;
         const {cols, rows} = f, layers = f.s[f.active], glyphs = source.glyphs;
-        const height = source === lines ? cellHeight() :
+        const height = source === lines || source.logical ? cellHeight() :
             Math.min(stage.clientHeight / rows, stage.clientWidth / (cols * cellRatio));
         if (!height) return;
         const width = height * cellRatio, ratio = window.devicePixelRatio || 1;
@@ -253,6 +251,9 @@
         if (crt) crt.draw(lastCursorBox, lastCursorShown, dtSec);
     }
 
+    const search = thSearch(root,stage,frame,()=>({f:source.f,lines,rec:recording,at:segFrom+elapsed,start:segFrom,end:segTo,
+        place:lines?lines.place(segFrom+elapsed,recording?.starts||[]):{at:segFrom+elapsed,lines:false},
+        smooth:elapsed<duration||clipped}),()=>update(0),at=>{stop();elapsed=Math.max(0,Math.min(duration,at-segFrom));update(0);}, fail);
     const originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
     thWheel(stage, frame, () => [source?.f, source === lines ? lines : recording?.history],
         () => update(0), fail);
@@ -263,16 +264,19 @@
         source = place.lines ? lines : recording;
         size.disabled = source !== lines;
         if (source === lines && size.value === 'fit' && fitCols() !== lastFitCols) resize();
-        source.show(place.at, elapsed < duration || (source === recording && clipped));
+        source = search.show(source,lines,recording,place.at, elapsed < duration || (source === recording && clipped));
         thTerminalModes(root, source === recording && recording.f.extra, place.lines, originalAgent, originalMouse);
         if (source === recording) {
             recording.history ??= thHistory(recording);
             recording.history.select(root.dataset.mouseReporting === 'on');
-            source = recording.history.view();
+            if (!search.exact()) source = recording.history.view();
         }
         thScrollBar(root, source === lines ? lines.bar() : recording.history.bar(), source.f.rows);
+        const original = source;
+        source = search.paint(source);
         draw();
         drawCursor(dtSec || 0);
+        source = original;
         seek.value = elapsed;
         time.value = elapsed.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
     }
@@ -287,6 +291,7 @@
         }
     }
     function start() {
+        search.resume();
         const rate = jog.rate();
         if (rate === 0 || duration === 0) return;
         if (elapsed === duration && rate > 0) elapsed = 0;
@@ -349,6 +354,7 @@
         start();
     };
     seek.oninput = () => {
+        search.resume();
         stop();
         elapsed = Number(seek.value);
         if (!scrub) scrub = requestAnimationFrame(() => {
@@ -395,6 +401,7 @@
         const step = {ArrowLeft: -0.0625, ArrowRight: 0.0625}[event.key];
         if (event.key === ' ') button.click();
         else if (step) {
+            search.resume();
             stop();
             elapsed = Math.max(0, Math.min(duration, (Math.round(elapsed / 0.0625) * 0.0625) + step));
             try { update(0); } catch (e) { fail(e); }
@@ -405,6 +412,7 @@
     const Recording = thRecording(fzstd.decompress);
     const segmentCache = new Map();
     function loadSegmentData(idx, segMeta) {
+        search.reset(idx);
         let entry = segmentCache.get(idx);
         if (!entry) {
             const blocks = new Map();
@@ -454,11 +462,12 @@
         const presCfg = presEl ? JSON.parse(presEl.textContent) : (head.presentation || null);
         if (presCfg && typeof thOrchestrator !== 'undefined') {
             const host = {
+                search: search.action,
                 play: () => start(),
                 pause: () => stop(),
                 setSpeed: (r) => jog.setRate(r, false),
                 setJog: (r) => { jog.setRate(r, false); if (r !== 0 && !playing && duration > 0) start(); },
-                seekSec: (s) => { elapsed = Math.max(0, Math.min(duration, s)); update(0); },
+                seekSec: (s) => { search.resume(); elapsed = Math.max(0, Math.min(duration, s)); update(0); },
                 setControlsVisible: (v) => { nav.hidden = !v; if (!v) crtPanel.hidden = true; },
                 setShowControlsButton: (v) => { showControlsBtn.hidden = !v; },
                 isCrtEnabled: () => Boolean(crt && crt.on),

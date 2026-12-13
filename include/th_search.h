@@ -1,0 +1,29 @@
+#pragma once
+#include "th_rec.h"
+
+/* A search owns a private reader for a local archive and its screen file.
+ * Pass live handles and valid pointers. Only fd and close accept NULL.
+ * Negative row selects the recording. Otherwise row and col select history. */
+typedef struct th_search th_search;
+typedef struct { uint64_t start, end, center; int32_t row, col; } th_scope;
+typedef struct { uint64_t at, time, op, line; bool logical; } th_hit;
+typedef struct {
+    uint16_t bounds[4]; /* top, left, bottom, right */
+    size_t count, selected, examples;
+    uint64_t generation;
+    bool done, failed;
+} th_search_info;
+th_search *th_search_open(const char *file, th_scope scope);
+void th_search_close(th_search *s);
+int th_search_fd(const th_search *s);
+void th_search_source(th_search *s, th_scope scope);
+/* Actions 0 update, +/-1 row, +/-2 page, +/-3 edge, 4 exclude, 5 undo,
+ * 6 clear examples, 7 select line. The optional hit identifies a clicked row. */
+void th_search_edit(th_search *s, const char *query, int action, const th_hit *hit, size_t height, uint64_t generation);
+/* Read the latest page after fd becomes readable. Row text lasts until
+ * the next page or close. NULL means the row lies outside the page. */
+th_search_info th_search_page(th_search *s);
+const char *th_search_row(const th_search *s, size_t index, th_hit *hit);
+uint64_t th_search_time(th_reader *r, th_play *p, th_hit hit, uint64_t first, uint64_t last);
+int th_search_line(th_reader *r, uint64_t line, th_hit *out);
+int th_search_frame(th_hit hit, th_reader *r, th_play *p, th_state *out, uint32_t width, uint32_t height);

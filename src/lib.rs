@@ -104,3 +104,6 @@ impl Error {
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
+
+#[cfg(unix)]
+mod ffi_search;

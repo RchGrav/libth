@@ -215,7 +215,7 @@ function thHistory(rec) {
         cached = {cut, frame: rec.f, result};
         return result;
     }
-    return {select, wheel, view, bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
+    return {select, wheel, view, hit: (y,x) => regions.findLast(r => contains(r,y,x)), bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
 }
 
 function thScrollBar(root, bar, rows) {

@@ -126,7 +126,8 @@
 
         function executeCue(c, cueAt) {
             const act = String(c.action || '').toLowerCase();
-            if (act === 'play') {
+            if (act.startsWith('search-')) host.search(c);
+            else if (act === 'play') {
                 host.play();
             } else if (act === 'pause') {
                 host.pause();
