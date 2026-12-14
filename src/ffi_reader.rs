@@ -6,7 +6,6 @@ use std::ffi::c_int;
 
 use crate::ffi::{code, shared, th_io, th_state, unique, HostIo};
 use crate::reader::{Reader, SeekTier};
-use crate::state::State;
 use crate::Error;
 
 #[repr(C)]
@@ -166,23 +165,15 @@ pub unsafe extern "C" fn th_advance_playhead(r: *mut th_reader, wall_delta_ns: u
 
 impl th_reader {
     fn seek(&mut self, target_ns: u64, tier: SeekTier) -> crate::Result<th_seek_result> {
-        let (result, landed) = self.r.seek_with_recovery(target_ns, |reader, at| {
-            let span = reader.span_at_or_before(at)?;
-            let mut result = th_seek_result { selected_time_ns: at, run_id: span.run_id, span_id: span.span_id,
-                                              representation: span.representation as c_int, gop_index: 0,
-                                              beat_index: 0, event_index: 0, is_live_uncommitted: false };
-            // Logical spans are laid out by the caller through th_layout_viewport.
-            if span.representation == crate::gop::REPR_LOGICAL {
-                return Ok((result, false));
-            }
-            let landing = reader.place(at.min(span.end_ns), tier)?;
-            result.span_id = landing.span_id;
-            result.gop_index = landing.gop_index.unwrap_or(0);
-            result.beat_index = landing.beat as u8;
-            result.event_index = landing.events_applied;
-            Ok((result, true))
-        })?;
-        self.at = landed;
+        let p = self.r.position(target_ns, tier)?;
+        if self.viewport.window.is_some_and(|w| w.id != p.run_id || !w.contains(p.selected_ns)) {
+            self.at = false;
+            return Err(Error::NotFound);
+        }
+        let result = th_seek_result { selected_time_ns: p.selected_ns, run_id: p.run_id, span_id: p.span_id,
+            representation: p.representation as c_int, gop_index: p.gop_index.unwrap_or(0),
+            beat_index: p.beat as u8, event_index: p.events_applied, is_live_uncommitted: false };
+        self.at = p.representation == crate::gop::REPR_SPATIAL;
         self.position = Some(result.selected_time_ns);
         Ok(result)
     }
@@ -196,8 +187,7 @@ pub unsafe extern "C" fn th_get_state(r: *const th_reader, state_out: *mut *cons
     code((|| {
         let r = shared(r)?;
         let state = r.r.landed_screen().filter(|_| r.at).ok_or(Error::NotFound)?.0;
-        // `th_state` is laid out as a `State` (`repr(transparent)`).
-        *unique(state_out)? = (state as *const State).cast::<th_state>();
+        *unique(state_out)? = th_state::borrow_state(state);
         Ok(())
     })())
 }

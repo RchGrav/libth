@@ -79,10 +79,8 @@ impl MotionStage {
     pub fn memory_bytes(&self) -> usize {
         let mut bytes = self.hashes.memory_bytes();
         bytes += self.staged_rows.capacity() * std::mem::size_of::<Option<Vec<Cell>>>();
-        for r in &self.staged_rows {
-            if let Some(v) = r {
-                bytes += v.capacity() * std::mem::size_of::<Cell>();
-            }
+        for row in self.staged_rows.iter().flatten() {
+            bytes += row.capacity() * std::mem::size_of::<Cell>();
         }
         bytes += self.staged_hashes.capacity() * std::mem::size_of::<u64>();
         bytes += self.dirty.capacity() * std::mem::size_of::<bool>();
@@ -111,8 +109,7 @@ impl MotionStage {
         glyphs: &Glyphs,
         now_ns: u64,
         beat: u64,
-        row: u16,
-        col: u16,
+        (row, col): (u16, u16),
         cells: &[super::recorder::CellIn],
     ) {
         let s = usize::from(frame.active);
@@ -339,10 +336,11 @@ impl MotionStage {
         if let Some(c) = chosen {
             // Snapshot target rows for any non-dirty rows inside [top..=bottom] that OP_SCROLL will move/zero.
             let mut targets: Vec<Option<Vec<Cell>>> = std::mem::take(&mut self.staged_rows);
-            for r in usize::from(c.top)..=usize::from(c.bottom) {
-                if targets[r].is_none() {
-                    let base = r * ncols;
-                    targets[r] = Some((0..ncols).map(|col| frame.screens[s].cell(base + col)).collect());
+            let top = usize::from(c.top);
+            for (offset, target) in targets[top..=usize::from(c.bottom)].iter_mut().enumerate() {
+                if target.is_none() {
+                    let base = (top + offset) * ncols;
+                    *target = Some((0..ncols).map(|col| frame.screens[s].cell(base + col)).collect());
                 }
             }
             w.scroll(body, frame, c.top, c.bottom, c.k)?;
@@ -350,9 +348,8 @@ impl MotionStage {
             for (r, target) in targets.iter().enumerate() {
                 if let Some(ref row) = target {
                     let base = r * ncols;
-                    for col in 0..ncols {
+                    for (col, &new) in row[..ncols].iter().enumerate() {
                         let old = frame.screens[s].cell(base + col);
-                        let new = row[col];
                         if old != new {
                             self.hashes.update_cell(frame.active, r as u16, col as u16, &old, &new);
                         }
@@ -438,16 +435,18 @@ fn measure_encoded_bytes(
     let mut f2 = frame.clone();
     let mut b2 = Vec::new();
     let mut extra_targets: Vec<(usize, Vec<Cell>)> = Vec::new();
-    for r in usize::from(cand.top)..=usize::from(cand.bottom) {
-        if staged_rows[r].is_none() {
+    let top = usize::from(cand.top);
+    for (i, target) in staged_rows[top..=usize::from(cand.bottom)].iter().enumerate() {
+        if target.is_none() {
+            let r = top + i;
             let base = r * ncols;
             extra_targets.push((r, (0..ncols).map(|col| frame.screens[s].cell(base + col)).collect()));
         }
     }
     w2.scroll(&mut b2, &mut f2, cand.top, cand.bottom, cand.k)?;
     let mut ei = 0;
-    for r in 0..nrows {
-        if let Some(ref row) = staged_rows[r] {
+    for (r, target) in staged_rows[..nrows].iter().enumerate() {
+        if let Some(row) = target {
             w2.write(&mut b2, &mut f2, r as u16, 0, row)?;
         } else if ei < extra_targets.len() && extra_targets[ei].0 == r {
             w2.write(&mut b2, &mut f2, r as u16, 0, &extra_targets[ei].1)?;

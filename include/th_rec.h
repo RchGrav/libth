@@ -53,6 +53,9 @@ th_status th_rec_create(const char *file, uint16_t rows, uint16_t cols, uint64_t
  * now_ns, or where the old part ends if that is later. */
 th_status th_rec_append(const char *file, uint16_t rows, uint16_t cols, uint64_t now_ns,
                         int level, th_rec **out);
+/* Record further changes on this clock. A recovered recording can
+ * advance the origin beyond the requested append time. */
+th_status th_rec_run_start(const th_rec *r, uint64_t *start);
 th_status th_rec_write(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col,
                        const th_rec_cell *cells, size_t count);
 th_status th_rec_cursor(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col);
@@ -147,6 +150,10 @@ th_status th_play_open_io(const th_play_io *io, th_play **out);
 th_status th_play_kept_end(const th_play *p, uint64_t *offset_out);
 void th_play_close(th_play *p);
 th_status th_play_range(th_play *p, uint64_t *origin_ns_out, uint64_t *end_ns_out);
+/* Limit the playback viewport, its scrollback, search frames and HTML
+ * export to one recorded run. Run 0 selects the latest run. p may be null
+ * for text alone. Both outputs are required. Reapply after a live refresh. */
+th_status th_play_select_run(th_reader *r, th_play *p, uint64_t run, uint64_t *start, uint64_t *end);
 /* The screen at a time. Read it with the two calls below. spread: of the
  * time's beat, as many of the beat's moves as the time has reached, in
  * the order they were made, as a playing player shows them (th.h,

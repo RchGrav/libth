@@ -135,13 +135,13 @@ pub fn run_track_c(th5_path: &std::path::Path, zstd_level: i32) -> Result<TrackC
                 // Collect changed cell indices.
                 let mut changed_idx: Vec<usize> = Vec::new();
                 let mut dirty_rows = vec![false; nrows];
-                for r in 0..nrows {
+                for (r, dirty) in dirty_rows.iter_mut().enumerate() {
                     let base = r * ncols;
                     for col in 0..ncols {
                         let idx = base + col;
                         if prev.screens[s].cell(idx) != cur.screens[s].cell(idx) {
                             changed_idx.push(idx);
-                            dirty_rows[r] = true;
+                            *dirty = true;
                         }
                     }
                 }
@@ -370,8 +370,8 @@ fn detect_2d_blit_reuse(
     let dirty_total = dirty_rows.iter().filter(|&&d| d).count();
     for col in (ncols / 4)..=(ncols * 3 / 4) {
         let mut st = 0usize;
-        for r in 0..nrows {
-            if dirty_rows[r] && prev.cell(r * ncols + col) == cur.cell(r * ncols + col) {
+        for (r, &dirty) in dirty_rows[..nrows].iter().enumerate() {
+            if dirty && prev.cell(r * ncols + col) == cur.cell(r * ncols + col) {
                 st += 1;
             }
         }
@@ -404,8 +404,8 @@ fn detect_2d_blit_reuse(
             if !dirty_rows[dst] || ch[dst] == 0 || ch[dst] == ph[dst] {
                 continue;
             }
-            for src in 0..nrows {
-                if src != dst && ph[src] == ch[dst] {
+            for (src, &hash) in ph.iter().enumerate() {
+                if src != dst && hash == ch[dst] {
                     *votes.entry(src as i32 - dst as i32).or_insert(0) += 1;
                     break;
                 }

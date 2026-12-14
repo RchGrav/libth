@@ -56,7 +56,7 @@ pub struct Recorder {
     frame: Frame,
     glyphs: Glyphs,
     w: MoveWriter,
-    origin_ns: u64,
+    pub(super) origin_ns: u64,
     open: Option<Open>,
     /// The most recent full keyframe, and the chunk and slice it is in.
     full: Option<(Frame, u64, u8)>,
@@ -201,7 +201,7 @@ impl Recorder {
             if self.motion.has_staged() && beat > self.motion.staged_beat() {
                 self.flush_motion(true)?;
             }
-            self.motion.stage_write(&self.frame, &self.glyphs, now_ns, beat, row, col, cells);
+            self.motion.stage_write(&self.frame, &self.glyphs, now_ns, beat, (row, col), cells);
             return Ok(true);
         }
         // A write that changes nothing must not open a chunk. Each text is

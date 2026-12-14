@@ -1,10 +1,7 @@
-//! Format 6 Track FX experiments (truecolor + Braille high-churn workloads like `big.html`):
-//! - FX1: Native 1-byte Braille dot-bitmap (`U+2800..U+28FF` -> u8) + temporal & spatial XOR
-//! - FX2: Truecolor RGB predictors: interleaved vs planar RGB vs spatial delta vs
-//!        temporal delta vs mixed `(left + prev)/2` vs lossless reversible YCgCo-R
-//!        vs optional lossy RGB565.
-//! - FX3: 16 Hz beat coalescing (collapsing multiple OP_ONE redraws within a 62.5ms beat).
-//! All lossless predictors are verified for exact round-trip reconstruction.
+//! Track FX tests recordings with frequent Braille and truecolor changes.
+//! It compares spatial and temporal XOR for Braille and several RGB predictors.
+//! The RGB tests include reversible YCgCo-R and optional lossy RGB565.
+//! FX3 measures grouping redraws within a single 62.5 ms beat.
 
 use std::collections::HashMap;
 

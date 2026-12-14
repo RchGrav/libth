@@ -2293,3 +2293,100 @@ fraction of the beat. This distinction matters because several events can
 share a timestamp. HTML embeds the worker and archive decoders in the
 player script. The page metadata includes the recording origin in milliseconds
 for timestamp display. The archive and screen encodings are unchanged.
+
+### A30. Search cache and Rust interface
+
+On Unix, `search::Search` owns the reader, worker and notification socket.
+The C functions in `th_search.h` use this worker. Read the current page
+after the socket becomes readable. Match its generation to the edit.
+`Hit::reconstruct` returns the state at the occurrence and a playback time.
+Keep the occurrence for exact reconstruction when timestamps coincide.
+
+Rust callers can also use `Search::watch`. Each reader supplies its
+own sequence number to `Watch::wait`. A condition variable wakes readers
+on publication or close. The worker keeps only the latest immutable page.
+Readers can keep a previous page while handling a result.
+Event loops can register an `Arc<Waker>` with `Watch::listen` before
+checking the current page. Publication and close call each registered
+waker outside the mailbox lock. A waker should schedule work promptly.
+Drop the last strong reference to remove a listener.
+A wake already in progress can still complete.
+`Search::from_source` accepts an archive source and an optional text
+filter. The worker applies the filter before matching, profiling or caching
+text. `Hit::reconstruct_from` uses the supplied source for playback.
+Callers must apply their display policy to the reconstructed state.
+
+Native and HTML searches store each occurrence under its longest matching
+query prefix. After discovery, release the rejected candidates for the empty
+prefix and the first two characters. Keep all current matches, including
+those hidden by exclusion examples. When half or fewer of the scanned
+occurrences match, also release prefixes retaining at least 85 percent.
+A prefix with no rejected candidates needs no storage for its rows.
+
+The page reports the shortest restorable prefix in Unicode characters,
+the retained occurrence count and the traversal count. Edits below that
+prefix start a new progressive traversal with the selection and examples.
+Other refinements and reversals use the retained candidates. The archive,
+screen and C representations are unchanged.
+
+In a Linux release build, three runs over 50,000 generated logical lines
+gave median first scan times of 1.30 seconds before and 281 ms after
+the cache and index changes. At 400 matches for `error ma`, allocated
+process memory fell from 9.09 to 2.10 MB, measured by glibc `mallinfo2`
+using `uordblks + hblkhd`. Reversing from `err` to `er` took 274 ms
+to recover 50,000 lines. The previous cache took 3.9 ms for that edit.
+
+### A31. Search selection and exclusions
+
+`Search::start` installs the initial query, selection and exclusion profiles
+before discovery. A page identifies the excluded examples by occurrence.
+It also distinguishes a fixed occurrence from following the first or last
+match. A host can restore these settings without retaining result rows.
+
+An explicit line or occurrence selection waits for traversal to finish.
+A missing selection keeps the previous anchor. `Page::issue` and
+`th_search_issue` distinguish an unavailable match, an empty word profile,
+the eight-example limit and an empty undo list. Callers can explain a
+rejected edit without treating the recording as unreadable.
+
+### A32. Playback restricted to a run
+
+A session can contain multiple runs. A caller showing one run needs a
+boundary for historical backfill. The Rust method `Reader::layout_run_by`
+stops at the first logical line from a different run. The ordinary
+session viewport keeps its existing backfill across runs.
+
+`Hit::reconstruct_in` checks the run and the logical version's recorded
+ordinal. Spatial reconstruction and `Viewport::seek_in` reject a first
+screen that would come from a chunk before the specified run.
+
+`Reader::run_window` computes the committed interval for a run.
+The final run includes any later screen data. Earlier runs stop before
+the following launch. `Reader::position` and the C reader share the same
+selection after commit recovery. Check the returned run and time after a
+seek because recovery can select an earlier commit.
+
+The C call `th_play_select_run` selects that interval for the playback
+viewport, scrollback, search frames and HTML export. Run zero selects
+the latest committed run. Selecting another run resets scroll positions.
+A refresh of the same run preserves the scroll position. Call the
+selector again after refreshing a growing recording to extend its end.
+
+An HTML page for one run can carry earlier lines and complete chunks
+from that run to reconstruct the first screen of a clip. A clip limits
+playback. Do not use clip boundaries to redact part of a selected run.
+Selecting a run excludes previous runs from the logical line table and
+the list of screen chunks.
+
+### A33. Relaunch within a beat
+
+A clean finish records the actual end time. Appending uses that time
+instead of rounding it up to the end of a 62.5 ms beat. The next chunk
+must still start after the preceding chunk's start. Without an index,
+recovery uses the end of the last recorded beat.
+
+`FileRecorder::run_start_ns` and the C call `th_rec_run_start` report
+the new clock origin. Use it for the corresponding run in the archive.
+This keeps the logical and spatial timelines together after recovery.
+A regression test records five runs within one beat and reads each one
+back in reverse order. The archive and screen formats are unchanged.

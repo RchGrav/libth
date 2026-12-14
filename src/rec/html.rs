@@ -440,7 +440,7 @@ impl Recording {
                     }
                 }
             };
-            let block = page_lines(a, seg.origin, seg.from, seg.to, &mut |done, total| report(done * READING_PERCENT / total.max(1)))?;
+            let block = page_lines(a, seg.origin, seg.from, seg.to, self.window, &mut |done, total| report(done * READING_PERCENT / total.max(1)))?;
             let level = what.level.unwrap_or(LINES_LEVEL);
             let squeezed = compress_stepped(&block, level, &mut |done, total| {
                 report(READING_PERCENT + (done as u64) * (100 - READING_PERCENT) / (total.max(1) as u64))

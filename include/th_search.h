@@ -23,6 +23,9 @@ void th_search_edit(th_search *s, const char *query, int action, const th_hit *h
 /* Read the latest page after fd becomes readable. Row text lasts until
  * the next page or close. NULL means the row lies outside the page. */
 th_search_info th_search_page(th_search *s);
+/* The current page reports rejected edits separately from archive errors. */
+enum { TH_SEARCH_OK, TH_SEARCH_MISSING, TH_SEARCH_NO_TERMS, TH_SEARCH_LIMIT, TH_SEARCH_NO_EXAMPLES };
+int th_search_issue(const th_search *s);
 const char *th_search_row(const th_search *s, size_t index, th_hit *hit);
 uint64_t th_search_time(th_reader *r, th_play *p, th_hit hit, uint64_t first, uint64_t last);
 int th_search_line(th_reader *r, uint64_t line, th_hit *out);

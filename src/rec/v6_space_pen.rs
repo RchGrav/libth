@@ -108,26 +108,26 @@ pub(super) fn write_space_preserving(
         for k in i..end {
             let c = &cells[k];
             let neutral_blank = c[L_GLYPH] == 0 && (c[L_ATTR] & BLANK_VISIBLE_ATTR) == 0;
-            for l in 1..LAYERS {
+            for (l, &value) in c.iter().enumerate().skip(1) {
                 if neutral_blank && l != L_BG {
                     // Must still clear visible blank attributes (reverse/strike/underline) if set on pen!
                     if l == L_ATTR && (pen.set[L_ATTR] & BLANK_VISIBLE_ATTR) != 0 {
                         flush(out, pen, &mut rep);
                         out.push(OP_SET + l as u8 - 1);
-                        put_var(out, u64::from(c[l]));
-                        pen.set[l] = c[l];
+                        put_var(out, u64::from(value));
+                        pen.set[l] = value;
                         continue;
                     }
-                    if c[l] != pen.set[l] {
+                    if value != pen.set[l] {
                         flips_saved += 1;
                     }
                     continue;
                 }
-                if c[l] != pen.set[l] {
+                if value != pen.set[l] {
                     flush(out, pen, &mut rep);
                     out.push(OP_SET + l as u8 - 1);
-                    put_var(out, u64::from(c[l]));
-                    pen.set[l] = c[l];
+                    put_var(out, u64::from(value));
+                    pen.set[l] = value;
                 }
             }
             let g = c[L_GLYPH];

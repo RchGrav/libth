@@ -124,20 +124,30 @@ impl<S: Storage> Reader<S> {
         }
     }
 
-    /// Every line version from line `first` on, by the index alone, in
+    /// Line versions between `first` and `last`, by the index alone, in
     /// order: (line, version, observed_ns, where it is), for
     /// `line_version_at`. One walk of the index in place of a search for
     /// each version: an export reads hundreds of thousands.
-    pub(crate) fn line_version_keys(&self, first: u64) -> Result<Vec<(u64, u64, u64, u64)>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn line_version_keys(&self, first: u64, last: u64) -> Result<Vec<(u64, u64, u64, u64)>> {
         let mut out = Vec::new();
-        self.logical().scan(&self.io, self.end, (first, 0), &mut |e| {
-            out.push((e.key.0, e.key.1, e.aux, e.target));
+        self.visit_line_keys(first, &mut |key| {
+            if key.0 > last { return false; }
+            out.push(key);
             true
         })?;
         Ok(out)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn visit_line_keys(&self, first: u64, visit: &mut dyn FnMut((u64, u64, u64, u64)) -> bool) -> Result<()> {
+        self.logical().scan(&self.io, self.end, (first, 0), &mut |e| {
+            visit((e.key.0, e.key.1, e.aux, e.target))
+        })
+    }
+
     /// The version a key of `line_version_keys` names.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn line_version_at(&mut self, key: (u64, u64, u64, u64)) -> Result<LineVersion> {
         let (line_id, version, observed_ns, target) = key;
         match self.entry(target, self.end)? {
@@ -315,6 +325,16 @@ impl<S: Storage> Reader<S> {
     /// `layout_viewport` as of `cut`, a place in the order the versions
     /// were written.
     pub fn layout_by(&mut self, anchor_line: u64, anchor_glyph: u64, width: u32, height: u32, cut: Cut) -> Result<State> {
+        self.layout_scoped(anchor_line, anchor_glyph, width, height, cut, None)
+    }
+
+    /// Reflow a single run without filling spare rows from earlier runs.
+    pub fn layout_run_by(&mut self, run: u64, width: u32, height: u32, cut: Cut) -> Result<State> {
+        self.layout_scoped(0, 0, width, height, cut, Some(run))
+    }
+
+    pub(crate) fn layout_scoped(&mut self, anchor_line: u64, anchor_glyph: u64, width: u32, height: u32,
+                     cut: Cut, run: Option<u64>) -> Result<State> {
         check_geometry(width, height)?;
         let mut lines: Vec<(LineVersion, Vec<u64>)> = Vec::new();
         let mut plan: Vec<RowPlan> = Vec::new();
@@ -331,6 +351,9 @@ impl<S: Storage> Reader<S> {
                     Err(Error::NotFound) => break,
                     Err(e) => return Err(e),
                 };
+                if run.is_some_and(|id| v.run_id != id) {
+                    break;
+                }
                 let metas = self.line_metas(&v)?;
                 let starts = row_starts(&metas, width);
                 let rows = rows_of(lines.len(), &starts, metas.len() as u64);
@@ -352,6 +375,9 @@ impl<S: Storage> Reader<S> {
                     Err(Error::NotFound) => break,
                     Err(e) => return Err(e),
                 };
+                if run.is_some_and(|id| v.run_id != id) {
+                    break;
+                }
                 let metas = self.line_metas(&v)?;
                 let starts = row_starts(&metas, width);
                 let mut rows = rows_of(lines.len(), &starts, metas.len() as u64);

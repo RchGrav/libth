@@ -130,6 +130,8 @@ impl<S: Storage> Reader<S> {
 /// first visible row. Rebuild only the suffix touched between two cuts.
 #[derive(Default)]
 pub(crate) struct LineViewport {
+    pub(crate) window: Option<crate::run::RunWindow>,
+    first: Option<u64>,
     rows: Vec<(u64, u64)>,
     anchor: Option<(u64, u64)>,
     cut: Option<Cut>,
@@ -140,6 +142,13 @@ pub(crate) struct LineViewport {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LineViewport {
+    pub(crate) fn select(&mut self, window: crate::run::RunWindow) {
+        if self.window.is_none_or(|old| old.id != window.id) {
+            *self = Self::default();
+        }
+        self.window = Some(window);
+    }
+
     pub fn wheel(&mut self, delta: i32) -> bool {
         let next = self.top.saturating_add_signed(-(delta as i64) as isize).min(self.max);
         self.anchor = if next == self.max { None } else { Some(self.rows[next]) };
@@ -153,7 +162,15 @@ impl LineViewport {
     }
 
     pub fn layout<S: Storage>(&mut self, r: &mut Reader<S>, width: u32, height: u32, cut: Cut) -> Result<State> {
-        let Some((first, _)) = r.line_range()? else { return State::new(width, height) };
+        let first = match (self.first, self.window) {
+            (Some(id), _) => Some(id),
+            (None, Some(window)) => r.first_line_in(window)?,
+            (None, None) => r.line_range()?.map(|pair| pair.0),
+        };
+        let Some(first) = first else { return State::new(width, height) };
+        self.first = Some(first);
+        let run = self.window.map(|w| w.id);
+        let cut = self.window.map_or(cut, |w| w.limit(cut));
         let mut changed = first;
         if let Some(prev) = self.cut.filter(|_| width == self.width) {
             let (mut a, mut b) = ((prev.time_ns, prev.ordinal), (cut.time_ns, cut.ordinal));
@@ -167,11 +184,13 @@ impl LineViewport {
                 })?;
             }
         }
+        changed = changed.max(first);
         if changed != u64::MAX {
             self.rows.truncate(self.rows.partition_point(|&(id, _)| id < changed));
             if let Some(last) = r.last_line_by(cut)? {
                 for id in changed..=last {
                     let v = r.line_version_by(id, cut)?;
+                    if run.is_some_and(|id| v.run_id != id) { break; }
                     self.rows.extend(r.line_rows(&v, width)?.into_iter().map(|g| (id, g)));
                 }
             }
@@ -181,9 +200,9 @@ impl LineViewport {
         self.max = self.rows.len().saturating_sub(height as usize);
         self.top = self.anchor.map_or(self.max, |a| self.rows.partition_point(|&k| k <= a)
             .saturating_sub(1).min(self.max));
-        if self.top == self.max { return r.layout_by(0, 0, width, height, cut); }
+        if self.top == self.max { return r.layout_scoped(0, 0, width, height, cut, run); }
         let (line, glyph) = self.rows[self.top];
-        let mut view = r.layout_by(line, glyph, width, height, cut)?;
+        let mut view = r.layout_scoped(line, glyph, width, height, cut, run)?;
         let mut cursor = view.cursor(0)?;
         cursor.visible = false;
         view.set_cursor(0, &cursor)?;

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use th::rec::file::Recording;
@@ -14,7 +14,7 @@ fn temp(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("th-rec5-ph-{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
-fn build_multi_chunk_recording(path: &PathBuf, origin: u64) -> u64 {
+fn build_multi_chunk_recording(path: &Path, origin: u64) -> u64 {
     let mut fr = FileRecorder::create(path, 8, 20, origin, 1).unwrap();
     let r = fr.recorder();
 

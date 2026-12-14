@@ -128,8 +128,8 @@ impl RowHashes {
 #[inline]
 pub fn row_equals_slice(before: &Screen, cols: usize, rb: usize, after_row: &[Cell]) -> bool {
     let base = rb * cols;
-    for l in 0..LAYERS {
-        let layer = &before.layers[l][base..base + cols];
+    for (l, plane) in before.layers.iter().enumerate() {
+        let layer = &plane[base..base + cols];
         for (c, &v) in layer.iter().enumerate() {
             if v != after_row[c][l] {
                 return false;
@@ -156,8 +156,8 @@ fn before_rows_equal(before: &Screen, cols: usize, r1: usize, r2: usize) -> bool
 fn diff_cells_slice(before: &Screen, cols: usize, rb: usize, after_row: &[Cell]) -> usize {
     let base = rb * cols;
     let mut diff = 0usize;
-    for c in 0..cols {
-        if before.cell(base + c) != after_row[c] {
+    for (c, &cell) in after_row[..cols].iter().enumerate() {
+        if before.cell(base + c) != cell {
             diff += 1;
         }
     }

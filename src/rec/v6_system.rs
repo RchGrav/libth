@@ -1,9 +1,6 @@
-//! Format 6 Track D system experiments:
-//! - D1: Cross-chunk seeded Zstandard dictionary (`compress_using_dict` / `decompress_using_dict`)
-//!       using a 32 KB prefix from Chunk 0, verified lossless across all chunks.
-//! - D2: Byte-budgeted slices (128 KB and 256 KB uncompressed move caps) vs time-only 15s slices:
-//!       measures slice count, compressed overhead, cold/warm/p95/max seek latency, and
-//!       keyframe-only shuttle latency.
+//! Track D compares seeded compression and slice size limits.
+//! D1 uses the first 32 KB of chunk zero as the Zstandard dictionary.
+//! D2 compares 128 KB and 256 KB move limits with a 15-second time limit.
 
 use std::collections::HashMap;
 use std::time::Instant;

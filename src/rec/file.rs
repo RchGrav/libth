@@ -199,6 +199,7 @@ pub(crate) fn live(src: &mut Src, entries: &[Entry], closing: Option<&[u8]>, tai
 
 /// A recording, opened to play. It may still be growing.
 pub struct Recording {
+    pub(crate) window: Option<crate::run::RunWindow>,
     src: Src,
     /// Where the file's last whole chunk ends: the bytes before it never
     /// change (an append or a recovery cuts the file back to here).
@@ -236,6 +237,13 @@ impl Recording {
         Ok(r)
     }
 
+    /// Read a snapshot from a file opened by the application. The sidecar
+    /// buffers are borrowed only for this call. Reopen to observe later writes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file(file: File, closing: Option<&[u8]>, tail: Option<&[u8]>) -> Result<Recording> {
+        Self::new(Src::File(file), closing, tail)
+    }
+
     /// Opens a recording read through calls in place of its files.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_calls(calls: Calls) -> Result<Recording> {
@@ -253,11 +261,15 @@ impl Recording {
             if self.stamps == Some(stat_all(&path)) {
                 return Ok(false);
             }
+            let window = self.window;
             *self = Recording::open(&path)?;
+            self.window = window;
             return Ok(true);
         }
         if let Some(calls) = self.calls {
+            let window = self.window;
             *self = Recording::from_calls(calls)?;
+            self.window = window;
             return Ok(true);
         }
         Ok(false)
@@ -278,6 +290,7 @@ impl Recording {
         let Scan { origin_ns, entries, end, end_ns } = scan(&mut src)?;
         let live = live(&mut src, &entries, closing, tail);
         Ok(Recording {
+            window: None,
             src,
             kept: end,
             origin_ns,
@@ -344,13 +357,19 @@ impl Recording {
         self.shown
     }
 
-    /// The times of all chunks: those in the file, then those beside it.
+    fn selected(&self, start: u64) -> bool {
+        self.window.is_none_or(|w| w.contains(start))
+    }
+
+    /// The selected chunk times, including live chunks beside the file.
     pub(crate) fn starts(&self) -> Vec<u64> {
-        self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns)).collect()
+        self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns))
+            .filter(|&s| self.selected(s)).collect()
     }
 
     /// A standalone record. Expand any reference to the file dictionary.
     pub fn record(&mut self, start_ns: u64) -> Result<Vec<u8>> {
+        if !self.selected(start_ns) { return Err(Error::NotFound); }
         if let Some(c) = self.live.iter().find(|c| c.start_ns == start_ns) {
             return c.record();
         }
@@ -378,9 +397,9 @@ impl Recording {
         self.live
             .iter()
             .chain(&self.cache)
-            .filter(|c| c.start_ns <= time_ns)
+            .filter(|c| self.selected(c.start_ns) && c.start_ns <= time_ns)
             .max_by_key(|c| c.start_ns)
-            .or_else(|| self.live.first().or_else(|| self.cache.first()))
+            .or_else(|| self.live.iter().chain(&self.cache).find(|c| self.selected(c.start_ns)))
     }
 
     /// Returns the code page (`Glyphs`) for the chunk covering `time_ns`.
@@ -403,10 +422,12 @@ impl Recording {
     }
 
     pub(crate) fn prepare_chunk(&mut self, time_ns: u64) -> Result<u64> {
-        let starts = || self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns));
+        let starts = || self.entries.iter().map(|e| e.start_ns).chain(self.live.iter().map(|c| c.start_ns))
+            .filter(|&s| self.selected(s));
         let start = starts().rfind(|&s| s <= time_ns).or_else(|| starts().next()).ok_or(Error::NotFound)?;
         self.fetch(start)?;
         if let Some((ns, _)) = self.chunk(start).expect("fetched").base() {
+            if !self.selected(ns) { return Err(Error::NotFound); }
             self.fetch(ns)?;
             // Fetching the base may have pushed the chunk out.
             self.fetch(start)?;

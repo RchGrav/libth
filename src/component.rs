@@ -123,7 +123,20 @@ pub struct ComponentReader {
     groups: HashMap<u64, Arc<Vec<u8>>>,
     /// Slabs and pages of text decoded lately. Why: a screen of lines reads
     /// the same few slabs and pages again and again while it scrolls.
-    recent: HashMap<u64, Arc<Vec<u8>>>,
+    recent: HashMap<Recent, Arc<Vec<u8>>>,
+    text_indexes: HashMap<u64, Arc<TextIndex>>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum Recent {
+    Slab(u64),
+    TextPage { component: u64, index: u32 },
+}
+
+struct TextIndex {
+    end: u64,
+    length: u64,
+    pages: Vec<u64>,
 }
 
 /// How many slabs and text pages are kept decoded: a few screens' worth.
@@ -153,7 +166,7 @@ impl ComponentReader {
             }
         }
         if want == SIDECAR_SLAB {
-            if let Some(known) = self.recent.get(&offset) {
+            if let Some(known) = self.recent.get(&Recent::Slab(offset)) {
                 return Ok(known.clone());
             }
         }
@@ -205,7 +218,7 @@ impl ComponentReader {
             self.anchors.insert(offset, out.clone());
         }
         if kind == SIDECAR_SLAB {
-            self.remember(offset, out.clone());
+            self.remember(Recent::Slab(offset), out.clone());
         }
         if kind == BEAT_GROUP {
             if self.groups.len() >= GROUPS_MAX {
@@ -216,47 +229,71 @@ impl ComponentReader {
         Ok(out)
     }
 
-    fn remember(&mut self, key: u64, bytes: Arc<Vec<u8>>) {
+    fn remember(&mut self, key: Recent, bytes: Arc<Vec<u8>>) {
         if self.recent.len() >= RECENT_MAX {
             self.recent.clear();
         }
         self.recent.insert(key, bytes);
     }
 
-    /// Bytes `from..from + len` of a `TEXT_BYTES` component, decoding only
-    /// the pages that hold them. Why: a line's text is a small part of a
-    /// component that can be megabytes, and a reader shows a screenful.
-    pub fn read_range(&mut self, io: &dyn Storage, offset: u64, end: u64, from: u64, len: u64) -> Result<Vec<u8>> {
+    // Neighboring lines usually share a text component. Keep its page
+    // offsets with the decoded pages, checking every caller's read bound.
+    fn text_index(&mut self, io: &dyn Storage, offset: u64, end: u64) -> Result<Arc<TextIndex>> {
+        if let Some(index) = self.text_indexes.get(&offset) {
+            return if index.end <= end { Ok(index.clone()) } else { Err(Error::Corrupt) };
+        }
         let (header, payload) = read_record(io, offset, end)?;
         let mut r = Reader::new(&payload);
         let (kind, flags, length, left, right, page_count) = (r.u16()?, r.u16()?, r.u64()?, r.u64()?, r.u64()?, r.u32()?);
         if header.kind != KIND_COMPONENT || kind != TEXT_BYTES || flags != 0 || left != 0 || right != 0 || r.remaining() != 8 * page_count as usize {
             return Err(Error::Corrupt);
         }
-        let stop = from.checked_add(len).ok_or(Error::Corrupt)?;
-        if stop > length || length.div_ceil(PAGE_SIZE as u64) != page_count as u64 {
+        if length.div_ceil(PAGE_SIZE as u64) != page_count as u64 {
             return Err(Error::Corrupt);
         }
-        let pages: Vec<u64> = (0..page_count).map(|_| r.u64()).collect::<Result<_>>()?;
+        let index = Arc::new(TextIndex {
+            end: offset + crate::record::RECORD_HEADER_LEN + header.payload_length,
+            length,
+            pages: (0..page_count).map(|_| r.u64()).collect::<Result<_>>()?,
+        });
+        if page_count <= 512 {
+            if self.text_indexes.len() >= 8 {
+                self.text_indexes.clear();
+            }
+            self.text_indexes.insert(offset, index.clone());
+        }
+        Ok(index)
+    }
+
+    /// Bytes `from..from + len` of a `TEXT_BYTES` component, decoding only
+    /// the pages that hold them. Why: a line's text is a small part of a
+    /// component that can be megabytes, and a reader shows a screenful.
+    pub fn read_range(&mut self, io: &dyn Storage, offset: u64, end: u64, from: u64, len: u64) -> Result<Vec<u8>> {
+        let text = self.text_index(io, offset, end)?;
+        let stop = from.checked_add(len).ok_or(Error::Corrupt)?;
+        if stop > text.length {
+            return Err(Error::Corrupt);
+        }
         let mut out = Vec::with_capacity(len as usize);
         let mut at = from;
         while at < stop {
             let index = (at / PAGE_SIZE as u64) as usize;
-            let page_at = pages[index];
+            let page_at = text.pages[index];
             if !(FILE_HEADER_LEN..offset).contains(&page_at) {
                 return Err(Error::Corrupt);
             }
-            let page = match self.recent.get(&page_at) {
+            let key = Recent::TextPage { component: offset, index: index as u32 };
+            let page = match self.recent.get(&key) {
                 Some(p) => p.clone(),
                 None => {
                     let p = Arc::new(decode_page(io, page_at, offset, index as u32)?);
                     // Every page but the last is full: that is how a
                     // component is split (§11.1).
-                    let want = if index + 1 < pages.len() { PAGE_SIZE as u64 } else { length - index as u64 * PAGE_SIZE as u64 };
+                    let want = if index + 1 < text.pages.len() { PAGE_SIZE as u64 } else { text.length - index as u64 * PAGE_SIZE as u64 };
                     if p.len() as u64 != want {
                         return Err(Error::Corrupt);
                     }
-                    self.remember(page_at, p.clone());
+                    self.remember(key, p.clone());
                     p
                 }
             };
@@ -273,5 +310,29 @@ impl ComponentReader {
         self.anchors.clear();
         self.groups.clear();
         self.recent.clear();
+        self.text_indexes.clear();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::io::MemStorage;
+
+    #[test]
+    fn cached_text_index_respects_each_reference_bound() {
+        let mut io = MemStorage::default();
+        crate::record::write_file_header(&mut io, &[0;16]).unwrap();
+        let payload = vec![b'A'; PAGE_SIZE + 7];
+        let at = write_component(&mut io, &mut RecordWriter::new(1), TEXT_BYTES, &payload, 1).unwrap();
+        let end = io.size().unwrap();
+        let mut reader = ComponentReader::default();
+        let boundary = PAGE_SIZE as u64;
+        assert_eq!(reader.read_range(&io,at,end,boundary-2,4).unwrap(), b"AAAA");
+        assert_eq!(reader.read_range(&io,at,end-1,0,2), Err(Error::Corrupt));
+        assert_eq!(reader.read_range(&io,at,end,boundary+6,2), Err(Error::Corrupt));
+        reader.forget();
+        assert!(reader.text_indexes.is_empty());
+        assert_eq!(reader.read_range(&io,at,end,0,1).unwrap(), b"A");
     }
 }

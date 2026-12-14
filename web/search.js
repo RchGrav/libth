@@ -13,12 +13,13 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
     let mapping=[], box;
     function reset(idx) {
         worker?.terminate();
-        worker=region=page=exact=pending=null;
-        open=false;
+        worker=region=page=exact=pending=going=box=null;
+        open=quote=false;
         button.textContent='Find';
         query='';
         segment=idx;
         delete root.dataset.search;
+        delete root.dataset.searchIssue;
     }
     function scope() {
         const {at,start,end,place,smooth}=state();
@@ -41,7 +42,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
                 page=data;
                 if (pending && page.done) {
                     const next=pending;pending=null;
-                    next();
+                    if (!page.issue) next();
                 }
                 redraw();
             };
@@ -57,11 +58,12 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         redraw();
     }
     function close() {
-        open=false;
+        open=quote=false;
         button.textContent='Find';
         pending=null;
         going=null;
         delete root.dataset.search;
+        delete root.dataset.searchIssue;
         redraw();
     }
     function key(key,hit) {
@@ -70,6 +72,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             begin();
             return true;
         }
+        pending=null;
         if (key==='Ctrl-f' && region) {region=null;send({scope:scope()});return true;}
         if (key==='Ctrl-v') {quote=true;return true;}
         if (quote && key===' ') {query+=' ';key='literal';}
@@ -80,8 +83,8 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             else if (key==='Backspace') going=going.slice(0,-1);
             else if (/^[0-9]$/.test(key)) going+=key;
         } else if (key==='Enter') {
-            if (page?.generation!==generation) {pending=()=>keyEnter();return true;}
-            keyEnter();
+            if (page?.generation!==generation || (!page.done && !page.rows[page.index])) pending=keyEnter;
+            else keyEnter();
         } else if (key==='Escape') close();
         else if (key==='Ctrl-g') going='';
         else if (key==='Ctrl-w') wrap=!wrap;
@@ -106,6 +109,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         open=false;
         button.textContent='Find';
         delete root.dataset.search;
+        delete root.dataset.searchIssue;
         jump(playTime(r));
     }
     function playTime(r) {
@@ -130,7 +134,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         if (c.action==='search-open') begin(c.row===undefined?null:{y:c.row,x:c.col||0});
         else if (c.action==='search-close') close();
         else if (c.action==='search-type') {for (const ch of c.text||'') key(ch);}
-        else if (c.action==='search-select') send({key:'goto',line:c.line});
+        else if (c.action==='search-select') {pending=null;send({key:'goto',line:c.line});}
         else key(c.key);
     }
     function cell(e) {
@@ -138,8 +142,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         return {x:Math.floor((e.clientX-b.left)*f.cols/b.width),y:Math.floor((e.clientY-b.top)*f.rows/b.height)};
     }
     frame.addEventListener('contextmenu',e=>{
-        const pos=cell(e), now=state();
-        if (!now.place.lines && !now.rec?.history?.hit(pos.y,pos.x)) return;
+        const pos=cell(e);
         e.preventDefault();
         begin(pos);
     });
@@ -150,7 +153,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         e.stopImmediatePropagation();
         e.preventDefault();
         if (type==='wheel') key(e.deltaY<0?'ArrowUp':'ArrowDown');
-        else if (mapping[y]) key(' ',mapping[y]);
+        else if (mapping[y] && page?.generation===generation) key(' ',mapping[y]);
         root.focus({preventScroll:true});
     },{capture:true,passive:false});
     frame.addEventListener('click',()=>root.focus({preventScroll:true}));
@@ -183,15 +186,12 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         const now=scope();
         if (region && !exact && page?.done && page.generation===generation && page.center!==now.center)
             send({scope:now});
-        if (region && !now.lines && !page?.bounds) {
-            root.dataset.search=page?.done?'No region':'Searching';
-            return src;
-        }
+        const absent=region && !now.lines && !page?.bounds;
         const f={...src.f,s:src.f.s.slice(),flags:0}, glyphs=src.glyphs.slice();
         const cells=f.s[f.active]=f.s[f.active].map(a=>a.slice());
-        const [top,left,bottom,right]=box=page?.bounds||[0,0,f.rows-1,f.cols-1];
+        const [top,left,bottom,right]=box=page?.bounds||[absent?f.rows-1:0,0,f.rows-1,f.cols-1];
         if (bottom>=f.rows || right>=f.cols) return src;
-        if (height!==Math.max(1,bottom-top)) {
+        if (!absent && height!==Math.max(1,bottom-top)) {
             height=Math.max(1,bottom-top);
             send({});
         }
@@ -236,13 +236,25 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             fill(y,selected);
             y=write(y,label+r.text,r,selected)+1;
         }
-        const status=!page?.done||page.generation!==generation?'Searching':page.count?'Ready':'No matches';
+        const status=pending?'Seeking':!page?.done||page.generation!==generation?'Searching':
+            absent?'No region':page.count?'Ready':'No matches';
         const title=going!==null?'Line '+going:(region?'History ':'Find ')+query;
-        write(bottom,' '+title+'  '+status+'  Exclusions '+(page?.examples||0)+'  Space exclude  Enter seek  Esc close');
+        let bar=absent?' '+status:' '+title+'  '+status;
+        const issue=page?.generation===generation && page.done && !absent && page.issue;
+        if (issue) bar=' '+issue;
+        if (issue) root.dataset.searchIssue=issue;
+        else delete root.dataset.searchIssue;
+        const hints=absent?['Ctrl-F whole recording','Esc close']:
+            ['Exclusions '+(page?.examples||0),'Space exclude','Enter seek','Esc close'];
+        for (const hint of hints) if (bar.length+2+hint.length<=right-left+1) bar+='  '+hint;
+        write(bottom,bar);
         root.dataset.search=status;
         root.dataset.matches=String(page?.count||0);
         root.dataset.query=query;
         root.dataset.exclusions=String(page?.examples||0);
+        root.dataset.retained=String(page?.retained||0);
+        root.dataset.scans=String(page?.scans||0);
+        root.dataset.prefixChars=String(page?.prefixChars||0);
         return {f,glyphs,logical:src===state().lines,all:true,rows:new Uint8Array(f.rows)};
     }
     return {reset,show,paint,action,exact:()=>exact,resume:()=>{exact=null;}};

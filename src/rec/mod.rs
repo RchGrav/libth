@@ -28,6 +28,8 @@ mod motion_stage;
 pub mod moves;
 pub mod play;
 pub mod playhead;
+#[cfg(unix)]
+pub mod viewport;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod page_lines;
 #[cfg(not(target_arch = "wasm32"))]

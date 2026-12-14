@@ -5,6 +5,7 @@ function thSearchWorker() {
     const channel = new MessageChannel();
     let rec, lines, scope, scan, done, bounds, generation = 0, query = '', edge = 0;
     let stages = [[]], matches = [], target, examples = [], height = 20;
+    let floor=0, scanned=0, scans=0, issue='', requestedLine;
     function profile(text) {
         const terms = new Set();
         for (const [word] of text.matchAll(/[a-zA-Z0-9]{2,}/g)) {
@@ -26,9 +27,40 @@ function thSearchWorker() {
         });
     }
     function refine(r, common) {
-        r.depth = Math.min(r.depth ?? 0, common);
-        if (r.depth < common) return;
-        for (let i = common + 1; i <= query.length && r.text.includes(query.slice(0, i)); i++) r.depth = i;
+        r.depth=common;
+        for (let i=common;i<query.length;) {
+            i+=query.codePointAt(i)>0xffff?2:1;
+            if (!r.text.includes(query.slice(0,i))) break;
+            r.depth=i;
+        }
+    }
+    // Use the same thresholds and Unicode boundaries as the native worker.
+    function retained() {
+        return stages.reduce((n,bucket)=>n+bucket.length,0);
+    }
+    function reclaim() {
+        let remaining=retained();
+        const count=stages[query.length].length;
+        for (let i=0,key=0;i<query.length;key++) {
+            if (remaining===count || (key>=3 && (2*count>scanned || 100*remaining<85*scanned))) break;
+            const end=i+(query.codePointAt(i)>0xffff?2:1);
+            if (stages[i].length) {
+                remaining-=stages[i].length;
+                stages[i]=[];
+                floor=end;
+            }
+            i=end;
+        }
+    }
+    function restart() {
+        bounds=null;
+        floor=scanned=0;
+        stages=Array.from({length:query.length+1},()=>[]);
+        matches=[];
+        scan=discover();
+        scans++;
+        done=false;
+        batch();
     }
     const compare = (a,b) => a.at - b.at || a.op - b.op || a.line - b.line;
     function selected() {
@@ -44,11 +76,18 @@ function thSearchWorker() {
         return Math.min(lo, matches.length - 1);
     }
     function publish() {
+        if (done && requestedLine!==undefined) {
+            const item=matches.find(r=>r.line===requestedLine);
+            if (item) {edge=0;target=item;}
+            else issue='Match unavailable';
+            requestedLine=undefined;
+        }
         const index = selected();
-        if (matches[index]) target = matches[index];
+        if (done && matches[index]) target = matches[index];
         const first = Math.max(0, Math.min(index - Math.floor(height / 2), matches.length - height));
-        postMessage({generation, done, bounds, rows: matches.slice(first, first + height), index: index - first,
-            count: matches.length, examples: examples.length, center: scope.center});
+        postMessage({generation, done, issue, bounds, rows: matches.slice(first, first + height), index: index - first,
+            count: matches.length, examples: examples.length, center: scope.center,
+            retained: retained(), scans, prefixChars: Array.from(query.slice(0,floor)).length});
     }
     function row(y, left = 0, right = Infinity) {
         const f = rec.f, cells = f.s[f.active];
@@ -218,6 +257,7 @@ function thSearchWorker() {
             if (next.done) {done=true;break;}
             const r=next.value;
             if (!r?.text) continue;
+            scanned++;
             refine(r,0);
             stages[r.depth].push(r);
             if (visible(r)) fresh.push(r);
@@ -228,6 +268,7 @@ function thSearchWorker() {
             else if (compare(matches[0],fresh.at(-1))>=0) matches.unshift(...fresh);
             else matches=matches.concat(fresh).sort(compare);
         }
+        if (done) reclaim();
         publish();
         if (!done && !scheduled) {
             scheduled=true;
@@ -238,6 +279,10 @@ function thSearchWorker() {
     self.onmessage=({data:d})=>{
         generation=d.generation;
         height=d.height;
+        if (d.key || d.scope || d.query!==query) {
+            issue='';
+            requestedLine=undefined;
+        }
         if (d.source) {
             const {chunks,block,compressed}=d.source;
             if (chunks.length) {
@@ -249,11 +294,8 @@ function thSearchWorker() {
         if (d.scope) {
             scope=d.scope;
             if (d.source && !scope.region && scope.center===scope.end) edge=1;
-            bounds=null;
-            stages=Array.from({length:query.length+1},()=>[]);matches=[];
-            scan=discover();
-            done=false;
-            batch();
+            query=d.query;
+            restart();
             return;
         }
         const i=selected(), key=d.key;
@@ -267,21 +309,32 @@ function thSearchWorker() {
             const item=d.hit||matches[i];
             if (item) {
                 const terms=profile(item.text);
-                if (terms.size && examples.length<8) {examples.push(terms);filter=true;target=item;edge=0;}
-            }
-        } else if (key==='Ctrl-z') {examples.pop();filter=true;}
+                if (!terms.size) issue='No words to exclude';
+                else if (examples.length>=8) issue='Limit 8  Ctrl-Z undo';
+                else {examples.push(terms);filter=true;target=item;edge=0;}
+            } else issue='Match unavailable';
+        } else if (key==='Ctrl-z') {
+            if (!examples.length) issue='Nothing to undo';
+            else {examples.pop();filter=true;}
+        }
         else if (key==='Ctrl-r') {examples=[];filter=true;}
-        else if (key==='goto') {edge=0;target=matches.find(r=>r.line===d.line)||target;}
+        else if (key==='goto') requestedLine=d.line;
         if (d.query!==query) {
             let common=0;
-            while (common<query.length && query[common]===d.query[common]) common++;
+            while (common<query.length && query.codePointAt(common)===d.query.codePointAt(common))
+                common+=query.codePointAt(common)>0xffff?2:1;
             query=d.query;
+            if (common<floor) {
+                restart();
+                return;
+            }
             const buckets=stages.splice(common);
             while (stages.length<=query.length) stages.push([]);
             for (const bucket of buckets) for (const r of bucket) {
                 refine(r,common);
                 stages[r.depth].push(r);
             }
+            if (done) reclaim();
             filter=true;
         }
         if (filter) matches=stages[query.length].filter(visible).sort(compare);

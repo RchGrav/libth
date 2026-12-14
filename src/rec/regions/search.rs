@@ -3,7 +3,7 @@
 use super::*;
 use crate::rec::frame::Frame;
 use crate::{gop::REPR_LOGICAL, io::FileStorage, reader::Reader, BEAT_NS};
-use std::{fs::File, path::Path};
+use crate::search::Source;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(C)]
@@ -140,72 +140,11 @@ fn region(rec: &mut Recording, s: Scope, at: u64, sink: &mut impl Sink) -> Resul
     Ok(())
 }
 
-fn lines(r: &mut Reader<FileStorage>, s: Scope, sink: &mut impl Sink) -> Result<()> {
-    let Some((first, last)) = r.line_range()? else {
-        return Ok(());
-    };
-    let cut = if s.row >= 0 {
-        let time = r.beat_time(s.center)?;
-        r.played_cut(time, s.center < s.end)?
-    } else {
-        crate::played::Cut::at(Some(s.end))
-    };
-    let first = if s.start == 0 {
-        first
-    } else {
-        first.max(r.last_line_at(Some(s.start - 1))?.unwrap_or(first))
-    };
-    let last = r.last_line_by(cut)?.unwrap_or(0).min(last);
-    if first > last {
-        return Ok(());
-    }
-    let pivot = r.last_line_at(Some(s.center))?.unwrap_or(0).min(last);
-    for i in outward((last - first + 1) as usize, (pivot + 1).saturating_sub(first) as usize) {
-        sink.checkpoint()?;
-        let id = first + i as u64;
-        let last_version = r.line_version_by(id, cut)?;
-        let first_version = if s.row >= 0 { last_version.version } else { 0 };
-        let mut prior: Option<(Hit, String)> = None;
-        for k in first_version..=last_version.version {
-            let earlier;
-            let v = if k == last_version.version {
-                &last_version
-            } else {
-                sink.checkpoint()?;
-                earlier = r.line_version_number(id, k)?;
-                &earlier
-            };
-            if v.observed_ns < s.start {
-                continue;
-            }
-            let text = String::from_utf8(r.line_text(v)?).map_err(|_| Error::Corrupt)?;
-            // A growing line is one occurrence. Preserve the text erased
-            // by an overwrite, even when both versions share a timestamp.
-            if let Some((hit, old)) = prior.take() {
-                if !text.starts_with(&old) {
-                    sink.add(hit, old);
-                }
-            }
-            prior = Some((
-                Hit {
-                    at: v.observed_ns,
-                    time: v.observed_ns,
-                    op: v.ordinal,
-                    line: id,
-                    logical: true,
-                },
-                text,
-            ));
-        }
-        if let Some((hit, text)) = prior {
-            sink.add(hit, text);
-        }
-    }
-    Ok(())
-}
+mod lines;
+use lines::lines;
 
-pub fn scan<S: Sink>(path: &Path, s: Scope, sink: &mut S) -> Result<()> {
-    let mut r = Reader::open(FileStorage::new(File::open(path).map_err(|_| Error::Io)?))?;
+pub(crate) fn scan_source<S: Sink>(source: &dyn Source, s: Scope, sink: &mut S) -> Result<()> {
+    let mut r = Reader::open(FileStorage::new(source.archive()?))?;
     let mut spans = Vec::new();
     for i in 1.. {
         match r.span(i) {
@@ -221,18 +160,17 @@ pub fn scan<S: Sink>(path: &Path, s: Scope, sink: &mut S) -> Result<()> {
             .find(|p| p.start_ns <= at)
             .is_some_and(|p| p.representation != REPR_LOGICAL)
     };
-    let screens = path.with_extension("th5");
     if s.row >= 0 {
         if !spatial(s.center) {
             return lines(&mut r, s, sink);
         }
-        return region(&mut Recording::open(&screens)?, s, r.beat_time(s.center)?, sink);
+        return region(&mut source.screens()?, s, r.beat_time(s.center)?, sink);
     }
     let scan_screens = |sink: &mut S| -> Result<()> {
         if !spans.iter().any(|p| p.representation != REPR_LOGICAL) {
             return Ok(());
         }
-        let mut rec = Recording::open(&screens)?;
+        let mut rec = source.screens()?;
         let mut ph = Playhead::default();
         let mut windows = Vec::new();
         let starts = rec.starts();

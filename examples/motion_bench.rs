@@ -294,15 +294,15 @@ fn benchmark_one(path: &Path, zstd_level: i32) -> Result<()> {
     let base_path = tmp_dir.join(format!("{name}.base.th5"));
     let exp_path = tmp_dir.join(format!("{name}.exp.th5"));
 
-    let base = run_recorder(&loaded, false, &base_path, zstd_level).map_err(|e| { eprintln!("  stage=base_rec: {e:?}"); e })?;
-    let exp = run_recorder(&loaded, true, &exp_path, zstd_level).map_err(|e| { eprintln!("  stage=exp_rec: {e:?}"); e })?;
+    let base = run_recorder(&loaded, false, &base_path, zstd_level).inspect_err(|e| eprintln!("  stage=base_rec: {e:?}"))?;
+    let exp = run_recorder(&loaded, true, &exp_path, zstd_level).inspect_err(|e| eprintln!("  stage=exp_rec: {e:?}"))?;
 
     let (base_fwd_ms, base_rev_ms, exp_fwd_ms, exp_rev_ms, checked, mismatches) =
-        verify_and_bench_playback(&base_path, &exp_path, &loaded.beat_timestamps).map_err(|e| { eprintln!("  stage=playback: {e:?}"); e })?;
+        verify_and_bench_playback(&base_path, &exp_path, &loaded.beat_timestamps).inspect_err(|e| eprintln!("  stage=playback: {e:?}"))?;
 
-    let (scroll_index, evicted, exact_beat_rows, subbeat_needed_rows) = collect_scrolls_from_th5(&exp_path, &explicit_set).map_err(|e| { eprintln!("  stage=collect_scrolls: {e:?}"); e })?;
-    let mut rec_exp = Recording::open(&exp_path).map_err(|e| { eprintln!("  stage=open_exp: {e:?}"); e })?;
-    let sb = analyze_scrollback(&scroll_index, &evicted, loaded.origin_ns, &mut rec_exp).map_err(|e| { eprintln!("  stage=analyze_sb: {e:?}"); e })?;
+    let (scroll_index, evicted, exact_beat_rows, subbeat_needed_rows) = collect_scrolls_from_th5(&exp_path, &explicit_set).inspect_err(|e| eprintln!("  stage=collect_scrolls: {e:?}"))?;
+    let mut rec_exp = Recording::open(&exp_path).inspect_err(|e| eprintln!("  stage=open_exp: {e:?}"))?;
+    let sb = analyze_scrollback(&scroll_index, &evicted, loaded.origin_ns, &mut rec_exp).inspect_err(|e| eprintln!("  stage=analyze_sb: {e:?}"))?;
 
     // Check if a sibling .thst file exists on disk.
     let sibling_thst = path.with_extension("thst");

@@ -179,6 +179,12 @@ pub struct th_state {
 }
 
 impl th_state {
+    /// Lend this state to a C reader for the duration of the borrow.
+    pub fn borrow_state(state: &State) -> &Self {
+        // th_state is a transparent wrapper around exactly one State.
+        unsafe { &*std::ptr::from_ref(state).cast::<Self>() }
+    }
+
     pub(crate) fn boxed(state: State) -> *mut th_state {
         Box::into_raw(Box::new(th_state { state }))
     }

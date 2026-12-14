@@ -23,6 +23,19 @@ pub enum SeekTier {
     Anchor,
 }
 
+/// A playback position after commit recovery. Logical spans need a
+/// viewport size from the caller before the reader can lay out the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub selected_ns: u64,
+    pub run_id: u64,
+    pub span_id: u64,
+    pub representation: u8,
+    pub gop_index: Option<u64>,
+    pub beat: u32,
+    pub events_applied: u32,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Seek {
     /// The screen at the moment asked for.
@@ -120,6 +133,24 @@ impl<S: Storage> Reader<S> {
     /// Everything up to this moment is in the archive.
     pub fn committed_through_ns(&self) -> u64 {
         self.commit.committed_through_ns
+    }
+
+    /// Select the span at the playhead. A gap holds the preceding screen.
+    /// After recovery the caller must check the selected run and time.
+    pub fn position(&mut self, target_ns: u64, tier: SeekTier) -> Result<Position> {
+        self.seek_with_recovery(target_ns, |reader, at| {
+            let span = reader.span_at_or_before(at)?;
+            let mut pos = Position { selected_ns: at, run_id: span.run_id, span_id: span.span_id,
+                representation: span.representation, gop_index: None, beat: 0, events_applied: 0 };
+            if span.representation == REPR_SPATIAL {
+                let landing = reader.place(at.min(span.end_ns), tier)?;
+                pos.span_id = landing.span_id;
+                pos.gop_index = landing.gop_index;
+                pos.beat = landing.beat;
+                pos.events_applied = landing.events_applied;
+            }
+            Ok(pos)
+        })
     }
 
     fn catalog(&self) -> Tree {

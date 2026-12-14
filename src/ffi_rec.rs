@@ -6,16 +6,11 @@ use std::ffi::{c_char, c_int, CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::cell::{Cursor, RowMeta, ROW_SPATIAL};
 use crate::ffi::{code, shared, th_state, unique};
-use crate::rec::{regions::Regions, scrollback::state_cell};
 use crate::rec::file::{Calls, Recording};
-use crate::rec::frame::Frame;
-use crate::rec::playhead::Playhead;
 use crate::rec::recorder::CellIn;
 use crate::rec::receive::Receiver;
 use crate::rec::save::{recover, FileRecorder};
-use crate::rec::scrollback::SpatialScrollback;
 use crate::rec::L_GLYPH;
 use crate::{Error, Result};
 
@@ -38,16 +33,7 @@ pub struct th_rec(FileRecorder);
 /// A recording made in spool mode on another machine, put together here.
 pub struct th_rec_rx(Receiver);
 
-/// A recording opened to play, and its stateful playhead.
-pub struct th_play {
-    pub(crate) recording: Recording,
-    pub(crate) playhead: Playhead,
-    scrollback: SpatialScrollback,
-    pub(crate) regions: Regions,
-    /// What `th_play_fill_state` last wrote, and where: the next call
-    /// writes only the cells that differ.
-    pub(crate) filled: Option<(usize, u64, Frame)>,
-}
+pub use crate::rec::viewport::Viewport as th_play;
 
 pub(crate) unsafe fn path<'a>(p: *const c_char) -> Result<&'a Path> {
     if p.is_null() {
@@ -130,6 +116,14 @@ pub unsafe extern "C" fn th_rec_append(file: *const c_char, rows: u16, cols: u16
             return Err(Error::InvalidArg);
         }
         *out = Box::into_raw(Box::new(th_rec(FileRecorder::append(path(file)?, rows, cols, now_ns, level)?)));
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_run_start(r: *const th_rec, start: *mut u64) -> c_int {
+    code((|| {
+        *unique(start)? = shared(r)?.0.run_start_ns();
         Ok(())
     })())
 }
@@ -271,13 +265,7 @@ pub unsafe extern "C" fn th_rec_recover(file: *const c_char, level: c_int, recov
 pub unsafe extern "C" fn th_play_open(file: *const c_char, out: *mut *mut th_play) -> c_int {
     code((|| {
         let out = unique(out)?;
-        *out = Box::into_raw(Box::new(th_play {
-            recording: Recording::open(path(file)?)?,
-            playhead: Playhead::default(),
-            scrollback: SpatialScrollback::default(),
-            regions: Regions::default(),
-            filled: None,
-        }));
+        *out = Box::into_raw(Box::new(th_play::new(Recording::open(path(file)?)?)));
         Ok(())
     })())
 }
@@ -296,13 +284,7 @@ pub unsafe extern "C" fn th_play_open_io(io: *const th_play_io, out: *mut *mut t
         let io = shared(io)?;
         let calls = Calls { ctx: io.ctx, size: io.size.ok_or(Error::InvalidArg)?, read_at: io.read_at.ok_or(Error::InvalidArg)? };
         let out = unique(out)?;
-        *out = Box::into_raw(Box::new(th_play {
-            recording: Recording::from_calls(calls)?,
-            playhead: Playhead::default(),
-            scrollback: SpatialScrollback::default(),
-            regions: Regions::default(),
-            filled: None,
-        }));
+        *out = Box::into_raw(Box::new(th_play::new(Recording::from_calls(calls)?)));
         Ok(())
     })())
 }
@@ -328,6 +310,30 @@ pub unsafe extern "C" fn th_play_range(p: *mut th_play, origin_ns_out: *mut u64,
         let p = unique(p)?;
         *unique(origin_ns_out)? = p.recording.origin_ns();
         *unique(end_ns_out)? = p.recording.end_ns()?;
+        Ok(())
+    })())
+}
+
+/// Select a single run for both halves of the native player.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_select_run(
+    r: *mut crate::ffi_reader::th_reader, p: *mut th_play, id: u64, start: *mut u64, end: *mut u64,
+) -> c_int {
+    code((|| {
+        let (r, start, end) = (unique(r)?, unique(start)?, unique(end)?);
+        let count = r.r.committed_run_count()?;
+        let run = if id == 0 { count } else { id };
+        if run == 0 || run > count { return Err(Error::NotFound); }
+        let last = if run == count {
+            p.as_mut().map(|v| v.recording.end_ns()).transpose()?
+        } else { None };
+        let (window, _) = r.r.run_window(run, last)?;
+        r.viewport.select(window);
+        if let Some(player) = p.as_mut() {
+            player.select_run(window);
+        }
+        *start = window.start_ns;
+        *end = window.end_ns;
         Ok(())
     })())
 }
@@ -398,51 +404,7 @@ pub unsafe extern "C" fn th_play_get_cell(p: *const th_play, row: u16, col: u16,
 /// with the same `out` writes only the cells that changed.
 #[no_mangle]
 pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state) -> c_int {
-    code((|| {
-        let (p, key) = (unique(p)?, out as usize);
-        let s = &mut unique(out)?.state;
-        let f = p.playhead.frame().ok_or(Error::NotFound)?;
-        let shown = p.recording.shown().ok_or(Error::NotFound)?;
-        let (rows, cols) = (u32::from(f.rows), u32::from(f.cols));
-        let old = p.filled.take().filter(|o| o.0 == key && o.1 == shown && (o.2.rows, o.2.cols, o.2.active) == (f.rows, f.cols, f.active) && s.dims() == (cols, rows));
-        if old.is_none() {
-            s.resize(cols, rows)?;
-            let meta = RowMeta { ending: ROW_SPATIAL, ..RowMeta::default() };
-            for row in 0..rows {
-                s.set_row_meta(f.active, row, &meta)?;
-            }
-        }
-        s.set_active_buffer(f.active)?;
-        let screen = &f.screens[usize::from(f.active)];
-        for row in 0..f.rows {
-            for col in 0..f.cols {
-                let i = f.index(row, col);
-                let (c, before) = (screen.cell(i), (col > 0).then(|| screen.cell(i - 1)));
-                if let Some((_, _, was)) = &old {
-                    let w = &was.screens[usize::from(f.active)];
-                    if w.cell(i) == c && (col == 0 || Some(w.cell(i - 1)) == before) {
-                        continue;
-                    }
-                }
-                s.set_cell(f.active, u32::from(row), u32::from(col), &state_cell(&p.recording, &c, before.as_ref())?)?;
-            }
-        }
-        let cursor = Cursor { row: u32::from(f.cursor.0), column: u32::from(f.cursor.1.min(f.cols - 1)), shape: f.cursor_flags >> 2 & 3, blink: f.cursor_flags & 2 != 0, visible: f.cursor_flags & 1 != 0, wrap_pending: false };
-        s.set_cursor(f.active, &cursor)?;
-        let title = match f.extra.strip_prefix(b"\0BM6") {
-            Some([b'T', _, title @ ..]) => title,
-            Some([b'A', _, _] | [b'R', ..]) => &[],
-            _ => &f.extra[..],
-        };
-        s.set_title(title)?;
-        p.regions.select(&mut p.recording, &p.playhead)?;
-        if p.regions.active() {
-            p.regions.overlay(&mut p.recording, &p.playhead, s)?;
-        } else {
-            p.filled = Some((key, shown, f.clone()));
-        }
-        Ok(())
-    })())
+    code((|| unique(p)?.fill(&mut unique(out)?.state,Some(out as usize)))())
 }
 
 /// Select the last beat visible to scrollback. Zero selects the live tail.

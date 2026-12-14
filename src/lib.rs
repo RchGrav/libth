@@ -53,6 +53,7 @@ mod reader_checkpoint;
 mod reader_playhead;
 pub mod rec;
 pub mod record;
+pub mod run;
 pub mod shift;
 pub mod state;
 pub mod style;
@@ -107,3 +108,5 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 #[cfg(unix)]
 mod ffi_search;
+#[cfg(unix)]
+pub mod search;

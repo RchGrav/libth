@@ -408,14 +408,14 @@ pub fn export_presentation_html(
         }
         io(out.write_all(b"}"))?;
     }
-    io(write!(
+    io(writeln!(
         out,
-        "],\"controlVisibility\":{}}}</script>\n",
+        "],\"controlVisibility\":{}}}</script>",
         json_string(merged_spec.control_visibility.as_str()),
     ))?;
-    io(write!(
+    io(writeln!(
         out,
-        "<script type=\"application/json\" data-th-presentation>{}</script>\n",
+        "<script type=\"application/json\" data-th-presentation>{}</script>",
         safe_json_script(&merged_spec.to_json()),
     ))?;
 

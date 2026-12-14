@@ -1,7 +1,6 @@
-//! Format 6 Track B experiments:
-//! - B1: Space-preserving foreground pen (`L_FG` / non-visible `L_ATTR` on `L_GLYPH == 0`)
-//! - B2: Three dictionaries (Glyph, Style, Complete-Cell) cardinality & Zstd-19 encoding
-//!       including 4-bit frequent-cell bit packing + overflow array.
+//! Track B compares space-preserving pen writes and dictionary encodings.
+//! It measures glyph, style and cell dictionaries with Zstd level 19.
+//! Frequent cells use four-bit IDs with a separate overflow array.
 
 use std::collections::HashMap;
 
@@ -282,7 +281,7 @@ pub fn run_track_b(th5_path: &std::path::Path, zstd_level: i32) -> Result<TrackB
     }
 
     let mut ranked: Vec<(u32, u64)> = cell_counts.iter().enumerate().map(|(i, &c)| (i as u32, c)).collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
     let tot = written_cells.len().max(1) as f64;
     let sum_top = |k: usize| ranked.iter().take(k).map(|x| x.1).sum::<u64>() as f64 * 100.0 / tot;
     rep.top15_cell_coverage_pct = sum_top(15);

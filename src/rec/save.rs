@@ -72,11 +72,18 @@ impl FileRecorder {
         }
         recover(path, level)?;
         let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
-        let Scan { entries, end, .. } = scan(&mut src)?;
-        // The old part ends where its last chunk can end at the latest.
+        let Scan { entries, end, end_ns, .. } = scan(&mut src)?;
+        // A clean exit can precede the end of its 62.5 ms beat. Rounding
+        // up would reject the first writes of a fast relaunch.
         let mut from = now_ns;
         if let Some(e) = entries.last().copied() {
-            from = from.max(e.start_ns + u64::from(load(&mut src, &e)?.beats()?) * BEAT_NS);
+            let through = match end_ns {
+                Some(ns) => ns,
+                None => e.start_ns.checked_add(u64::from(load(&mut src, &e)?.beats()?) * BEAT_NS)
+                    .ok_or(Error::Corrupt)?,
+            };
+            from = from.max(through).max(e.start_ns.checked_add(1).ok_or(Error::Corrupt)?);
+            if from > u64::MAX - BEAT_NS { return Err(Error::Corrupt); }
         }
         let Src::File(mut main) = src else { unreachable!("opened as a file") };
         // The list that ended the file goes: a new one is written at the end.
@@ -127,6 +134,12 @@ impl FileRecorder {
             busy: false,
             spool: true,
         })
+    }
+
+    /// The clock origin of the current run, including any adjustment
+    /// required by the last committed screen of the preceding run.
+    pub fn run_start_ns(&self) -> u64 {
+        self.rec.origin_ns
     }
 
     /// The recorder: report each change to it, then call `flush`.

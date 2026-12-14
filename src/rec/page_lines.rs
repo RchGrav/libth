@@ -97,7 +97,7 @@ fn in_range(keys: &[(u64, u64, u64, u64)], from_ns: u64, to_ns: u64) -> &[(u64, 
 /// The block for the moments `from_ns..=to_ns`, times on the archive's
 /// clock; `origin_ns` is the page's first moment. `step(done, total)`
 /// after each line read: a busy terminal has hundreds of thousands.
-pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, to_ns: u64, step: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>> {
+pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, to_ns: u64, window: Option<crate::run::RunWindow>, step: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>> {
     let rel = |ns: u64| ns.saturating_sub(origin_ns);
     let mut spans = Vec::new();
     for id in 1.. {
@@ -106,6 +106,8 @@ pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, t
             Err(Error::NotFound) => break,
             Err(e) => return Err(e),
         };
+        if s.start_ns > to_ns { break; }
+        if window.is_some_and(|w| w.id != s.run_id) { continue; }
         // A clip boundary does not shorten the beat of a spatial move.
         let end = if s.representation == REPR_LOGICAL {
             s.end_ns.min(to_ns)
@@ -121,9 +123,12 @@ pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, t
     // beats to begin since, so its beats keep their place.
     let grid = |start: u64| start.checked_sub(origin_ns).unwrap_or_else(|| (BEAT_NS - (origin_ns - start) % BEAT_NS) % BEAT_NS);
     let mut runs = Vec::new();
-    for id in 1..=r.committed_run_count()? {
-        let start = r.run(id)?.start_ns;
-        if start <= to_ns {
+    if let Some(w) = window {
+        runs.push(grid(w.start_ns));
+    } else {
+        for id in 1..=r.committed_run_count()? {
+            let start = r.run(id)?.start_ns;
+            if start > to_ns { break; }
             runs.push(grid(start));
         }
     }
@@ -131,12 +136,16 @@ pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, t
     let mut tables = Tables::default();
     let mut edits = Vec::new();
     let mut count = 0;
-    if let Some((first, last)) = r.line_range()? {
+    let first = match window {
+        Some(run) => r.first_line_in(run)?,
+        None => r.line_range()?.map(|p| p.0),
+    };
+    if let (Some(first), Some(last)) = (first, r.last_line_at(Some(to_ns))?) {
         let start = match r.last_line_at(Some(from_ns))? {
             Some(id) => id.saturating_sub(PAGE_ROWS - 1).max(first),
             None => first,
         };
-        let keys = r.line_version_keys(start)?;
+        let keys = r.line_version_keys(start, last)?;
         let mut at = 0;
         for id in start..=last {
             let begin = at;
@@ -144,7 +153,7 @@ pub fn page_lines<S: Storage>(r: &mut Reader<S>, origin_ns: u64, from_ns: u64, t
                 at += 1;
             }
             let versions: Vec<LineVersion> = in_range(&keys[begin..at], from_ns, to_ns).iter().map(|&k| r.line_version_at(k)).collect::<Result<_>>()?;
-            if versions.is_empty() {
+            if versions.is_empty() || window.is_some_and(|w| versions[0].run_id != w.id) {
                 break; // this line and every line after it began after the range
             }
             let mut before: Vec<(u32, u32)> = Vec::new();

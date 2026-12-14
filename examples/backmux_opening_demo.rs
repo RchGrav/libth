@@ -18,7 +18,7 @@ use th::rec::recorder::CellIn;
 use th::rec::save::FileRecorder;
 use th::BEAT_NS;
 
-fn write_char(fr: &mut FileRecorder, t: u64, row: u16, col: u16, ch: char, fg: u32, bg: u32, bold: bool) {
+fn write_char(fr: &mut FileRecorder, t: u64, (row, col): (u16, u16), ch: char, fg: u32, bg: u32, bold: bool) {
     let mut buf = [0u8; 4];
     let s = ch.encode_utf8(&mut buf);
     let c = CellIn {
@@ -31,9 +31,9 @@ fn write_char(fr: &mut FileRecorder, t: u64, row: u16, col: u16, ch: char, fg: u
     fr.recorder().write(t, row, col, &[c]).unwrap();
 }
 
-fn write_line(fr: &mut FileRecorder, t: u64, row: u16, col: u16, text: &str, fg: u32, bg: u32, bold: bool) {
+fn write_line(fr: &mut FileRecorder, t: u64, (row, col): (u16, u16), text: &str, fg: u32, bg: u32, bold: bool) {
     for (i, ch) in text.chars().enumerate() {
-        write_char(fr, t, row, col + i as u16, ch, fg, bg, bold);
+        write_char(fr, t, (row, col + i as u16), ch, fg, bg, bold);
     }
 }
 
@@ -57,19 +57,19 @@ fn build_intro(path: &std::path::Path) -> Recording {
                 beat += 1;
             }
             let t = origin + beat * BEAT_NS;
-            write_char(&mut rec, t, 4 + i as u16, 18 + c as u16, ch, 1 + 10, 0, true);
+            write_char(&mut rec, t, (4 + i as u16, 18 + c as u16), ch, 1 + 10, 0, true);
             rec.recorder().cursor(t, 4 + i as u16, 19 + c as u16).unwrap();
         }
     }
     beat = 192; // 12.0s: split panes & agents
     let t = origin + beat * BEAT_NS;
     for r in 11..22u16 {
-        write_char(&mut rec, t, r, 40, '│', 1 + 8, 0, false);
+        write_char(&mut rec, t, (r, 40), '│', 1 + 8, 0, false);
     }
-    write_line(&mut rec, origin + 200 * BEAT_NS, 12, 3, "[pane 1] research: scanning...", 1 + 11, 0, true);
-    write_line(&mut rec, origin + 220 * BEAT_NS, 12, 43, "[pane 2] builder: compiling...", 1 + 14, 0, true);
-    write_line(&mut rec, origin + 250 * BEAT_NS, 14, 3, "  48,474 rows verified (0 diffs)", 1 + 10, 0, false);
-    write_line(&mut rec, origin + 275 * BEAT_NS, 14, 43, "  zstd chunk: 1.42 MB -> 94 KB", 1 + 10, 0, false);
+    write_line(&mut rec, origin + 200 * BEAT_NS, (12, 3), "[pane 1] research: scanning...", 1 + 11, 0, true);
+    write_line(&mut rec, origin + 220 * BEAT_NS, (12, 43), "[pane 2] builder: compiling...", 1 + 14, 0, true);
+    write_line(&mut rec, origin + 250 * BEAT_NS, (14, 3), "  48,474 rows verified (0 diffs)", 1 + 10, 0, false);
+    write_line(&mut rec, origin + 275 * BEAT_NS, (14, 43), "  zstd chunk: 1.42 MB -> 94 KB", 1 + 10, 0, false);
     rec.finish(origin + 320 * BEAT_NS).unwrap(); // 20.0s
     Recording::open(path).unwrap()
 }
@@ -88,20 +88,20 @@ fn build_weather_and_outro(path: &std::path::Path) -> Recording {
         let flash = frame % 29 == 14 || frame % 29 == 15;
         let cloud_fg = if flash { 257 + 0xffffff } else { 257 + 0x7aa2f7 };
         for (i, line) in storm.iter().enumerate() {
-            write_line(&mut rec, t, 3 + i as u16, 12 + (frame % 8) as u16, line, cloud_fg, 0, flash);
+            write_line(&mut rec, t, (3 + i as u16, 12 + (frame % 8) as u16), line, cloud_fg, 0, flash);
         }
         if flash {
-            write_line(&mut rec, t, 7, 36, "  //  ", 257 + 0xfff3a0, 0, true);
-            write_line(&mut rec, t, 8, 35, " //   ", 257 + 0xfff3a0, 0, true);
+            write_line(&mut rec, t, (7, 36), "  //  ", 257 + 0xfff3a0, 0, true);
+            write_line(&mut rec, t, (8, 35), " //   ", 257 + 0xfff3a0, 0, true);
         } else {
-            write_line(&mut rec, t, 7, 36, "      ", 0, 0, false);
-            write_line(&mut rec, t, 8, 35, "      ", 0, 0, false);
+            write_line(&mut rec, t, (7, 36), "      ", 0, 0, false);
+            write_line(&mut rec, t, (8, 35), "      ", 0, 0, false);
         }
     }
     let msg = "Your terminal remembers everything.";
     for (i, ch) in msg.chars().enumerate() {
         let t = origin + (165 + i as u64 * 2) * BEAT_NS;
-        write_char(&mut rec, t, 16, 22 + i as u16, ch, 257 + 0xe5e9f0, 0, true);
+        write_char(&mut rec, t, (16, 22 + i as u16), ch, 257 + 0xe5e9f0, 0, true);
         rec.recorder().cursor(t, 16, 23 + i as u16).unwrap();
     }
     rec.finish(origin + 320 * BEAT_NS).unwrap(); // 20.0s
