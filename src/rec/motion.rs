@@ -86,14 +86,14 @@ impl RowHashes {
         for s in 0..2 {
             self.hashes[s].clear();
             self.hashes[s].resize(rows, 0);
-            for r in 0..rows {
+            for (r, hash) in self.hashes[s].iter_mut().enumerate() {
                 let base = r * cols;
                 let mut h = 0u64;
                 for c in 0..cols {
                     let cell = f.screens[s].cell(base + c);
                     h ^= cell_hash(c as u16, &cell);
                 }
-                self.hashes[s][r] = h;
+                *hash = h;
             }
         }
     }
@@ -143,8 +143,8 @@ pub fn row_equals_slice(before: &Screen, cols: usize, rb: usize, after_row: &[Ce
 #[inline]
 fn before_rows_equal(before: &Screen, cols: usize, r1: usize, r2: usize) -> bool {
     let (b1, b2) = (r1 * cols, r2 * cols);
-    for l in 0..LAYERS {
-        if before.layers[l][b1..b1 + cols] != before.layers[l][b2..b2 + cols] {
+    for layer in &before.layers {
+        if layer[b1..b1 + cols] != layer[b2..b2 + cols] {
             return false;
         }
     }

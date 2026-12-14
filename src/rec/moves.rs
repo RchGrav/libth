@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use super::frame::Frame;
-use super::{put_var, zig, Cell, LAYERS, L_BG, L_GLYPH};
+use super::{put_var, unzig, zig, Cell, Rd, LAYERS, L_BG, L_GLYPH};
 use crate::{Error, Result};
 
 /// Characters in one page of the code page.
@@ -237,7 +237,7 @@ impl MoveWriter {
         put_var(out, u64::from(bottom));
         put_var(out, zig(i64::from(k)));
         if let Some(bits) = wraps { put_var(out, bits); }
-        scroll_apply(f, top, bottom, k);
+        scroll_apply(f, top, bottom, k, false);
         Ok(())
     }
 
@@ -298,14 +298,22 @@ impl MoveWriter {
 
 pub(super) fn check_scroll(f: &Frame, top: u16, bottom: u16, k: i32) -> Result<()> {
     let span = i64::from(bottom) - i64::from(top) + 1;
-    if top > bottom || bottom >= f.rows || k == 0 || i64::from(k).abs() > span {
+    if f.active > 1 || top > bottom || bottom >= f.rows || k == 0 || i64::from(k).abs() > span {
         return Err(Error::InvalidArg);
     }
     Ok(())
 }
 
-/// Moves the rows and returns, layer by layer, the cells that left.
-pub(super) fn scroll_apply(f: &mut Frame, top: u16, bottom: u16, k: i32) -> [Vec<u32>; LAYERS] {
+pub(super) fn read_scroll(rd: &mut Rd, f: &Frame) -> Result<(u16, u16, i32)> {
+    let top = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+    let bottom = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+    let k = i32::try_from(unzig(rd.var()?)).map_err(|_| Error::Corrupt)?;
+    check_scroll(f, top, bottom, k).map_err(|_| Error::Corrupt)?;
+    Ok((top, bottom, k))
+}
+
+/// Only a player recording undo information needs the cells that left.
+pub(super) fn scroll_apply(f: &mut Frame, top: u16, bottom: u16, k: i32, keep: bool) -> [Vec<u32>; LAYERS] {
     let (a, b) = (f.index(top, 0), f.index(bottom, 0) + usize::from(f.cols));
     let n = k.unsigned_abs() as usize * usize::from(f.cols);
     let s = usize::from(f.active);
@@ -313,15 +321,51 @@ pub(super) fn scroll_apply(f: &mut Frame, top: u16, bottom: u16, k: i32) -> [Vec
         let region = &mut f.screens[s].layers[l][a..b];
         let len = region.len();
         if k > 0 {
-            let gone = region[..n].to_vec();
+            let gone = if keep { region[..n].to_vec() } else { Vec::new() };
             region.copy_within(n.., 0);
             region[len - n..].fill(0);
             gone
         } else {
-            let gone = region[len - n..].to_vec();
+            let gone = if keep { region[len - n..].to_vec() } else { Vec::new() };
             region.copy_within(..len - n, n);
             region[..n].fill(0);
             gone
         }
     })
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_rows_and_displacements_fail_before_slicing_the_frame() {
+        let frame = Frame::new(3, 2);
+        for (top, bottom, rows) in [
+            (1, 0, 1), (0, 3, -1), (0, 2, 0), (0, 2, 4),
+            (65536, 65537, 1), (0, 1, 4294967297),
+        ] {
+            let mut bytes = Vec::new();
+            for value in [top, bottom, zig(rows)] { put_var(&mut bytes, value); }
+            assert!(matches!(read_scroll(&mut Rd::new(&bytes), &frame), Err(Error::Corrupt)));
+        }
+    }
+
+    #[test]
+    fn forward_scroll_only_copies_departing_cells_for_undo() {
+        let mut original = Frame::new(5, 6);
+        original.active = 1;
+        for i in 0..original.cells() {
+            original.screens[1].set(i, &[i as u32 + 1; LAYERS]);
+        }
+        for k in [-3, -1, 1, 3] {
+            let mut forward = original.clone();
+            let mut reversible = original.clone();
+            let dropped = scroll_apply(&mut forward, 1, 3, k, false);
+            let kept = scroll_apply(&mut reversible, 1, 3, k, true);
+            assert_eq!(forward, reversible);
+            assert!(dropped.iter().all(|layer| layer.capacity() == 0));
+            assert!(kept.iter().all(|layer| layer.len() == k.unsigned_abs() as usize * 6));
+        }
+    }
 }

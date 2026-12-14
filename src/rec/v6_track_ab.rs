@@ -6,14 +6,14 @@ use std::collections::HashMap;
 use super::chunk::Chunk;
 use super::frame::Frame;
 use super::moves::{
-    Pen, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE,
+    read_scroll, scroll_apply, Pen, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE,
     OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SET, OP_SLICE, PAGE,
 };
 use super::play::Player;
 use super::replay::{frames_equivalent, load_chunk_records};
 use super::v6_dict::StyleTuple;
 use super::v6_hybrid::{HybridArchive, OP_BITMAP_CELL, OP_BITMAP_GS};
-use super::{put_var, unzig, zig, Rd, CHUNK_BEATS, LAYERS, L_ATTR, L_BG, L_GLYPH, SLICE_BEATS};
+use super::{put_var, unzig, zig, Rd, CHUNK_BEATS, L_ATTR, L_BG, L_GLYPH, SLICE_BEATS};
 use crate::zstd_native::compress;
 use crate::{Error, Result, BEAT_NS};
 

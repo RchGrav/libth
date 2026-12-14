@@ -214,23 +214,8 @@ fn apply_one_fast(
         OP_NEXT_ROW => f.cursor = (f.cursor.0 + 1, 0),
         228..=232 => pen.set[usize::from(op - OP_SET) + 1] = rd.var32()?,
         OP_SCROLL => {
-            let top = rd.var()? as u16;
-            let bottom = rd.var()? as u16;
-            let k = unzig(rd.var()?) as i32;
-            let (a, b) = (f.index(top, 0), f.index(bottom, 0) + usize::from(f.cols));
-            let n = k.unsigned_abs() as usize * usize::from(f.cols);
-            let s = usize::from(f.active);
-            for l in 0..LAYERS {
-                let reg = &mut f.screens[s].layers[l][a..b];
-                let len = reg.len();
-                if k > 0 {
-                    reg.copy_within(n.., 0);
-                    reg[len - n..].fill(0);
-                } else {
-                    reg.copy_within(..len - n, n);
-                    reg[..n].fill(0);
-                }
-            }
+            let (top, bottom, k) = read_scroll(rd, f)?;
+            scroll_apply(f, top, bottom, k, false);
         }
         OP_REPEAT => {
             let g = pen.last.ok_or(Error::Corrupt)?;

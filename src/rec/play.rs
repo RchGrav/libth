@@ -3,7 +3,7 @@
 
 use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
-use super::moves::{check_scroll, scroll_apply, Glyphs, Pen, BLANK_SENTINEL, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_ONE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SET, OP_SLICE, PAGE};
+use super::moves::{read_scroll, scroll_apply, Glyphs, Pen, BLANK_SENTINEL, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_ONE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SET, OP_SLICE, PAGE};
 use super::{unzig, Cell, Rd, LAYERS, L_BG, L_GLYPH};
 use crate::{Error, Result};
 
@@ -252,12 +252,9 @@ impl Player {
             }
             228..=232 => self.pen.set[usize::from(op - OP_SET) + 1] = rd.var32()?,
             OP_SCROLL | OP_SCROLL_ROWS => {
-                let top = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
-                let bottom = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
-                let k = i32::try_from(unzig(rd.var()?)).map_err(|_| Error::Corrupt)?;
+                let (top, bottom, k) = read_scroll(rd, f)?;
                 if op == OP_SCROLL_ROWS { rd.var()?; }
-                check_scroll(f, top, bottom, k).map_err(|_| Error::Corrupt)?;
-                let gone = scroll_apply(f, top, bottom, k);
+                let gone = scroll_apply(f, top, bottom, k, notes.is_some());
                 note!(Note::Scroll { screen: f.active, top, bottom, k, gone });
             }
             OP_REPEAT => {

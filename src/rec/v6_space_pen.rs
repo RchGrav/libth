@@ -8,10 +8,10 @@
 
 use super::frame::Frame;
 use super::moves::{
-    Pen, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE,
+    check_scroll, read_scroll, scroll_apply, Pen, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE,
     OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SET, PAGE,
 };
-use super::{put_var, unzig, zig, Cell, Rd, LAYERS, L_ATTR, L_BG, L_GLYPH};
+use super::{put_var, unzig, zig, Cell, Rd, L_ATTR, L_BG, L_GLYPH};
 use crate::{Error, Result};
 
 /// Visible attribute bits that matter on a blank cell (reverse, strike, underline type).
@@ -43,24 +43,12 @@ fn put_go(out: &mut Vec<u8>, f: &mut Frame, row: u16, col: u16) {
 }
 
 pub(super) fn put_scroll(out: &mut Vec<u8>, f: &mut Frame, top: u16, bottom: u16, k: i32) -> Result<()> {
+    check_scroll(f, top, bottom, k)?;
     out.push(OP_SCROLL);
     put_var(out, u64::from(top));
     put_var(out, u64::from(bottom));
     put_var(out, zig(i64::from(k)));
-    let (a, b) = (f.index(top, 0), f.index(bottom, 0) + usize::from(f.cols));
-    let n = k.unsigned_abs() as usize * usize::from(f.cols);
-    let s = usize::from(f.active);
-    for l in 0..LAYERS {
-        let region = &mut f.screens[s].layers[l][a..b];
-        let len = region.len();
-        if k > 0 {
-            region.copy_within(n.., 0);
-            region[len - n..].fill(0);
-        } else {
-            region.copy_within(..len - n, n);
-            region[..n].fill(0);
-        }
-    }
+    scroll_apply(f, top, bottom, k, false);
     Ok(())
 }
 
@@ -195,23 +183,8 @@ pub(super) fn decode_space_preserving(bytes: &[u8], mut f: Frame, glyph_count: u
             OP_NEXT_ROW => f.cursor = (f.cursor.0 + 1, 0),
             228..=232 => pen.set[usize::from(op - OP_SET) + 1] = rd.var32()?,
             OP_SCROLL => {
-                let top = rd.var()? as u16;
-                let bottom = rd.var()? as u16;
-                let k = unzig(rd.var()?) as i32;
-                let (a, b) = (f.index(top, 0), f.index(bottom, 0) + usize::from(f.cols));
-                let n = k.unsigned_abs() as usize * usize::from(f.cols);
-                let s = usize::from(f.active);
-                for l in 0..LAYERS {
-                    let region = &mut f.screens[s].layers[l][a..b];
-                    let len = region.len();
-                    if k > 0 {
-                        region.copy_within(n.., 0);
-                        region[len - n..].fill(0);
-                    } else {
-                        region.copy_within(..len - n, n);
-                        region[..n].fill(0);
-                    }
-                }
+                let (top, bottom, k) = read_scroll(&mut rd, &f)?;
+                scroll_apply(&mut f, top, bottom, k, false);
             }
             OP_REPEAT => {
                 let g = pen.last.ok_or(Error::Corrupt)?;

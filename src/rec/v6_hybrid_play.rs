@@ -2,13 +2,13 @@
 
 use super::frame::Frame;
 use super::moves::{
-    Pen, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE,
+    read_scroll, scroll_apply, Pen, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_ONE,
     OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SET, OP_SLICE, PAGE,
 };
 use super::play::{undo, Note};
 use super::replay::frames_equivalent;
 use super::v6_hybrid::{HybridArchive, HybridDicts, OP_BITMAP_CELL, OP_BITMAP_GS};
-use super::{unzig, Rd, CHUNK_BEATS, LAYERS, L_ATTR, L_BG, L_GLYPH};
+use super::{unzig, Rd, CHUNK_BEATS, L_ATTR, L_BG, L_GLYPH};
 use crate::{Error, Result, BEAT_NS};
 
 /// Reversible hybrid player supporting forward, reverse (`Note` undo), and sub-beat `spread` seeks.
@@ -267,27 +267,8 @@ fn apply_hybrid_op(
         }
         228..=232 => pen.set[usize::from(op - OP_SET) + 1] = rd.var32()?,
         OP_SCROLL => {
-            let top = rd.var()? as u16;
-            let bottom = rd.var()? as u16;
-            let k = unzig(rd.var()?) as i32;
-            let (a, b) = (f.index(top, 0), f.index(bottom, 0) + usize::from(f.cols));
-            let n = k.unsigned_abs() as usize * usize::from(f.cols);
-            let s = usize::from(f.active);
-            let gone: [Vec<u32>; LAYERS] = std::array::from_fn(|l| {
-                let region = &mut f.screens[s].layers[l][a..b];
-                let len = region.len();
-                if k > 0 {
-                    let g = region[..n].to_vec();
-                    region.copy_within(n.., 0);
-                    region[len - n..].fill(0);
-                    g
-                } else {
-                    let g = region[len - n..].to_vec();
-                    region.copy_within(..len - n, n);
-                    region[..n].fill(0);
-                    g
-                }
-            });
+            let (top, bottom, k) = read_scroll(rd, f)?;
+            let gone = scroll_apply(f, top, bottom, k, notes.is_some());
             note!(Note::Scroll { screen: f.active, top, bottom, k, gone });
         }
         OP_REPEAT => {
