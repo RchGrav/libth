@@ -226,18 +226,14 @@
     for (const p of PROFILES) BY_ID[p.id] = p;
 
     const ASPECT_MODES = [
-        {id: 'fit-video', label: 'Fit video'},
         {id: '4:3', label: '4:3'},
-        {id: '16:9', label: '16:9'},
         {id: 'fit-browser', label: 'Fit browser'},
     ];
 
     function normalizeAspect(mode) {
         const s = String(mode || '').trim().toLowerCase().replace(/_/g, '-').replace(/\s+/g, '-');
-        if (s === '4:3' || s === '4x3') return '4:3';
-        if (s === '16:9' || s === '16x9') return '16:9';
         if (s === 'fit-browser' || s === 'browser' || s === 'fill') return 'fit-browser';
-        return 'fit-video';
+        return '4:3';
     }
 
     // Concise, high-impact tuning controls (underlying 29 parameters remain scriptable via setParams).

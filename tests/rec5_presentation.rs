@@ -64,9 +64,9 @@ fn crt_profiles_and_aspect_ratios_parse_canonical_and_aliases() {
     assert_eq!(CrtProfile::parse("15khz"), Some(CrtProfile::Rgb15Khz));
     assert_eq!(CrtProfile::parse("rf-modulator"), Some(CrtProfile::Rf));
     assert_eq!(AspectRatio::parse("4x3"), Some(AspectRatio::FourByThree));
-    assert_eq!(AspectRatio::parse("16x9"), Some(AspectRatio::SixteenByNine));
+    assert_eq!(AspectRatio::parse("4:3"), Some(AspectRatio::FourByThree));
+    assert_eq!(AspectRatio::parse("auto"), Some(AspectRatio::FourByThree));
     assert_eq!(AspectRatio::parse("fit browser"), Some(AspectRatio::FitBrowser));
-    assert_eq!(AspectRatio::parse("fit video"), Some(AspectRatio::FitVideo));
 }
 
 #[test]
@@ -104,9 +104,11 @@ fn html_player_controls_crt_aspect_and_optional_log_filter() {
     for speed in ["0.25", "0.5", "1", "2", "4", "8", "16"] {
         assert!(html.contains(&format!("value=\"{speed}\"")), "missing speed option {speed}");
     }
-    for aspect in ["fit-video", "4:3", "16:9", "fit-browser"] {
+    for aspect in ["4:3", "fit-browser"] {
         assert!(html.contains(&format!("value=\"{aspect}\"")), "missing aspect option {aspect}");
     }
+    assert!(!html.contains("value=\"fit-video\""), "fit-video must not be offered");
+    assert!(html.contains("thMonitorSvg"));
     assert!(html.contains("data-show-controls"));
     assert!(html.contains("data-crt-profile"));
     assert!(html.contains("data-aspect"));
@@ -165,7 +167,7 @@ fn multi_recording_presentation_composition_exports_self_contained_html() {
             ),
             PresentationCue::new(4.0, PresentationAction::Controls(true)),
             PresentationCue::new(4.0, PresentationAction::Jog(-4.0)),
-            PresentationCue::new(6.0, PresentationAction::Aspect(AspectRatio::SixteenByNine)),
+            PresentationCue::new(6.0, PresentationAction::Aspect(AspectRatio::FitBrowser)),
             PresentationCue::new(
                 6.0,
                 PresentationAction::CrtProfile {

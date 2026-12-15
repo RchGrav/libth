@@ -83,4 +83,21 @@ function thJog(slider, readout, speedSelect, onRate) {
         },
     };
 }
-if (typeof module !== 'undefined') module.exports = thJog;
+function thFormatTimePair(cur, tot) {
+    const fmt = (sec, hours, subsec) => {
+        const s = Math.max(0, Number(sec) || 0);
+        const whole = subsec ? Math.floor(s + 1e-6) : Math.floor(s + 0.5);
+        const h = Math.floor(whole / 3600), m = Math.floor((whole % 3600) / 60), rem = whole % 60;
+        const mm = hours || h > 0 ? String(m).padStart(2, '0') : String(m);
+        const base = (hours || h > 0 ? h + ':' : '') + mm + ':' + String(rem).padStart(2, '0');
+        if (!subsec) return base;
+        return base + '.' + String(Math.min(99, Math.floor((s - Math.floor(s + 1e-6)) * 100 + 0.5))).padStart(2, '0');
+    };
+    const hours = tot >= 3600 || cur >= 3600;
+    const subsec = tot > 0 && tot < 60 && !hours;
+    return fmt(cur, hours, subsec) + ' / ' + fmt(tot, hours, subsec);
+}
+if (typeof module !== 'undefined') {
+    thJog.formatTimePair = thFormatTimePair;
+    module.exports = thJog;
+}

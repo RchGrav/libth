@@ -24,6 +24,7 @@ const HISTORY: &str = include_str!("../../web/history.js");
 const READER: &str = include_str!("../../web/reader.js");
 const LINES: &str = include_str!("../../web/lines.js");
 const CRT_PROFILES: &str = include_str!("../../web/crt_profiles.js");
+const MONITOR_SVG: &str = include_str!("../../web/monitor_svg.js");
 const CRT: &str = include_str!("../../web/crt.js");
 const JOG: &str = include_str!("../../web/jog.js");
 const ORCHESTRATOR: &str = include_str!("../../web/orchestrator.js");
@@ -62,7 +63,7 @@ pub struct HtmlOptions {
     pub control_visibility: Option<String>,
     /// Optional JSON presentation timeline (see `rec::presentation`).
     pub presentation_json: Option<String>,
-    /// Optional display aspect ratio: `"fit-video"`, `"4:3"`, `"16:9"`, or `"fit-browser"`.
+    /// Optional display aspect ratio: `"4:3"` (default) or `"fit-browser"`.
     pub aspect_ratio: Option<String>,
     /// True (default) to embed the interactive log filter (`web/search*.js`).
     pub embed_filter: bool,
@@ -265,12 +266,12 @@ pub(crate) fn write_scripts(out: &mut dyn Write, embed_filter: bool) -> Result<(
     if embed_filter {
         write!(
             out,
-            "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{SEARCH_WORKER}\n/* end worker */\n{SEARCH}\n{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{STREAM}\n{PLAYER_CRT}\n{PLAYER}</script>\n</section>\n"
+            "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{SEARCH_WORKER}\n/* end worker */\n{SEARCH}\n{CRT_PROFILES}\n{MONITOR_SVG}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{STREAM}\n{PLAYER_CRT}\n{PLAYER}</script>\n</section>\n"
         )
     } else {
         write!(
             out,
-            "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{NO_SEARCH}{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{STREAM}\n{PLAYER_CRT}\n{PLAYER}</script>\n</section>\n"
+            "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{NO_SEARCH}{CRT_PROFILES}\n{MONITOR_SVG}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{STREAM}\n{PLAYER_CRT}\n{PLAYER}</script>\n</section>\n"
         )
     }
     .map_err(|_| Error::Io)

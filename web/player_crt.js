@@ -1,12 +1,15 @@
-// CRT monitor controls, aspect-ratio controller, external JavaScript orchestration API,
+// CRT monitor controls, 4:3 SVG housing toggle, aspect-ratio controller, external JS API,
 // and live Format 6 (`THSTRM06`) streaming + keyboard/mouse backchannel for web/player.js.
 function thPlayerController(env) {
     'use strict';
     const {root, frame, crt, crtProfiles, head, hooks} = env;
     const $ = (sel) => root.querySelector(sel);
+    const crtGroup = $('[data-crt-group]');
     const crtBox = $('[data-crt] input');
     const crtProfileSel = $('[data-crt-profile]');
     const aspectSel = $('[data-aspect]');
+    const crtBodyLabel = $('[data-crt-body]');
+    const crtBodyBox = $('[data-crt-body] input');
     const crtTuneBtn = $('[data-crt-tune]');
     const crtPanel = $('[data-crt-panel]');
     const crtSlidersEl = $('[data-crt-sliders]');
@@ -15,10 +18,21 @@ function thPlayerController(env) {
 
     let currentProfileId = (crtProfiles && crtProfiles.canonicalId(head.crtProfile)) ||
         (crtBox && crtBox.checked ? 'classic' : 'modern');
-    let currentAspect = crtProfiles ? crtProfiles.normalizeAspect(head.aspect) : 'fit-video';
+    let currentAspect = crtProfiles ? crtProfiles.normalizeAspect(head.aspect) : '4:3';
+    let monitorBody = head.monitorBody !== false;
     let manualTween = null;
     let streamSession = null;
     const sliderInputs = [];
+
+    const crtCtrlHidden = $('label[data-crt]').hidden;
+    if (crtGroup && crtCtrlHidden) crtGroup.hidden = true;
+
+    function syncChrome() {
+        if (crtBodyBox) crtBodyBox.checked = monitorBody;
+        if (crtBodyLabel) {
+            crtBodyLabel.hidden = crtCtrlHidden || !(crt && crt.on) || currentAspect !== '4:3';
+        }
+    }
 
     function syncSliders() {
         if (!crt) return;
@@ -33,11 +47,19 @@ function thPlayerController(env) {
     }
 
     function setAspect(mode) {
-        currentAspect = crtProfiles ? crtProfiles.normalizeAspect(mode) : (mode || 'fit-video');
-        root.dataset.aspect = currentAspect;
+        currentAspect = crtProfiles ? crtProfiles.normalizeAspect(mode) : (mode === 'fit-browser' ? 'fit-browser' : '4:3');
+        root.dataset.thAspect = currentAspect;
         if (aspectSel) aspectSel.value = currentAspect;
+        syncChrome();
         hooks.onLayoutChanged();
         return currentAspect;
+    }
+
+    function setMonitorBody(on) {
+        monitorBody = Boolean(on);
+        syncChrome();
+        hooks.onLayoutChanged();
+        return monitorBody;
     }
 
     function applyProfile(id, customParams, durationSec) {
@@ -53,16 +75,21 @@ function thPlayerController(env) {
             manualTween = {elapsed: 0, duration: dur, from, to: resolved, profileId: nextId};
             if (crtBox) crtBox.checked = resolved.enabled || crt.on;
             if (crtProfileSel) crtProfileSel.value = nextId;
+            syncChrome();
+            hooks.onLayoutChanged();
             hooks.ensureLoop();
             return;
         }
         manualTween = null;
+        const wasOn = crt.on;
         crt.setParams(resolved);
         crt.set(resolved.enabled);
         if (crtBox) crtBox.checked = resolved.enabled;
         if (crtProfileSel) crtProfileSel.value = nextId;
         syncSliders();
-        hooks.redrawCursor();
+        syncChrome();
+        if (wasOn !== crt.on || crt.on) hooks.onLayoutChanged();
+        else hooks.redrawCursor();
         hooks.ensureLoop();
     }
 
@@ -73,19 +100,22 @@ function thPlayerController(env) {
         if (patch.enabled === undefined && !crt.on) to.enabled = true;
         const dur = Math.max(0, Number(durationSec) || 0);
         if (dur > 1e-4 && crtProfiles) {
-            if (to.enabled && !crt.on) { crt.set(true); if (crtBox) crtBox.checked = true; }
+            if (to.enabled && !crt.on) { crt.set(true); if (crtBox) crtBox.checked = true; syncChrome(); hooks.onLayoutChanged(); }
             manualTween = {elapsed: 0, duration: dur, from, to, profileId: null};
             hooks.ensureLoop();
             return;
         }
         manualTween = null;
+        const wasOn = crt.on;
         crt.setParams(to);
         if (to.enabled !== crt.on) {
             crt.set(to.enabled);
             if (crtBox) crtBox.checked = to.enabled;
         }
         syncSliders();
-        hooks.redrawCursor();
+        syncChrome();
+        if (wasOn !== crt.on || patch.power !== undefined) hooks.onLayoutChanged();
+        else hooks.redrawCursor();
         hooks.ensureLoop();
     }
 
@@ -102,19 +132,24 @@ function thPlayerController(env) {
             manualTween = null;
             crt.set(endTo.enabled);
             if (crtBox) crtBox.checked = endTo.enabled;
+            syncChrome();
+            hooks.onLayoutChanged();
             return false;
         }
         return true;
     }
 
-    const crtCtrlHidden = $('label[data-crt]').hidden;
     if (aspectSel) {
         aspectSel.hidden = crtCtrlHidden;
         aspectSel.disabled = false;
         aspectSel.value = currentAspect;
         aspectSel.onchange = () => setAspect(aspectSel.value);
     }
-    root.dataset.aspect = currentAspect;
+    if (crtBodyBox) {
+        crtBodyBox.checked = monitorBody;
+        crtBodyBox.onchange = () => setMonitorBody(crtBodyBox.checked);
+    }
+    root.dataset.thAspect = currentAspect;
 
     if (crt && crtProfiles) {
         for (const prof of crtProfiles.PROFILES) {
@@ -143,12 +178,14 @@ function thPlayerController(env) {
             input.oninput = () => {
                 const v = Number(input.value);
                 out.value = v.toFixed(2);
-                if (!crt.on) { crt.set(true); crtBox.checked = true; }
+                const turnedOn = !crt.on;
+                if (turnedOn) { crt.set(true); crtBox.checked = true; syncChrome(); }
                 const patch = def.apply ? def.apply(v, crt.getParams()) : {[def.key]: v};
                 patch.enabled = true;
                 manualTween = null;
                 crt.setParams(patch);
-                hooks.redrawCursor();
+                if (turnedOn) hooks.onLayoutChanged();
+                else hooks.redrawCursor();
                 hooks.ensureLoop();
             };
             label.append(name, out, input);
@@ -163,7 +200,8 @@ function thPlayerController(env) {
                 manualTween = null;
                 crt.set(false);
                 if (crtProfileSel) crtProfileSel.value = 'modern';
-                hooks.redrawCursor();
+                syncChrome();
+                hooks.onLayoutChanged();
             }
         };
         crtProfileSel.onchange = () => applyProfile(crtProfileSel.value);
@@ -174,10 +212,16 @@ function thPlayerController(env) {
         crtBox.disabled = true;
         crtBox.checked = false;
     }
+    syncChrome();
 
     function cellFromPointer(event) {
         const f = hooks.currentFrame();
         if (!f) return null;
+        if (typeof root._thCellAt === 'function') {
+            const pos = root._thCellAt(event.clientX, event.clientY, f);
+            if (!pos || pos.col < 0 || pos.col >= f.cols || pos.row < 0 || pos.row >= f.rows) return null;
+            return pos;
+        }
         const box = frame.getBoundingClientRect();
         if (!box.width || !box.height) return null;
         const nx = (event.clientX - box.left) / box.width;
@@ -305,7 +349,7 @@ function thPlayerController(env) {
                 if (crt) {
                     if (on && currentProfileId === 'modern') currentProfileId = 'classic';
                     if (on) applyProfile(currentProfileId);
-                    else { crt.set(false); if (crtBox) crtBox.checked = false; hooks.redrawCursor(); }
+                    else { crt.set(false); if (crtBox) crtBox.checked = false; syncChrome(); hooks.onLayoutChanged(); }
                 }
             },
             setProfile: (id, overrides, durationSec) => applyProfile(id, overrides, durationSec),
@@ -323,12 +367,21 @@ function thPlayerController(env) {
             },
             setBezel: (bezel, durationSec) => applyParams({bezel: Math.max(0, Math.min(1, Number(bezel) || 0))}, durationSec),
             setAspect: (mode) => setAspect(mode),
+            setMonitorBody: (on) => setMonitorBody(on),
+            setMonitorSvg: (idOrFamily, spec) => {
+                if (typeof thMonitorSvg !== 'undefined') {
+                    thMonitorSvg.register(idOrFamily, spec);
+                    hooks.invalidateMonitor();
+                    hooks.onLayoutChanged();
+                }
+            },
             getProfiles: () => (crtProfiles ? crtProfiles.PROFILES.map((p) => ({id: p.id, label: p.label})) : []),
             getAspectModes: () => (crtProfiles ? crtProfiles.ASPECT_MODES.slice() : []),
             getState: () => Object.assign(hooks.getPlaybackState(), {
                 crt: Boolean(crt && crt.on),
                 profile: currentProfileId,
                 aspect: currentAspect,
+                monitorBody: Boolean(monitorBody && crt && crt.on && currentAspect === '4:3'),
                 crtParams: crt ? crt.getParams() : null,
                 streaming: Boolean(streamSession),
             }),
@@ -346,6 +399,11 @@ function thPlayerController(env) {
             g.THPlayer = {
                 players: [],
                 profiles: crtProfiles,
+                monitorSvg: typeof thMonitorSvg !== 'undefined' ? thMonitorSvg : null,
+                registerMonitorSvg(idOrFamily, spec) {
+                    if (typeof thMonitorSvg !== 'undefined') thMonitorSvg.register(idOrFamily, spec);
+                    for (const p of this.players) p.setMonitorBody(true);
+                },
                 stream: typeof thStream !== 'undefined' ? thStream : null,
                 first() { return this.players[0] || null; },
                 onReady(fn) {
@@ -364,7 +422,11 @@ function thPlayerController(env) {
 
     return {
         getAspect: () => currentAspect,
+        getProfile: () => currentProfileId,
+        hasMonitorBody: () => Boolean(monitorBody && crt && crt.on && currentAspect === '4:3'),
         setAspect,
+        setMonitorBody,
+        syncChrome,
         applyProfile,
         applyParams,
         syncSliders,
@@ -373,10 +435,12 @@ function thPlayerController(env) {
         closePanel: () => { if (crtPanel) crtPanel.hidden = true; },
         initFromHead() {
             if (head.aspect) setAspect(head.aspect);
+            if (head.monitorBody !== undefined) setMonitorBody(head.monitorBody);
             if (crt && crtProfiles && (head.crtProfile || head.crtParams || (crtBox && crtBox.checked))) {
                 const initId = crtProfiles.canonicalId(head.crtProfile) || (crtBox && crtBox.checked ? 'classic' : 'modern');
                 applyProfile(initId, head.crtParams, 0);
             }
+            syncChrome();
         },
         createPublicApi,
         registerPublicApi,

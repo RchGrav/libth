@@ -236,13 +236,9 @@ function thHistory(rec) {
     return {select, wheel, view, hit: findHit, bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
 }
 
-function thScrollBar(root, bar, rows) {
+function thScrollBar(root) {
     const track = root.querySelector('[data-history-track]');
-    track.hidden = !bar?.count;
-    if (track.hidden) return;
-    const height = Math.max(1 / rows, rows / (rows + bar.count));
-    track.firstElementChild.style.height = height * 100 + '%';
-    track.firstElementChild.style.top = (1 - height) * (1 - bar.up / bar.count) * 100 + '%';
+    if (track) track.hidden = true;
 }
 
 // The page defaults apply to files without per-frame metadata.
@@ -254,12 +250,21 @@ function thTerminalModes(root, meta, lines, originalAgent, originalMouse) {
 }
 
 function thWheel(stage, frame, current, render, fail) {
+    const root = frame.closest('[data-th-recording]');
     stage.addEventListener('wheel', event => {
         const [f, history] = current();
         if (!f || !history || !event.deltaY || event.ctrlKey) return;
-        const box = frame.getBoundingClientRect();
-        const y = Math.floor((event.clientY - box.top) * f.rows / box.height);
-        const x = Math.floor((event.clientX - box.left) * f.cols / box.width);
+        let x, y;
+        if (root && typeof root._thCellAt === 'function') {
+            const pos = root._thCellAt(event.clientX, event.clientY, f);
+            if (!pos) return;
+            x = pos.col;
+            y = pos.row;
+        } else {
+            const box = frame.getBoundingClientRect();
+            y = Math.floor((event.clientY - box.top) * f.rows / box.height);
+            x = Math.floor((event.clientX - box.left) * f.cols / box.width);
+        }
         if (!(x >= 0 && x < f.cols && y >= 0 && y < f.rows)) return;
         event.preventDefault();
         try {

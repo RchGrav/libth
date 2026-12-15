@@ -44,29 +44,24 @@ impl ControlVisibility {
 }
 
 /// Display aspect ratio modes for the HTML player and CRT generator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AspectRatio {
-    FitVideo,
+    #[default]
     FourByThree,
-    SixteenByNine,
     FitBrowser,
 }
 
 impl AspectRatio {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::FitVideo => "fit-video",
             Self::FourByThree => "4:3",
-            Self::SixteenByNine => "16:9",
             Self::FitBrowser => "fit-browser",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
-            "fit-video" | "video" => Some(Self::FitVideo),
-            "4:3" | "4x3" => Some(Self::FourByThree),
-            "16:9" | "16x9" => Some(Self::SixteenByNine),
+            "4:3" | "4x3" | "auto" => Some(Self::FourByThree),
             "fit-browser" | "browser" | "fill" => Some(Self::FitBrowser),
             _ => None,
         }

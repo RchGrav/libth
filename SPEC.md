@@ -2463,8 +2463,10 @@ capture remains session-transient and is never persisted to configuration.
 `CrtProfile` and `web/crt_profiles.js` define twelve presets (`modern`,
 `classic`, `ibm-3278`, `ibm-3279`, `green`, `amber`, `white`, `rgb-15khz`,
 `composite`, `rf`, `vga` and `svga`) with physical bezel geometry,
-horizontal chroma bleed and four aspect modes (`fit-video`, `4:3`, `16:9`
-and `fit-browser`). Exported pages expose external JavaScript control on
+4:3 retro SVG monitor housings (`web/monitor_svg.js`), horizontal chroma
+bleed and two aspect modes (`4:3` with internal blackspace padding and
+`fit-browser` full-stage resize). Exported pages expose external JavaScript
+control on
 `section.thPlayer` and `window.THPlayer`, including live `attachStream`
 with bezel and barrel-curvature pointer unprojection.
 

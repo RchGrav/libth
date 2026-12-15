@@ -26,7 +26,7 @@ Exports a .th5 recording to self-contained HTML, a standalone executable binary,
   --crt / --no-crt        Enable or disable CRT emulation on HTML open (default: on)
   --profile NAME          CRT preset: modern, classic, ibm-3278, ibm-3279, green, amber,
                           white, rgb-15khz, composite, rf, vga, svga
-  --aspect MODE           Display aspect: fit-video, 4:3, 16:9, fit-browser
+  --aspect MODE           Display aspect: 4:3 (default) or fit-browser
   --filter / --no-filter  Include or omit the embedded interactive log filter (default: on)
   -s, --speed RATE        Initial playback speed (default: 1.0)
   --autoplay              Start HTML playback automatically

@@ -142,7 +142,7 @@
                 if (c.mode) applyVisibility(c.mode);
                 else host.setControlsVisible(Boolean(c.visible));
             } else if (act === 'aspect') {
-                if (host.setAspect) host.setAspect(c.mode || c.aspect || 'fit-video');
+                if (host.setAspect) host.setAspect(c.mode || c.aspect || '4:3');
             } else if (act === 'crt') {
                 host.setCrtEnabled(Boolean(c.enabled));
             } else if (act === 'crt-profile' && crtProfiles) {

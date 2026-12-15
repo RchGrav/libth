@@ -85,4 +85,10 @@ slider.oninput();
 assert.strictEqual(jog.rate(), 0);
 assert.strictEqual(readout.value, '0.00\u00d7');
 
+// Human-readable local HH:MM:SS / MM:SS / M:SS.cc clock formatting
+assert.strictEqual(thJog.formatTimePair(4.25, 18.5), '0:04.25 / 0:18.50');
+assert.strictEqual(thJog.formatTimePair(848, 1530), '14:08 / 25:30');
+assert.strictEqual(thJog.formatTimePair(4448, 7530), '1:14:08 / 2:05:30');
+assert.strictEqual(thJog.formatTimePair(0, 0), '0:00 / 0:00');
+
 console.log('check_jog: PASS');

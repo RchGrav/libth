@@ -138,7 +138,12 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         else key(c.key);
     }
     function cell(e) {
-        const b=frame.getBoundingClientRect(), f=state().f;
+        const f=state().f;
+        if (typeof root._thCellAt==='function') {
+            const p=root._thCellAt(e.clientX,e.clientY,f);
+            if (p) return {x:p.col,y:p.row};
+        }
+        const b=frame.getBoundingClientRect();
         return {x:Math.floor((e.clientX-b.left)*f.cols/b.width),y:Math.floor((e.clientY-b.top)*f.rows/b.height)};
     }
     frame.addEventListener('contextmenu',e=>{

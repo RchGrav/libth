@@ -3,15 +3,18 @@
     'use strict';
     const root = document.currentScript.parentElement;
     const $ = (sel) => root.querySelector(sel);
-    const stage = $('figure'), frame = $('[data-frame]'), canvas = $('canvas');
+    const stage = $('figure'), monitorEl = $('[data-monitor]'), svgEl = $('[data-monitor-svg]');
+    const frame = $('[data-frame]'), canvas = $('canvas');
     const cursor = $('[data-cursor]'), button = $('[data-playback]'), speed = $('[data-speed] select');
     const seek = $('[data-scrub]'), time = $('[data-time]'), status = $('[role=status]');
-    const size = $('[data-size] select'), crtBox = $('[data-crt] input');
+    const size = $('[data-size] select'), sizeLabel = $('[data-size]'), crtBox = $('[data-crt] input');
     const jogSlider = $('[data-jog]'), jogSpeed = $('[data-jog-speed]');
     const nav = $('nav'), showControlsBtn = $('[data-show-controls]');
     const ctx = canvas.getContext('2d');
     const crtProfiles = typeof thCrtProfiles !== 'undefined' ? thCrtProfiles : null;
     const crt = thCrt(frame, canvas);
+    const monitorCtl = typeof thMonitorSvg !== 'undefined' && monitorEl && svgEl
+        ? thMonitorSvg.create(monitorEl, svgEl, frame) : null;
 
     const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     const cssColor = (rgb) => '#' + rgb.toString(16).padStart(6, '0');
@@ -36,7 +39,16 @@
     let recording, lines, source, liveSource = null, shown, elapsed = 0, playing = false;
     let rafId = 0, lastFrameTime = null, scrub = 0, lastFitCols = 0;
     let lastCursorBox = null, lastCursorShown = false;
+    let padBounds = [0, 0, 1, 1], lastLayoutKey = '';
     let orchestrator = null;
+
+    root._thCellAt = (clientX, clientY, targetF) => {
+        const f = targetF || (source && source.f), box = f && frame.getBoundingClientRect();
+        if (!box || !box.width || !box.height) return null;
+        const nx = (clientX - box.left) / box.width, ny = (clientY - box.top) / box.height;
+        const [ux, uy] = crt && crt.on ? crt.screenUv(nx, ny) : [nx, ny], [px, py, pw, ph] = padBounds;
+        return {col: Math.floor(((ux - px) / (pw || 1)) * f.cols), row: Math.floor(((uy - py) / (ph || 1)) * f.rows)};
+    };
 
     const jog = thJog(jogSlider, jogSpeed, speed, (rate, fromJog) => {
         if (rate === 0) { if (playing) stop(); return; }
@@ -81,46 +93,52 @@
 
     function stageViewport() {
         const sw = stage.clientWidth, sh = stage.clientHeight;
-        const aspect = crtCtl ? crtCtl.getAspect() : 'fit-video';
-        if ((aspect === '4:3' || aspect === '16:9') && sw && sh) {
-            const target = aspect === '4:3' ? 4 / 3 : 16 / 9;
-            const w = Math.min(sw, sh * target);
-            return [w, w / target, aspect];
-        }
-        return [sw, sh, aspect];
+        const aspect = crtCtl ? crtCtl.getAspect() : '4:3', crtOn = Boolean(crt && crt.on);
+        if (monitorCtl) return monitorCtl.viewport(sw, sh, aspect, crtOn, crtCtl && crtCtl.hasMonitorBody(), crtCtl && crtCtl.getProfile());
+        if (aspect === 'fit-browser' || !crtOn || !sw || !sh) return [sw, sh];
+        const w = Math.min(sw, sh * (4 / 3));
+        return [w, w * 0.75];
     }
 
     function draw(everything) {
         const f = source && source.f;
         if (!f) return;
         const {cols, rows} = f, layers = f.s[f.active], glyphs = source.glyphs;
-        const [vw, vh, aspect] = stageViewport();
-        const height = source === lines || source.logical ? cellHeight() :
-            Math.min(vh / rows, vw / (cols * cellRatio));
-        if (!height) return;
-        const width = height * cellRatio, ratio = window.devicePixelRatio || 1;
-        let boxW = cols * width, boxH = rows * height;
-        if (aspect !== 'fit-video' && vw && vh) {
-            boxW = vw;
-            boxH = vh;
-        }
+        const aspect = crtCtl ? crtCtl.getAspect() : '4:3', crtOn = Boolean(crt && crt.on);
+        const ratio = window.devicePixelRatio || 1;
+        const maxCellH = source === lines || source.logical ? cellHeight() : Infinity;
+        const box = monitorCtl && monitorCtl.resolveBox({
+            sw: stage.clientWidth, sh: stage.clientHeight, aspect, crtOn,
+            bodyOn: Boolean(crtCtl && crtCtl.hasMonitorBody()),
+            profile: crtCtl && crtCtl.getProfile(), power: crt && crt.getParams().power,
+            cols, rows, cellRatio, maxCellH, ratio,
+        });
+        if (!box) return;
+        const {boxW, boxH, pw: pixelsWide, ph: pixelsHigh, padX, padY, contentW, contentH, useBody} = box;
+        root.toggleAttribute('data-crt-stage', crtOn && aspect === '4:3');
+        if (crt) crt.setExternalHousing(useBody);
         frame.style.width = boxW + 'px';
         frame.style.height = boxH + 'px';
-        const pixelsWide = Math.max(1, Math.round(boxW * ratio));
-        const pixelsHigh = Math.max(1, Math.round(boxH * ratio));
-        let all = everything === true || source.all || shown !== f;
+        padBounds = [padX / pixelsWide, padY / pixelsHigh, contentW / pixelsWide, contentH / pixelsHigh];
+        const layoutKey = `${pixelsWide}:${pixelsHigh}:${padX}:${padY}:${contentW}:${contentH}`;
+
+        let all = everything === true || source.all || shown !== f || layoutKey !== lastLayoutKey;
+        lastLayoutKey = layoutKey;
         if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
             canvas.width = pixelsWide;
             canvas.height = pixelsHigh;
             all = true;
         }
         shown = f;
-        const edgeX = (c) => Math.round(c * pixelsWide / cols);
-        const edgeY = (r) => Math.round(r * pixelsHigh / rows);
-        const line = Math.max(1, Math.round(pixelsHigh / rows / 16));
-        const fontSize = pixelsHigh / rows / 1.2;
-        const squeeze = (pixelsWide / cols) < fontSize * cellRatio * 0.98;
+        const edgeX = (c) => padX + Math.round(c * contentW / cols);
+        const edgeY = (r) => padY + Math.round(r * contentH / rows);
+        const line = Math.max(1, Math.round(contentH / rows / 16));
+        const fontSize = contentH / rows / 1.2;
+        const squeeze = (contentW / cols) < fontSize * cellRatio * 0.98;
         ctx.setTransform(1, 0, 0, 1, 0, 0);
+        if (all && (padX > 0 || padY > 0 || contentW < pixelsWide || contentH < pixelsHigh)) {
+            ctx.globalAlpha = 1; ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, pixelsWide, pixelsHigh);
+        }
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'center';
         let font = '';
@@ -130,7 +148,7 @@
             const y = edgeY(row), h = edgeY(row + 1) - y, first = row * cols;
             ctx.globalAlpha = 1;
             ctx.fillStyle = background;
-            ctx.fillRect(0, y, pixelsWide, h);
+            ctx.fillRect(padX, y, contentW, h);
             for (let column = 0; column < cols;) {
                 const i = first + column, reverse = layers[3][i] & 16;
                 const bg = reverse ? color(layers[1][i], foreground) : color(layers[2][i], background);
@@ -176,8 +194,9 @@
         if (!source || !source.f) return;
         const {cols, rows, col, row, flags} = source.f, shape = flags >> 2;
         cursor.hidden = !(flags & 1) || col >= cols || row >= rows || (flags & 2 && elapsed % 1 >= 0.5);
-        const left = col / cols, top = (row + (shape === 1 ? 0.85 : 0)) / rows;
-        const width = (shape === 2 ? 0.15 : 1) / cols, height = (shape === 1 ? 0.15 : 1) / rows;
+        const [px, py, pw, ph] = padBounds;
+        const left = px + (col / cols) * pw, top = py + ((row + (shape === 1 ? 0.85 : 0)) / rows) * ph;
+        const width = ((shape === 2 ? 0.15 : 1) / cols) * pw, height = ((shape === 1 ? 0.15 : 1) / rows) * ph;
         Object.assign(cursor.style, {
             left: 100 * left + '%', top: 100 * top + '%', width: 100 * width + '%', height: 100 * height + '%',
         });
@@ -202,16 +221,19 @@
     function update(dtSec) {
         if (liveSource) {
             source = liveSource;
+            if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
             thTerminalModes(root, source.f.extra, false, originalAgent, originalMouse);
-            thScrollBar(root, null, source.f.rows);
+            thScrollBar(root);
             draw();
             drawCursor(dtSec || 0);
+            time.value = 'LIVE';
             return;
         }
         const at = segFrom + elapsed;
         const place = lines ? lines.place(at, recording ? recording.starts : []) : {lines: false, at};
         source = place.lines ? lines : recording;
         size.disabled = source !== lines;
+        if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', source !== lines);
         if (source === lines && size.value === 'fit' && fitCols() !== lastFitCols) resize();
         source = search.show(source, lines, recording, place.at, elapsed < duration || (source === recording && clipped));
         thTerminalModes(root, source === recording && recording.f.extra, place.lines, originalAgent, originalMouse);
@@ -220,30 +242,28 @@
             recording.history.select(root.dataset.mouseReporting === 'on');
             if (!search.exact()) source = recording.history.view();
         }
-        thScrollBar(root, source === lines ? lines.bar() : recording.history.bar(), source.f.rows);
+        thScrollBar(root);
         const original = source;
         source = search.paint(source);
         draw();
         drawCursor(dtSec || 0);
         source = original;
         seek.value = elapsed;
-        time.value = elapsed.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
+        time.value = thFormatTimePair(elapsed, duration);
+        time.title = elapsed.toFixed(2) + 's / ' + duration.toFixed(2) + 's';
     }
 
     function makeOrchestratorHost() {
         return {
-            search: search.action,
-            play: () => start(),
-            pause: () => stop(),
+            search: search.action, play: () => start(), pause: () => stop(),
             setSpeed: (r) => jog.setRate(r, false),
             setJog: (r) => { jog.setRate(r, false); if (r !== 0 && !playing && duration > 0) start(); },
             seekSec: (s) => { search.resume(); elapsed = Math.max(0, Math.min(duration, s)); update(0); },
             setControlsVisible: (v) => { nav.hidden = !v; if (!v) crtCtl.closePanel(); },
             setShowControlsButton: (v) => { showControlsBtn.hidden = !v; },
-            setAspect: (m) => crtCtl.setAspect(m),
-            isCrtEnabled: () => Boolean(crt && crt.on),
+            setAspect: (m) => crtCtl.setAspect(m), isCrtEnabled: () => Boolean(crt && crt.on),
             setCrtEnabled: (v) => {
-                if (crt) { crt.set(v); if (crtBox) crtBox.checked = v; if (source) drawCursor(0); ensureLoop(); }
+                if (crt) { crt.set(v); if (crtBox) crtBox.checked = v; crtCtl.syncChrome(); if (source) { draw(true); drawCursor(0); } ensureLoop(); }
             },
             getCrtParams: () => (crt ? crt.getParams() : {}),
             setCrtParams: (p) => { if (crt) { crt.setParams(p); crtCtl.syncSliders(); ensureLoop(); } },
@@ -255,15 +275,14 @@
     const crtCtl = thPlayerController({
         root, frame, crt, crtProfiles, head,
         hooks: {
-            play: () => { if (jog.rate() === 0) jog.setRate(1, false); start(); },
-            pause: () => stop(),
+            play: () => { if (jog.rate() === 0) jog.setRate(1, false); start(); }, pause: () => stop(),
             seek: (s) => { search.resume(); stop(); elapsed = Math.max(0, Math.min(duration, Number(s) || 0)); update(0); },
             setSpeed: (r) => jog.setRate(Number(r) || 0, false),
             setJog: (r) => { const v = Number(r) || 0; jog.setRate(v, false); if (v !== 0 && !playing && duration > 0) start(); },
             setLoop: (on) => { loopPlayback = Boolean(on); },
-            ensureLoop: () => ensureLoop(),
-            redrawCursor: () => { if (source) drawCursor(0); },
+            ensureLoop: () => ensureLoop(), redrawCursor: () => { if (source) drawCursor(0); },
             currentFrame: () => (source && source.f) || null,
+            invalidateMonitor: () => { if (monitorCtl) monitorCtl.invalidate(); },
             onLayoutChanged: () => { if (lines) resize(); if (source) { draw(true); drawCursor(0); } },
             setLiveSource: (src) => {
                 liveSource = src;
@@ -279,8 +298,7 @@
                 if (typeof thOrchestrator === 'undefined') return null;
                 orchestrator = thOrchestrator(spec, makeOrchestratorHost(), crtProfiles);
                 showControlsBtn.onclick = () => orchestrator.takeControl();
-                orchestrator.start();
-                ensureLoop();
+                orchestrator.start(); ensureLoop();
                 return orchestrator;
             },
             takeControl: () => { if (orchestrator) orchestrator.takeControl(); },
@@ -288,14 +306,10 @@
     });
 
     function shouldLoop() {
-        return playing || crtCtl.hasActiveTween() ||
-            (orchestrator && orchestrator.isActive()) || (crt && crt.needsContinuousRender());
+        return playing || crtCtl.hasActiveTween() || (orchestrator && orchestrator.isActive()) || (crt && crt.needsContinuousRender());
     }
     function ensureLoop() {
-        if (!rafId && shouldLoop()) {
-            lastFrameTime = null;
-            rafId = requestAnimationFrame(tick);
-        }
+        if (!rafId && shouldLoop()) { lastFrameTime = null; rafId = requestAnimationFrame(tick); }
     }
     function start() {
         if (liveSource) return;
@@ -304,13 +318,11 @@
         if (rate === 0 || duration === 0) return;
         if (elapsed === duration && rate > 0) elapsed = 0;
         if (elapsed === 0 && rate < 0) elapsed = duration;
-        playing = true;
-        button.textContent = 'Pause';
+        playing = true; button.textContent = 'Pause'; button.setAttribute('data-playing', '');
         ensureLoop();
     }
     function stop() {
-        playing = false;
-        button.textContent = 'Play';
+        playing = false; button.textContent = 'Play'; button.removeAttribute('data-playing');
     }
     function fail(error) {
         stop();
@@ -369,13 +381,15 @@
     };
     function fitCols() {
         const at = segFrom + elapsed;
+        let w = 0;
         if (segWidths && segWidths.length) {
-            let w = segWidths[0][1];
+            w = segWidths[0][1];
             for (const [t, cols] of segWidths) if (t <= at) w = cols;
-            if (w > 0) return w;
         }
-        const w = recording ? recording.width(at) : 0;
-        return w > 0 ? w : (lines ? lines.maxWidth() : 80);
+        if (w <= 0) w = recording ? recording.width(at) : 0;
+        if (w <= 0) w = lines ? lines.maxWidth() : 80;
+        const crt43 = Boolean(crt && crt.on) && (crtCtl ? crtCtl.getAspect() : '4:3') === '4:3';
+        return crt43 ? Math.max(80, w) : w;
     }
     function cellHeight() {
         if (size.value !== 'fit') return Number(size.value) * 1.2;
@@ -387,12 +401,13 @@
     function resize() {
         if (!lines) return;
         const [vw, vh] = stageViewport();
+        const crt43 = Boolean(crt && crt.on) && (crtCtl ? crtCtl.getAspect() : '4:3') === '4:3';
         const fit = size.value === 'fit' ? fitCols() : 0;
         lastFitCols = fit;
         const height = cellHeight(), width = height * cellRatio;
-        const cols = fit
+        const cols = fit && !crt43
             ? Math.max(1, Math.min(fit, Math.floor(vw / width + 1e-6)))
-            : Math.max(1, Math.floor(vw / width));
+            : Math.max(1, Math.floor(vw / width + 1e-6));
         const rows = Math.max(1, Math.floor(vh / height));
         if (lines.cols !== cols || lines.height !== rows) lines.resize(cols, rows);
     }
@@ -446,8 +461,7 @@
         clipped = meta.clipped || segTo < meta.to;
         segWidths = meta.widths || [];
         duration = Math.max(0, segTo - segFrom);
-        elapsed = 0;
-        shown = null;
+        elapsed = 0; shown = null;
         if (lines) resize();
         seek.max = duration;
         seek.disabled = speed.disabled = button.disabled = duration === 0;
@@ -458,32 +472,25 @@
 
     try {
         const hasStatic = loadSegmentData(0, null);
-        if (hasStatic) status.hidden = true;
-        else status.textContent = 'Waiting for stream…';
+        if (hasStatic) status.hidden = true; else status.textContent = 'Waiting for stream…';
         crtCtl.initFromHead();
-        const api = crtCtl.createPublicApi();
-        crtCtl.registerPublicApi(api);
+        crtCtl.registerPublicApi(crtCtl.createPublicApi());
         const presEl = root.querySelector('[data-th-presentation]');
         const presCfg = presEl ? JSON.parse(presEl.textContent) : (head.presentation || null);
         if (hasStatic && presCfg && typeof thOrchestrator !== 'undefined') {
             orchestrator = thOrchestrator(presCfg, makeOrchestratorHost(), crtProfiles);
             showControlsBtn.onclick = () => orchestrator.takeControl();
-            orchestrator.start();
-            ensureLoop();
+            orchestrator.start(); ensureLoop();
         } else {
             const vis = head.controlVisibility || (nav.hidden ? 'hidden' : 'always');
             if (vis === 'button') {
-                nav.hidden = true;
-                showControlsBtn.hidden = false;
+                nav.hidden = true; showControlsBtn.hidden = false;
                 showControlsBtn.onclick = () => { nav.hidden = false; showControlsBtn.hidden = true; };
             } else if (vis === 'hidden' || vis === 'on-complete') {
-                nav.hidden = true;
-                showControlsBtn.hidden = true;
+                nav.hidden = showControlsBtn.hidden = true;
             }
             if (hasStatic && autoplay && duration > 0 && jog.rate() !== 0) start();
             ensureLoop();
         }
-    } catch (error) {
-        fail(error);
-    }
+    } catch (error) { fail(error); }
 })();

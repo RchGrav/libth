@@ -370,7 +370,7 @@ function thCrt(frame, source) {
         chromaticAberration: 0.12, convergenceX: 0, convergenceY: 0, maskType: 0, maskStrength: 0,
         flicker: 0.008, refreshSweep: 0.015, burnIn: 0.02, glassReflection: 0.05, power: 1.0,
     };
-    let on = false, elapsed = 0, vsyncPhase = 0;
+    let on = false, extHousing = false, elapsed = 0, vsyncPhase = 0;
 
     return {
         get on() { return on; },
@@ -382,7 +382,8 @@ function thCrt(frame, source) {
         // Maps normalized [0..1] frame pointer coordinates through bezel inset & tube curvature.
         screenUv(nx, ny) {
             if (!on) return [nx, ny];
-            const margin = Math.max(0, Math.min(1, params.bezel || 0)) * 0.072;
+            const b = extHousing ? Math.min(0.10, (params.bezel || 0) * 0.16) : (params.bezel || 0);
+            const margin = Math.max(0, Math.min(1, b)) * 0.072;
             const scale = Math.max(0.5, 1.0 - margin * 2.0);
             const cx = (nx - 0.5) / scale * 2.0;
             const cy = (ny - 0.5) / scale * 2.0;
@@ -390,6 +391,7 @@ function thCrt(frame, source) {
             const uy = cy * (1.0 + (params.curvatureY || 0) * cx * cx) * 0.5 + 0.5;
             return [ux, uy];
         },
+        setExternalHousing(v) { extHousing = Boolean(v); },
         set(v) {
             const next = Boolean(v);
             if (next && !on) needReset = true;
@@ -464,8 +466,10 @@ function thCrt(frame, source) {
             gl.uniform1f(tLoc.uTime, elapsed);
             gl.uniform2f(tLoc.uCurv, params.curvatureX, params.curvatureY);
             gl.uniform1f(tLoc.uCorner, params.cornerRadius);
-            gl.uniform1f(tLoc.uBezel, params.bezel || 0);
-            gl.uniform3f(tLoc.uBezelCol, params.bezelR || 0.14, params.bezelG || 0.14, params.bezelB || 0.15);
+            const effBezel = extHousing ? Math.min(0.10, (params.bezel || 0) * 0.16) : (params.bezel || 0);
+            gl.uniform1f(tLoc.uBezel, effBezel);
+            gl.uniform3f(tLoc.uBezelCol, extHousing ? 0.035 : (params.bezelR || 0.14),
+                extHousing ? 0.038 : (params.bezelG || 0.14), extHousing ? 0.042 : (params.bezelB || 0.15));
             gl.uniform1f(tLoc.uBloom, params.bloom);
             gl.uniform1f(tLoc.uScanlines, params.scanlines);
             gl.uniform1f(tLoc.uVignette, params.vignette);

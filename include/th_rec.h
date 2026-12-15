@@ -201,7 +201,7 @@ typedef struct {
     const char *crt_params_json;    /* optional JSON object of CRT overrides, or NULL */
     const char *control_visibility; /* optional: "always", "button", "on-complete", "hidden", or NULL */
     const char *presentation_json;  /* optional JSON presentation timeline, or NULL */
-    const char *aspect_ratio;       /* optional: "fit-video", "4:3", "16:9", "fit-browser", or NULL */
+    const char *aspect_ratio;       /* optional: "4:3" (default), "fit-browser", or NULL */
     bool no_filter;                 /* true to omit the embedded log filter from the exported page */
 } th_html_export_opts;
 

@@ -17,13 +17,13 @@ const USAGE: &str = "usage: th demo [-o OUTPUT] [--profile CRT_PROFILE] [--aspec
 Generates a multi-region Format 6 showcase recording (.th5, .html, or standalone binary).
   -o, --output PATH   Destination (.th5, .html, or executable path; default: th-demo.th5)
   --profile NAME      CRT profile when exporting .html (default: ibm-3278)
-  --aspect MODE       Aspect ratio when exporting .html (default: fit-video)
+  --aspect MODE       Aspect ratio when exporting .html: 4:3 (default) or fit-browser
   --no-filter         Omit embedded log filter when exporting .html or binary";
 
 pub fn run(args: &[String]) -> Result<i32, String> {
     let mut out = PathBuf::from("th-demo.th5");
     let mut profile = "classic".to_string();
-    let mut aspect = "fit-video".to_string();
+    let mut aspect = "4:3".to_string();
     let mut filter = true;
 
     let mut i = 0;

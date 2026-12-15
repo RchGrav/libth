@@ -41,13 +41,28 @@ assert.strictEqual(crt.canonicalId('rf-modulator'), 'rf');
 assert.strictEqual(crt.canonicalId('broadcast'), 'rgb-15khz');
 assert(crt.hasProfile('ibm-mono'));
 
-// Aspect-ratio modes and spelling normalization
-assert.deepStrictEqual(crt.ASPECT_MODES.map((m) => m.id), ['fit-video', '4:3', '16:9', 'fit-browser']);
-assert.strictEqual(crt.normalizeAspect('16x9'), '16:9');
+const monitorSvg = require('./monitor_svg.js');
+
+// Aspect-ratio modes and spelling normalization (4:3 default + fit-browser)
+assert.deepStrictEqual(crt.ASPECT_MODES.map((m) => m.id), ['4:3', 'fit-browser']);
 assert.strictEqual(crt.normalizeAspect('4x3'), '4:3');
+assert.strictEqual(crt.normalizeAspect('4:3'), '4:3');
 assert.strictEqual(crt.normalizeAspect('fit browser'), 'fit-browser');
-assert.strictEqual(crt.normalizeAspect('fit video'), 'fit-video');
-assert.strictEqual(crt.normalizeAspect(''), 'fit-video');
+assert.strictEqual(crt.normalizeAspect('fit video'), '4:3');
+assert.strictEqual(crt.normalizeAspect(''), '4:3');
+
+// Every active CRT profile resolves to an exact 4:3 (4/3) SVG monitor screen cutout
+for (const id of EXPECTED_IDS) {
+    if (id === 'modern') continue;
+    const spec = monitorSvg.getSpec(id);
+    assert.strictEqual(spec.viewBox.length, 4);
+    assert.strictEqual(spec.screen.length, 4);
+    assert(Math.abs(spec.screen[2] / spec.screen[3] - 4 / 3) < 1e-9, `non-4:3 screen cutout for ${id}`);
+}
+// Custom drop-in 4:3 SVG registration works cleanly and resets cleanly
+monitorSvg.register('ibm-3278', '<svg viewBox="0 0 960 760"><g id="custom-astra"/></svg>');
+assert.deepStrictEqual(monitorSvg.getSpec('ibm-3278').screen, [80, 54, 800, 600]);
+monitorSvg.register('ibm-3278', null);
 
 // Modern disables CRT cleanly; classic enables it with subtle bezel
 assert.strictEqual(crt.resolveProfile('modern').enabled, false);

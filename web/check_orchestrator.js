@@ -9,7 +9,7 @@ function makeHost() {
     const log = [];
     let params = crtProfiles.resolveProfile('classic');
     let crtOn = false;
-    let aspect = 'fit-video';
+    let aspect = '4:3';
     let controlsVisible = true;
     let showBtn = false;
     let playing = false;
@@ -47,7 +47,7 @@ function makeHost() {
             {at: 1.0, action: 'jog', rate: -4.0},
             {at: 1.5, action: 'seek', time: 0.0},
             {at: 2.0, action: 'crt-profile', profile: 'amber', duration: 1.0},
-            {at: 2.0, action: 'aspect', mode: '16:9'},
+            {at: 2.0, action: 'aspect', mode: 'fit-browser'},
             {at: 3.5, action: 'handoff'},
         ],
     }, host, crtProfiles);
@@ -69,7 +69,7 @@ function makeHost() {
 
     // Midway through ibm-3278 -> amber interpolation (presTime = 2.5)
     orch.tick(1.0);
-    assert.strictEqual(host.getState().aspect, '16:9');
+    assert.strictEqual(host.getState().aspect, 'fit-browser');
     assert(host.getState().params.tintR > 0.5 && host.getState().params.tintR < 0.7);
 
     // Complete handoff at presTime = 3.5 reveals controls
