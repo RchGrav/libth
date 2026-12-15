@@ -1,5 +1,17 @@
 // Runs in an isolated worker. A batch yields through a message, so a full
 // page cannot end discovery and edits can arrive between batches.
+// Preserve offsets in the original string for highlighting.
+function thFold(text, offsets) {
+    let s='', i=0;
+    for (const c of text) {
+        const v=/[\p{P}]/u.test(c) ? '' : /\s/u.test(c) ? (s.endsWith(' ')?'':' ') : c.toLowerCase();
+        if (offsets) for (let j=0;j<v.length;j++) offsets.push(i);
+        i+=c.length;
+        s+=v;
+    }
+    if (offsets) offsets.push(i);
+    return s;
+}
 function thSearchWorker() {
     const beat = 62500000, decode = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
     const channel = new MessageChannel();
@@ -28,9 +40,10 @@ function thSearchWorker() {
     }
     function refine(r, common) {
         r.depth=common;
+        const folded=common<query.length?thFold(r.text):"";
         for (let i=common;i<query.length;) {
             i+=query.codePointAt(i)>0xffff?2:1;
-            if (!r.text.includes(query.slice(0,i))) break;
+            if (!folded.includes(query.slice(0,i))) break;
             r.depth=i;
         }
     }
@@ -305,7 +318,7 @@ function thSearchWorker() {
             edge=0;
             const step=(key.endsWith('Up')?-1:1)*(key.startsWith('Page')?height:1);
             target=matches[Math.max(0,Math.min(matches.length-1,i+step))];
-        } else if (key===' ') {
+        } else if (key==='Insert') {
             const item=d.hit||matches[i];
             if (item) {
                 const terms=profile(item.text);

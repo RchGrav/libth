@@ -19,7 +19,7 @@ use crate::{Error, Result};
 
 const MARKUP: &str = include_str!("../../web/player.html");
 pub use super::player::{parse_views, ALL as VIEWS_ALL, CLASSIC as VIEW_CLASSIC, STUDIO as VIEW_STUDIO,
-                        TERMINAL as VIEW_TERMINAL, WIDE as VIEW_WIDE};
+                        TERMINAL as VIEW_TERMINAL, WIDE as VIEW_WIDE, LCD as VIEW_LCD};
 use super::player::{views, write_scripts};
 
 /// Bitmask constants for visible HTML player controls.
@@ -31,6 +31,9 @@ pub const HTML_CTRL_FONT_SIZE: u32 = 1 << 4;
 pub const HTML_CTRL_TIME: u32 = 1 << 5;
 pub const HTML_CTRL_CRT: u32 = 1 << 6;
 pub const HTML_CTRL_ALL: u32 = 0x7f;
+/// Optional modules outside the visible controls mask.
+pub const HTML_STREAM: u32 = 128;
+pub const HTML_NO_POINTER: u32 = 256;
 
 /// Initial playback, control visibility, CRT, and presentation metadata for HTML export.
 #[derive(Clone)]
@@ -372,19 +375,36 @@ impl Recording {
         self.export_page(what, opts, Some(archive), out)
     }
 
-    fn export_page<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions, mut archive: Option<&mut Reader<S>>, out: &mut dyn Write) -> Result<()> {
+    fn export_page<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions, archive: Option<&mut Reader<S>>, out: &mut dyn Write) -> Result<()> {
+        self.export_chapter(what, opts, archive, (0, 1, ""), out)
+    }
+
+    /// Write chapters sequentially to one output with identical player options and theme.
+    pub fn export_chapter<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions,
+        mut archive: Option<&mut Reader<S>>, chapter: (usize, usize, &str), out: &mut dyn Write) -> Result<()> {
+        let (index,count,name) = chapter;
+        if index >= count { return Err(Error::InvalidArg); }
+        let tag = if count > 1 { format!(" data-th-seg=\"{index}\"") } else { String::new() };
         let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
         let extra_end = archive.as_deref_mut().map(|a| a.committed_through_ns());
         let seg = extract_segment(self, what.range_ns, what.level, what.cols, extra_end)?;
         let seconds = |ns: u64| (ns - seg.origin) as f64 / 1e9;
         let theme = what.theme.pack_bytes();
 
-        write_page_open(out, what.page, what.title)?;
-        write_markup(out, what.crt, opts)?;
+        if index == 0 {
+            write_page_open(out, what.page, what.title)?;
+            write_markup(out, what.crt, opts)?;
+        }
 
-        io(write!(out, "<script type=\"application/json\" data-th-head>{{\"originMs\":{},\"from\":{},\"to\":{},\"theme\":\"", seg.origin / 1_000_000, seconds(seg.from), seconds(seg.to)))?;
-        io(base64(out, &theme))?;
-        io(out.write_all(b"\""))?;
+        io(write!(out, "<script type=\"application/json\" data-th-head{tag}>{{\"originMs\":{},\"from\":{},\"to\":{}", seg.origin / 1_000_000, seconds(seg.from), seconds(seg.to)))?;
+        if index == 0 {
+            io(out.write_all(b",\"theme\":\""))?;
+            io(base64(out, &theme))?;
+            io(out.write_all(b"\""))?;
+        }
+        if count > 1 || !name.is_empty() {
+            io(write!(out, ",\"agent\":{},\"reporting\":{},\"name\":{}", opts.agent_harness, opts.mouse_reporting, json_string(name)))?;
+        }
         if seg.clipped {
             io(out.write_all(b",\"clipped\":true"))?;
         }
@@ -395,43 +415,46 @@ impl Recording {
             }
             io(out.write_all(b"]"))?;
         }
-        let c = opts.controls & HTML_CTRL_ALL;
-        let speed = if opts.initial_speed.is_finite() { opts.initial_speed.clamp(-100.0, 100.0) } else { 1.0 };
-        io(write!(out, ",\"speed\":{speed},\"controls\":{c}"))?;
-        if let Some(font) = opts.initial_font {
-            if font == 0 {
-                io(out.write_all(b",\"font\":\"fit\""))?;
-            } else {
-                io(write!(out, ",\"font\":{}", font.clamp(8, 128)))?;
+        if index == 0 {
+            if what.crt && views(opts)? & VIEW_LCD != 0 { io(out.write_all(b",\"startLcd\":true"))?; }
+            let c = opts.controls & HTML_CTRL_ALL;
+            let speed = if opts.initial_speed.is_finite() { opts.initial_speed.clamp(-100.0, 100.0) } else { 1.0 };
+            io(write!(out, ",\"speed\":{speed},\"controls\":{c}"))?;
+            if let Some(font) = opts.initial_font {
+                if font == 0 {
+                    io(out.write_all(b",\"font\":\"fit\""))?;
+                } else {
+                    io(write!(out, ",\"font\":{}", font.clamp(8, 128)))?;
+                }
+            }
+            if opts.autoplay {
+                io(out.write_all(b",\"autoplay\":true"))?;
+            }
+            if opts.loop_playback {
+                io(out.write_all(b",\"loop\":true"))?;
+            }
+            if let Some(ref prof) = opts.crt_profile {
+                io(write!(out, ",\"crtProfile\":{}", json_string(prof)))?;
+            }
+            if let Some(ref params_json) = opts.crt_params_json {
+                io(write!(out, ",\"crtParams\":{}", safe_json_script(params_json)))?;
+            }
+            if let Some(ref vis) = opts.control_visibility {
+                io(write!(out, ",\"controlVisibility\":{}", json_string(vis)))?;
+            }
+            if let Some(ref aspect) = opts.aspect_ratio {
+                io(write!(out, ",\"aspect\":{}", json_string(aspect)))?;
+            }
+            if !opts.embed_filter {
+                io(out.write_all(b",\"filter\":false"))?;
             }
         }
-        if opts.autoplay {
-            io(out.write_all(b",\"autoplay\":true"))?;
-        }
-        if opts.loop_playback {
-            io(out.write_all(b",\"loop\":true"))?;
-        }
-        if let Some(ref prof) = opts.crt_profile {
-            io(write!(out, ",\"crtProfile\":{}", json_string(prof)))?;
-        }
-        if let Some(ref params_json) = opts.crt_params_json {
-            io(write!(out, ",\"crtParams\":{}", safe_json_script(params_json)))?;
-        }
-        if let Some(ref vis) = opts.control_visibility {
-            io(write!(out, ",\"controlVisibility\":{}", json_string(vis)))?;
-        }
-        if let Some(ref aspect) = opts.aspect_ratio {
-            io(write!(out, ",\"aspect\":{}", json_string(aspect)))?;
-        }
-        if !opts.embed_filter {
-            io(out.write_all(b",\"filter\":false"))?;
-        }
         io(out.write_all(b"}</script>\n"))?;
-        if let Some(ref pres_json) = opts.presentation_json {
+        if let Some(pres_json) = opts.presentation_json.as_ref().filter(|_| index == 0) {
             io(writeln!(out, "<script type=\"application/json\" data-th-presentation>{}</script>", safe_json_script(pres_json)))?;
         }
         for (start, record) in &seg.records {
-            io(write!(out, "<script type=\"application/octet-stream\" data-th-chunk=\"{}\">", start - seg.origin))?;
+            io(write!(out, "<script type=\"application/octet-stream\"{tag} data-th-chunk=\"{}\">", start - seg.origin))?;
             io(base64(out, record))?;
             io(out.write_all(b"</script>\n"))?;
         }
@@ -455,10 +478,11 @@ impl Recording {
                 Some(z) => ("zstd", z),
                 None => ("stored", block),
             };
-            io(write!(out, "<script type=\"application/octet-stream\" data-th-lines=\"{kind}\">"))?;
+            io(write!(out, "<script type=\"application/octet-stream\"{tag} data-th-lines=\"{kind}\">"))?;
             io(base64(out, &bytes))?;
             io(out.write_all(b"</script>\n"))?;
         }
-        write_scripts(out, opts)
+        if index + 1 == count { write_scripts(out, opts)?; }
+        Ok(())
     }
 }

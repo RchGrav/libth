@@ -15,6 +15,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     const crtProfiles = thCrtProfiles;
     const crt = crtProfiles ? thCrt(frame, canvas) || thGlass(frame) : null;
     const monitorCtl = crt ? thMonitor(root, stage, frame, () => { relayout(); controls?.sync(); }) : null;
+    const lcd=typeof thLcd==='function'?thLcd(root,stage,frame,canvas,()=>{relayout();controls?.sync();}):null;
     let controls;
     const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     const cssColor = (rgb) => '#' + rgb.toString(16).padStart(6, '0');
@@ -46,7 +47,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const f = targetF || (source && source.f), box = f && frame.getBoundingClientRect();
         if (!box || !box.width || !box.height) return null;
         let nx = (clientX - box.left) / box.width, ny = (clientY - box.top) / box.height;
-        if (monitorCtl) [nx, ny] = monitorCtl.unproject(nx, ny);
+        if (lcd?.active||crt?.on) [nx,ny]=thPlane(frame,clientX,clientY);
+        if (lcd?.active) [nx,ny]=lcd.invert(nx,ny);
         const [ux, uy] = crt && crt.on ? crt.screenUv(nx, ny) : [nx, ny], [px, py, pw, ph] = padBounds;
         return {col: Math.floor(((ux - px) / (pw || 1)) * f.cols), row: Math.floor(((uy - py) / (ph || 1)) * f.rows)};
     };
@@ -71,21 +73,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         size.value = key;
     }
 
-    const colors = new Map();
-    function color(value, def) {
-        if (value === 0) return def;
-        if (value <= 256) return palette[value - 1];
-        let css = colors.get(value);
-        if (!css) {
-            if (colors.size > 4096) colors.clear();
-            colors.set(value, css = cssColor(value - 257));
-        }
-        return css;
-    }
-
-    const fonts = '"Iosevka Term", "DejaVu Sans Mono", "Cascadia Mono", Consolas, Menlo, ' +
-        '"Liberation Mono", "Noto Sans Mono", "Symbols Nerd Font Mono", "Noto Sans Symbols 2", ' +
-        '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", monospace';
+    const color=thColors(()=>palette,cssColor);
+    const fonts=thFonts;
     ctx.font = '100px ' + fonts;
     const cellRatio = ctx.measureText('M').width / 120;
     const fill = (x0, y0, x1, y1) => ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
@@ -94,6 +83,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
 
     function bounds() {
         const sw = stage.clientWidth, sh = stage.clientHeight;
+        if(lcd?.active) return lcd.layout(sw,sh);
         return monitorCtl ? monitorCtl.layout(sw, sh, crtCtl.getAspect(), crt.on, crtCtl.hasMonitorBody(),
             crtCtl.getProfile(), crt.getParams().power) : {width: sw, height: sh, fitW: sw, fitH: sh};
     }
@@ -202,24 +192,35 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         });
         lastCursorBox = [left, top, left + width, top + height];
         lastCursorShown = !cursor.hidden;
-        if (crt) crt.draw(lastCursorBox, lastCursorShown, dtSec);
+        if (lcd?.active) lcd.draw(lastCursorBox,lastCursorShown);
+        else if (crt) crt.draw(lastCursorBox, lastCursorShown, dtSec);
     }
 
+    const timeline=thTimeline(root,head,goToChapter);
+    const pointer=typeof thPointer==='function'?thPointer(root,frame,()=>update(0)):null;
+    function goToChapter(i) {
+        if (!Number.isInteger(i)||!timeline.list[i]||liveSource) return false;
+        search.resume();
+        if (!loadSegmentData(i,null)) return false;
+        timeline.notify();
+        return true;
+    }
     const search = typeof thSearch === 'undefined' ? thNoSearch() : thSearch(root, stage, frame, () => ({
-        f: source.f, lines, rec: recording, at: segFrom + elapsed, start: segFrom, end: segTo,
-        place: lines ? lines.place(segFrom + elapsed, recording?.starts || []) : {at: segFrom + elapsed, lines: false},
+        f: source.f, lines, rec: recording, at: segFrom + (elapsed - timeline.offset), start: segFrom, end: segTo,
+        place: lines ? lines.place(segFrom + (elapsed - timeline.offset), recording?.starts || []) : {at: segFrom + (elapsed - timeline.offset), lines: false},
         smooth: elapsed < duration || clipped,
     }), () => update(0), (at) => {
         stop();
-        elapsed = Math.max(0, Math.min(duration, at - segFrom));
+        elapsed = Math.max(0, Math.min(duration, timeline.offset + (at - segFrom)));
         update(0);
     }, fail);
-    const originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
+    let originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
     thWheel(stage, frame, () => liveSource ? [null, null] : [source?.f, source === lines ? lines : recording?.history],
         () => update(0), fail);
 
     function update(dtSec) {
         if (liveSource) {
+            pointer?.paint(null);
             source = liveSource;
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
             thTerminalModes(root, source.f.extra, false, originalAgent, originalMouse);
@@ -229,7 +230,9 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             time.value = 'LIVE';
             return;
         }
-        const at = segFrom + elapsed;
+        const next=timeline.single?timeline.index:timeline.locate(elapsed), changed=next!==timeline.index;
+        if (changed&&!loadSegmentData(next,null,true)) throw Error('Missing chapter');
+        const at = segFrom + (elapsed - timeline.offset);
         const place = lines ? lines.place(at, recording ? recording.starts : []) : {lines: false, at};
         source = place.lines ? lines : recording;
         size.disabled = source !== lines;
@@ -244,10 +247,15 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         }
         thScrollBar(root);
         const original = source;
+        if(!place.lines) controls?.geometry(source.f.cols*cellRatio/source.f.rows);
         source = search.paint(source);
         draw();
         drawCursor(dtSec || 0);
         source = original;
+        const mouse=recording&&!root.hasAttribute('data-search')&&!place.lines
+            ? recording.mouseSlice?.at(Math.max(0,at-(recording.index/1e9+recording.slice*15))) : null;
+        pointer?.paint(mouse,source.f,padBounds,crt,lcd?.active?lcd:null);
+        if (changed) timeline.notify();
         seek.value = elapsed;
         seek.style.setProperty('--pos', (duration ? 100 * elapsed / duration : 0) + '%');
         time.value = thFormatTimePair(elapsed, duration, jog.rate());
@@ -256,7 +264,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
 
     function makeOrchestratorHost() {
         return {
-            search: search.action, play: () => start(), pause: () => stop(),
+            chapter:goToChapter,search: search.action, play: () => start(), pause: () => stop(),
             setSpeed: (r) => jog.setRate(r, false),
             setJog: jog.drive,
             seekSec: (s) => { search.resume(); elapsed = Math.max(0, Math.min(duration, s)); update(0); },
@@ -287,6 +295,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             invalidateMonitor: () => { if (monitorCtl) monitorCtl.invalidate(); },
             onLayoutChanged: relayout,
             sync: () => controls?.sync(), close: () => controls?.close(),
+            timeline,goToChapter,pointer,lcd,
             monitor: monitorCtl, scene: c => controls.scene(c), views: () => controls.choices.slice(),
             setLiveSource: (src) => {
                 liveSource = src; root.dataset.live = src ? 'yes' : '';
@@ -295,7 +304,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             },
             renderLive: (src) => { source = src; update(0); ensureLoop(); },
             getPlaybackState: () => ({
-                playing, elapsed, duration, speed: jog.rate(), loop: loopPlayback,
+                chapter:timeline.index,playing, elapsed, duration, speed: jog.rate(), loop: loopPlayback,
                 orchestrating: Boolean(orchestrator && orchestrator.isActive()),
             }),
             orchestrate: (spec) => {
@@ -384,7 +393,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         });
     };
     function fitCols() {
-        const at = segFrom + elapsed;
+        const at = segFrom + (elapsed - timeline.offset);
         let w = 0;
         if (segWidths && segWidths.length) {
             w = segWidths[0][1];
@@ -434,50 +443,40 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         event.preventDefault();
     };
 
-    const Recording = thRecording(fzstd.decompress);
-    const segmentCache = new Map();
-    function loadSegmentData(idx, segMeta) {
+    const segment=thSegments(root,bytes);
+    function loadSegmentData(idx, segMeta, drawing=false) {
+        const meta=timeline.list[idx];
+        if (!meta) return false;
+        const {rec,ln}=segment(idx);
+        if (!rec && !ln) return false;
         search.reset(idx);
-        let entry = segmentCache.get(idx);
-        if (!entry) {
-            const blocks = new Map();
-            const sel = idx === 0 && !root.querySelector('[data-th-seg]')
-                ? '[data-th-chunk]' : `[data-th-chunk][data-th-seg="${idx}"]`;
-            for (const b of root.querySelectorAll(sel)) blocks.set(Number(b.dataset.thChunk), b);
-            const rec = blocks.size
-                ? new Recording([...blocks.keys()].sort((a, b) => a - b), (s) => bytes(blocks.get(s).textContent))
-                : null;
-            const lineSel = idx === 0 && !root.querySelector('[data-th-seg]')
-                ? '[data-th-lines]' : `[data-th-lines][data-th-seg="${idx}"]`;
-            const lb = root.querySelector(lineSel);
-            const ln = lb ? new (thLines())(lb.dataset.thLines === 'zstd' ? fzstd.decompress(bytes(lb.textContent)) : bytes(lb.textContent)) : null;
-            entry = {rec, ln};
-            segmentCache.set(idx, entry);
-        }
-        recording = entry.rec;
-        lines = entry.ln;
-        if (!recording && !lines) return false;
-        const meta = (head.segments && head.segments[idx]) || head;
+        timeline.enter(idx,!!segMeta);
+        recording=rec; lines=ln;
+        originalAgent=meta.agent===undefined?originalAgent:meta.agent?'yes':'no';
+        originalMouse=meta.reporting===undefined?originalMouse:meta.reporting?'on':'off';
         if (meta.theme) applyTheme(meta.theme);
-        segFrom = segMeta && segMeta.startSec != null ? (meta.from || 0) + Number(segMeta.startSec) : (meta.from || 0);
-        segTo = segMeta && segMeta.endSec != null ? (meta.from || 0) + Number(segMeta.endSec) : (meta.to || 0);
+        segFrom = meta.from + (segMeta?.startSec || 0);
+        segTo = segMeta?.endSec!=null?meta.from+Number(segMeta.endSec):meta.to;
         clipped = meta.clipped || segTo < meta.to;
         segWidths = meta.widths || [];
-        duration = Math.max(0, segTo - segFrom);
-        elapsed = 0; shown = null;
+        duration = segMeta?Math.max(0,segTo-segFrom):timeline.total;
+        if (!drawing) elapsed=timeline.offset;
+        shown = null;
         if (lines) resize();
         seek.max = duration;
         seek.disabled = speed.disabled = button.disabled = duration === 0;
         jog.setDisabled(duration === 0);
-        update(0);
+        if (!drawing) update(0);
         return true;
     }
 
     try {
         const hasStatic = loadSegmentData(0, null);
         if (hasStatic) status.hidden = true; else status.textContent = 'Waiting for stream…';
-        controls = thControls(root, monitorCtl, crt, crtCtl);
+        controls = thControls(root, monitorCtl, crt, crtCtl,lcd,relayout);
+        if(lcd&&!monitorCtl&&(!(Number(root.dataset.views)&1)||head.startLcd)) controls.scene({view:'lcd'});
         crtCtl.initFromHead();
+        if (source) update(0);
         crtCtl.registerPublicApi(crtCtl.createPublicApi());
         const presEl = root.querySelector('[data-th-presentation]');
         const presCfg = presEl ? JSON.parse(presEl.textContent) : (head.presentation || null);

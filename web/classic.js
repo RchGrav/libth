@@ -11,7 +11,7 @@ cases.set('classic', {
     bow: 19,
     bevel: 24,
     palette: ['e3dfce d5d1bf c4c0ae', '969280 999686 858170 615f57', 'fffbe8 d8d4c3 b8b4a4'],
-    front: ({ rect, path, vents, light, key }) =>
+    front: ({ rect, path, vents, light, key, control }) =>
         rect(160, 824, 680, 61, 13, 'wall') +
         rect(151, 835, 698, 42, 12, 'shell', '#635f53', 2) +
         path('M237 835L276 778H724L763 835Z', 'wall') +
@@ -23,13 +23,13 @@ cases.set('classic', {
         vents(69, 755, 24, 31, 9) +
         rect(612, 750, 225, 41, 7, 'rim') +
         rect(615, 752, 219, 36, 6, 'wall') +
-        key(633, 761, 34, 16) +
-        key(675, 761, 34, 16) +
-        key(741, 761, 34, 16) +
-        key(783, 761, 34, 16) +
+        control('previous',key(633, 761, 34, 16)) +
+        control('next',key(675, 761, 34, 16)) +
+        control('dimmer',key(741, 761, 34, 16)) +
+        control('brighter',key(783, 761, 34, 16)) +
         light(867, 770) +
         rect(891, 749, 47, 42, 6, 'lip') +
-        key(896, 753, 37, 32) +
+        control('power',key(896, 753, 37, 32)) +
         path('M914 760v8m-5-6a8 8 0 1 0 10 0', null, '#777366', 2),
     inset: 15.2,
     foot: ({ path }) =>

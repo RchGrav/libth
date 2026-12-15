@@ -26,7 +26,22 @@ impl Default for Candidates {
     }
 }
 
+pub(super) fn fold(text: &str) -> String {
+    let mut s = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !s.ends_with(' ') { s.push(' '); }
+        } else if !matches!(c, '!'..='#' | '%'..='*' | ','..='/' | ':' | ';' | '?' | '@' |
+            '['..=']' | '_' | '{' | '}' | '–' | '—' | '‘' | '’' | '“' | '”' | '…' | '。' | '，') {
+            s.extend(c.to_lowercase());
+        }
+    }
+    s
+}
+
 fn depth(text: &str, query: &str, mut common: usize) -> usize {
+    if common == query.len() { return common; }
+    let text = fold(text);
     for c in query[common..].chars() {
         let end = common + c.len_utf8();
         if !text.contains(&query[..end]) {
@@ -83,6 +98,7 @@ impl Candidates {
     /// Return true if an edit crosses a discarded prefix. The worker then
     /// starts a new outward traversal with the current selection and filters.
     pub fn refine(&mut self, query: String) -> bool {
+        let query = fold(&query);
         let common: usize = self
             .query
             .chars()
@@ -161,7 +177,7 @@ mod tests {
     #[test]
     fn broad_prefixes_release_their_text_at_the_thresholds() {
         for (broad, final_count, floor, retained) in
-            [(85, 50, 6, 50), (84, 50, 2, 84), (85, 51, 2, 85)]
+            [(85, 50, 5, 50), (84, 50, 2, 84), (85, 51, 2, 85)]
         {
             let mut c = cache(broad, final_count);
             assert!(!c.refine("test-c".into()));
@@ -173,8 +189,8 @@ mod tests {
             for bucket in &c.buckets[..c.floor] {
                 assert_eq!(bucket.capacity(), 0);
             }
-            assert_eq!(c.refine("test-".into()), floor == 6);
-            if floor < 6 {
+            assert_eq!(c.refine("test-".into()), floor == 5);
+            if floor < 5 {
                 assert_eq!(c.matches().len(), broad)
             }
         }

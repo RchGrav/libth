@@ -7,6 +7,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
     button.onclick = () => open ? close() : begin();
     const segments = new Intl.Segmenter(undefined,{granularity:'grapheme'});
     const meta=JSON.parse(root.querySelector('[data-th-head]').textContent);
+    meta.segments??=Array.from(root.querySelectorAll('[data-th-head]'),n=>JSON.parse(n.textContent));
     let quote=false;
     let worker, region, open=false, query='', generation=0, page, exact, height, segment=0, pending;
     let numbers=false, stamp=0, zone=0, wrap=false, source=false, going=null;
@@ -27,7 +28,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             region,place:place.at,lines:place.lines,smooth,mouse:root.dataset.mouseReporting==='on'};
     }
     function send(data) {
-        worker.postMessage({...data,height,generation:++generation,query});
+        worker.postMessage({...data,height,generation:++generation,query:thFold(query)});
     }
     function begin(cell) {
         if (!worker || cell) {
@@ -85,7 +86,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         } else if (key==='Enter') {
             if (page?.generation!==generation || (!page.done && !page.rows[page.index])) pending=keyEnter;
             else keyEnter();
-        } else if (key==='Escape') close();
+        } else if (key==='Escape'||key==='Ctrl-c') close();
         else if (key==='Ctrl-g') going='';
         else if (key==='Ctrl-w') wrap=!wrap;
         else if (key==='Ctrl-l') numbers=!numbers;
@@ -93,10 +94,11 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         else if (key==='Ctrl-t') stamp=(stamp+1)%3;
         else if (key==='Ctrl-u') zone=(zone+1)%3;
         else {
-            if (key==='Backspace') query=Array.from(query).slice(0,-1).join('');
+            if (key==='Delete'||(key==='Backspace'&&!query)) key='Ctrl-z';
+            else if (key==='Backspace') query=Array.from(query).slice(0,-1).join('');
             else if (key==='Ctrl-r') query='';
-            else if (key!==' ' && Array.from(key).length===1) query+=key;
-            else if (!['literal',' ','ArrowUp','ArrowDown','PageUp','PageDown','Home','End','Ctrl-z'].includes(key)) return false;
+            else if (Array.from(key).length===1) query+=key;
+            else if (!['literal','Insert','ArrowUp','ArrowDown','PageUp','PageDown','Home','End','Ctrl-z'].includes(key)) return false;
             send({key,hit});
         }
         redraw();
@@ -135,7 +137,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         else if (c.action==='search-close') close();
         else if (c.action==='search-type') {for (const ch of c.text||'') key(ch);}
         else if (c.action==='search-select') {pending=null;send({key:'goto',line:c.line});}
-        else key(c.key);
+        else key(c.key===' '?'Insert':c.key);
     }
     function cell(e) {
         const f=state().f;
@@ -158,12 +160,13 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         e.stopImmediatePropagation();
         e.preventDefault();
         if (type==='wheel') key(e.deltaY<0?'ArrowUp':'ArrowDown');
-        else if (mapping[y] && page?.generation===generation) key(' ',mapping[y]);
+        else if (mapping[y] && page?.generation===generation) key('Insert',mapping[y]);
         root.focus({preventScroll:true});
     },{capture:true,passive:false});
     frame.addEventListener('click',()=>root.focus({preventScroll:true}));
     root.addEventListener('keydown',e=>{
         if (e.metaKey||e.altKey||e.target!==root) return;
+        if (e.ctrlKey && e.key.toLowerCase()==='c' && window.getSelection()?.toString()) return;
         if (key(e.ctrlKey?'Ctrl-'+e.key.toLowerCase():e.key)) {
             e.preventDefault();e.stopImmediatePropagation();
         }
@@ -209,7 +212,10 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         }
         function write(y,text,item,selected) {
             let x=left;
-            const first=query && item ? text.indexOf(query,text.length-item.text.length) : -1;
+            const offsets=[], needle=thFold(query);
+            const start=needle&&item?thFold(item.text,offsets).indexOf(needle):-1;
+            const base=item?text.length-item.text.length:0;
+            const first=base+offsets[start], last=base+offsets[start+needle.length];
             for (const {segment:g,index} of segments.segment(text)) {
                 const wide=/[\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\uff01-\uff60]/u.test(g);
                 const w=wide?2:1;
@@ -220,7 +226,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
                 const i=y*f.cols+x;
                 cells[0][i]=glyphs.push(g)-1;
                 cells[3][i]=w<<12;
-                if (first>=0 && index>=first && index<first+query.length) cells[1][i]=223;
+                if (start>=0 && index>=first && index<last) cells[1][i]=223;
                 x+=w;
             }
             return y;
@@ -249,8 +255,8 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         if (issue) bar=' '+issue;
         if (issue) root.dataset.searchIssue=issue;
         else delete root.dataset.searchIssue;
-        const hints=absent?['Ctrl-F whole recording','Esc close']:
-            ['Exclusions '+(page?.examples||0),'Space exclude','Enter seek','Esc close'];
+        const hints=absent?['Ctrl-F whole recording','Ctrl-C close']:
+            ['Exclusions '+(page?.examples||0),'Ins hide','Del undo','Ctrl-C close','Enter seek'];
         for (const hint of hints) if (bar.length+2+hint.length<=right-left+1) bar+='  '+hint;
         write(bottom,bar);
         root.dataset.search=status;

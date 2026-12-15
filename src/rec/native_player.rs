@@ -27,6 +27,8 @@ pub enum PlayerKey {
     Ctrl(char),
     Enter,
     Backspace,
+    Insert,
+    Delete,
     Escape,
     Up,
     Down,

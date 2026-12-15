@@ -12,13 +12,13 @@ cases.set('wide', {
     bow: 13,
     bevel: 6,
     palette: ['fbf8f2 e9e6de d8d5ce', 'aca99f b6b2aa 9a978f 77746e', 'ffffff f0ede6 c9c5bf'],
-    front: ({ rect, path, repeat, light, key }) =>
+    front: ({ rect, path, repeat, light, key, control }) =>
         path('M78 596H922L952 693V722Q952 735 938 736Q500 757 62 736Q48 735 48 722V692Z', 'shell', '#928e87', 2) +
         path('M63 648L75 618H925L938 648Q500 673 63 648', 'wall') +
         path('M282 643Q282 691 353 691Q500 700 647 691Q718 691 718 643M355 692V744M645 692V744', null, '#9d9892', 1.6) +
-        repeat(4, (i) => key(415 + 35 * i, 663, 22, 9, 4)) +
+        repeat(4, (i) => control(['previous','dimmer','brighter','next'][i],key(415 + 35 * i, 663, 22, 9, 4))) +
         light(564, 667) +
-        key(591, 661, 39, 12, 6) +
+        control('power',key(591, 661, 39, 12, 6)) +
         path('M452 656l6-3v6zM496 656l-6-3v6zM610 650v6m-4-4a5 5 0 1 0 8 0', null, '#807c76', 1.5) +
         path(
             'M0 31Q0 12 21 11Q500 -9 979 11Q1000 12 1000 31L997 614Q997 633 978 634Q500 655 22 634Q3 633 3 614Z',

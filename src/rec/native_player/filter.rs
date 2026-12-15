@@ -1,7 +1,7 @@
 //! Optional embedded interactive log filter for `NativePlayer` (`th::search::Search`).
 //!
 //! When compiled with `feature = "log-filter"` (on by default), embeds incremental
-//! outward substring search, per-region spatial history filtering, and `Space`
+//! outward substring search, per-region spatial history filtering, and `Insert`
 //! FNV-1a Sørensen–Dice word-profile exclusions (`Ctrl-Z` undo, `Enter` sub-beat jump).
 //! When built with `--no-default-features`, compiles to a zero-overhead no-op stub.
 
@@ -154,7 +154,7 @@ mod imp {
         pub fn handle_key(&mut self, key: PlayerKey) -> Result<Option<FilterOutcome>> {
             let Some(ref mut s) = self.search else { return Ok(None) };
             match key {
-                PlayerKey::Escape => {
+                PlayerKey::Escape | PlayerKey::Ctrl('c') => {
                     self.search = None;
                     return Ok(Some(FilterOutcome::Closed));
                 }
@@ -178,11 +178,11 @@ mod imp {
                     })?;
                     return Ok(Some(FilterOutcome::Redraw));
                 }
-                PlayerKey::Char(' ') => {
+                PlayerKey::Insert => {
                     self.generation += 1;
                     s.edit(self.query.clone(), Action::Exclude(None), self.height, self.generation)?;
                 }
-                PlayerKey::Ctrl('z') => {
+                PlayerKey::Ctrl('z') | PlayerKey::Delete => {
                     self.generation += 1;
                     s.edit(self.query.clone(), Action::Undo, self.height, self.generation)?;
                 }
@@ -192,9 +192,9 @@ mod imp {
                     s.edit(self.query.clone(), Action::Clear, self.height, self.generation)?;
                 }
                 PlayerKey::Backspace => {
-                    self.query.pop();
+                    let action = if self.query.pop().is_none() { Action::Undo } else { Action::Update };
                     self.generation += 1;
-                    s.edit(self.query.clone(), Action::Update, self.height, self.generation)?;
+                    s.edit(self.query.clone(), action, self.height, self.generation)?;
                 }
                 PlayerKey::Up | PlayerKey::Down | PlayerKey::PageUp | PlayerKey::PageDown => {
                     let backwards = matches!(key, PlayerKey::Up | PlayerKey::PageUp);
@@ -267,7 +267,7 @@ mod imp {
             };
             let mode = if self.region.is_some() { "History" } else { "Filter" };
             let bar = format!(
-                " {mode}: {}  ({} matches, {} excl) [{status}]{issue_txt}  Space:excl Ctrl-Z:undo Enter:seek Esc:close",
+                " {mode}: {}  ({} matches, {} excl) [{status}]{issue_txt}  Ins hide  Del undo  Enter seek  Ctrl-C close",
                 self.query, page.info.count, page.info.examples,
             );
             write_overlay_row(state, buf, bottom, (left, right), &bar, Color::indexed(231), Color::indexed(24))?;

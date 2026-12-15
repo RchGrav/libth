@@ -8,7 +8,8 @@ pub const TERMINAL: u32 = 1;
 pub const CLASSIC: u32 = 2;
 pub const STUDIO: u32 = 4;
 pub const WIDE: u32 = 8;
-pub const ALL: u32 = TERMINAL | CLASSIC | STUDIO | WIDE;
+pub const LCD: u32 = 16;
+pub const ALL: u32 = TERMINAL | CLASSIC | STUDIO | WIDE | LCD;
 
 /// Parse the same display selection in both command-line exporters.
 pub fn parse_views(list: &str) -> Option<u32> {
@@ -21,6 +22,7 @@ pub fn parse_views(list: &str) -> Option<u32> {
             "classic" => CLASSIC,
             "studio" => STUDIO,
             "wide" => WIDE,
+            "lcd" => LCD,
             _ => return None,
         };
         Some(mask | bit)
@@ -48,8 +50,11 @@ pub fn write_scripts(out: &mut dyn Write, opts: &HtmlOptions) -> Result<()> {
     if opts.embed_filter {
         frames.push(asset!("filter"));
     }
+    if opts.controls & super::html::HTML_STREAM != 0 { frames.push(asset!("live")); }
+    if opts.controls & super::html::HTML_NO_POINTER == 0 { frames.push(asset!("pointer")); }
     frames.push(asset!("core"));
-    if mask != TERMINAL {
+    if mask & LCD != 0 { frames.push(asset!("lcd")); }
+    if mask & (CLASSIC | STUDIO | WIDE) != 0 {
         frames.push(asset!("crt"));
         for (flag, src) in [
             (CLASSIC, asset!("classic")),
@@ -67,7 +72,10 @@ pub fn write_scripts(out: &mut dyn Write, opts: &HtmlOptions) -> Result<()> {
     let inflate = include_str!("../../web/fzstd.js");
     write!(
         out,
-        "<script>\n(()=>{{function decoder(self,module,define){{\n{inflate}\nreturn self.fzstd}}\nconst packed='"
+        "<!-- On th:ready, event.detail is the player. Try player.setScene({{view:'lcd',osd:false}}) if getViews() includes lcd.
+Use getViews(), getChapters(), goToChapter(0), seek(seconds), play(), pause(), orchestrate(spec).
+Listen for th:chapter and th:control on the section. Cancel th:control to replace its action. -->
+<script>\n(()=>{{function decoder(self,module,define){{\n{inflate}\nreturn self.fzstd}}\nconst packed='"
     )
     .map_err(|_| Error::Io)?;
     base64(out, &frames.concat()).map_err(|_| Error::Io)?;

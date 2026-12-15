@@ -2573,3 +2573,50 @@ splines (`Playhead::mouse_at`, `th_play_mouse`, `recording.mouseAt`),
 preventing cell-row overshoot on sharp turns and holding stationary across
 longer pauses and discrete clicks or wheel ticks at every playback speed
 from `-100x` to `+100x` (including `0.0001x`).
+
+### A39. Chaptered HTML, display controls and optional input modules
+
+A38 remains the recording and return channel format. A39 changes the
+export container and player. Several clips share one set of controls,
+theme and scripts. Rust callers write `Recording::export_chapter` in order,
+with `(index, count, name)`. C callers use `th_play_export_chapter_fd`
+with those three arguments after the A37 arguments. Use one output file
+and the same theme and player options throughout. Each call borrows one
+recording and its optional archive only for the call. The first call
+writes the opening markup and the last writes the scripts. Discard a
+partial file on error. The existing single-recording API still works.
+
+Indices start at zero and must be less than count. Each head gives the
+local time range and origin, widths, agent and mouse flags, and an optional
+JSON-escaped name. Empty names display as Chapter 1, Chapter 2 and so on.
+`data-th-seg` associates chunks and lines with the corresponding head.
+Chapter intervals are contiguous. A boundary belongs to the following
+chapter, and the last frame is reachable at the end of the timeline.
+Search and history use the active clip. Seeking, reverse playback, jog
+and loop use elapsed time across the full list.
+
+The LCD view adds bit 16 to A37. `all` now means 31. Only 16:9 LCD
+presets support automatic rotation. Manual pivot ranges from −90 to +90
+degrees on those stands. `osd` controls the text cue. CRT auto selection
+cuts between the available 4:3 and 16:9 cases. The display controls emit
+cancelable `th:control` events. Chapter changes emit `th:chapter`.
+
+The low seven controls bits keep their meanings. Bit 7 (`TH_HTML_STREAM`)
+includes the live client and mouse encoder. Bit 8 (`TH_HTML_NO_POINTER`)
+omits the trajectory and pointer overlay. The decoder can always read
+mouse-bearing chunks. These flags preserve the size of the options struct.
+
+The module costs below were measured from the source bytes before packing
+and the separate level-18 frames built by build.rs, before base64.
+
+| Module | Source bytes | Frame bytes |
+| --- | ---: | ---: |
+| LCD and its stylesheet | 14,604 | 5,619 |
+| Trajectory and pointer | 9,239 | 2,954 |
+| Mouse encoder and live client | 30,920 | 7,591 |
+
+Grouping moves for live display changes packet boundaries only. A discrete
+event flushes the pending motion in order. The archive still stores every
+retained event in its original beat. A38 assigns equal intervals within
+each beat to save the timing column. Event order and cells are exact.
+Individual sub-beat times and the path between cells are estimates.

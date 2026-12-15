@@ -63,11 +63,11 @@ and needs no Backmux installation.
 
 ```sh
 cargo run --locked --release --example th -- export session.th5 -o player.html --views all
-cargo run --locked --release --example th -- export session.th5 -o small.html --views terminal --no-filter
+cargo run --locked --release --example th -- export session.th5 -o small.html --views terminal --no-filter --no-pointer
 ```
 
 The default includes Terminal and Classic (4:3). Use `--aspect 16:9`
-for Wide, or select the exact set with `--views terminal,classic,studio,wide`.
+for Wide, or select the exact set with `--views terminal,classic,studio,wide,lcd`.
 Search and CRT artwork are separate compressed modules. Only the selected
 modules travel with the recording. Use `--no-crt` to start in Terminal
 when it is included.
@@ -93,7 +93,36 @@ followed by a handoff to the viewer.
 Rust callers can set `rec::html::HtmlOptions.views` to
 `VIEW_TERMINAL | VIEW_WIDE`. C callers can pass the equivalent
 `TH_VIEW_TERMINAL | TH_VIEW_WIDE` to `th_play_export_html_views_fd`.
-See [SPEC.md](SPEC.md) A37 for masks and camera ranges.
+See [SPEC.md](SPEC.md) A37 and A39 for masks and camera ranges.
+
+## Chapters and programmable controls
+
+```sh
+th export intro.th5 --chapter "Introduction" --clip demo.th5 --chapter "Walkthrough" \
+  --views terminal,lcd,studio --no-crt -o tour.html
+```
+
+Each input can have its own sibling `.thst` for reflow and search.
+The player loads one copy of its code and uses a single clock for all
+chapters. Search operates on the active chapter. The recording carries
+the original Format 6 events. Omit the pointer renderer with
+`--no-pointer`. Add `--stream` to use `attachStream` with your transport.
+The page makes no connection by itself.
+
+```js
+const player = THPlayer.first()
+player.setScene({view:'lcd', preset:'ark', mode:'transition', reveal:true, osd:false})
+const unbind = player.bind('power', () => {
+  player.goToChapter((player.getState().chapter + 1) % player.getChapters().length)
+})
+// Call unbind() to restore the power switch.
+```
+
+`getPointer()` reads the last sampled cell and interpolated position.
+`showPointer(false)` hides it. Listen for `th:ready`, `th:chapter` and
+`th:control` on the player section or an ancestor. A presentation can
+address a chapter with `{"at":3,"action":"chapter","index":1}`.
+See `examples/pointer.rs` for a reproducible pair of recordings.
 
 ## License
 

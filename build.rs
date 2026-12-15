@@ -16,6 +16,7 @@ fn bundle(name: &str, sources: &[&str]) {
     let style = match name {
         "core" => Some("web/controls.css"),
         "crt" => Some("web/housing.css"),
+        "lcd" => Some("web/lcd.css"),
         _ => None,
     };
     if let Some(path) = style {
@@ -35,10 +36,12 @@ fn main() {
     bundle("filter", &["search_worker", "search"]);
     bundle(
         "core",
-        &["jog", "shapes", "stream", "orchestrator", "controls", "player_crt"],
+        &["jog", "shapes", "timeline", "orchestrator", "controls", "player_crt"],
     );
+    bundle("live", &["mouse_link","stream", "live"]);
+    bundle("pointer", &["trajectory","pointer"]);
     bundle("crt", &["crt_profiles", "crt", "monitor", "monitor_svg"]);
-    for name in ["classic", "studio", "wide", "player"] {
+    for name in ["classic", "studio", "wide", "lcd", "player"] {
         bundle(name, &[name]);
     }
 }

@@ -185,18 +185,18 @@ fn native_player_shuttle_regional_wheel_and_in_memory_log_filter() {
         while Instant::now() < deadline {
             let _ = player.poll_filter();
             std::thread::sleep(Duration::from_millis(15));
-            // Exclude noisy "worker retry noise" line via Space, then check Enter jump!
+            // Exclude noisy "worker retry noise" line via Insert, then check Enter jump!
             let mut r = th::rec::native_player::StateAnsiRenderer::default();
             let ansi = String::from_utf8_lossy(&player.render_ansi(20, 80, &mut r).unwrap()).into_owned();
             if ansi.contains("[Ready]") {
                 break;
             }
         }
-        // Exclude first "worker retry noise" match via Space (Sørensen-Dice word profile!), then jump via Enter
+        // Exclude first "worker retry noise" match via Insert (Sørensen-Dice word profile!), then jump via Enter
         player.handle_key(PlayerKey::Home).unwrap();
         std::thread::sleep(Duration::from_millis(30));
         let _ = player.poll_filter();
-        player.handle_key(PlayerKey::Char(' ')).unwrap();
+        player.handle_key(PlayerKey::Insert).unwrap();
         std::thread::sleep(Duration::from_millis(40));
         let _ = player.poll_filter();
         player.handle_key(PlayerKey::Enter).unwrap();

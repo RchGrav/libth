@@ -234,6 +234,8 @@ fn dispatch_input(player: &mut NativePlayer, mut b: &[u8]) -> Result<PlayerActio
 }
 
 fn parse_one_key(b: &[u8]) -> (Option<PlayerKey>, usize) {
+    if b.starts_with(b"\x1b[2~") { return (Some(PlayerKey::Insert), 4); }
+    if b.starts_with(b"\x1b[3~") { return (Some(PlayerKey::Delete), 4); }
     if b.starts_with(b"\x1b[A") { return (Some(PlayerKey::Up), 3); }
     if b.starts_with(b"\x1b[B") { return (Some(PlayerKey::Down), 3); }
     if b.starts_with(b"\x1b[C") { return (Some(PlayerKey::Right), 3); }

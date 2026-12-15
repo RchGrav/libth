@@ -139,6 +139,7 @@ impl Worker {
             }
             return;
         };
+        let q = super::candidates::fold(&q);
         self.info.generation = generation;
         self.height = height;
         if !matches!(action, Action::Update) || q != self.candidates.query() || self.restart {

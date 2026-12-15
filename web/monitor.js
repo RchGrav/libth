@@ -10,6 +10,7 @@ function thMonitor(root, stage, frame, resize) {
     stage.prepend(shadow, body);
     let model,
         yaw = 0,
+        tilt = 0,
         zoom = 0,
         front,
         side,
@@ -34,15 +35,18 @@ function thMonitor(root, stage, frame, resize) {
     const repeat = (n, fn) => Array.from({ length: n }, (_, i) => fn(i)).join('');
     const light = (x, y) =>
         `<circle data-led cx="${x}" cy="${y}" r="4" fill="#cffa72" stroke="#51613b" style="filter:drop-shadow(0 0 5px #c6ff56)"/>`;
+    const control = (id, content, dial=false) =>
+        `<g data-hw="${id}" role="${dial?'slider':'button'}" aria-label="${id}" tabindex="0">${content}</g>`;
     const key = (x, y, w, h, r = 4) =>
         rect(x - 1, y - 1, w + 2, h + 3, r + 1, '#302d2a', '#fff7') + rect(x, y, w, h, r, 'key');
     const vents = (x, y, n, h, step = 10) =>
         repeat(n, (i) => rect(x + i * step, y, step * 0.48, h, 2, '#151619', '#fff3', 1.3));
     const svg = (w, h, s) => `<svg aria-hidden="true" viewBox="0 0 ${w} ${h}" width="100%" height="100%">${s}</svg>`;
-    const tools = { path, rect, repeat, light, key, vents };
+    const tools = { path, rect, repeat, light, key, vents, control };
     function show(name, profile, power) {
         const powered = power > 0.01,
-            key = [name, profile, powered].join();
+            key = [name, profile].join();
+        body.toggleAttribute('data-off',!powered);
         if (key === lastKey) return;
         lastKey = key;
         pose = null;
@@ -114,6 +118,7 @@ function thMonitor(root, stage, frame, resize) {
             body.insertAdjacentHTML('beforeend', svg(d, h, model.foot(tools)));
             foot = body.lastChild;
         }
+        front.firstChild.removeAttribute('aria-hidden');
         front.append(glass);
         glass.append(frame);
         Object.assign(glass.style, {
@@ -127,7 +132,7 @@ function thMonitor(root, stage, frame, resize) {
     }
     function place() {
         if (!model) return;
-        const signature = [stage.clientWidth, stage.clientHeight, zoom, yaw].join();
+        const signature = [stage.clientWidth, stage.clientHeight, zoom, yaw, tilt].join();
         if (pose?.signature === signature) return pose;
         const { height: h, depth: d, w, h: gh, y } = model;
         const a = (Math.abs(yaw) * Math.PI) / 180,
@@ -147,7 +152,7 @@ function thMonitor(root, stage, frame, resize) {
         Object.assign(body.style, {
             width: scale * 1000 + 'px',
             height: scale * h + 'px',
-            transform: `translate(-50%,-50%) translate(${dx * scale}px,${dy * scale}px) perspective(${dist * scale}px) rotateY(${yaw}deg)`,
+            transform: `translate(-50%,-50%) translate(${dx * scale}px,${dy * scale}px) perspective(${dist * scale}px) rotateY(${yaw}deg) rotateX(${tilt}deg)`,
         });
         Object.assign(side.style, { width: d / 10 + '%', left: yaw > 0 ? '0' : '100%', transform: 'rotateY(90deg)' });
         side.style.visibility = back > edge ? 'visible' : 'hidden';
@@ -205,15 +210,17 @@ function thMonitor(root, stage, frame, resize) {
     stage.addEventListener('pointerdown', (e) => {
         if (root.dataset.live || !model || e.button || root.hasAttribute('data-search') || !body.contains(e.target))
             return;
-        drag = [e.clientX, yaw];
+        if (e.target.closest('[data-hw]')) return;
+        drag = [e.clientX, yaw, e.clientY, tilt, body.offsetWidth, body.offsetHeight];
     });
     stage.addEventListener('pointermove', (e) => {
         if (!drag || !(e.buttons & 1)) return;
         if (!stage.hasPointerCapture(e.pointerId)) {
-            if (Math.abs(e.clientX - drag[0]) < 5) return;
+            if (Math.hypot(e.clientX-drag[0],e.clientY-drag[2]) < 3) return;
             stage.setPointerCapture(e.pointerId);
         }
-        camera(zoom, drag[1] + (100 * (e.clientX - drag[0])) / stage.clientWidth);
+        tilt=Math.max(-12,Math.min(12,drag[3]-60*(e.clientY-drag[2])/drag[5]));
+        camera(zoom, drag[1] + 140*(e.clientX-drag[0])/drag[4]);
     });
     stage.onpointerup =
         stage.onpointercancel =
@@ -225,11 +232,7 @@ function thMonitor(root, stage, frame, resize) {
     $('[data-zoom]').oninput = (e) => camera(+e.target.value, yaw);
     $('[data-home]').onclick = () => camera(0, 0, 0.36);
     $('[data-fit]').onclick = () => camera(1, 0, 0.36);
-    function unproject(u, v) {
-        const k = pose?.perspective || 0,
-            t = (u * (1 - k)) / (1 + k - 2 * k * u);
-        return [t, 0.5 + ((v - 0.5) * (1 + k * (2 * t - 1))) / (1 - Math.abs(k))];
-    }
+    thHardware(root,body);
     function layout(sw, sh, aspect, on, housing, profile, power = 1) {
         const useBody = on && housing && aspect !== 'fit-browser';
         show(useBody ? selected : null, profile, power);
@@ -246,9 +249,9 @@ function thMonitor(root, stage, frame, resize) {
         return { width, height, fitW: width, fitH: height };
     }
     return {
-        camera,
-        layout,
-        unproject,
+        camera,layout,
+        get tilt(){return tilt;},
+        set tilt(v){tilt=Math.max(-12,Math.min(12,v));},
         names,
         select(name) {
             if (cases.has(name)) selected = name;
@@ -288,5 +291,60 @@ function thGlass(frame) {
         setExternalHousing() {},
         draw() {},
         needsContinuousRender: () => false,
+    };
+}
+
+// Events bubble from the player section so an embedded presentation can remap any control.
+function thHardware(root,body) {
+    const hw=e=>e.target.closest('[data-hw]');
+    const emit=detail=>root.dispatchEvent(new CustomEvent('th:control',{detail,bubbles:true,cancelable:true}));
+    const max=id=>id==='vsyncDrift'?1:2;
+    function adjust(el,v) {
+        const id=el.dataset.hw;
+        const value=Math.max(0,Math.min(max(id),v));
+        el.setAttribute('aria-valuenow',value.toFixed(2));
+        el.style.transform='rotate('+((value/max(id)-.5)*260)+'deg)';
+        if(emit({id,value})) root.thPlayer.setParams({[id]:value});
+    }
+    function press(el){
+        const id=el.dataset.hw,api=root.thPlayer,s=api.getState();
+        if(!emit({id})) return;
+        switch(id){
+        case 'power': api.setParams({power:s.crtParams.power>.5?0:1},.36); break;
+        case 'brighter': case 'dimmer':
+            api.setParams({brightness:Math.max(0,Math.min(2,s.crtParams.brightness+(id==='dimmer'?-.1:.1)))}); break;
+        case 'play': s.playing?api.pause():api.play();break;
+        case 'fit':api.setScene({zoom:s.zoom>=.99?0:1,duration:.35});break;
+        case 'reset':api.setProfile(s.profile);break;
+        case 'previous':case 'next':{
+            const d=id==='next'?1:-1;
+            if(api.getChapters().length>1) api.goToChapter(s.chapter+d);
+            else {api.seek(s.elapsed+5*d);if(s.playing)api.play();}
+        }}
+    }
+    let drag;
+    body.addEventListener('pointerdown',e=>{
+        const el=hw(e);
+        if(!el||e.button||el.getAttribute("role")!=='slider')return;
+        e.preventDefault();
+        drag={el,x:e.clientX,y:e.clientY,v:root.thPlayer.getState().crtParams[el.dataset.hw]};
+        el.setPointerCapture(e.pointerId);
+    });
+    body.addEventListener('pointermove',e=>{
+        if(!drag)return;
+        const {el,x,y,v}=drag;
+        adjust(el,v+(e.clientX-x+y-e.clientY)*max(el.dataset.hw)/160);
+    });
+    body.addEventListener('lostpointercapture',()=>drag=null);
+    body.onclick=e=>{const el=hw(e);if(el&&el.getAttribute("role")!=='slider')press(el);};
+    body.onkeydown=e=>{
+        const el=hw(e);
+        if(!el)return;
+        const id=el.dataset.hw;
+        if(el.getAttribute("role")==='slider'&&e.key.startsWith('Arrow'))
+            adjust(el,root.thPlayer.getState().crtParams[id]+(['ArrowUp','ArrowRight'].includes(e.key)?.05:-.05));
+        else if(e.key==='Enter'||e.key===' ')press(el);
+        else return;
+        e.preventDefault();e.stopPropagation();
     };
 }

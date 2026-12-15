@@ -75,6 +75,7 @@ function thPlayerController(env) {
 
     function applyProfile(id, customParams, durationSec) {
         if (!crt || !crtProfiles) return;
+        hooks.lcd?.show(false);
         const nextId = !terminal && id === 'modern' ? 'classic' : crtProfiles.canonicalId(id) || 'classic';
         currentProfileId = nextId;
         const resolved = customParams ? crtProfiles.mergeParams(crtProfiles.resolveProfile(nextId), customParams)
@@ -225,130 +226,23 @@ function thPlayerController(env) {
     }
     syncChrome();
 
-    function cellFromPointer(event) {
-        const f = hooks.currentFrame();
-        if (!f) return null;
-        if (typeof root._thCellAt === 'function') {
-            const pos = root._thCellAt(event.clientX, event.clientY, f);
-            if (!pos || pos.col < 0 || pos.col >= f.cols || pos.row < 0 || pos.row >= f.rows) return null;
-            return pos;
-        }
-        const box = frame.getBoundingClientRect();
-        if (!box.width || !box.height) return null;
-        const nx = (event.clientX - box.left) / box.width;
-        const ny = (event.clientY - box.top) / box.height;
-        const [ux, uy] = crt && crt.on ? crt.screenUv(nx, ny) : [nx, ny];
-        const col = Math.floor(ux * f.cols);
-        const row = Math.floor(uy * f.rows);
-        if (col < 0 || col >= f.cols || row < 0 || row >= f.rows) return null;
-        return {col, row};
-    }
-
     function attachStream(options) {
-        if (typeof thStream === 'undefined') throw new Error('thStream module unavailable');
-        if (streamSession) streamSession.detach();
-        const opts = options || {};
-        const client = thStream.createClient(fzstd.decompress);
-        const emit = (pkt, meta) => { if (pkt && typeof opts.onInput === 'function') opts.onInput(pkt, meta); };
-        let draggingBtn = -1;
-        const disposers = [];
-        const listen = (el, ev, fn, cfg) => {
-            el.addEventListener(ev, fn, cfg);
-            disposers.push(() => el.removeEventListener(ev, fn, cfg));
-        };
-
-        hooks.setLiveSource(client.source);
-        if (opts.sendHello !== false) {
-            const f = client.source.f;
-            emit(thStream.encodeClientHello({
-                wantBootstrap: opts.wantBootstrap !== false,
-                readonly: Boolean(opts.readonly),
-                rows: f.rows,
-                cols: f.cols,
-            }), {type: 'hello'});
-        }
-
-        if (!opts.readonly && opts.captureKeyboard !== false) {
-            listen(root, 'keydown', (e) => {
-                if (e.target !== root && e.target !== document.body) return;
-                if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return;
-                const pkt = thStream.encodeKeyInput(e.key, e);
-                if (pkt) {
-                    e.preventDefault();
-                    e.stopImmediatePropagation();
-                    emit(pkt, {type: 'key', key: e.key});
-                }
-            }, true);
-            listen(root, 'paste', (e) => {
-                const txt = e.clipboardData && e.clipboardData.getData('text');
-                if (txt) {
-                    e.preventDefault();
-                    emit(thStream.encodePasteInput(txt), {type: 'paste', text: txt});
-                }
-            });
-        }
-
-        if (!opts.readonly && opts.captureMouse !== false) {
-            listen(frame, 'mousedown', (e) => {
-                root.focus({preventScroll: true});
-                if (!opts.alwaysMouse && !client.mouseReporting()) return;
-                const cell = cellFromPointer(e);
-                if (!cell) return;
-                e.preventDefault();
-                draggingBtn = e.button;
-                emit(thStream.encodeMouseInput('press', cell.col, cell.row, e.button, e), {type: 'mouse', kind: 'press', ...cell});
-            });
-            listen(window, 'mousemove', (e) => {
-                if (draggingBtn < 0) return;
-                const cell = cellFromPointer(e);
-                if (!cell) return;
-                emit(thStream.encodeMouseInput('drag', cell.col, cell.row, draggingBtn, e), {type: 'mouse', kind: 'drag', ...cell});
-            });
-            listen(window, 'mouseup', (e) => {
-                if (draggingBtn < 0) return;
-                const btn = draggingBtn;
-                draggingBtn = -1;
-                const cell = cellFromPointer(e) || {col: 0, row: 0};
-                emit(thStream.encodeMouseInput('release', cell.col, cell.row, btn, e), {type: 'mouse', kind: 'release', ...cell});
-            });
-            listen(frame, 'wheel', (e) => {
-                if (!opts.alwaysMouse && !client.mouseReporting()) return;
-                const cell = cellFromPointer(e);
-                if (!cell || !e.deltaY) return;
-                e.preventDefault();
-                e.stopImmediatePropagation();
-                const kind = e.deltaY < 0 ? 'wheelUp' : 'wheelDown';
-                emit(thStream.encodeMouseInput(kind, cell.col, cell.row, 0, e), {type: 'mouse', kind, ...cell});
-            }, {capture: true, passive: false});
-        }
-
-        streamSession = {
-            client,
-            feed(bytes) {
-                const evs = client.feed(bytes);
-                hooks.renderLive(client.source);
-                return evs;
-            },
-            sendKey: (key, mods) => emit(thStream.encodeKeyInput(key, mods), {type: 'key', key}),
-            sendMouse: (kind, col, row, btn, mods) => emit(thStream.encodeMouseInput(kind, col, row, btn, mods), {type: 'mouse', kind, col, row}),
-            sendPaste: (text) => emit(thStream.encodePasteInput(text), {type: 'paste'}),
-            sendResize: (rows, cols) => emit(thStream.encodeResizeInput(rows, cols), {type: 'resize', rows, cols}),
-            sendRaw: (raw) => emit(thStream.encodeRawInput(raw), {type: 'raw'}),
-            detach() {
-                for (const fn of disposers) fn();
-                disposers.length = 0;
-                if (streamSession === this) {
-                    streamSession = null;
-                    hooks.setLiveSource(null);
-                }
-            },
-        };
-        return streamSession;
+        streamSession?.detach();
+        return streamSession=thLive(env,options,()=>{streamSession=null;});
     }
 
     function createPublicApi() {
         return {
             element: root,
+            getChapters:()=>hooks.timeline.chapters.map(c=>({...c})),
+            goToChapter:hooks.goToChapter,
+            getPointer:()=>hooks.pointer?.sample()||null,
+            showPointer:hooks.pointer?.set,
+            bind:(id,fn)=>{
+                const listener=e=>{if(e.detail.id===id){e.preventDefault();fn(e.detail);}};
+                root.addEventListener('th:control',listener);
+                return ()=>root.removeEventListener('th:control',listener);
+            },
             play: () => hooks.play(),
             pause: () => hooks.pause(),
             seek: (sec) => hooks.seek(sec),
@@ -395,12 +289,16 @@ function thPlayerController(env) {
                 aspect: currentAspect,
                 monitorBody: Boolean(monitorBody && crt && crt.on && currentAspect !== 'fit-browser'),
                 crtParams: crt ? crt.getParams() : null,
-                view: crt?.on ? monitor.view : 'terminal', angle: monitor?.yaw || 0, zoom: monitor?.zoom || 0,
+                view: hooks.lcd?.active?'lcd':crt?.on ? monitor.view : 'terminal',
+                tilt: hooks.lcd?.active?hooks.lcd.info().tilt:monitor?.tilt||0,
+                angle: hooks.lcd?.active?hooks.lcd.info().angle:monitor?.yaw||0,
+                zoom: hooks.lcd?.active?hooks.lcd.info().zoom:monitor?.zoom||0,
+                lcd: hooks.lcd?.active?hooks.lcd.info():undefined,
                 streaming: Boolean(streamSession),
             }),
             orchestrate: (spec) => hooks.orchestrate(spec),
             takeControl: () => hooks.takeControl(),
-            attachStream,
+            attachStream: typeof thLive === "function" ? attachStream : undefined,
         };
     }
 

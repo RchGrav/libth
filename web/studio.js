@@ -14,26 +14,26 @@ cases.set('studio', {
     inset: 5.3,
     foot: ({ rect }) => rect(0, 838, 125, 35, 5, 'lip') + rect(734, 837, 117, 36, 5, 'lip'),
     palette: ['51545a 383c42 26282e', '1d2024 33353a 25272c 131418', '999da1 575b60 292b2e'],
-    front: ({ rect, path, repeat, light, key, vents }) =>
+    front: ({ rect, path, repeat, light, key, vents, control }) =>
         rect(53, 830, 153, 44, 7, 'lip') +
         rect(794, 830, 153, 44, 7, 'lip') +
         rect(1, 1, 998, 849, 10, 'shell', '#74767a', 2) +
         rect(21, 16, 958, 719, 9, 'lip', '#121318', 2) +
         rect(14, 751, 972, 83, 4, 'wall', '#131519', 3) +
         vents(42, 767, 20, 48, 8) +
-        repeat(5, (i) => key(239 + i * 43, 784, 32, 22, 2)) +
+        repeat(5, (i) => control(['previous','play','next','fit','reset'][i],key(239 + i * 43, 784, 32, 22, 2))) +
         rect(245, 771, 17, 5, 1, '#ffc266') +
         repeat(4, (i) => {
             const x = 550 + 80 * i;
-            return (
+            return control(['brightness','contrast','saturation','vsyncDrift'][i],
                 rect(x - 28, 764, 56, 56, 28, '#101116', '#68696b', 2) +
                 rect(x - 21, 770, 42, 42, 21, 'dial') +
                 rect(x - 18, 773, 36, 36, 18, 'shell') +
-                path(`M${x} 773v12`, null, '#e4e2d7', 3)
+                path(`M${x} 773v12`, null, '#e4e2d7', 3),true
             );
         }) +
         light(866, 793) +
-        key(900, 772, 42, 38, 3) +
+        control('power',key(900, 772, 42, 38, 3)) +
         rect(907, 780, 28, 4, 1, '#db6738'),
     side: ({ path, rect, vents, repeat }) =>
         rect(-6, 2, 919, 842, 10, 'wall', '#131417', 3) +

@@ -4,8 +4,8 @@ function thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio) {
     let { width: boxW, height: boxH, fitH } = bounds;
     if (!boxW || !boxH) return null;
     const logical = Number.isFinite(maxCellH),
-        fixed = crtOn && aspect !== 'fit-browser';
-    if (!crtOn) {
+        fixed = bounds.lcd || crtOn && aspect !== 'fit-browser';
+    if (!crtOn&&!bounds.lcd) {
         const height = Math.min(maxCellH, boxH / rows, boxW / (cols * cellRatio));
         boxW = cols * height * cellRatio;
         boxH = rows * height;
@@ -16,8 +16,8 @@ function thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio) {
         contentH = ph;
     if (fixed) {
         const h = Math.min(
-            (ph * 0.91) / rows,
-            (pw * 0.93) / (cols * cellRatio),
+            (ph * (bounds.lcd?1:0.91)) / rows,
+            (pw * (bounds.lcd?1:0.93)) / (cols * cellRatio),
             logical ? (maxCellH * ph) / fitH : Infinity
         );
         contentW = Math.max(1, Math.round(cols * cellRatio * h));
@@ -35,7 +35,7 @@ function thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio) {
     };
 }
 
-function thControls(root, monitor, crt, ctl) {
+function thControls(root, monitor, crt, ctl,lcd,refresh) {
     const $ = (s) => root.querySelector(s),
         panel = $('[data-options]'),
         open = $('[data-settings]');
@@ -45,12 +45,16 @@ function thControls(root, monitor, crt, ctl) {
     const view = $('[data-view]'),
         group = $('[data-crt-group]'),
         angle = $('[data-camera]');
-    const choices = terminal ? ['terminal', ...names] : names;
-    const visible = !$('label[data-crt]').hidden && !!monitor;
+    const choices = [...(terminal?['terminal']:[]),...names,...(lcd?['lcd']:[])];
+    let auto=false;
+
+    const visible = !$('label[data-crt]').hidden && !!(lcd||monitor);
+    if(!visible) root.dataset.controls=0;
     view.parentNode.hidden = !visible || choices.length === 1;
     if (visible) {
         for (const name of choices)
-            view.add(new Option(name === 'terminal' ? 'Terminal' : cases.get(name).label, name));
+            view.add(new Option(name === 'terminal' ? 'Terminal' : name==='lcd'?'LCD':cases.get(name).label, name));
+        if (names.length>1) view.add(new Option('CRT · Auto','auto'));
         if (!terminal) {
             $('label[data-crt]').hidden = true;
             $('[data-crt-profile] option[value=modern]')?.remove();
@@ -63,33 +67,66 @@ function thControls(root, monitor, crt, ctl) {
         }
     } else group.hidden = true;
     function sync() {
-        const on = !!crt?.on;
+        const on = !!crt?.on, display=lcd?.active;
         const fit = $('[data-fit-toggle]');
-        fit.title = monitor?.zoom >= 0.99 ? 'Show whole monitor' : 'Fit screen';
+        fit.title = (display?lcd.info().zoom:monitor?.zoom) >= 0.99 ? 'Show whole monitor' : 'Fit screen';
         fit.setAttribute('aria-label', fit.title);
-        view.value = on ? monitor.view : 'terminal';
-        angle.hidden = !visible || !ctl.hasMonitorBody();
+        view.value = display?'lcd':on ? auto?'auto':monitor.view : 'terminal';
+        angle.hidden = !visible || (!display && !ctl.hasMonitorBody());
         group.hidden = !visible || !on;
         $('[data-fit-toggle]').hidden = angle.hidden;
-        open.hidden = $('[data-th-jog]').hidden && $('[data-size]').hidden && group.hidden;
+        open.hidden = $('[data-th-jog]').hidden && $('[data-size]').hidden && group.hidden && !display && root.querySelector('[data-mouse]')?.parentElement.hidden!==false;
     }
-    function scene({ view: name, zoom, angle: degrees, duration } = {}) {
-        if (!monitor) return name === 'terminal';
-        if (name !== undefined && !choices.includes(name)) return false;
+    let ratio=1;
+    function geometry(r) {
+        ratio=r;
+        lcd?.fit(r);
+        if (auto&&crt?.on) {
+            const next=preferred();
+            if(next!==monitor.view) scene({view:'auto'});
+        }
+    }
+    function preferred() {
+        return ratio>Math.sqrt(64/27)&&names.includes('wide')?'wide':names.find(n=>n!=='wide')||names[0];
+    }
+    function scene(c={}) {
+        let {view:name,zoom,angle:degrees,duration}=c;
+        if(name==='auto'&&!names.length) return false;
+        if(name!==undefined&&name!=='auto'&&!choices.includes(name)) return false;
+        if(name!==undefined) auto=name==='auto';
+        if(name==='auto') name=preferred();
+        if(name==='lcd'||(!name&&lcd?.active)){
+            const entering=!lcd.active;
+            if(c.preset&&!lcd.info().presets.includes(c.preset)) return false;
+            if(crt?.on) ctl.disable();
+            lcd.show(true);
+            if(entering&&c.reveal&&ratio>=1&&(c.mode||lcd.info().mode).toLowerCase()==='transition'){
+                lcd.set({zoom:1});
+                lcd.set({...c,zoom:c.zoom??0,duration:c.duration??1.25});
+            }else if(!lcd.set(c)) return false;
+            sync();
+            return true;
+        }
+        if(name&&lcd?.active){lcd.show(false);refresh();}
         if (name === 'terminal') {
-            if (crt.on) ctl.disable();
-        } else if (name) {
+            if (crt?.on) ctl.disable();
+        } else if (name&&monitor) {
             monitor.select(name);
             ctl.setAspect(name === 'wide' ? '16:9' : '4:3');
             ctl.setMonitorBody(true);
             if (!crt.on) ctl.applyProfile(ctl.getProfile() === 'modern' ? 'classic' : ctl.getProfile());
         }
-        if (zoom !== undefined || degrees !== undefined) monitor.camera(zoom, degrees, duration);
+        if(monitor&&Number.isFinite(c.tilt)) monitor.tilt=c.tilt;
+        if (zoom !== undefined || degrees !== undefined || c.tilt!==undefined) monitor?.camera(zoom, degrees, duration);
         sync();
         return true;
     }
-    view.onchange = () => scene({ view: view.value });
-    $('[data-fit-toggle]').onclick = () => scene({ zoom: monitor.zoom >= 0.99 ? 0 : 1, angle: 0, duration: 0.36 });
+    view.onchange = () => scene({view:view.value,reveal:view.value==='lcd'&&!crt?.on});
+    const zoom=()=>lcd?.active?lcd.info().zoom:monitor?.zoom;
+    $('[data-fit-toggle]').onclick = () => scene({zoom:zoom()>=.99?0:1,angle:0,duration:.36});
+    for(const k of ['zoom','angle']) $('[data-'+k+']').oninput=e=>scene({[k]:+e.target.value});
+    $('[data-home]').onclick=()=>scene({zoom:0,angle:0,tilt:0,duration:.36});
+    $('[data-fit]').onclick=()=>scene({zoom:1,angle:0,tilt:0,duration:.36});
     function toggle(on) {
         panel.hidden = !on;
         open.setAttribute('aria-expanded', String(on));
@@ -120,7 +157,7 @@ function thControls(root, monitor, crt, ctl) {
         );
     }
     sync();
-    return { sync, scene, choices, close: () => toggle(false) };
+    return { geometry, sync, scene, choices, close: () => toggle(false) };
 }
 
 function thNoSearch() {

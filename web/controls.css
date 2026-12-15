@@ -67,3 +67,5 @@
  }
  @container(max-width:375px){& nav{flex-wrap:wrap}& [data-time]{font-size:10px}}
 }
+[data-th-recording] [data-chapters]{max-width:clamp(65px,15cqw,146px);text-overflow:ellipsis;color:var(--mint)}
+@container(max-width:510px){[data-th-recording] nav:has([data-chapters]){flex-wrap:wrap}}

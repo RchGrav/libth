@@ -27,7 +27,11 @@ Exports a .th5 recording to self-contained HTML, a standalone executable binary,
   --profile NAME          CRT preset: modern, classic, ibm-3278, ibm-3279, green, amber,
                           white, rgb-15khz, composite, rf, vga, svga
   --aspect MODE           Display aspect: 4:3 (default), 16:9 or fit-browser
-  --views LIST            Include terminal,classic,studio,wide or all (comma-separated)
+  --chapter NAME          Name the current chapter (after the input or --clip)
+  --clip PATH             Append another screen recording as a chapter (repeatable)
+  --no-pointer            Omit the recorded pointer overlay
+  --stream                Include the live stream client
+  --views LIST            Include terminal,classic,studio,wide,lcd or all (comma-separated)
   --presentation FILE     Read HTML playback and camera cues from JSON
   --fragment              Write only the embeddable HTML section
   --filter / --no-filter  Include or omit the embedded interactive log filter (default: on)
@@ -46,6 +50,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut profile: Option<CrtProfile> = None;
     let mut aspect: Option<AspectRatio> = None;
     let mut views = 0;
+    let mut clips = Vec::new();
+    let mut names = vec![String::new()];
+    let mut modules = 0;
     let mut presentation = None;
     let mut page = true;
     let mut embed_filter = true;
@@ -75,6 +82,10 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 let m = args.get(i).ok_or(USAGE)?;
                 aspect = Some(AspectRatio::parse(m).ok_or_else(|| format!("unknown aspect ratio '{m}'"))?);
             }
+            "--chapter" => { i += 1; *names.last_mut().unwrap() = args.get(i).ok_or(USAGE)?.clone(); }
+            "--clip" => { names.push(String::new()); i += 1; clips.push(PathBuf::from(args.get(i).ok_or(USAGE)?)); }
+            "--stream" => modules |= th::rec::html::HTML_STREAM,
+            "--no-pointer" => modules |= th::rec::html::HTML_NO_POINTER,
             "--views" => {
                 i += 1;
                 views = th::rec::html::parse_views(args.get(i).ok_or(USAGE)?).ok_or("invalid --views")?;
@@ -104,7 +115,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         p.exists().then_some(p)
     });
     let fmt = format.unwrap_or_else(|| detect_format(&out_path));
-    if fmt != "html" && (views != 0 || !page || presentation.is_some()) {
+    if fmt != "html" && (views != 0 || modules != 0 || !clips.is_empty() || !page || presentation.is_some()) {
         return Err("--views, --fragment and --presentation require HTML output".into());
     }
     if views != 0 {
@@ -137,7 +148,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 presentation_json: presentation,
                 initial_speed: speed,
                 initial_font: None,
-                controls: HTML_CTRL_ALL,
+                controls: HTML_CTRL_ALL | modules,
                 autoplay,
                 loop_playback,
                 crt_profile: profile.map(|p| p.as_str().to_string()),
@@ -145,15 +156,31 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 embed_filter,
                 ..HtmlOptions::default()
             };
+            let count = clips.len() + 1;
+            for path in clips.iter().chain([&in_path]).chain(inferred_thst.iter()) {
+                if path == &out_path || out_path.canonicalize().is_ok_and(|dest| path.canonicalize().ok() == Some(dest)) {
+                    return Err("output is also an input".into());
+                }
+            }
             let mut writer = BufWriter::new(File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?);
             if let Some(ref tp) = inferred_thst {
                 let tf = File::open(tp).map_err(|e| format!("open {}: {e}", tp.display()))?;
                 let mut reader = Reader::open(FileStorage::new(tf)).map_err(|e| format!("thst: {e:?}"))?;
-                rec.export_html_with_lines_options(&what, &opts, &mut reader, &mut writer)
+                rec.export_chapter(&what, &opts, Some(&mut reader), (0, count, &names[0]), &mut writer)
                     .map_err(|e| format!("export html: {e:?}"))?;
             } else {
-                rec.export_html_with_options(&what, &opts, &mut writer)
+                rec.export_chapter::<FileStorage>(&what, &opts, None, (0, count, &names[0]), &mut writer)
                     .map_err(|e| format!("export html: {e:?}"))?;
+            }
+            for (i, path) in clips.iter().enumerate() {
+                let mut clip = Recording::open(path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
+                let mut archive = match File::open(path.with_extension("thst")) {
+                    Ok(f) => Some(Reader::open(FileStorage::new(f)).map_err(|e| format!("thst: {e:?}"))?),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.to_string()),
+                };
+                clip.export_chapter(&what, &opts, archive.as_mut(), (i+1, count, &names[i+1]), &mut writer)
+                    .map_err(|e| format!("export chapter: {e:?}"))?;
             }
             writer.flush().map_err(|e| e.to_string())?;
         }

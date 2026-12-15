@@ -47,7 +47,7 @@ unsafe fn opt_cstr(ptr: *const c_char) -> Result<Option<String>> {
 unsafe fn export_opts(
     p: &mut th_play, archive: *mut th_reader, out: &mut dyn std::io::Write, title: *const c_char,
     theme: *const u8, from_ns: u64, to_ns: u64, level: c_int, crt: bool, cols: u16,
-    opts: &HtmlOptions, progress: Option<&dyn Fn(u32)>,
+    opts: &HtmlOptions, progress: Option<&dyn Fn(u32)>, chapter: (usize, usize, &str),
 ) -> Result<()> {
     let title = if title.is_null() { "" } else { CStr::from_ptr(title).to_str().map_err(|_| Error::InvalidArg)? };
     let mut colors = Theme::default();
@@ -65,10 +65,7 @@ unsafe fn export_opts(
         cols: (cols > 0).then_some(cols),
         progress,
     };
-    match archive.as_mut() {
-        Some(a) => p.recording.export_html_with_lines_options(&what, opts, &mut a.r, out),
-        None => p.recording.export_html_with_options(&what, opts, out),
-    }
+    p.recording.export_chapter(&what, opts, archive.as_mut().map(|a| &mut a.r), chapter, out)
 }
 
 /// As `th_play_export_html`, to an open file. The file stays open.
@@ -94,7 +91,7 @@ pub unsafe extern "C" fn th_play_export_html_fd(
         };
         export_opts(
             p, archive, &mut out, title, theme, from_ns, to_ns, level, crt, cols,
-            &HtmlOptions::default(), progress.is_some().then_some(&report as &dyn Fn(u32)),
+            &HtmlOptions::default(), progress.is_some().then_some(&report as &dyn Fn(u32)), (0, 1, ""),
         )?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
@@ -125,6 +122,17 @@ pub unsafe extern "C" fn th_play_export_html_views_fd(
     p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8,
     from_ns: u64, to_ns: u64, level: c_int, opts: *const th_html_export_opts, views: u32,
     progress: th_progress_fn, ctx: *mut std::ffi::c_void,
+) -> c_int {
+    th_play_export_chapter_fd(p, archive, fd, title, theme, from_ns, to_ns, level, opts, views, progress, ctx, 0, 1, std::ptr::null())
+}
+
+/// Borrow the handles during this chapter only. The caller owns the file.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn th_play_export_chapter_fd(
+    p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8,
+    from_ns: u64, to_ns: u64, level: c_int, opts: *const th_html_export_opts, views: u32,
+    progress: th_progress_fn, ctx: *mut std::ffi::c_void, index: usize, count: usize, name: *const c_char,
 ) -> c_int {
     use std::os::fd::FromRawFd;
     code((|| {
@@ -158,7 +166,7 @@ pub unsafe extern "C" fn th_play_export_html_views_fd(
         };
         export_opts(
             p, archive, &mut out, title, theme, from_ns, to_ns, level, opts.crt, opts.cols,
-            &html_opts, progress.is_some().then_some(&report as &dyn Fn(u32)),
+            &html_opts, progress.is_some().then_some(&report as &dyn Fn(u32)), (index, count, opt_cstr(name)?.as_deref().unwrap_or("")),
         )?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
@@ -174,7 +182,7 @@ pub unsafe extern "C" fn th_play_export_html(
     code((|| {
         let p = unique(p)?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path(page)?).map_err(|_| Error::Io)?);
-        export_opts(p, archive, &mut out, title, theme, from_ns, to_ns, level, crt, cols, &HtmlOptions::default(), None)?;
+        export_opts(p, archive, &mut out, title, theme, from_ns, to_ns, level, crt, cols, &HtmlOptions::default(), None, (0, 1, ""))?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
     })())
 }

@@ -202,7 +202,10 @@ th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, 
 #define TH_VIEW_CLASSIC  2u
 #define TH_VIEW_STUDIO   4u
 #define TH_VIEW_WIDE     8u
-#define TH_VIEWS_ALL    15u
+#define TH_VIEW_LCD    16u
+#define TH_VIEWS_ALL    31u
+#define TH_HTML_STREAM 128u
+#define TH_HTML_NO_POINTER 256u
 
 /* Borrow list for this call. Return zero for an invalid selection. */
 uint32_t th_html_views(const char *list);
@@ -212,7 +215,7 @@ typedef struct {
     double initial_speed;           /* initial playback rate in [-100, 100] */
     uint16_t initial_font;          /* 0 for Fit, else 8..128 */
     uint16_t cols;                  /* fallback terminal width in columns, or 0 */
-    uint32_t controls;              /* bitmask of TH_HTML_CTRL_* */
+    uint32_t controls;              /* TH_HTML_CTRL_* and optional TH_HTML_STREAM / TH_HTML_NO_POINTER */
     bool crt;                       /* open with CRT view enabled */
     bool autoplay;                  /* start playback automatically */
     bool loop;                      /* loop playback at end/start */
@@ -237,6 +240,11 @@ th_status th_play_export_html_fd(th_play *p, th_reader *archive, int fd, const c
 th_status th_play_export_html_views_fd(th_play *p, th_reader *archive, int fd, const char *title,
                                        const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level,
                                        const th_html_export_opts *opts, uint32_t views, th_progress_fn progress, void *ctx);
+/* Append chapters in order, starting at zero. Keep count and player options fixed.
+ * The caller owns fd and all pointers. Each borrow ends when the call returns. */
+th_status th_play_export_chapter_fd(th_play *p, th_reader *archive, int fd, const char *title,
+    const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level, const th_html_export_opts *opts,
+    uint32_t views, th_progress_fn progress, void *ctx, size_t index, size_t count, const char *name);
 th_status th_play_export_html_opts_fd(th_play *p, th_reader *archive, int fd, const char *title,
                                       const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level,
                                       const th_html_export_opts *opts, th_progress_fn progress, void *ctx);
