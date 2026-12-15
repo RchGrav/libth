@@ -2522,3 +2522,54 @@ packed default at 733884b was 99,661 bytes, all views 101,950 bytes
 and terminal alone 80,649 bytes. With the expanded jog control these
 measure 100,365, 102,658 and 81,357 bytes respectively. Omitting search
 from terminal saves 10,814 bytes.
+
+### A38. Compact terminal mouse layer and spline reconstruction
+
+Format 6 adds an optional cell-coordinate mouse layer (`rec::mouse`,
+`web/mouse.js`) that shares one representation between archived `THK6`
+recordings and live `THSTRM06` return traffic. When no mouse state is
+active (`!valid && held == 0 && mods == 0`), slice keyframes omit all
+mouse checkpoint bytes and idle beats emit zero mouse move bytes, keeping
+non-mouse recordings bit-identical to A37.
+
+Acquisition omits only consecutive motion reports whose zero-based cell
+`(x, y)`, canonical held-button state and Shift/Alt/Ctrl modifiers match
+the active valid state. Intermediate cells, returns to a prior cell,
+discrete presses and releases, individual wheel ticks and modifier
+transitions on stationary holds are retained. When multiple buttons are
+held simultaneously, motion control bytes canonicalize `btn` to the lowest
+held button (`0` left, `1` middle, `2` right; `3` when none is held).
+`OP_RESIZE` preserves the coordinate reference unclamped.
+
+At most one `OP_MOUSE` (`248`) move is written per active 62.5 ms beat,
+outside `OP_ONE`, so `moves_in_beat` is unaffected. Its payload is
+`varint(N)` (`1 <= N <= 4096`), `N` control bytes, `N` X nibbles followed
+continuously by `N` Y nibbles packed low-nibble-first (`N` bytes), and
+`E` little-endian `u16` escape coordinates in event order (`X` before `Y`
+within an event), costing `varint_bytes(N) + 2N + 2E` raw bytes. Control
+bits `0..1` select button or four-way wheel direction, bit `2` release,
+bit `3` motion, bit `4` wheel, bit `5` Shift, bit `6` Alt and bit `7`
+Ctrl; only the 14 defined low-5-bit patterns (`0x00..=0x02`,
+`0x04..=0x06`, `0x08..=0x0B`, `0x10..=0x13`) are valid. Axis deltas `-7..=7`
+map to ZigZag nibbles `0..=14` and `15` escapes to an absolute `u16`; the
+first event after reset escapes both axes.
+
+Keyframe header flags bit `7` (`0x80`) gates a 5-byte mouse checkpoint
+(`valid | (held << 1) | (mods << 4)`, followed by little-endian `x: u16`
+and `y: u16`, written immediately after optional `extra` bytes) on full
+keyframes when mouse state is active and on diff keyframes when mouse
+state differs from the base full keyframe. Over `THSTRM06`, `InputEvent`
+subtag `5` (`MouseBatch`) carries the same compact payload per input
+source via `MouseLink` (`thStream.createMouseLink`). `\0BM6T` byte `5`
+keeps bit `1` set whenever mouse tracking is active while bits `3..4`
+distinguish DEC `1000` (`0`), `1002` (`1`) and `1003` (`2`), and bit `5`
+marks compositor ownership.
+
+For a beat at `T` with `N` events, zero-based event `i` sits at
+`T + i * 62.5 ms / N` at cell center `(x + 0.5, y + 0.5)`. Connected
+motion knots separated by at most two beats (`125 ms`) are interpolated
+with time-reversal-symmetric Fritsch–Carlson monotone cubic Hermite
+splines (`Playhead::mouse_at`, `th_play_mouse`, `recording.mouseAt`),
+preventing cell-row overshoot on sharp turns and holding stationary across
+longer pauses and discrete clicks or wheel ticks at every playback speed
+from `-100x` to `+100x` (including `0.0001x`).

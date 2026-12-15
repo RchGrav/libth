@@ -83,6 +83,7 @@ impl StreamClient {
 
     pub fn hello(&self) -> Option<&ServerHello> { self.hello.as_ref() }
     pub fn frame(&self) -> &Frame { &self.frame }
+    pub fn mouse_state(&self) -> super::super::mouse::MouseState { self.frame.mouse }
     pub fn glyphs(&self) -> &Glyphs { &self.glyphs }
     pub fn bells(&self) -> u32 { self.player.bells }
     pub fn ended(&self) -> Option<(u64, i32)> { self.ended }

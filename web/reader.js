@@ -11,6 +11,7 @@ const thRecording = inflate => {
     const SLICE = 240, LAYERS = 6, PAGE = 224;
     const BEAT_NS = 62500000, MAX_CELLS = 1 << 22;
     const decode = typeof thChunk === 'undefined' ? require('./chunk.js') : thChunk;
+    const mouse = typeof thMouse === 'undefined' ? require('./mouse.js') : thMouse;
     const {Rd, bad, blank, clone, keyframe, skipOp, parseChunk, observable} = decode(inflate, LAYERS, MAX_CELLS);
 
     // Tags of the notes: what a move replaced, kept to step backward. A
@@ -110,6 +111,7 @@ const thRecording = inflate => {
                 this.f = keyframe(this.rd, full.frame);
             }
             Object.assign(this, {c, index, slice, v6: c.version >= 6, glyphs: c.glyphs, pen: [0, 0, 0, 0, 0, 0], page: 0, last: -1});
+            this.mouseSlice = mouse.fromSliceMoves(this.f.mouse, Rd, skipOp, c.raw, this.rd.i, end);
             this.notes = new Uint32Array(1024);
             this.n = 0;
             this.big = [];
@@ -255,6 +257,7 @@ const thRecording = inflate => {
                     for (let r = 0; r < Math.min(rows, f.rows); r++)
                         next.s[s][l].set(f.s[s][l].subarray(r * f.cols, r * f.cols + n), r * cols);
                 this.f = Object.assign(next, {active: f.active, flags: f.flags, extra: f.extra,
+                    mouse: mouse.cloneState(f.mouse),
                     row: Math.min(f.row, rows - 1), col: Math.min(f.col, cols - 1)});
                 this.damage();
                 break;
@@ -306,6 +309,11 @@ const thRecording = inflate => {
             }
             case 245: // Format 6 normalized blank cell preserving pen fg/attr
                 this.putBlank();
+                break;
+            case 248:
+                this.big.push({mouse: mouse.cloneState(f.mouse)});
+                this.note(0, N_BIG);
+                mouse.decodeBeat(rd, f.mouse);
                 break;
             default:
                 throw bad('move ' + op);
@@ -364,7 +372,8 @@ const thRecording = inflate => {
                         f.active = screen;
                         this.scroll(was.top, was.bottom, was.k, was.gone);
                         f.active = active;
-                    } else f.extra = was.extra;
+                    } else if (was.mouse) f.mouse = was.mouse;
+                    else f.extra = was.extra;
                 }
             }
             this.rd.i = mark.pos;
@@ -444,6 +453,22 @@ const thRecording = inflate => {
             if (index !== this.index || slice !== this.slice) this.enter(index, slice);
             this.to(beat, part);
             return this.f;
+        }
+
+        // Reconstructed sub-cell pointer trajectory and held/modifier state at `seconds`.
+        mouseAt(seconds = 0) {
+            if (!this.starts.length) return mouse.emptySample();
+            const sec = Math.max(0, seconds);
+            const now = sec * 1e9;
+            let index = this.starts[0];
+            for (const start of this.starts) if (start <= now) index = start;
+            if (now < index) return mouse.emptySample();
+            const slices = this.chunk(index).offsets.length;
+            const beat = Math.min(Math.floor((now - index) / BEAT_NS), 16 * SLICE - 1);
+            const slice = Math.min(Math.floor(beat / SLICE), slices - 1);
+            if (index !== this.index || slice !== this.slice) this.enter(index, slice);
+            const sliceSec = (index + slice * SLICE * BEAT_NS) / 1e9;
+            return this.mouseSlice.at(Math.max(0, sec - sliceSec));
         }
     };
 };

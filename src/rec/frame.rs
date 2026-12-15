@@ -3,6 +3,7 @@
 //! A full keyframe stands alone. A diff holds, layer by layer, only the
 //! stretches that differ from a full keyframe.
 
+use super::mouse::MouseState;
 use super::{put_var, Cell, Rd, LAYERS};
 use crate::{Error, Result};
 
@@ -41,12 +42,14 @@ pub struct Frame {
     pub cursor_flags: u8,
     /// State that is not cells (title, palette, modes), as the host packs it.
     pub extra: Vec<u8>,
+    /// Mouse layer checkpoint state (0 bytes in keyframe when unused).
+    pub mouse: MouseState,
 }
 
 impl Frame {
     pub fn new(rows: u16, cols: u16) -> Frame {
         let cells = usize::from(rows) * usize::from(cols);
-        Frame { rows, cols, screens: [Screen::new(cells), Screen::new(cells)], active: 0, cursor: (0, 0), cursor_flags: 1, extra: Vec::new() }
+        Frame { rows, cols, screens: [Screen::new(cells), Screen::new(cells)], active: 0, cursor: (0, 0), cursor_flags: 1, extra: Vec::new(), mouse: MouseState::default() }
     }
 
     pub fn cells(&self) -> usize {
@@ -73,11 +76,19 @@ impl Frame {
         next.cursor = (self.cursor.0.min(rows.saturating_sub(1)), self.cursor.1.min(cols.saturating_sub(1)));
         next.cursor_flags = self.cursor_flags;
         next.extra = std::mem::take(&mut self.extra);
+        // OP_RESIZE never clamps or resets the mouse coordinate reference.
+        next.mouse = self.mouse;
         *self = next;
     }
 
-    fn head(&self, out: &mut Vec<u8>, full: bool, extra: bool) {
-        out.push(u8::from(full) | (self.active & 1) << 1 | u8::from(extra) << 2 | (self.cursor_flags & 15) << 3);
+    fn head(&self, out: &mut Vec<u8>, full: bool, extra: bool, mouse: bool) {
+        out.push(
+            u8::from(full)
+                | (self.active & 1) << 1
+                | u8::from(extra) << 2
+                | (self.cursor_flags & 15) << 3
+                | u8::from(mouse) << 7,
+        );
         for v in [self.rows, self.cols, self.cursor.0, self.cursor.1] {
             put_var(out, u64::from(v));
         }
@@ -85,10 +96,13 @@ impl Frame {
             put_var(out, self.extra.len() as u64);
             out.extend_from_slice(&self.extra);
         }
+        if mouse {
+            self.mouse.encode_checkpoint(out);
+        }
     }
 
     pub fn encode_full(&self, out: &mut Vec<u8>) {
-        self.head(out, true, true);
+        self.head(out, true, true, !self.mouse.is_unused());
         for s in &self.screens {
             for layer in &s.layers {
                 put_runs(out, layer);
@@ -102,7 +116,7 @@ impl Frame {
         if (self.rows, self.cols) != (base.rows, base.cols) {
             return false;
         }
-        self.head(out, false, self.extra != base.extra);
+        self.head(out, false, self.extra != base.extra, self.mouse != base.mouse);
         for (s, b) in self.screens.iter().zip(&base.screens) {
             for (layer, was) in s.layers.iter().zip(&b.layers) {
                 put_diff(out, was, layer);
@@ -139,6 +153,9 @@ impl Frame {
             let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
             f.extra = rd.take(n)?.to_vec();
         }
+        if flags & 0x80 != 0 {
+            f.mouse = MouseState::decode_checkpoint(rd)?;
+        }
         for s in &mut f.screens {
             for layer in &mut s.layers {
                 if full {
@@ -166,6 +183,9 @@ impl Frame {
         if flags & 4 != 0 {
             let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
             rd.take(n)?;
+        }
+        if flags & 0x80 != 0 {
+            let _ = MouseState::decode_checkpoint(rd)?;
         }
         for _ in 0..2 * LAYERS {
             if full {

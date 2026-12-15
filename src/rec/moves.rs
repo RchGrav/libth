@@ -33,6 +33,7 @@ pub(super) const OP_EXTRA: u8 = 242; // + length, bytes: the state that is not c
 pub(super) const OP_SLICE: u8 = 243; // the slice ends: a keyframe follows, or nothing
 pub(super) const OP_ONE: u8 = 244; // the moves up to the next 244 are one change
 pub(super) const OP_BLANK: u8 = 245; // normalized blank cell [0, 0, pen.bg, 0, 0, 0], preserving pen fg/attr
+pub(super) const OP_MOUSE: u8 = 248; // compact per-beat mouse block: varint(N), ctrl[N], X_nib[N], Y_nib[N], escapes[2E]
 pub(super) const BLANK_SENTINEL: u32 = u32::MAX;
 
 /// The longest text of one cell, as in the 33-byte cell it replaces.

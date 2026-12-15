@@ -13,8 +13,9 @@ use th::rec::bundle::{export_standalone_binary, BundleOptions};
 use th::rec::file::Recording;
 use th::rec::html::{Export, HtmlOptions, Theme};
 use th::rec::save::FileRecorder;
+use th::rec::stream::mouse_link::scan_sgr_mouse;
 use th::rec::stream::{
-    decode_packet, encode_packet, InputEvent, StreamHost, StreamPacket, Subscriber,
+    decode_packet, encode_packet, InputEvent, MouseLink, StreamHost, StreamPacket, Subscriber,
     CAP_INPUT_KEYS, CAP_INPUT_MOUSE, CAP_RESIZE, STREAM_MAGIC,
 };
 
@@ -75,6 +76,7 @@ impl PeerStream {
 struct LiveClient {
     io: PeerStream,
     sub: Subscriber,
+    mouse: MouseLink,
     rx: Vec<u8>,
     readonly: bool,
     ready: bool,
@@ -262,8 +264,17 @@ pub fn run(args: &[String]) -> Result<i32, String> {
             }
             if pfds[1].revents & libc::POLLIN != 0 {
                 let n = pty::read(0, &mut buf);
-                if n > 0 { pty::write_all(child.master, &buf[..n as usize]); }
-                else if n == 0 { stdin_open = false; }
+                if n > 0 {
+                    let slice = &buf[..n as usize];
+                    pty::write_all(child.master, slice);
+                    let steps = scan_sgr_mouse(slice);
+                    if !steps.is_empty() {
+                        let t = sample_clock(idle_limit_ns);
+                        let _ = recorder.recorder().mouse_batch(t, &steps);
+                    }
+                } else if n == 0 {
+                    stdin_open = false;
+                }
             }
             if pfds[2].revents & libc::POLLIN != 0 {
                 if let Some(ref l) = listener {
@@ -273,7 +284,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                             greet.extend_from_slice(&h);
                         }
                         if io.write_all_nb(&greet).is_ok() {
-                            peers.push(LiveClient { io, sub: Subscriber::new(), rx: Vec::new(), readonly: false, ready: false });
+                            peers.push(LiveClient { io, sub: Subscriber::new(), mouse: MouseLink::new(), rx: Vec::new(), readonly: false, ready: false });
                         }
                     }
                 }
@@ -320,8 +331,18 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                                             term::Feed { term: &mut terminal, rec: recorder.recorder(), now_ns: t }.resize(rr, rc);
                                         }
                                     } else {
-                                        let vt = ev.to_vt_bytes(terminal.bracketed_paste);
-                                        if !vt.is_empty() { pty::write_all(child.master, &vt); }
+                                        match p.mouse.accept_input(&ev) {
+                                            Ok(Some((steps, vt))) => {
+                                                if !vt.is_empty() { pty::write_all(child.master, &vt); }
+                                                let t = sample_clock(idle_limit_ns);
+                                                let _ = recorder.recorder().mouse_batch(t, &steps);
+                                            }
+                                            Ok(None) => {
+                                                let vt = ev.to_vt_bytes(terminal.bracketed_paste);
+                                                if !vt.is_empty() { pty::write_all(child.master, &vt); }
+                                            }
+                                            Err(_) => { drop_idx.push(idx); break; }
+                                        }
                                     }
                                 }
                                 StreamPacket::Ping(ts) => {
@@ -356,6 +377,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 let mut feed = term::Feed { term: &mut terminal, rec: recorder.recorder(), now_ns: t };
                 parser.advance(&mut feed, bytes);
                 feed.settle();
+            } else if recorder.recorder().has_staged_mouse() {
+                let t = sample_clock(idle_limit_ns);
+                let _ = recorder.recorder().flush_mouse_settled(t);
             }
 
             let mut sealed = Vec::new();

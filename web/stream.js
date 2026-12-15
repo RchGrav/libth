@@ -4,6 +4,7 @@
     'use strict';
 
     const LAYERS = 6, MAX_CELLS = 1 << 22;
+    const mouse = typeof thMouse !== 'undefined' ? thMouse : require('./mouse.js');
     const utf8 = new TextDecoder();
     const utf8Enc = new TextEncoder();
 
@@ -112,6 +113,24 @@
         putU16(out, Math.max(0, Math.min(65535, col | 0)));
         putU16(out, Math.max(0, Math.min(65535, row | 0)));
         return wrapPacket(0x82, out);
+    }
+
+    function encodeMouseBatch(batchBytes) {
+        const b = batchBytes instanceof Uint8Array ? batchBytes : new Uint8Array(batchBytes);
+        const out = [5];
+        putBytes(out, b);
+        return wrapPacket(0x82, out);
+    }
+
+    function createMouseLink() {
+        const link = mouse.createLink();
+        return {
+            ...link,
+            flushPacket() {
+                const batch = link.flushBatch();
+                return batch ? encodeMouseBatch(batch) : null;
+            },
+        };
     }
 
     function encodePasteInput(textOrBytes) {
@@ -374,6 +393,7 @@
             feed,
             getHello: () => hello,
             getEnded: () => ended,
+            mouseState: () => mouse.cloneState(rec.f.mouse),
             takeLogicalThst: () => logicalThst.splice(0, logicalThst.length),
             mouseReporting: () => {
                 const ex = rec.f.extra;
@@ -389,6 +409,8 @@
         encodeClientHello,
         encodeKeyInput,
         encodeMouseInput,
+        encodeMouseBatch,
+        createMouseLink,
         encodePasteInput,
         encodeResizeInput,
         encodeRawInput,

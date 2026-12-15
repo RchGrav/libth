@@ -11,7 +11,8 @@ use super::chunk::{Chunk, LeadIn};
 use super::file::{FILE_MAGIC, HEADER};
 use super::frame::Frame;
 use super::moves::{
-    Glyphs, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE,
+    Glyphs, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOUSE,
+    OP_MOVE,
     OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SLICE,
 };
 use super::play::Player;
@@ -316,7 +317,7 @@ pub fn extract_replay(path: &Path) -> Result<LoadedRecording> {
                         p.apply(op, &mut rd, &mut f, glyphs, None)?;
                         events.push(ReplayEvent::Bell { now_ns });
                     }
-                    OP_DEFINE | 228..=232 | OP_PAGE => {
+                    OP_DEFINE | 228..=232 | OP_PAGE | OP_MOUSE => {
                         p.apply(op, &mut rd, &mut f, glyphs, None)?;
                     }
                     _ => return Err(Error::Corrupt),

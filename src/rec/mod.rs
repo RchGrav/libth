@@ -19,6 +19,7 @@ pub mod chunk;
 mod file_index;
 pub mod file;
 pub mod frame;
+pub mod mouse;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod html;
 #[cfg(not(target_arch = "wasm32"))]
@@ -137,6 +138,9 @@ impl<'a> Rd<'a> {
     }
     pub fn end(&self) -> bool {
         self.i >= self.b.len()
+    }
+    pub fn left(&self) -> usize {
+        self.b.len().saturating_sub(self.i)
     }
     pub fn byte(&mut self) -> Result<u8> {
         let v = *self.b.get(self.i).ok_or(Error::Corrupt)?;

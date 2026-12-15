@@ -3,7 +3,8 @@
 
 use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
-use super::moves::{read_scroll, scroll_apply, Glyphs, Pen, BLANK_SENTINEL, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE, OP_NEXT_ROW, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_ONE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SET, OP_SLICE, PAGE};
+use super::mouse::MouseState;
+use super::moves::{read_scroll, scroll_apply, Glyphs, Pen, BLANK_SENTINEL, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOUSE, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SET, OP_SLICE, PAGE};
 use super::{unzig, Cell, Rd, LAYERS, L_BG, L_GLYPH};
 use crate::{Error, Result};
 
@@ -16,6 +17,7 @@ pub enum Note {
     CursorFlags(u8),
     Screen(u8),
     Extra(Vec<u8>),
+    Mouse(MouseState),
     Whole(Box<Frame>),
 }
 
@@ -33,6 +35,7 @@ pub fn undo(f: &mut Frame, notes: &mut Vec<Note>, keep: usize) {
             Note::CursorFlags(v) => f.cursor_flags = v,
             Note::Screen(s) => f.active = s,
             Note::Extra(e) => f.extra = e,
+            Note::Mouse(m) => f.mouse = m,
             Note::Whole(w) => *f = *w,
             Note::Scroll { screen, top, bottom, k, gone } => {
                 let (a, b) = (f.index(top, 0), f.index(bottom, 0) + usize::from(f.cols));
@@ -54,7 +57,7 @@ pub fn undo(f: &mut Frame, notes: &mut Vec<Note>, keep: usize) {
 }
 
 fn observable(op: u8) -> bool {
-    !matches!(op, 228..=232 | OP_PAGE | OP_DEFINE)
+    !matches!(op, 228..=232 | OP_PAGE | OP_DEFINE | OP_MOUSE)
 }
 
 /// The observable changes from `at` to the end of their beat: to the next beat, or to
@@ -84,6 +87,9 @@ pub(super) fn walk_beat(b: &[u8], at: usize, mut visit: impl FnMut(u8, usize)) -
             OP_DEFINE | OP_EXTRA | OP_BITMAP_GS => {
                 let len = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                 rd.take(len)?;
+            }
+            OP_MOUSE => {
+                super::mouse::skip_beat(&mut rd)?;
             }
             OP_CURSOR | OP_SCREEN => {
                 rd.byte()?;
@@ -313,6 +319,11 @@ impl Player {
                 let bytes = rd.take(n)?.to_vec();
                 let old = std::mem::replace(&mut f.extra, bytes);
                 note!(Note::Extra(old));
+            }
+            OP_MOUSE => {
+                let old = f.mouse;
+                let _ = super::mouse::decode_beat(rd, &mut f.mouse)?;
+                note!(Note::Mouse(old));
             }
             _ => return Err(Error::Corrupt),
         }

@@ -145,6 +145,8 @@ pub enum InputEvent {
     Key { code: KeyCode, mods: KeyModifiers },
     /// Structured cell-coordinate mouse event.
     Mouse(MouseEvent),
+    /// Compact Format 6 delta-encoded mouse batch (decoded statefully via `MouseLink`).
+    MouseBatch(Vec<u8>),
     /// Clipboard or text paste payload.
     Paste(Vec<u8>),
     /// Request to resize the remote PTY or viewport.
@@ -173,6 +175,12 @@ impl InputEvent {
                 out
             }
             InputEvent::Mouse(m) => encode_sgr_mouse(*m),
+            InputEvent::MouseBatch(b) => {
+                let mut link = super::mouse_link::MouseLink::new();
+                link.decode_batch(b)
+                    .map(|steps| steps.into_iter().flat_map(|s| s.to_sgr_bytes()).collect())
+                    .unwrap_or_default()
+            }
             InputEvent::Key { code, mods } => encode_vt_key(*code, *mods),
         }
     }

@@ -10,9 +10,10 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
+use th::rec::mouse::MouseStep;
 use th::rec::stream::{
-    decode_packet, encode_packet, ClientHello, InputEvent, KeyModifiers, MouseButton, MouseEvent,
-    MouseKind, StreamClient, StreamPacket, TerminalRenderer, STREAM_MAGIC,
+    decode_packet, encode_packet, ClientHello, InputEvent, MouseLink, StreamClient, StreamPacket,
+    TerminalRenderer, STREAM_MAGIC,
 };
 
 use crate::pty;
@@ -99,19 +100,20 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
     let _raw = pty::Raw::enter();
     if is_tty {
-        pty::write_all(1, b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J");
+        pty::write_all(1, b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[2J");
     }
     struct Guard(bool);
     impl Drop for Guard {
         fn drop(&mut self) {
             if self.0 {
-                pty::write_all(1, b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l");
+                pty::write_all(1, b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l");
             }
         }
     }
     let _guard = Guard(is_tty);
 
     let mut client = StreamClient::new(rows, cols);
+    let mut mouse_link = MouseLink::new();
     let mut archive_armed = false;
     let mut renderer = TerminalRenderer::new();
     let mut rx = Vec::with_capacity(65536);
@@ -142,7 +144,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 if slice.contains(&0x1d) {
                     break;
                 }
-                for ev in parse_backchannel_events(slice) {
+                for ev in parse_backchannel_events(slice, &mut mouse_link) {
                     if let Ok(p) = encode_packet(&StreamPacket::Input(ev), None) {
                         if conn.write_all_nb(&p).is_err() {
                             return Ok(exit_code);
@@ -229,7 +231,7 @@ fn dump_client_plain(client: &StreamClient) {
     }
 }
 
-fn parse_backchannel_events(mut b: &[u8]) -> Vec<InputEvent> {
+fn parse_backchannel_events(mut b: &[u8], mouse_link: &mut MouseLink) -> Vec<InputEvent> {
     let mut out = Vec::new();
     while !b.is_empty() {
         if b.starts_with(b"\x1b[<") {
@@ -237,46 +239,31 @@ fn parse_backchannel_events(mut b: &[u8]) -> Vec<InputEvent> {
                 let release = b[3 + end_off] == b'm';
                 if let Ok(s) = std::str::from_utf8(&b[3..3 + end_off]) {
                     let mut it = s.split(';');
-                    if let (Some(cb), Some(cx), Some(cy)) = (
+                    if let (Some(cb), Some(cx), Some(cy), None) = (
                         it.next().and_then(|v| v.parse::<u16>().ok()),
                         it.next().and_then(|v| v.parse::<u16>().ok()),
                         it.next().and_then(|v| v.parse::<u16>().ok()),
+                        it.next(),
                     ) {
-                        let mods = KeyModifiers {
-                            shift: cb & 4 != 0,
-                            alt: cb & 8 != 0,
-                            ctrl: cb & 16 != 0,
-                        };
-                        let btn = match cb & 3 {
-                            1 => MouseButton::Middle,
-                            2 => MouseButton::Right,
-                            _ => MouseButton::Left,
-                        };
-                        let kind = if cb & 64 != 0 {
-                            if cb & 1 != 0 { MouseKind::WheelDown } else { MouseKind::WheelUp }
-                        } else if release {
-                            MouseKind::Release(btn)
-                        } else if cb & 32 != 0 {
-                            MouseKind::Drag(btn)
-                        } else {
-                            MouseKind::Press(btn)
-                        };
-                        out.push(InputEvent::Mouse(MouseEvent {
-                            kind,
-                            col: cx.saturating_sub(1),
-                            row: cy.saturating_sub(1),
-                            mods,
-                        }));
+                        if let Some(step) = MouseStep::from_sgr(cb, cx, cy, release) {
+                            let _ = mouse_link.push_step(step.ctrl, step.x, step.y);
+                        }
                         b = &b[3 + end_off + 1..];
                         continue;
                     }
                 }
             }
         }
+        if let Ok(Some(batch_ev)) = mouse_link.flush_packet() {
+            out.push(batch_ev);
+        }
         // Forward remaining VT bytes directly so every CSI / UTF-8 sequence works losslessly.
         let next_sgr = b[1..].windows(3).position(|w| w == b"\x1b[<").map_or(b.len(), |p| 1 + p);
         out.push(InputEvent::Raw(b[..next_sgr].to_vec()));
         b = &b[next_sgr..];
+    }
+    if let Ok(Some(batch_ev)) = mouse_link.flush_packet() {
+        out.push(batch_ev);
     }
     out
 }

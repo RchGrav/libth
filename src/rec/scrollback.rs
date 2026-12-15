@@ -9,7 +9,8 @@ use super::file::Recording;
 use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
 use super::moves::{
-    Glyphs, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOVE,
+    Glyphs, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH,
+    OP_MOUSE, OP_MOVE,
     OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SLICE,
 };
 use super::playhead::Playhead;
@@ -109,6 +110,14 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                 }
                 OP_CURSOR => {
                     if rd.byte().is_err() {
+                        break;
+                    }
+                    if !inside {
+                        move_idx = move_idx.saturating_add(1);
+                    }
+                }
+                OP_MOUSE => {
+                    if super::mouse::skip_beat(&mut rd).is_err() {
                         break;
                     }
                     if !inside {

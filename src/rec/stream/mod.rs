@@ -16,11 +16,13 @@
 
 pub mod client;
 pub mod host;
+pub mod mouse_link;
 pub mod render;
 pub mod wire;
 
 pub use client::StreamClient;
 pub use host::{StreamHost, Subscriber};
+pub use mouse_link::MouseLink;
 pub use render::{parse_terminal_input, TerminalRenderer};
 pub use wire::{
     decode_packet, encode_packet, read_packet, write_packet, Bootstrap, ClientHello, InputEvent,

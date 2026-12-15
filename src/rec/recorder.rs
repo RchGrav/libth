@@ -8,6 +8,7 @@ use super::chunk::seal;
 use super::frame::Frame;
 use super::motion::MotionStats;
 use super::motion_stage::{InferredScroll, MotionStage};
+use super::mouse::rec::MouseStage;
 use super::moves::{Glyphs, MoveWriter, FIRST_DEFINED};
 use super::{Cell, CHUNK_BEATS, L_GLYPH, SLICE_BEATS};
 use crate::{Error, Result, BEAT_NS};
@@ -24,20 +25,20 @@ pub struct CellIn<'a> {
     pub link: u32,
 }
 
-struct Open {
-    index: u64,
-    body: Vec<u8>,
-    offsets: Vec<u32>,
-    map: u16,
+pub(super) struct Open {
+    pub(super) index: u64,
+    pub(super) body: Vec<u8>,
+    pub(super) offsets: Vec<u32>,
+    pub(super) map: u16,
     /// The chunk and slice of the full keyframe this chunk leans on.
-    base: Option<(u64, u8)>,
-    beat: u32,
+    pub(super) base: Option<(u64, u8)>,
+    pub(super) beat: u32,
 }
 
 /// Whether the changes reported now are one change (`begin_change`): not
 /// asked for, asked for and not yet begun in the stream, or begun.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum One {
+pub(super) enum One {
     No,
     Asked,
     Begun,
@@ -53,11 +54,11 @@ pub struct Tail<'a> {
 
 /// Records one terminal. The host reports each change as it happens.
 pub struct Recorder {
-    frame: Frame,
+    pub(super) frame: Frame,
     glyphs: Glyphs,
     w: MoveWriter,
     pub(super) origin_ns: u64,
-    open: Option<Open>,
+    pub(super) open: Option<Open>,
     /// The most recent full keyframe, and the chunk and slice it is in.
     full: Option<(Frame, u64, u8)>,
     /// How many characters the code page held when the chunk of that
@@ -65,8 +66,9 @@ pub struct Recorder {
     base_glyphs: u32,
     closed: Vec<Vec<u8>>,
     cells: Vec<Cell>,
-    one: One,
-    motion: MotionStage,
+    pub(super) one: One,
+    pub(super) motion: MotionStage,
+    pub(super) mouse_stage: MouseStage,
 }
 
 impl Recorder {
@@ -89,6 +91,7 @@ impl Recorder {
             cells: Vec::new(),
             one: One::No,
             motion,
+            mouse_stage: MouseStage::default(),
         }
     }
 
@@ -125,6 +128,7 @@ impl Recorder {
     /// Closes the open chunk.
     pub fn finish(&mut self) -> Result<()> {
         self.try_end_change()?;
+        self.flush_mouse()?;
         self.close()
     }
 
@@ -152,7 +156,7 @@ impl Recorder {
         Ok(())
     }
 
-    fn flush_motion(&mut self, restore_cursor: bool) -> Result<()> {
+    pub(super) fn flush_motion(&mut self, restore_cursor: bool) -> Result<()> {
         if !self.motion.has_staged() {
             return Ok(());
         }
@@ -348,14 +352,16 @@ impl Recorder {
     }
 
     /// The beat the stream has reached, counted from the recording's start.
-    fn reached(&self) -> Option<u64> {
-        self.open.as_ref().map(|o| o.index + o.offsets.len().saturating_sub(1) as u64 * u64::from(SLICE_BEATS) + u64::from(o.beat))
+    pub(super) fn reached(&self) -> Option<u64> {
+        let ob = self.open.as_ref().map(|o| o.index + o.offsets.len().saturating_sub(1) as u64 * u64::from(SLICE_BEATS) + u64::from(o.beat));
+        match (ob, self.mouse_stage.pending_beat) { (Some(a), Some(b)) => Some(a.max(b)), (a, b) => a.or(b) }
     }
 
     /// Brings the stream to `now` for a move: the right chunk, slice and
     /// beat, and the change the move is part of.
     fn at(&mut self, now_ns: u64) -> Result<()> {
         let beats = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
+        if self.mouse_stage.pending_before(beats) { self.flush_mouse()?; }
         if self.one == One::Begun && self.reached().is_some_and(|b| b < beats) {
             MoveWriter::one(&mut self.open.as_mut().expect("a change is begun in the open chunk").body);
             self.one = One::Asked;
@@ -383,7 +389,7 @@ impl Recorder {
     }
 
     /// Brings the stream to `now`: the right chunk, slice and beat.
-    fn go(&mut self, now_ns: u64) -> Result<()> {
+    pub(super) fn go(&mut self, now_ns: u64) -> Result<()> {
         let beats = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
         let index = self.chunk_start(beats);
         let within = beats.saturating_sub(index) as u32;

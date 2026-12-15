@@ -44,6 +44,9 @@ impl Chunk {
                         let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                         rd.take(n)?;
                     }
+                    OP_MOUSE => {
+                        crate::rec::mouse::skip_beat(&mut rd)?;
+                    }
                     OP_RESIZE => {
                         let _rows = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                         let cols = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;

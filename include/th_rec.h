@@ -78,6 +78,11 @@ th_status th_rec_screen(th_rec *r, uint64_t now_ns, int alternate);
 /* State that is not cells, such as a title: the host's own bytes. */
 th_status th_rec_extra(th_rec *r, uint64_t now_ns, const uint8_t *data, size_t len);
 th_status th_rec_bell(th_rec *r, uint64_t now_ns);
+/* Terminal cell-coordinate mouse report (Format 6 mouse layer):
+ * bits 0-1 button (0 left, 1 middle, 2 right, 3 none) or wheel (0 up, 1 down, 2 left, 3 right);
+ * bit 2 release, bit 3 motion, bit 4 wheel, bit 5 Shift, bit 6 Alt, bit 7 Ctrl. */
+th_status th_rec_mouse(th_rec *r, uint64_t now_ns, uint8_t ctrl, uint16_t col, uint16_t row);
+th_status th_rec_flush_mouse(th_rec *r, uint64_t now_ns);
 /* The changes reported between th_rec_change_begin and th_rec_change_end
  * are one change: a player shows them at once, where it shows the other
  * changes of a beat one after another across the beat. Report a change a
@@ -162,6 +167,12 @@ th_status th_play_seek(th_play *p, uint64_t time_ns, bool spread);
 th_status th_play_get_screen(const th_play *p, th_play_screen *out);
 /* The cell's text is borrowed: good until the next seek on `p`. */
 th_status th_play_get_cell(const th_play *p, uint16_t row, uint16_t col, th_rec_cell *out);
+typedef struct {
+    double x, y, since_discrete_sec;
+    uint16_t col, row;
+    uint8_t valid, held, mods, last_ctrl;
+} th_play_mouse_sample;
+th_status th_play_mouse(th_play *p, uint64_t time_ns, th_play_mouse_sample *out);
 /* One HTML page that plays the recording with no server. `archive`: the
  * version 4 archive of the same terminal, on the same clock, or null. The
  * page plays the archive's lines for the moments the archive holds as

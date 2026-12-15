@@ -264,6 +264,10 @@ fn encode_input(out: &mut Vec<u8>, ev: &InputEvent) {
             put_u16(out, *rows);
             put_u16(out, *cols);
         }
+        InputEvent::MouseBatch(b) => {
+            out.push(5);
+            put_bytes(out, b);
+        }
     }
 }
 
@@ -322,6 +326,13 @@ fn decode_input(rd: &mut Rd<'_>) -> Result<InputEvent> {
         }
         3 => Ok(InputEvent::Paste(take_bytes(rd)?.to_vec())),
         4 => Ok(InputEvent::Resize { rows: get_u16(rd)?, cols: get_u16(rd)? }),
+        5 => {
+            let b = take_bytes(rd)?;
+            if crate::rec::mouse::peek_beat_len(b)? != Some(b.len()) {
+                return Err(Error::Corrupt);
+            }
+            Ok(InputEvent::MouseBatch(b.to_vec()))
+        }
         _ => Err(Error::Corrupt),
     }
 }

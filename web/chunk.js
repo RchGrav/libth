@@ -1,7 +1,8 @@
 // Decode the chunk header, keyframes and trailer for the recording player.
 const thChunk = (inflate, LAYERS, MAX_CELLS) => {
     const utf8 = new TextDecoder();
-    const observable = op => !(op >= 228 && op <= 232 || op === 235 || op === 237);
+    const mouse = typeof thMouse === 'undefined' ? require('./mouse.js') : thMouse;
+    const observable = op => !(op >= 228 && op <= 232 || op === 235 || op === 237 || op === 248);
     const bad = what => new Error('Recording: ' + what);
 
     // Every read is checked: the bytes are not trusted.
@@ -42,9 +43,14 @@ const thChunk = (inflate, LAYERS, MAX_CELLS) => {
 
     const blank = (rows, cols) => ({
         rows, cols, active: 0, row: 0, col: 0, flags: 1, extra: new Uint8Array(0),
+        mouse: mouse.blankState(),
         s: [0, 1].map(() => Array.from({length: LAYERS}, () => new Uint32Array(rows * cols))),
     });
-    const clone = f => ({...f, s: f.s.map(layers => layers.map(a => a.slice()))});
+    const clone = f => ({
+        ...f,
+        mouse: mouse.cloneState(f.mouse),
+        s: f.s.map(layers => layers.map(a => a.slice())),
+    });
 
     function runs(rd, a, i, end) {
         while (i < end) {
@@ -70,6 +76,7 @@ const thChunk = (inflate, LAYERS, MAX_CELLS) => {
             Object.assign(f, {active: flags >> 1 & 1, flags: flags >> 3 & 15, row, col});
         }
         if (flags & 4) { const ex = rd.take(rd.var()); if (f) f.extra = ex.slice(); }
+        if (flags & 128) { const m = mouse.decodeCheckpoint(rd); if (f) f.mouse = m; }
         for (let k = 0; k < 2 * LAYERS; k++) {
             const a = f ? f.s[k < LAYERS ? 0 : 1][k % LAYERS] : null;
             if (flags & 1) { runs(rd, a, 0, len); continue; }
@@ -90,6 +97,7 @@ const thChunk = (inflate, LAYERS, MAX_CELLS) => {
         if (op === 237 || op === 242 || op === 246) rd.take(rd.var());
         else if (op === 239 || op === 241) rd.byte();
         else if (op === 247) { skipOp(rd, 233); rd.wrapBits(); }
+        else if (op === 248) mouse.skipBeat(rd);
         else for (let k = op === 233 ? 3 : op === 226 || op === 238 ? 2 : op >= 228 && op <= 236 ? 1 : 0; k > 0; k--) rd.var();
     }
 

@@ -9,6 +9,7 @@
 use super::chunk::Chunk;
 use super::file::Recording;
 use super::frame::Frame;
+use super::mouse::spline::{MouseSample, MouseSlice};
 use super::moves::{Pen, OP_BEAT, OP_BEATS, OP_SLICE};
 use super::play::{moves_in_beat, undo, Note, Player};
 use super::{Rd, CHUNK_BEATS, SLICE_BEATS};
@@ -31,6 +32,7 @@ struct SliceState {
     player: Player,
     marks: Vec<BeatMark>,
     notes: Vec<Note>,
+    mouse: MouseSlice,
 }
 
 /// Stateful playback cursor over a `Recording`.
@@ -74,6 +76,22 @@ impl Playhead {
                 Err(e)
             }
         }
+    }
+
+    /// Evaluates the reconstructed continuous mouse trajectory and button/modifier
+    /// state at `time_ns` (forward, backward, or after an arbitrary seek).
+    pub fn mouse_at(&mut self, rec: &mut Recording, time_ns: u64) -> Result<MouseSample> {
+        if let Err(e) = self.seek_inner(rec, time_ns, true, None) {
+            self.state = None;
+            return Err(e);
+        }
+        let s = self.state.as_ref().expect("set by seek_inner");
+        if time_ns < s.chunk_start {
+            return Ok(MouseSample::default());
+        }
+        let slice_ns = s.chunk_start + (s.slice as u64) * u64::from(SLICE_BEATS) * BEAT_NS;
+        let offset_sec = time_ns.saturating_sub(slice_ns) as f64 / 1e9;
+        Ok(s.mouse.at(offset_sec))
     }
 
     /// Seeks to the beat containing `time_ns` and stops after exactly
@@ -190,6 +208,7 @@ impl Playhead {
                 c.diff_at_with_pos(slice, full_frame)?
             }
         };
+        let mouse = MouseSlice::from_slice_moves(frame.mouse, &c.slice_bytes(slice)[rd_pos..])?;
         let mark0 = BeatMark {
             beat: 0,
             rd_pos,
@@ -205,6 +224,7 @@ impl Playhead {
             player: Player::default(),
             marks: vec![mark0],
             notes: Vec::new(),
+            mouse,
         });
         Ok(())
     }
