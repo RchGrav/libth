@@ -127,7 +127,7 @@ function thHistory(rec) {
             const active = regions.filter(r => r.rows.length);
             const single = active.length === 1 && !active[0].left && active[0].right >= f.cols - 1;
             const top = single ? Math.min(active[0].top, f.rows - 1) : 0;
-            const bottom = single ? Math.min(active[0].bottom, f.rows - 1) : f.rows - 1;
+            const bottom = single && top > 0 ? Math.min(active[0].bottom, f.rows - 1) : f.rows - 1;
             const rows = regions.flatMap(r => r.rows).sort((a, b) => a.i - b.i);
             regions = [{key: 'terminal/' + boundary, top, left: 0, bottom, right: f.cols - 1, rows}];
         }
@@ -233,7 +233,7 @@ function thHistory(rec) {
         cached = {cut, frame: rec.f, result};
         return result;
     }
-    return {select, wheel, view, hit: findHit, bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
+    return {select, wheel, view, hit: findHit, regions:()=>regions.map(r=>({...rect(r),id:r.id,up:r.up,count:r.rows.length})), bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
 }
 
 function thScrollBar(root) {
@@ -249,27 +249,38 @@ function thTerminalModes(root, meta, lines, originalAgent, originalMouse) {
     root.dataset.mouseReporting = lines ? 'off' : flags === null ? originalMouse : flags & 2 ? 'on' : 'off';
 }
 
-function thWheel(stage, frame, current, render, fail) {
-    const root = frame.closest('[data-th-recording]');
-    stage.addEventListener('wheel', event => {
-        const [f, history] = current();
-        if (!f || !history || !event.deltaY || event.ctrlKey) return;
-        let x, y;
-        if (root && typeof root._thCellAt === 'function') {
-            const pos = root._thCellAt(event.clientX, event.clientY, f);
-            if (!pos) return;
-            x = pos.col;
-            y = pos.row;
-        } else {
-            const box = frame.getBoundingClientRect();
-            y = Math.floor((event.clientY - box.top) * f.rows / box.height);
-            x = Math.floor((event.clientX - box.left) * f.cols / box.width);
-        }
-        if (!(x >= 0 && x < f.cols && y >= 0 && y < f.rows)) return;
+// The visible grid is the single source of coordinates for the viewer,
+// script controls and the optional return channel.
+function thSurface(stage, root, current, render, fail) {
+    function scrollAt(col,row,rows) {
+        const [src,history]=current(), f=src?.f;
+        if(!f||!history||![col,row,rows].every(Number.isInteger)||col<0||col>=f.cols||row<0||row>=f.rows) return false;
+        if(!history.wheel(row,col,rows)) return false;
+        render();
+        return true;
+    }
+    stage.addEventListener('wheel',event=>{
+        if (!event.deltaY||event.ctrlKey||!current()[1]) return;
+        const pos=root._thCellAt(event.clientX,event.clientY);
+        if(!pos) return;
         event.preventDefault();
-        try {
-            if (history.wheel(y, x, -Math.sign(event.deltaY) * 3)) render();
-        } catch (error) { fail(error); }
-    }, {passive: false});
+        try { scrollAt(pos.col,pos.row,-Math.sign(event.deltaY)*3); }
+        catch(error){fail(error);}
+    },{passive:false});
+    return {
+        cellAt:(x,y)=>root._thCellAt(x,y),scrollAt,
+        getRegions:()=>current()[1]?.regions?.()||[],
+        getRowText(row){
+            const [src]=current(), f=src?.f;
+            if(!f||!Number.isInteger(row)||row<0||row>=f.rows) return null;
+            const cells=f.s[f.active];
+            let text='',wide=false;
+            for(let i=row*f.cols;i<(row+1)*f.cols;i++){
+                text+=src.glyphs[cells[0][i]]||(wide?'':' ');
+                wide=(cells[3][i]>>12&3)===2;
+            }
+            return text.trimEnd();
+        }
+    };
 }
 if (typeof module !== 'undefined') module.exports = thHistory;

@@ -144,11 +144,16 @@ function thControls(root, monitor, crt, ctl,lcd,refresh) {
     const full = $('[data-full]');
     full.hidden = !document.fullscreenEnabled || $('[data-playback]').hidden;
     full.onclick = () => (document.fullscreenElement === root ? document.exitFullscreen() : root.requestFullscreen());
+    // Leave the text label as the last child for playback and search updates.
+    $('[data-playback]').insertAdjacentHTML('afterbegin',
+        '<svg width="30" height="30" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="currentColor"/><g stroke="#11231d"><path fill="#11231d" stroke-width="2" stroke-linejoin="round" d="M9 7.5 16.8 12 9 16.5Z"/><path stroke-linecap="round" stroke-width="2.6" d="M9.4 7.8v8.4m5.2-8.4v8.4"/></g></svg>');
+    const lens='M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6';
     const glyphs = {
+        find: lens,
         settings: 'M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
         full: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
         display: 'M3 4h18v13H3zM8 21h8m-4-4v4',
-        'fit-toggle': 'M16 10a6 6 0 1 1-12 0 6 6 0 1 1 12 0M15 15l6 6M7 10h6M10 7v6',
+        'fit-toggle': lens+'M7 10h6M10 7v6',
     };
     for (const [name, d] of Object.entries(glyphs)) {
         $('[data-' + name + ']').insertAdjacentHTML(

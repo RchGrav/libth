@@ -10,12 +10,26 @@ function thLcd(root,stage,frame,source,refresh) {
     const $=s=>root.querySelector(s);
     const rig=document.createElement('div'),panel=document.createElement('div');
     rig.dataset.stand=panel.dataset.lcd='';
-    rig.innerHTML='<svg viewBox="0 0 300 360" preserveAspectRatio="none"><defs><linearGradient id="post"><stop stop-color="#0e1013"/><stop offset=".14" stop-color="#42474c"/><stop offset=".94" stop-color="#24272b"/><stop offset="1" stop-color="#121416"/></linearGradient></defs><ellipse cx="150" cy="342" rx="149" ry="13" fill="#0007"/><path d="M60 312H240L285 341V348H15V341Z" fill="#111316"/><path d="M60 311H240L285 341H15Z" fill="#34383b" stroke="#575b5e"/><path d="M107 0H193V321L183 326H117L107 321Z" fill="url(#post)"/></svg>';
     const uid='post'+Math.random().toString(36).slice(2);
-    rig.innerHTML=rig.innerHTML.replaceAll('post',uid);
-    panel.innerHTML='<svg preserveAspectRatio="none"><path stroke="#101114" stroke-linejoin="round" fill="#16181a"/><path fill="none" stroke="#646a70"/></svg><button data-hw="power" aria-label="Power"></button><button data-hw="pivot" aria-label="Rotate display">↻</button><b hidden>ROTATE 90°</b>';
+    // The foot and socket have fixed dimensions. The rail slides behind them.
+    rig.innerHTML=`<i></i><svg viewBox="0 0 300 130">
+        <defs><linearGradient id="${uid}" x2="0" y2="1"><stop stop-color="#111418"/><stop offset="1" stop-color="#383d41"/></linearGradient></defs>
+        <path fill="#0a0c0d" d="M5 118h290v6q0 3-5 3H10q-5 0-5-3Z"/>
+        <path fill="url(#${uid})" stroke="#4a5054" d="M34 86h232l29 32H5Z"/>
+        <path fill="#101316" d="M104 88h92l6 9q-52 6-104 0Z"/>
+        <path fill="#282d32" d="M110 1h80v94h-80Z"/>
+        <path fill="#14171a" d="M110 1h7v94h-7Zm73 0h7v94h-7Z"/>
+        <path stroke="#51575c" d="M117 2h66m-66 1v91M7 118h286"/>
+    </svg>`;
+    const key=(id,label,d)=>`<g data-hw="${id}" role="button" tabindex="0" aria-label="${label}"><rect x="-18" y="-13" width="36" height="30" fill="transparent"/><rect x="-14" y="-9" width="28" height="18" rx="6" fill="#101317" stroke="#52595e"/><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></g>`;
+    panel.innerHTML=`<svg preserveAspectRatio="none"><path fill="#343a40" stroke="#535b62" stroke-width="1.5"/><path fill="#25292e" stroke="#505860" stroke-width="1.4" stroke-linejoin="round"/><path stroke-width="14" stroke="#101114" stroke-linejoin="round" fill="#16181a"/><path fill="none" stroke-width="1.4" stroke="#646a70"/>
+        <defs><linearGradient id="${uid}lip" x2="0" y2="1"><stop stop-color="#3a4146"/><stop offset=".32" stop-color="#292e32"/><stop offset="1" stop-color="#101215"/></linearGradient></defs>
+        <path fill="url(#${uid}lip)" stroke="#080a0c" stroke-width="2"/>
+        ${key('pivot','Rotate display','M5 0a5 5 0 1 1-1-3M4-6v4H0')}
+        ${key('power','Power','M-3-4a5 5 0 1 0 6 0M0-6v6')}
+    </svg>`;
     stage.prepend(rig,panel);
-    const [svg,power,pivot,osd]=panel.children;
+    const svg=panel.firstChild,[pivot,power]=svg.querySelectorAll('[data-hw]');
     const screen=document.createElement('canvas'), tex=document.createElement('canvas');
     const ctx=screen.getContext('2d'), ink=tex.getContext('2d');
     screen.dataset.surface='';
@@ -26,13 +40,8 @@ function thLcd(root,stage,frame,source,refresh) {
     const [preset,mode]=config.querySelectorAll('select');
     for(const [name,[d,x,y,r]] of Object.entries(panels)) preset.add(new Option(d+'″ '+x+':'+y+' · '+(r?r+'R':'flat'),name));
     $('[data-options]').prepend(config);
-    const option=document.createElement('label');
-    option.innerHTML='OSD <input type="checkbox" aria-label="On-screen display" checked>';
-    config.append(option);
-    const cue=option.lastChild;
-    cue.onchange=()=>{if(!cue.checked)osd.hidden=true;};
     let active=false, id='ark', aspect=1, state={pivot:0,content:0,tilt:0,height:80,angle:0,zoom:0,radius:1000,power:1},
-        tween,transitionKey='',curve=0,ratio=16/9,cache='',turn=0,dim,drag;
+        tween,transitionKey='',arc=0,eye,columns,top,span,cache='',turn=0,dim,drag;
     const inputs={};
     const ranges={radius:[0,3800,50],height:[25,400,1],tilt:[-20,20,1],pivot:[-90,90,1],content:[-90,90,90]};
     for(const [name,[min,max,step]] of Object.entries(ranges)){
@@ -48,7 +57,8 @@ function thLcd(root,stage,frame,source,refresh) {
         if(!active) return;
         config.hidden=!(Number(root.dataset.controls??127)&64);
         preset.value=id;
-        pivot.hidden=inputs.pivot.disabled=mode.options[0].disabled=!can;
+        inputs.pivot.parentElement.hidden=mode.options[0].hidden=!can;
+        pivot.setAttribute('aria-label',can?'Rotate display':'Rotate content');
         for(const [k,field] of Object.entries(inputs)){
             field.value=state[k];
             field.nextSibling.value=k==='radius'?state[k]?Math.round(state[k])+'R':'Flat':Math.round(state[k])+(k==='height'?' mm':'°');
@@ -60,13 +70,7 @@ function thLcd(root,stage,frame,source,refresh) {
     function manual(c){mode.value='Manual'; set(c);}
     function set(c={}){
         if(c.preset && !Object.hasOwn(panels,c.preset)) return false;
-        if(c.osd!==undefined){
-            cue.checked=!!c.osd;
-            cue.onchange();
-            if(active&&Object.keys(c).every(k=>k==='osd'||k==='view')&&dim) return true;
-        }
         cancelAnimationFrame(tween);
-        osd.hidden=true;
         if(c.preset){
             id=c.preset;
             state.radius=panels[id][3];
@@ -86,12 +90,11 @@ function thLcd(root,stage,frame,source,refresh) {
             const ease=u=>u*u*(3-2*u);
             for(const k in b) state[k]=a[k]+(b[k]-a[k])*ease(t);
             if(spinning){
-                osd.hidden=!cue.checked||t===1||!state.power;
                 if(c.rotate){
                     const lift=b.pivot?t/.24:(t-.76)/.24;
                     state.height=a.height+(b.height-a.height)*ease(clamp(lift,0,1));
                 }
-                state.pivot=a.pivot+(b.pivot-a.pivot)*ease(clamp((t-.24)/.76,0,1));
+                if(c.rotate) state.pivot=a.pivot+(b.pivot-a.pivot)*ease(clamp((t-(b.pivot ? .24 : 0))/.76,0,1));
                 // The driver switches orientation before the physical panel moves.
                 if(c.rotate) state.content=b.content;
             }
@@ -126,9 +129,15 @@ function thLcd(root,stage,frame,source,refresh) {
         const id=e.currentTarget.dataset.hw;
         if(!root.dispatchEvent(new CustomEvent('th:control',{cancelable:true,bubbles:true,detail:{id}}))) return;
         if(id==='power') set({power:state.power>.5?0:1,duration:.35});
-        else manual({pivot:state.pivot?0:90,duration:1.25});
+        else if(panels[preset.value][4]) manual({pivot:state.pivot?0:90,duration:1.25});
+        else manual({content:state.content?0:90});
     }
-    power.onclick=pivot.onclick=actuate;
+    for(const button of [power,pivot]){
+        button.onclick=actuate;
+        button.onkeydown=e=>{
+            if(e.key===' '||e.key==='Enter'){e.preventDefault();actuate(e);}
+        };
+    }
     function show(v){
         if(v===active) return;
         active=v;
@@ -142,56 +151,118 @@ function thLcd(root,stage,frame,source,refresh) {
         }
         sync();
     }
-    // Project the same cylindrical arc for the housing, content and hit testing.
-    function scale(x){return 1-curve*(1-(2*x-1)**2);}
+    // The CSS plane is the chord between the two edges. Cast rays from
+    // the eye in panel coordinates through the cylinder onto that plane.
+    function strip(u,back=0){
+        const t=(2*u-1)*arc;
+        const depth=back+(arc?(Math.cos(t)-Math.cos(arc))/(2*Math.sin(arc)):0);
+        const x=arc?Math.sin(t)/(2*Math.sin(arc)):u-.5;
+        const k=eye.z/(eye.z+depth);
+        return [.5+k*x+(1-k)*eye.x, (1-k)*eye.y, k];
+    }
     function project(u,v){
         const a=turn*rad,x=(u-.5)*dim.width,y=(v-.5)*dim.height;
-        const px=.5+(x*Math.cos(a)-y*Math.sin(a))/dim.w;
-        return [px,.5+scale(px)*(x*Math.sin(a)+y*Math.cos(a))/dim.h];
+        const [sx,sy,k]=strip(.5+(x*Math.cos(a)-y*Math.sin(a))/dim.w);
+        return [sx,sy+.5+k*(x*Math.sin(a)+y*Math.cos(a))/dim.h];
+    }
+    // Each visible column intersects the concave face once. Cache the
+    // inverse for drawing and reuse it for search, wheel and live input.
+    function column(x){
+        if(!arc||x<0||x>1) return [x,0,1];
+        // Positive root of the ray/circle intersection behind the chord.
+        const q=x-.5,m=(q-eye.x)/eye.z,b=q*m+.5/Math.tan(arc),a=1+m*m;
+        const d=(Math.sqrt(b*b+a*(.25-q*q))-b)/a;
+        const u=.5+Math.asin(2*Math.sin(arc)*(q+m*d))/(2*arc);
+        const k=eye.z/(eye.z+d);
+        return [u,(1-k)*eye.y,k];
     }
     function invert(x,y){
-        const a=turn*rad,dx=(x-.5)*dim.w,dy=(y-.5)*dim.h/scale(x);
+        const [u,sy,k]=column(x);
+        const a=turn*rad,dx=(u-.5)*dim.w,dy=(y-.5-sy)*dim.h/k;
         return [.5+(dx*Math.cos(a)+dy*Math.sin(a))/dim.width,.5+(dy*Math.cos(a)-dx*Math.sin(a))/dim.height];
+    }
+    function housing(w,h){
+        const H=1000*h/w;
+        svg.setAttribute('viewBox','0 0 1000 '+H);
+        top=0;
+        let bottom=1,sides='';
+        const lip=[],size=clamp(800/w,1,2.2);
+        function outline(back){
+            const upper=[],lower=[];
+            for(let i=0;i<=48;i++){
+                const u=i/48,[x,y,k]=strip(u,back*(1+Math.sin(u*Math.PI)));
+                const a=.5+y-k/2,b=a+k;
+                if(!back){top=Math.min(top,a);bottom=Math.max(bottom,b);}
+                const hi=[x*1000,a*H],lo=[x*1000,b*H];
+                upper.push(hi);
+                lower.push(lo);
+                if(!back)lip.push(lo);
+                if(back&&(i===0||i===48)){
+                    const end=u*1000;
+                    sides+='M'+[hi,lo,[end,H],[end,0]].join('L')+'Z';
+                }
+            }
+            return 'M'+upper.concat(lower.reverse()).join('L')+'Z';
+        }
+        const face=outline(0);
+        span=bottom-top;
+        const [back,seam,rim,edge,,chin]=svg.children;
+        back.setAttribute('d',outline(.034));
+        seam.setAttribute('d',sides);
+        rim.setAttribute('d',face);
+        edge.setAttribute('d',face);
+        screen.style.top=top*100+'%';
+        screen.style.height=span*100+'%';
+        // The lower rail and its switches follow the tangent of the screen.
+        const rail=lip.map(([x,y])=>[x,y+28*size]);
+        chin.setAttribute('d','M'+lip.concat(rail.reverse()).join('L')+'Z');
+        const floor=x=>{const [,y,k]=column(x);return H*(.5+y+k/2);};
+        for(const button of [power,pivot]){
+            const x=1-size*(button===power ? .041 : .081),y=floor(x)+14*size;
+            const slope=(floor(x+.01)-floor(x-.01))/20;
+            button.setAttribute('transform',`matrix(${size} ${slope*size} 0 ${size} ${x*1000} ${y})`);
+        }
+        columns=null;
     }
     function layout(sw,sh){
         const [d,x,y]=panels[id];
-        ratio=x/y;
         const mm=25.4*d*x/Math.hypot(x,y);
         const {radius:r,pivot:p,zoom:z,angle,tilt,height}=state;
-        const half=r?mm/(2*r):0;
-        const depth=r*(1-Math.cos(half));
-        curve=depth/(mm*1.65)*(1-z);
-        const chord=half?Math.sin(half)/half:1;
-        const ar=ratio*(chord+(1-chord)*z);
-        const cos=Math.abs(Math.cos(p*rad)),sin=Math.abs(Math.sin(p*rad));
-        const lift=height/mm+.05;
-        const fw=.89*Math.min(sw/(cos+sin/ar),sh/(sin+cos/ar+lift));
-        // At full zoom the active surface meets the viewport on both axes.
+        arc=r?mm*(1-z)/(2*r):0;
+        const ar=x/y*(arc?Math.sin(arc)/arc:1);
+        const a=angle*rad,t=tilt*rad,b=p*rad;
+        const cos=Math.abs(Math.cos(b)),sin=Math.abs(Math.sin(b));
+        // Frame the neutral position. Neither pitch nor lift moves the camera.
+        const reserve=(140+35*sin)/mm+.085;
+        const fw=.87*Math.min((ar>2 ? .88 : 1)*sw/(cos+sin/ar),sh/(sin+cos/ar+reserve));
         const w=fw+(sw-fw)*z,h=fw/ar+(sh-fw/ar)*z;
-        const tall=w*sin+h*cos, base=w*lift*(1-z);
-        const center=-base/2;
-        const style={width:w+'px',height:h+'px',transform:'translate(-50%,-50%) translateY('+center+'px) perspective('+w*3+'px) rotateY('+angle+'deg) rotateX('+tilt+'deg) rotateZ('+p+'deg)'};
-        Object.assign(panel.style,style);
-        Object.assign(rig.style,{width:w*.28+'px',height:tall*.5+base+'px',top:'calc(50% + '+center+'px)'});
-        const key=[ar,curve].join();
+        const unit=w/mm, tall=w*sin+h*cos;
+        const floor=Math.min(.45*sh,.5*(tall+w*(.08+80/mm)));
+        const center=(floor-tall/2-w*.08-height*unit)*(1-z);
+        // Rotate around the rear mounting plate, keeping its center on the post.
+        const depth=Math.tan(arc/2)/2+.068, dist=3+depth;
+        const X=-dist*Math.sin(a),Y=dist*Math.sin(t)*Math.cos(a);
+        Object.assign(panel.style,{width:w+'px',height:h+'px',transform:
+            `translate(-50%,-50%) translateY(${center}px) perspective(${w*3}px) translateZ(${-w*depth}px) rotateY(${angle}deg) rotateX(${tilt}deg) translateZ(${w*depth}px) rotateZ(${p}deg)`});
+        const key=[w,h,arc,angle,tilt,p].join();
         if(key!==cache){
             cache=key;
-            const H=1000/ar,k=H*curve;
-            svg.setAttribute('viewBox','0 0 1000 '+H);
-            for(const path of svg.children) path.setAttribute('d','M0 0Q500 '+k+' 1000 0V'+H+'Q500 '+(H-k)+' 0 '+H+'Z');
-            svg.firstChild.setAttribute('stroke-width',14);
-            svg.lastChild.setAttribute('stroke-width',1.4);
+            eye={x:X*Math.cos(b)+Y*Math.sin(b),y:(Y*Math.cos(b)-X*Math.sin(b))*w/h,z:dist*Math.cos(a)*Math.cos(t)-depth};
+            housing(w,h);
         }
+        Object.assign(rig.style,{width:w*.28+'px',height:floor-center+'px',top:`calc(50% + ${center}px)`,opacity:clamp(1-3*z,0,1)});
         turn=state.content;
         const sideways=Math.abs(turn)>45;
         const width=sideways?h:w,heightPx=sideways?w:h;
-        return dim={w,h,width,height:heightPx,fitW:sideways?fw/ar:fw,fitH:sideways?fw:fw/ar,lcd:true};
+        return dim={w,h,unit,width,height:heightPx,fitW:sideways?fw/ar:fw,fitH:sideways?fw:fw/ar,lcd:true};
     }
     function draw(cursor,visible){
         const s=source, sideways=Math.abs(turn)>45;
         const w=sideways?s.height:s.width,h=sideways?s.width:s.height;
         if(!w||!h) return;
-        if(screen.width!==w||screen.height!==h){screen.width=tex.width=w;screen.height=tex.height=h;}
+        if(tex.width!==w||tex.height!==h){tex.width=w;tex.height=h;}
+        if(screen.width!==w)screen.width=w;
+        if(screen.height!==Math.ceil(h*span))screen.height=Math.ceil(h*span);
         ink.save();ink.fillStyle='#000';ink.fillRect(0,0,w,h);
         ink.translate(w/2,h/2);ink.rotate(turn*rad);ink.translate(-s.width/2,-s.height/2);
         ink.drawImage(s,0,0);
@@ -201,44 +272,74 @@ function thLcd(root,stage,frame,source,refresh) {
             ink.fillRect(cursor[0]*s.width,cursor[1]*s.height,(cursor[2]-cursor[0])*s.width,(cursor[3]-cursor[1])*s.height);
         }
         ink.restore();
-        ctx.clearRect(0,0,w,h);
-        // One-pixel columns avoid seams at fractional display scales.
-        if(curve<.0001) ctx.drawImage(tex,0,0);
-        else for(let x=0;x<w;x++){
-            const d=h*(1-scale((x+.5)/w))*.5;
-            ctx.drawImage(tex,x,0,1,h,x,d,1,h-2*d);
+        ctx.clearRect(0,0,w,screen.height);
+        if(!arc)ctx.drawImage(tex,0,0);
+        else{
+            if(columns?.length!==w) columns=Array.from({length:w},(_,i)=>column((i+.5)/w));
+            const size=screen.height/span;
+            for(let x=0;x<w;x++){
+                const [u,y,k]=columns[x];
+                ctx.drawImage(tex,clamp(u*w-.5,0,w-1),0,1,h,x,(.5+y-k/2-top)*size,1,k*size);
+            }
         }
         if(!state.power) frame.querySelector('[data-pointer]')?.setAttribute('hidden','');
         screen.style.filter='brightness('+state.power+')';
-        osd.style.transform='translate(-50%,-50%) rotate('+-state.pivot+'deg)';
+    }
+    // Measure the initial gesture in panel coordinates, including portrait
+    // pivot and perspective. Keep its axis locked until pointer release.
+    function local(e){
+        const [x,y]=thPlane(frame,e.clientX,e.clientY),[u,sy,k]=column(x);
+        return [u,.5+(y-.5-sy)/k];
     }
     panel.onpointerdown=e=>{
-        if(e.button||e.target.closest('button')||root.hasAttribute('data-search')||root.dataset.live) return;
-        const b=frame.getBoundingClientRect(),x=e.clientX-b.left-b.width/2,y=e.clientY-b.top-b.height/2;
-        const a=state.pivot*rad, u=x*Math.cos(a)+y*Math.sin(a);
-        drag={cx:e.clientX-x,cy:e.clientY-y,x,y,a,edge:Math.abs(u)>dim.w*.40,start:{...state}};
+        if(!e.isPrimary||e.button||e.target.closest('[data-hw]')||root.hasAttribute('data-search')||root.dataset.live) return;
+        const [u,v]=local(e),side=Math.min(u,1-u),end=Math.min(v,1-v);
+        const edge=Math.min(side,end)<.1;
+        const center=frame.querySelector('[data-hub]')||frame.appendChild(document.createElement('i'));
+        center.dataset.hub='';
+        center.style.cssText='position:absolute;left:50%;top:50%;pointer-events:none';
+        const {x:cx,y:cy}=center.getBoundingClientRect();
+        drag={cx,cy,x:e.clientX-cx,y:e.clientY-cy,u,v,side:side<end,edge,start:{...state},id:e.pointerId};
         panel.setPointerCapture(e.pointerId);
     };
     panel.onpointermove=e=>{
-        if(!drag)return;
-        const {cx,cy,x,y,a,edge,start}=drag,dx=e.clientX-cx-x,dy=e.clientY-cy-y;
+        if(!drag||drag.id!==e.pointerId)return;
+        const {cx,cy,x,y,side,edge,start}=drag,dx=e.clientX-cx-x,dy=e.clientY-cy-y;
         if(!drag.kind){
             if(Math.hypot(dx,dy)<3)return;
-            drag.kind=edge&&Math.abs(dy*Math.cos(a)-dx*Math.sin(a))>Math.abs(dx*Math.cos(a)+dy*Math.sin(a))?'pivot':'tilt';
+            const [u,v]=local(e);
+            const horizontal=Math.abs(u-drag.u)*dim.w>Math.abs(v-drag.v)*dim.h;
+            const vertical=side!== (Math.abs(start.pivot)>45);
+            drag.kind=!edge?'height':side!==horizontal&&panels[id][4]?'pivot':vertical?'angle':'tilt';
         }
         if(drag.kind==='pivot'){
             const delta=Math.atan2(x*dy-y*dx,x*(x+dx)+y*(y+dy))/rad;
             manual({pivot:start.pivot+delta});
-        }else manual({angle:start.angle+dx*125/dim.w,tilt:start.tilt-dy*80/dim.h});
+        }else if(drag.kind==='height') manual({height:start.height-dy/dim.unit});
+        else if(drag.kind==='angle') manual({angle:start.angle+dx*125/dim.w});
+        else manual({tilt:start.tilt-dy*80/dim.h});
     };
     panel.onlostpointercapture=()=>drag=null;
     rig.onpointerdown=e=>{
+        if(e.button||!e.isPrimary)return;
         const y=e.clientY,h=state.height;
         rig.setPointerCapture(e.pointerId);
-        rig.onpointermove=e=>manual({height:h+(y-e.clientY)*2});
+        rig.onpointermove=e=>manual({height:h+(y-e.clientY)/dim.unit});
     };
     rig.onlostpointercapture=()=>rig.onpointermove=null;
+    let pinch;
+    const gap=([a,b])=>Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);
+    panel.addEventListener('touchstart',e=>{
+        pinch=null;
+        if(e.touches.length===2&&!root.dataset.live&&!root.hasAttribute('data-search')){
+            drag=null;
+            pinch={gap:gap(e.touches),zoom:state.zoom};
+        }
+    });
+    panel.addEventListener('touchmove',e=>{
+        if(pinch&&e.touches.length===2) manual({zoom:pinch.zoom+Math.log2(gap(e.touches)/pinch.gap)});
+    });
     sync();
     return {show,set,layout,draw,project,invert,fit,get active(){return active;},
-        info:()=>({...state,osd:cue.checked,preset:id,mode:mode.value,presets:names.slice()})};
+        info:()=>({...state,preset:id,mode:mode.value,presets:names.slice()})};
 }

@@ -165,7 +165,12 @@ pub fn verify_recording(path: &Path, expectations: &[BeatExpectation]) -> Result
                 for c in 0..u32::from(exp.cols) {
                     let inside = (u32::from(rect.top)..=u32::from(rect.bottom)).contains(&r)
                         && (u32::from(rect.left)..=u32::from(rect.right)).contains(&c);
-                    if !inside && composed.cell(0, r, c)? != base_state.cell(0, r, c)? {
+                    // Below the evictions the original rows shift as a unit.
+                    let source_row = if inside {
+                        if r < u32::from(rect.top) + check_rows as u32 { continue; }
+                        r - check_rows as u32
+                    } else { r };
+                    if composed.cell(0, r, c)? != base_state.cell(0, source_row, c)? {
                         rep.region_isolation_mismatches += 1;
                     }
                 }

@@ -11,8 +11,10 @@ cases.set('studio', {
     bow: 12,
     bevel: 22,
     rim: '101114 17191c 2c3035 62666c',
-    inset: 5.3,
-    foot: ({ rect }) => rect(0, 838, 125, 35, 5, 'lip') + rect(734, 837, 117, 36, 5, 'lip'),
+    solids: [
+        ...[-370,370].flatMap(x=>[0,734].map(z=>[[[z,834,873,5,76],[z+120,834,873,5,76]],x])),
+        [[[0,1,849,10],[908,1,849,10],[914,5,845,9,495]]],
+    ],
     palette: ['51545a 383c42 26282e', '1d2024 33353a 25272c 131418', '999da1 575b60 292b2e'],
     front: ({ rect, path, repeat, light, key, vents, control }) =>
         rect(53, 830, 153, 44, 7, 'lip') +
@@ -36,8 +38,7 @@ cases.set('studio', {
         control('power',key(900, 772, 42, 38, 3)) +
         rect(907, 780, 28, 4, 1, '#db6738'),
     side: ({ path, rect, vents, repeat }) =>
-        rect(-6, 2, 919, 842, 10, 'wall', '#131417', 3) +
-        path('M95 3V844M865 3V844', null, '#090b0e', 6) +
+        path('M95 12V838M865 12V838', null, '#090b0e', 6) +
         repeat(3, (i) => vents(174, 88 + i * 88, 48, 62, 13)) +
         vents(174, 687, 48, 64, 13) +
         repeat(4, (i) => rect(i < 2 ? 121 : 828, i % 2 ? 786 : 40, 17, 17, 9, '#101116', '#64676a', 2)),

@@ -4,16 +4,18 @@
  & [data-lcd]{cursor:grab}
  & [data-lcd] > svg,& [data-stand] svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
  & [data-stand]{transform:translateX(-50%);cursor:ns-resize}
- & [data-lcd] [data-frame]{position:absolute;inset:0;width:100%!important;height:100%!important;overflow:hidden}
+ & [data-stand] svg{top:auto;height:auto;filter:drop-shadow(0 4px 3px #0006)}
+ & [data-stand] i{position:absolute;inset:0 40% 0;background:linear-gradient(90deg,#15191e,#50565b 9%,#343a40 14%,#24292e 91%,#15181b)}
+ & [data-stand] i:before{content:'';position:absolute;inset:-8% -40% 80%;background:#202529;border-radius:10%}
+ & [data-lcd]>svg>path{pointer-events:all}
+ & [data-lcd] [data-frame]{position:absolute;inset:0;width:100%!important;height:100%!important;overflow:visible}
+ & [data-surface]{position:absolute;left:0}
  & [data-lcd] canvas:not([data-surface]),& [data-lcd] [data-cursor],& :not([data-lcd])>[data-frame]>[data-surface]{display:none}
- & [data-lcd] button{position:absolute;bottom:-9px;right:3%;height:22px;min-width:26px;background:#171b1e;box-shadow:0 2px 3px #0008;border-radius:3px;color:#ccc}
- & [data-lcd] button:hover{background:#353c43}
- & [data-lcd] [data-hw=power]:after{content:'⏻';color:#fc9275}
- & [data-lcd] [aria-pressed=true]:after{color:var(--mint)}
- & [data-lcd] [data-hw=pivot]{margin-right:30px}
- & [data-lcd] b{position:absolute;top:50%;left:50%;white-space:nowrap;text-shadow:0 1px 4px #000;color:#6fff81;pointer-events:none;font:bold 16px sans-serif;letter-spacing:.09em}
+ & [data-lcd] [data-hw]{pointer-events:all;cursor:pointer;color:#b7c1c6}
+ & [data-lcd] [data-hw]:active path{opacity:.55}
+ & [data-lcd] [aria-pressed=true]{color:var(--mint)}
+ & [data-lcd] [aria-pressed=false]{color:#fc9275}
  & [data-geometry]{display:grid;gap:8px}
  & [data-geometry] label{display:grid;grid-template-columns:60px 1fr auto;gap:6px;align-items:center}
- & [data-geometry] input[type=checkbox]{justify-self:start}
  & [data-geometry] output{width:54px;text-align:right}
 }

@@ -54,14 +54,14 @@ for (const item of expected) {
         for (let r = 0; r < rec.f.rows; r++) {
             for (let c = 0; c < rec.f.cols; c++) {
                 const inside = r >= rh.top && r <= rh.bottom && c >= rh.left && c <= rh.right;
-                if (!inside) {
-                    const idx = r * rec.f.cols + c;
-                    assert.equal(
-                        v.glyphs[v.f.s[v.f.active][0][idx]] || '',
-                        rec.glyphs[rec.f.s[rec.f.active][0][idx]] || '',
-                        `isolation failure at (${r},${c}) on ${item.label}`
-                    );
-                }
+                if (inside && r < rh.top + checkCount) continue;
+                const idx = r * rec.f.cols + c;
+                const from = inside ? idx - checkCount * rec.f.cols : idx;
+                assert.equal(
+                    v.glyphs[v.f.s[v.f.active][0][idx]] || '',
+                    rec.glyphs[rec.f.s[rec.f.active][0][from]] || '',
+                    `isolation failure at (${r},${c}) on ${item.label}`
+                );
             }
         }
     }

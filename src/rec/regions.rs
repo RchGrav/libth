@@ -304,7 +304,7 @@ impl Regions {
         if !mouse {
             let mut active_iter = self.regions.iter().filter(|r| !r.rows.is_empty());
             let (top, bottom) = match (active_iter.next(), active_iter.next()) {
-                (Some(r), None) if r.rect.left == 0 && r.rect.right >= f.cols - 1 => {
+                (Some(r), None) if r.rect.top > 0 && r.rect.left == 0 && r.rect.right >= f.cols - 1 => {
                     (r.rect.top.min(f.rows - 1), r.rect.bottom.min(f.rows - 1))
                 }
                 _ => (0, f.rows - 1),

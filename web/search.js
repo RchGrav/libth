@@ -16,7 +16,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         worker?.terminate();
         worker=region=page=exact=pending=going=box=null;
         open=quote=false;
-        button.textContent='Find';
+        button.lastChild.data='Find';
         query='';
         segment=idx;
         delete root.dataset.search;
@@ -54,13 +54,13 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             send({scope:scope(),source:{chunks,block:lb?.textContent,compressed:lb?.dataset.thLines==='zstd'}});
         }
         open=true;
-        button.textContent='Close search';
+        button.lastChild.data='Close search';
         root.focus({preventScroll:true});
         redraw();
     }
     function close() {
         open=quote=false;
-        button.textContent='Find';
+        button.lastChild.data='Find';
         pending=null;
         going=null;
         delete root.dataset.search;
@@ -109,7 +109,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         if (!r) return;
         exact=r;
         open=false;
-        button.textContent='Find';
+        button.lastChild.data='Find';
         delete root.dataset.search;
         delete root.dataset.searchIssue;
         jump(playTime(r));
@@ -143,7 +143,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         const f=state().f;
         if (typeof root._thCellAt==='function') {
             const p=root._thCellAt(e.clientX,e.clientY,f);
-            if (p) return {x:p.col,y:p.row};
+            return p?{x:p.col,y:p.row}:{x:-1,y:-1};
         }
         const b=frame.getBoundingClientRect();
         return {x:Math.floor((e.clientX-b.left)*f.cols/b.width),y:Math.floor((e.clientY-b.top)*f.rows/b.height)};
@@ -151,7 +151,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
     frame.addEventListener('contextmenu',e=>{
         const pos=cell(e);
         e.preventDefault();
-        begin(pos);
+        if(pos.x>=0&&pos.y>=0&&!root.dataset.live) begin(pos);
     });
     for (const type of ['click','wheel']) stage.addEventListener(type,e=>{
         if (!open || !box || e.ctrlKey) return;

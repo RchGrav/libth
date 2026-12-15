@@ -47,6 +47,7 @@ function thPlayerController(env) {
     function syncSliders() {
         if (!crt) return;
         const p = crt.getParams();
+        monitor.syncDials(p);
         for (const item of sliderInputs) {
             const v = item.def.read ? item.def.read(p) : p[item.def.key];
             if (v !== undefined) {
@@ -110,6 +111,7 @@ function thPlayerController(env) {
         const from = crt.getParams();
         const to = crtProfiles ? crtProfiles.mergeParams(from, patch) : Object.assign({}, from, patch);
         if (patch.enabled === undefined && !crt.on) to.enabled = true;
+        if(to.enabled) hooks.lcd?.show(false);
         const dur = Math.max(0, Number(durationSec) || 0);
         if (dur > 1e-4 && crtProfiles) {
             if (to.enabled && !crt.on) { crt.set(true); if (crtBox) crtBox.checked = true; syncChrome(); hooks.onLayoutChanged(); }
@@ -233,7 +235,7 @@ function thPlayerController(env) {
 
     function createPublicApi() {
         return {
-            element: root,
+            element: root, ...hooks.surface,
             getChapters:()=>hooks.timeline.chapters.map(c=>({...c})),
             goToChapter:hooks.goToChapter,
             getPointer:()=>hooks.pointer?.sample()||null,

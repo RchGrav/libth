@@ -203,7 +203,13 @@ pub fn run_all_phases(
             }
             let histories: Vec<(Rect, Vec<String>)> = ($docs as &[&RegionDoc])
                 .iter()
-                .map(|d| (d.rect, d.evicted.clone()))
+                .map(|d| {
+                    let mut viewport = d.rect;
+                    if !scr.mouse_mode && viewport.top == 0 && viewport.left == 0 && viewport.right + 1 == scr.cols {
+                        viewport.bottom = scr.rows - 1;
+                    }
+                    (viewport, d.evicted.clone())
+                })
                 .collect();
             expectations.push(BeatExpectation {
                 label: $label,
@@ -251,62 +257,67 @@ pub fn run_all_phases(
     // =========================================================================
     // PHASE 1: Fixed Footer (AI CLI Harness) + Dynamic Footer Resize + Reverse/Forward
     // =========================================================================
-    reset_phase!(false);
-    let r1 = Rect { id: 0, top: 0, bottom: 19, left: 0, right: 79 };
-    let mut d1 = RegionDoc::new("P1", r1, pal(7), 0);
-    d1.paint(&mut scr);
-    paint_footer(&mut scr, 20, "test fixed footer scroll + reverse", beat);
-    commit_beat!("phase1-init", &[], &[&d1]);
+    // Same redraws, different input ownership. Only the mouse-aware
+    // application can keep its footer fixed during a viewer scroll.
+    for mouse in [false, true] {
+        reset_phase!(mouse);
+        let r1 = Rect { id: 0, top: 0, bottom: 19, left: 0, right: 79 };
+        let mut d1 = RegionDoc::new("P1", r1, pal(7), 0);
+        d1.paint(&mut scr);
+        paint_footer(&mut scr, 20, "test fixed footer scroll + reverse", beat);
+        commit_beat!("phase1-init", &[], &[&d1]);
 
-    // Scroll forward (+1 x 8, +2 x 3 = 14 evicted rows: L000..L013)
-    for &step in &[1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2] {
-        d1.scroll_by(step);
+        // Scroll forward (+1 x 8, +2 x 3 = 14 evicted rows: L000..L013)
+        for &step in &[1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2] {
+            d1.scroll_by(step);
+            d1.paint(&mut scr);
+            paint_footer(&mut scr, 20, "streaming response...", beat);
+            commit_beat!("phase1-forward", &[(d1.rect, step)], &[&d1]);
+        }
+        // Reverse scroll back (-1, -2, -2 = -5 rows: top_line goes 14 -> 9, evicted L000..L008)
+        for &step in &[-1, -2, -2] {
+            d1.scroll_by(step);
+            d1.paint(&mut scr);
+            paint_footer(&mut scr, 20, "reviewing earlier rows...", beat);
+            commit_beat!("phase1-reverse", &[(d1.rect, step)], &[&d1]);
+        }
+        // Dynamic multiline footer expansion (footer grows 20..23 -> 17..23, scrolls, then shrinks back to 20..23!)
+        let prev_rect = d1.rect;
+        d1.rect.bottom = 16;
         d1.paint(&mut scr);
-        paint_footer(&mut scr, 20, "streaming response...", beat);
-        commit_beat!("phase1-forward", &[(d1.rect, step)], &[&d1]);
-    }
-    // Reverse scroll back (-1, -2, -2 = -5 rows: top_line goes 14 -> 9, evicted L000..L008)
-    for &step in &[-1, -2, -2] {
-        d1.scroll_by(step);
+        paint_footer(&mut scr, 17, "pasted multiline prompt (footer expanded to 7 rows)", beat);
+        let expanded_rect = d1.rect;
+        d1.rect = prev_rect; // before any scroll at height 17, history bounds remain 0..=19
+        commit_beat!("phase1-expand-prompt", &[], &[&d1]);
+        d1.rect = expanded_rect;
+        for &step in &[1, 2] {
+            d1.scroll_by(step);
+            d1.paint(&mut scr);
+            paint_footer(&mut scr, 17, "multiline paste expanded footer to 7 rows!", beat);
+            commit_beat!("phase1-expanded-footer", &[(d1.rect, step)], &[&d1]);
+        }
+        let prev_expanded = d1.rect;
+        d1.rect.bottom = 19;
         d1.paint(&mut scr);
-        paint_footer(&mut scr, 20, "reviewing earlier rows...", beat);
-        commit_beat!("phase1-reverse", &[(d1.rect, step)], &[&d1]);
-    }
-    // Dynamic multiline footer expansion (footer grows 20..23 -> 17..23, scrolls, then shrinks back to 20..23!)
-    let prev_rect = d1.rect;
-    d1.rect.bottom = 16;
-    d1.paint(&mut scr);
-    paint_footer(&mut scr, 17, "pasted multiline prompt (footer expanded to 7 rows)", beat);
-    let expanded_rect = d1.rect;
-    d1.rect = prev_rect; // before any scroll at height 17, history bounds remain 0..=19
-    commit_beat!("phase1-expand-prompt", &[], &[&d1]);
-    d1.rect = expanded_rect;
-    for &step in &[1, 2] {
-        d1.scroll_by(step);
-        d1.paint(&mut scr);
-        paint_footer(&mut scr, 17, "multiline paste expanded footer to 7 rows!", beat);
-        commit_beat!("phase1-expanded-footer", &[(d1.rect, step)], &[&d1]);
-    }
-    let prev_expanded = d1.rect;
-    d1.rect.bottom = 19;
-    d1.paint(&mut scr);
-    paint_footer(&mut scr, 20, "submitted prompt (footer contracted to 4 rows)", beat);
-    let contracted_rect = d1.rect;
-    d1.rect = prev_expanded; // before next scroll at height 20, history bounds remain 0..=16
-    commit_beat!("phase1-contract-prompt", &[], &[&d1]);
-    d1.rect = contracted_rect;
-    for &step in &[1, 2] {
-        d1.scroll_by(step);
-        d1.paint(&mut scr);
-        paint_footer(&mut scr, 20, "footer contracted back to 4 rows!", beat);
-        commit_beat!("phase1-contracted-footer", &[(d1.rect, step)], &[&d1]);
-    }
-    // Come forward again (+2, +3 = +5 rows) and continue (+1, +2, +3)
-    for &step in &[2, 3, 1, 2, 3] {
-        d1.scroll_by(step);
-        d1.paint(&mut scr);
-        paint_footer(&mut scr, 20, "resumed forward and continuing", beat);
-        commit_beat!("phase1-continue", &[(d1.rect, step)], &[&d1]);
+        paint_footer(&mut scr, 20, "submitted prompt (footer contracted to 4 rows)", beat);
+        let contracted_rect = d1.rect;
+        d1.rect = prev_expanded; // before next scroll at height 20, history bounds remain 0..=16
+        commit_beat!("phase1-contract-prompt", &[], &[&d1]);
+        d1.rect = contracted_rect;
+        for &step in &[1, 2] {
+            d1.scroll_by(step);
+            d1.paint(&mut scr);
+            paint_footer(&mut scr, 20, "footer contracted back to 4 rows!", beat);
+            commit_beat!("phase1-contracted-footer", &[(d1.rect, step)], &[&d1]);
+        }
+        // Come forward again (+2, +3 = +5 rows) and continue (+1, +2, +3)
+        for &step in &[2, 3, 1, 2, 3] {
+            d1.scroll_by(step);
+            d1.paint(&mut scr);
+            paint_footer(&mut scr, 20, "resumed forward and continuing", beat);
+            commit_beat!("phase1-continue", &[(d1.rect, step)], &[&d1]);
+        }
+
     }
 
     // =========================================================================

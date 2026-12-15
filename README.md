@@ -54,9 +54,12 @@ cargo run --release --example threc -- -o demo.html -- htop # one command
 ```
 
 The recording ends when the command ends. `threc` uses recording
-format 5 (`src/rec`): SPEC.md, amendment A17, describes it.
+format 6. See [SPEC.md](SPEC.md) for the chunk format and mouse layer.
 
 ## Export an offline HTML player
+
+See the [player specification](PLAYER.md) for controls, chapter assembly,
+interactive history, display geometry, scripting and test coverage.
 
 Run the exporter directly from this checkout. The result plays offline
 and needs no Backmux installation.
@@ -111,7 +114,7 @@ The page makes no connection by itself.
 
 ```js
 const player = THPlayer.first()
-player.setScene({view:'lcd', preset:'ark', mode:'transition', reveal:true, osd:false})
+player.setScene({view:'lcd', preset:'ark', mode:'transition', reveal:true})
 const unbind = player.bind('power', () => {
   player.goToChapter((player.getState().chapter + 1) % player.getChapters().length)
 })
@@ -122,7 +125,7 @@ const unbind = player.bind('power', () => {
 `showPointer(false)` hides it. Listen for `th:ready`, `th:chapter` and
 `th:control` on the player section or an ancestor. A presentation can
 address a chapter with `{"at":3,"action":"chapter","index":1}`.
-See `examples/pointer.rs` for a reproducible pair of recordings.
+See `examples/pointer.rs` for two reproducible synthetic recordings.
 
 ## License
 

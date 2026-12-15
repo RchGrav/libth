@@ -2597,7 +2597,10 @@ and loop use elapsed time across the full list.
 
 The LCD view adds bit 16 to A37. `all` now means 31. Only 16:9 LCD
 presets support automatic rotation. Manual pivot ranges from −90 to +90
-degrees on those stands. `osd` controls the text cue. CRT auto selection
+degrees on those stands. The LCD uses a circular arc whose radius is
+specified in millimeters. A zero radius selects a flat display. The
+bezel, terminal image and pointer use the same projection. Hit testing
+intersects the viewing ray with the curved surface. CRT auto selection
 cuts between the available 4:3 and 16:9 cases. The display controls emit
 cancelable `th:control` events. Chapter changes emit `th:chapter`.
 
@@ -2611,7 +2614,7 @@ and the separate level-18 frames built by build.rs, before base64.
 
 | Module | Source bytes | Frame bytes |
 | --- | ---: | ---: |
-| LCD and its stylesheet | 14,604 | 5,619 |
+| LCD and its stylesheet | 19,731 | 7,334 |
 | Trajectory and pointer | 9,239 | 2,954 |
 | Mouse encoder and live client | 30,920 | 7,591 |
 
@@ -2620,3 +2623,24 @@ event flushes the pending motion in order. The archive still stores every
 retained event in its original beat. A38 assigns equal intervals within
 each beat to save the timing column. Event order and cells are exact.
 Individual sub-beat times and the path between cells are estimates.
+
+### A40. Viewer scroll bounds and projected cells
+
+This changes playback composition only. It adds zero bytes to a recording
+and leaves file and transport versions unchanged. An application may
+redraw only the rows above its prompt even when the terminal owns history.
+With BM6T mouse reporting off, a full-width scroll starting at row zero
+moves the entire viewport during history inspection, including any footer.
+A single full-width region below a fixed header retains its vertical
+bounds. With mouse reporting on, keep the recorded rectangles and resolve
+overlaps to the smallest active region under the pointer.
+
+The native and browser playback tests apply the same forward, reverse and
+resized-footer sequence with both ownership states. They compare displaced
+rows against the recorded history, the remainder against the corresponding
+shifted source rows and all outside cells against the original frame.
+
+The HTML player uses a shared inverse projection for wheel, scoped search
+and live input. `cellAt` rejects coordinates outside the grid. `getRegions`,
+`scrollAt` and `getRowText` expose the composed view. [PLAYER.md](PLAYER.md)
+defines the controls and host interface.

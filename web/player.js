@@ -50,7 +50,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (lcd?.active||crt?.on) [nx,ny]=thPlane(frame,clientX,clientY);
         if (lcd?.active) [nx,ny]=lcd.invert(nx,ny);
         const [ux, uy] = crt && crt.on ? crt.screenUv(nx, ny) : [nx, ny], [px, py, pw, ph] = padBounds;
-        return {col: Math.floor(((ux - px) / (pw || 1)) * f.cols), row: Math.floor(((uy - py) / (ph || 1)) * f.rows)};
+        const col=Math.floor((ux-px)*f.cols/pw), row=Math.floor((uy-py)*f.rows/ph);
+        return col>=0&&col<f.cols&&row>=0&&row<f.rows?{col,row}:null;
     };
 
     const jog = thJog(jogSlider, jogSpeed, speed, (rate, fromJog) => {
@@ -215,8 +216,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         update(0);
     }, fail);
     let originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
-    thWheel(stage, frame, () => liveSource ? [null, null] : [source?.f, source === lines ? lines : recording?.history],
-        () => update(0), fail);
+    const surface=thSurface(stage,root,()=>[source,liveSource||root.hasAttribute('data-search')?null:
+        source===lines?lines:recording?.history],()=>{search.resume();update(0);},fail);
 
     function update(dtSec) {
         if (liveSource) {
@@ -273,7 +274,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             setScene: c => controls.scene(c),
             setAspect: (m) => crtCtl.setAspect(m), isCrtEnabled: () => Boolean(crt && crt.on),
             setCrtEnabled: (v) => {
-                if (crt) { crt.set(v); crtBox.checked = v; crtCtl.syncChrome(); relayout(); ensureLoop(); }
+                if (crt) { if(v) lcd?.show(false); crt.set(v); crtBox.checked = v; crtCtl.syncChrome(); relayout(); ensureLoop(); }
             },
             getCrtParams: () => (crt ? crt.getParams() : {}),
             setCrtParams: (p) => { if (crt) { crt.setParams(p); crtCtl.syncSliders(); ensureLoop(); } },
@@ -295,7 +296,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             invalidateMonitor: () => { if (monitorCtl) monitorCtl.invalidate(); },
             onLayoutChanged: relayout,
             sync: () => controls?.sync(), close: () => controls?.close(),
-            timeline,goToChapter,pointer,lcd,
+            timeline,goToChapter,pointer,lcd,surface,
             monitor: monitorCtl, scene: c => controls.scene(c), views: () => controls.choices.slice(),
             setLiveSource: (src) => {
                 liveSource = src; root.dataset.live = src ? 'yes' : '';
@@ -331,11 +332,11 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (rate === 0 || duration === 0) return;
         if (elapsed === duration && rate > 0) elapsed = 0;
         if (elapsed === 0 && rate < 0) elapsed = duration;
-        playing = true; button.textContent = 'Pause'; button.setAttribute('data-playing', '');
+        playing = true; button.lastChild.data = 'Pause'; button.setAttribute('data-playing', '');
         ensureLoop();
     }
     function stop() {
-        playing = false; button.textContent = 'Play'; button.removeAttribute('data-playing');
+        playing = false; button.lastChild.data = 'Play'; button.removeAttribute('data-playing');
     }
     function fail(error) {
         stop();

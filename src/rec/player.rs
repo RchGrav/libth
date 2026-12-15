@@ -72,7 +72,7 @@ pub fn write_scripts(out: &mut dyn Write, opts: &HtmlOptions) -> Result<()> {
     let inflate = include_str!("../../web/fzstd.js");
     write!(
         out,
-        "<!-- On th:ready, event.detail is the player. Try player.setScene({{view:'lcd',osd:false}}) if getViews() includes lcd.
+        "<!-- On th:ready, event.detail is the player. Try player.setScene({{view:'lcd'}}) if getViews() includes lcd.
 Use getViews(), getChapters(), goToChapter(0), seek(seconds), play(), pause(), orchestrate(spec).
 Listen for th:chapter and th:control on the section. Cancel th:control to replace its action. -->
 <script>\n(()=>{{function decoder(self,module,define){{\n{inflate}\nreturn self.fzstd}}\nconst packed='"

@@ -14,7 +14,7 @@ function thMonitor(root, stage, frame, resize) {
         zoom = 0,
         front,
         side,
-        foot,
+        skin,
         pose,
         lastKey;
     const names = [...cases.keys()];
@@ -113,12 +113,11 @@ function thMonitor(root, stage, frame, resize) {
         body.toggleAttribute('data-off', !powered);
         front = body.firstChild;
         side = body.lastChild;
-        foot = null;
-        if (model.foot && !spec) {
-            body.insertAdjacentHTML('beforeend', svg(d, h, model.foot(tools)));
-            foot = body.lastChild;
-        }
+        body.insertAdjacentHTML('beforeend', svg(1000, h, ''));
+        skin = body.lastChild;
+        skin.style.overflow = 'visible';
         front.firstChild.removeAttribute('aria-hidden');
+        syncDials();
         front.append(glass);
         glass.append(frame);
         Object.assign(glass.style, {
@@ -135,37 +134,71 @@ function thMonitor(root, stage, frame, resize) {
         const signature = [stage.clientWidth, stage.clientHeight, zoom, yaw, tilt].join();
         if (pose?.signature === signature) return pose;
         const { height: h, depth: d, w, h: gh, y } = model;
-        const a = (Math.abs(yaw) * Math.PI) / 180,
-            s = Math.sin(a),
-            c = Math.cos(a);
-        const dist = 3500,
-            near = dist / (dist - 500 * s),
-            far = dist / (dist + 500 * s);
-        const edge = 500 * c * near,
-            back = ((500 * c + d * s) * dist) / (dist + 500 * s + d * c);
-        const left = Math.max(edge, back);
-        const fit = 0.935 * Math.min(stage.clientWidth / (left + 500 * c * far), stage.clientHeight / (h * near));
-        const close = 0.985 * Math.min(stage.clientWidth / (w * c * near), stage.clientHeight / (gh * near));
-        const scale = fit + (close - fit) * zoom;
-        const dx = Math.sign(yaw) * (left - 500 * c * far) * 0.5 * (1 - zoom);
-        const dy = (h / 2 - y - gh / 2) * zoom;
-        Object.assign(body.style, {
-            width: scale * 1000 + 'px',
-            height: scale * h + 'px',
-            transform: `translate(-50%,-50%) translate(${dx * scale}px,${dy * scale}px) perspective(${dist * scale}px) rotateY(${yaw}deg) rotateX(${tilt}deg)`,
+        // Project cross-sections with the same matrix as the live face.
+        // Each section gives depth, top, bottom, radius and optional half-width.
+        const a=yaw*Math.PI/180, t=tilt*Math.PI/180, s=Math.sin(a), c=Math.cos(a);
+        const dist=8000, st=Math.sin(t), ct=Math.cos(t);
+        let l=Infinity,r=-l,u=l,v=-l;
+        function project(x,y,z){
+            y-=h/2;
+            const depth=y*st-z*ct, k=dist/(dist+x*s-depth*c);
+            x=k*(x*c+depth*s);
+            y=k*(y*ct+z*st);
+            l=Math.min(l,x);r=Math.max(r,x);u=Math.min(u,y);v=Math.max(v,y);
+            return [+(500+x).toFixed(2),+(h/2+y).toFixed(2)];
+        }
+        const parts=['','','',''];
+        let caps='';
+        function section([z,top,bottom,R,w=500],off){
+            const points=[];
+            for(let i=0;i<20;i++){
+                const b=(i-Math.floor(i/5))*Math.PI/8;
+                const x=i<5||i>14?w-R:R-w;
+                const y=i<10?bottom-R:top+R;
+                points.push(project(off+x+R*Math.cos(b),y+R*Math.sin(b),z));
+            }
+            return points;
+        }
+        // Closed strips share the exact vertices at every bevel and join.
+        function solid(rows,off=0){
+            let prev;
+            for(const row of rows){
+                const next=section(row,off);
+                if(!prev) caps+='M'+next.join('L')+'Z';
+                if(prev) for(let i=0;i<20;i++){
+                    const j=(i+1)%20,A=prev[i],B=prev[j],C=next[j],D=next[i];
+                    if((B[0]-A[0])*(D[1]-A[1])>(B[1]-A[1])*(D[0]-A[0])) continue;
+                    const band=Math.round(1.5+Math.sin((i+.5)*Math.PI/10)*1.49);
+                    parts[band]+='M'+[A,B,C,D].join('L')+'Z';
+                }
+                prev=next;
+            }
+        }
+        if(d){
+            for(const [sections,x] of model.solids) solid(sections,x);
+            const colors=model.palette[1].split(' ');
+            colors[0]=model.palette[0].split(' ')[1];
+            skin.innerHTML=path(caps,'#'+colors[2])+parts.map((d,i)=>d?path(d,'#'+colors[i],'#'+colors[i],.85):'').join('');
+        }
+        for(const x of [-500,500]) for(const y of [0,h])project(x,y,0);
+        const fit=.935*Math.min(stage.clientWidth/(r-l),stage.clientHeight/(v-u));
+        const close=.98*Math.min(stage.clientWidth/(w*c),stage.clientHeight/gh);
+        const scale=fit+(close-fit)*zoom;
+        const dx=-(l+r)*.5*(1-zoom), dy=-(u+v)*.5*(1-zoom)+(h/2-y-gh/2)*zoom;
+        Object.assign(body.style,{
+            width:scale*1000+'px',height:scale*h+'px',
+            transform:`translate(-50%,-50%) translate(${dx*scale}px,${dy*scale}px)`,
         });
-        Object.assign(side.style, { width: d / 10 + '%', left: yaw > 0 ? '0' : '100%', transform: 'rotateY(90deg)' });
-        side.style.visibility = back > edge ? 'visible' : 'hidden';
-        if (foot)
-            Object.assign(foot.style, {
-                width: d / 10 + '%',
-                left: (yaw > 0 ? model.inset : 100 - model.inset) + '%',
-                visibility: side.style.visibility,
-                transform: 'rotateY(90deg)',
-            });
-        Object.assign(shadow.style, {
-            width: (left + 500 * c * far) * scale + 'px',
-            top: `calc(50% + ${scale * (h * 0.48 + dy)}px)`,
+        const face=`perspective(${dist*scale}px) rotateY(${yaw}deg) rotateX(${tilt}deg)`;
+        front.style.transform=face;
+        Object.assign(side.style,{
+            width:d/10+'%', left:'50%',
+            transform:face+` translateX(${(s>0?-500:500)*scale}px) rotateY(90deg)`,
+            visibility:d&&Math.abs(s)*dist>500?'visible':'hidden',
+        });
+        Object.assign(shadow.style,{
+            width:(r-l)*scale+'px',left:`calc(50% + ${(dx+l)*scale}px)`,
+            top:`calc(50% + ${scale*(v+dy-7)}px)`,
         });
         // Zoom changes magnification, never the line wrapping of the recording.
         return (pose = {
@@ -174,7 +207,7 @@ function thMonitor(root, stage, frame, resize) {
             height: gh * scale,
             fitW: w * fit,
             fitH: gh * fit,
-            perspective: (Math.sign(yaw) * w * 0.5 * s) / dist,
+            perspective: (w * 0.5 * s) / dist,
         });
     }
     let anim;
@@ -232,7 +265,7 @@ function thMonitor(root, stage, frame, resize) {
     $('[data-zoom]').oninput = (e) => camera(+e.target.value, yaw);
     $('[data-home]').onclick = () => camera(0, 0, 0.36);
     $('[data-fit]').onclick = () => camera(1, 0, 0.36);
-    thHardware(root,body);
+    const syncDials=thHardware(root,body);
     function layout(sw, sh, aspect, on, housing, profile, power = 1) {
         const useBody = on && housing && aspect !== 'fit-browser';
         show(useBody ? selected : null, profile, power);
@@ -249,7 +282,7 @@ function thMonitor(root, stage, frame, resize) {
         return { width, height, fitW: width, fitH: height };
     }
     return {
-        camera,layout,
+        camera,layout,syncDials,
         get tilt(){return tilt;},
         set tilt(v){tilt=Math.max(-12,Math.min(12,v));},
         names,
@@ -299,11 +332,16 @@ function thHardware(root,body) {
     const hw=e=>e.target.closest('[data-hw]');
     const emit=detail=>root.dispatchEvent(new CustomEvent('th:control',{detail,bubbles:true,cancelable:true}));
     const max=id=>id==='vsyncDrift'?1:2;
+    function turn(el,value){
+        const limit=max(el.dataset.hw);
+        el.setAttribute('aria-valuemax',limit);
+        el.setAttribute('aria-valuenow',value.toFixed(2));
+        el.style.transform='rotate('+((value/limit-.5)*260)+'deg)';
+    }
     function adjust(el,v) {
         const id=el.dataset.hw;
         const value=Math.max(0,Math.min(max(id),v));
-        el.setAttribute('aria-valuenow',value.toFixed(2));
-        el.style.transform='rotate('+((value/max(id)-.5)*260)+'deg)';
+        turn(el,value);
         if(emit({id,value})) root.thPlayer.setParams({[id]:value});
     }
     function press(el){
@@ -327,7 +365,7 @@ function thHardware(root,body) {
         const el=hw(e);
         if(!el||e.button||el.getAttribute("role")!=='slider')return;
         e.preventDefault();
-        drag={el,x:e.clientX,y:e.clientY,v:root.thPlayer.getState().crtParams[el.dataset.hw]};
+        drag={el,x:e.clientX,y:e.clientY,v:+el.getAttribute('aria-valuenow')};
         el.setPointerCapture(e.pointerId);
     });
     body.addEventListener('pointermove',e=>{
@@ -342,9 +380,17 @@ function thHardware(root,body) {
         if(!el)return;
         const id=el.dataset.hw;
         if(el.getAttribute("role")==='slider'&&e.key.startsWith('Arrow'))
-            adjust(el,root.thPlayer.getState().crtParams[id]+(['ArrowUp','ArrowRight'].includes(e.key)?.05:-.05));
+            adjust(el,+el.getAttribute('aria-valuenow')+(['ArrowUp','ArrowRight'].includes(e.key)?.05:-.05));
         else if(e.key==='Enter'||e.key===' ')press(el);
         else return;
         e.preventDefault();e.stopPropagation();
+    };
+    let params={};
+    return (p=params)=>{
+        params=p;
+        for(const el of body.querySelectorAll('[data-hw][role=slider]')){
+            const value=p[el.dataset.hw];
+            if(Number.isFinite(value)&&drag?.el!==el) turn(el,value);
+        }
     };
 }
