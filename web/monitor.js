@@ -1,20 +1,20 @@
 // One side drawing per case. Project the whole front (including both canvases)
 // and the visible side about their shared seam. Dimensions use a 1000-unit face.
 const cases = new Map();
-function thMonitor(root, stage, frame, resize) {
+function thMonitor(root, stage, frame, lens, resize) {
     const $ = (s) => root.querySelector(s);
     const body = document.createElement('div');
-    const shadow = document.createElement('div');
     const glass = document.createElement('div');
-    body.dataset.case = shadow.dataset.shadow = glass.dataset.glass = '';
-    stage.prepend(shadow, body);
+    body.dataset.case = glass.dataset.glass = '';
+    stage.prepend(body);
     let model,
         yaw = 0,
         tilt = 0,
-        zoom = 0,
         front,
         side,
         skin,
+        base,
+        floor,
         pose,
         lastKey;
     const names = [...cases.keys()];
@@ -68,7 +68,7 @@ function thMonitor(root, stage, frame, resize) {
             };
         }
         root.toggleAttribute('data-housing', !!model);
-        shadow.hidden = body.hidden = !model;
+        body.hidden = !model;
         if (!model) {
             stage.prepend(frame);
             body.replaceChildren();
@@ -113,6 +113,16 @@ function thMonitor(root, stage, frame, resize) {
         body.toggleAttribute('data-off', !powered);
         front = body.firstChild;
         side = body.lastChild;
+        body.insertAdjacentHTML('beforeend',svg(1000,h,''));
+        floor=body.lastChild;
+        floor.style.overflow='visible';
+        base=null;
+        if(d && model.base){
+            body.insertAdjacentHTML('beforeend',svg(1000,h,model.base(tools)));
+            base=body.lastChild;
+            base.dataset.base='';
+            base.style.transformOrigin='center';
+        }
         body.insertAdjacentHTML('beforeend', svg(1000, h, ''));
         skin = body.lastChild;
         skin.style.overflow = 'visible';
@@ -131,39 +141,52 @@ function thMonitor(root, stage, frame, resize) {
     }
     function place() {
         if (!model) return;
-        const signature = [stage.clientWidth, stage.clientHeight, zoom, yaw, tilt].join();
+        const signature = [stage.clientWidth, stage.clientHeight, yaw, tilt].join();
         if (pose?.signature === signature) return pose;
-        const { height: h, depth: d, w, h: gh, y } = model;
-        // Project cross-sections with the same matrix as the live face.
-        // Each section gives depth, top, bottom, radius and optional half-width.
-        const a=yaw*Math.PI/180, t=tilt*Math.PI/180, s=Math.sin(a), c=Math.cos(a);
-        const dist=8000, st=Math.sin(t), ct=Math.cos(t);
-        let l=Infinity,r=-l,u=l,v=-l;
-        function project(x,y,z){
+        const { height: h, depth: d, w, h: gh } = model;
+        // The Classic shell pivots on its cradle. The viewer orbits the
+        // entire assembly after the stop, or immediately on rigid cases.
+        const mount=base?Math.max(-4,Math.min(8,tilt)):0;
+        const excess=tilt-mount;
+        // Ease toward desk height. The eye must stay above the floor.
+        const pitch=excess>0?2*excess/(2+excess):excess*(model.gain||1);
+        const rad=Math.PI/180, s=Math.sin(yaw*rad), c=Math.cos(yaw*rad);
+        const st=Math.sin(pitch*rad), ct=Math.cos(pitch*rad);
+        const sm=Math.sin(mount*rad), cm=Math.cos(mount*rad);
+        const pivot=base?255:d/2, hinge=814-h/2, dist=8000;
+        // This is also the CSS matrix used for interactive SVG and glass.
+        function project(x,y,z,moving=false){
             y-=h/2;
-            const depth=y*st-z*ct, k=dist/(dist+x*s-depth*c);
-            x=k*(x*c+depth*s);
-            y=k*(y*ct+z*st);
-            l=Math.min(l,x);r=Math.max(r,x);u=Math.min(u,y);v=Math.max(v,y);
+            z=pivot-z;
+            if(moving&&mount){
+                const dy=y-hinge;
+                y=hinge+dy*cm-z*sm;
+                z=dy*sm+z*cm;
+            }
+            const depth=z*c-x*s, k=dist/(dist+pivot-y*st-depth*ct);
+            x=k*(x*c+z*s);
+            y=k*(y*ct-depth*st);
             return [+(500+x).toFixed(2),+(h/2+y).toFixed(2)];
         }
-        const parts=['','','',''];
-        let caps='';
-        function section([z,top,bottom,R,w=500],off){
+        let parts,caps,contact='';
+        function section([z,top,bottom,R,w=500],off,moving){
             const points=[];
             for(let i=0;i<20;i++){
                 const b=(i-Math.floor(i/5))*Math.PI/8;
                 const x=i<5||i>14?w-R:R-w;
                 const y=i<10?bottom-R:top+R;
-                points.push(project(off+x+R*Math.cos(b),y+R*Math.sin(b),z));
+                points.push(project(off+x+R*Math.cos(b),y+R*Math.sin(b),z,moving));
             }
             return points;
         }
         // Closed strips share the exact vertices at every bevel and join.
-        function solid(rows,off=0){
+        function solid(rows,off=0,moving=false){
             let prev;
             for(const row of rows){
-                const next=section(row,off);
+                const next=section(row,off,moving);
+                // Each support contributes its actual bottom strip.
+                if(prev && row[2]===model.ground)
+                    contact+='M'+[prev[4],prev[5],next[5],next[4]].join('L')+'Z';
                 if(!prev) caps+='M'+next.join('L')+'Z';
                 if(prev) for(let i=0;i<20;i++){
                     const j=(i+1)%20,A=prev[i],B=prev[j],C=next[j],D=next[i];
@@ -174,58 +197,58 @@ function thMonitor(root, stage, frame, resize) {
                 prev=next;
             }
         }
-        if(d){
-            for(const [sections,x] of model.solids) solid(sections,x);
+        function shell(solids,moving){
+            parts=['','','',''];caps='';
+            for(const [rows,x] of solids) solid(rows,x,moving);
             const colors=model.palette[1].split(' ');
             colors[0]=model.palette[0].split(' ')[1];
-            skin.innerHTML=path(caps,'#'+colors[2])+parts.map((d,i)=>d?path(d,'#'+colors[i],'#'+colors[i],.85):'').join('');
+            return path(caps,'#'+colors[2])+parts.map((d,i)=>d?path(d,'#'+colors[i],'#'+colors[i],.85):'').join('');
         }
-        for(const x of [-500,500]) for(const y of [0,h])project(x,y,0);
-        const fit=.935*Math.min(stage.clientWidth/(r-l),stage.clientHeight/(v-u));
-        const close=.98*Math.min(stage.clientWidth/(w*c),stage.clientHeight/gh);
-        const scale=fit+(close-fit)*zoom;
-        const dx=-(l+r)*.5*(1-zoom), dy=-(u+v)*.5*(1-zoom)+(h/2-y-gh/2)*zoom;
+        if(d){
+            const supports=shell(model.supports,false);
+            floor.innerHTML='<g data-shadow>'+path(contact,'#000a','#000a',26)+path(contact,'#000','#000',6)+'</g>'+supports;
+            skin.innerHTML=shell(model.solids,true);
+        }
+        // Keep the lens and the orbit center fixed while the user turns the case.
+        const scale=.92*Math.min(stage.clientWidth/1100,stage.clientHeight/(h+45));
         Object.assign(body.style,{
-            width:scale*1000+'px',height:scale*h+'px',
-            transform:`translate(-50%,-50%) translate(${dx*scale}px,${dy*scale}px)`,
+            width:scale*1000+'px',height:scale*h+'px',transform:'translate(-50%,-50%)',
         });
-        const face=`perspective(${dist*scale}px) rotateY(${yaw}deg) rotateX(${tilt}deg)`;
+        const view=`perspective(${dist*scale}px) translateZ(${-pivot*scale}px) rotateX(${pitch}deg) rotateY(${yaw}deg)`;
+        const depth=` translateZ(${pivot*scale}px)`;
+        if(base) base.style.transform=view+depth;
+        const face=view+(mount?` translateY(${hinge*scale}px) rotateX(${mount}deg) translateY(${-hinge*scale}px)`:'')+depth;
         front.style.transform=face;
         Object.assign(side.style,{
             width:d/10+'%', left:'50%',
             transform:face+` translateX(${(s>0?-500:500)*scale}px) rotateY(90deg)`,
-            visibility:d&&Math.abs(s)*dist>500?'visible':'hidden',
-        });
-        Object.assign(shadow.style,{
-            width:(r-l)*scale+'px',left:`calc(50% + ${(dx+l)*scale}px)`,
-            top:`calc(50% + ${scale*(v+dy-7)}px)`,
+            visibility:d&&Math.abs(s)*(dist+pivot)*ct>500?'visible':'hidden',
         });
         // Zoom changes magnification, never the line wrapping of the recording.
         return (pose = {
             signature,
             width: w * scale,
             height: gh * scale,
-            fitW: w * fit,
-            fitH: gh * fit,
+            fitW: w * scale,
+            fitH: gh * scale,
             perspective: (w * 0.5 * s) / dist,
         });
     }
     let anim;
-    function camera(z, a, duration = 0) {
+    function camera(a, duration = 0, pitch) {
         cancelAnimationFrame(anim);
         anim = 0;
         if (duration > 0 && Number.isFinite(duration) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
             const start = performance.now(),
-                z0 = zoom,
-                a0 = yaw;
-            const dz = Number.isFinite(z) ? Math.min(1, Math.max(0, z)) - z0 : 0;
+                a0 = yaw, t0=tilt;
+            const dt=Number.isFinite(pitch)?Math.max(-12,Math.min(12,pitch))-t0:0;
             const da = Number.isFinite(a) ? Math.min(42, Math.max(-42, a)) - a0 : 0;
             const step = (now) => {
                 const t = Math.min(1, Math.max(0, (now - start) / 1000 / duration)),
                     u = t * t * (3 - 2 * t);
-                zoom = z0 + u * dz;
                 yaw = a0 + u * da;
-                if (t === 1) return camera(zoom, yaw);
+                tilt = t0 + u * dt;
+                if (t === 1) return camera(yaw);
                 // Reuse the current raster during motion. Allocate once at rest.
                 place();
                 anim = requestAnimationFrame(step);
@@ -233,10 +256,9 @@ function thMonitor(root, stage, frame, resize) {
             anim = requestAnimationFrame(step);
             return;
         }
-        if (Number.isFinite(z)) zoom = Math.max(0, Math.min(1, z));
+        if (Number.isFinite(pitch)) tilt=Math.max(-12,Math.min(12,pitch));
         if (Number.isFinite(a)) yaw = Math.max(-42, Math.min(42, a));
         $('[data-angle]').value = yaw;
-        $('[data-zoom]').value = zoom;
         resize();
     }
     let drag;
@@ -244,7 +266,7 @@ function thMonitor(root, stage, frame, resize) {
         if (root.dataset.live || !model || e.button || root.hasAttribute('data-search') || !body.contains(e.target))
             return;
         if (e.target.closest('[data-hw]')) return;
-        drag = [e.clientX, yaw, e.clientY, tilt, body.offsetWidth, body.offsetHeight];
+        drag = [e.clientX, yaw, e.clientY, tilt, body.offsetWidth*lens.scale, body.offsetHeight*lens.scale];
     });
     stage.addEventListener('pointermove', (e) => {
         if (!drag || !(e.buttons & 1)) return;
@@ -253,7 +275,7 @@ function thMonitor(root, stage, frame, resize) {
             stage.setPointerCapture(e.pointerId);
         }
         tilt=Math.max(-12,Math.min(12,drag[3]-60*(e.clientY-drag[2])/drag[5]));
-        camera(zoom, drag[1] + 140*(e.clientX-drag[0])/drag[4]);
+        camera(drag[1] + 140*(e.clientX-drag[0])/drag[4]);
     });
     stage.onpointerup =
         stage.onpointercancel =
@@ -261,10 +283,6 @@ function thMonitor(root, stage, frame, resize) {
             () => {
                 drag = null;
             };
-    $('[data-angle]').oninput = (e) => camera(zoom, +e.target.value);
-    $('[data-zoom]').oninput = (e) => camera(+e.target.value, yaw);
-    $('[data-home]').onclick = () => camera(0, 0, 0.36);
-    $('[data-fit]').onclick = () => camera(1, 0, 0.36);
     const syncDials=thHardware(root,body);
     function layout(sw, sh, aspect, on, housing, profile, power = 1) {
         const useBody = on && housing && aspect !== 'fit-browser';
@@ -284,7 +302,6 @@ function thMonitor(root, stage, frame, resize) {
     return {
         camera,layout,syncDials,
         get tilt(){return tilt;},
-        set tilt(v){tilt=Math.max(-12,Math.min(12,v));},
         names,
         select(name) {
             if (cases.has(name)) selected = name;
@@ -294,9 +311,6 @@ function thMonitor(root, stage, frame, resize) {
         },
         get view() {
             return selected;
-        },
-        get zoom() {
-            return zoom;
         },
         get yaw() {
             return yaw;
@@ -352,7 +366,7 @@ function thHardware(root,body) {
         case 'brighter': case 'dimmer':
             api.setParams({brightness:Math.max(0,Math.min(2,s.crtParams.brightness+(id==='dimmer'?-.1:.1)))}); break;
         case 'play': s.playing?api.pause():api.play();break;
-        case 'fit':api.setScene({zoom:s.zoom>=.99?0:1,duration:.35});break;
+        case 'fit':api.setScene({zoom:s.zoom?0:1,duration:.35});break;
         case 'reset':api.setProfile(s.profile);break;
         case 'previous':case 'next':{
             const d=id==='next'?1:-1;

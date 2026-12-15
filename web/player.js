@@ -4,7 +4,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     'use strict';
     const root = document.currentScript.parentElement;
     const $ = (sel) => root.querySelector(sel);
-    const stage = $('figure');
+    const stage = $('[data-stage]'), lens=thLens(root,stage);
     const frame = $('[data-frame]'), canvas = $('canvas');
     const cursor = $('[data-cursor]'), button = $('[data-playback]'), speed = $('[data-speed] select');
     const seek = $('[data-scrub]'), time = $('[data-time]'), status = $('[role=status]');
@@ -14,8 +14,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     const ctx = canvas.getContext('2d');
     const crtProfiles = thCrtProfiles;
     const crt = crtProfiles ? thCrt(frame, canvas) || thGlass(frame) : null;
-    const monitorCtl = crt ? thMonitor(root, stage, frame, () => { relayout(); controls?.sync(); }) : null;
-    const lcd=typeof thLcd==='function'?thLcd(root,stage,frame,canvas,()=>{relayout();controls?.sync();}):null;
+    const monitorCtl = crt ? thMonitor(root, stage, frame, lens, () => { relayout(); controls?.sync(); }) : null;
+    const lcd=typeof thLcd==='function'?thLcd(root,stage,frame,canvas,lens,()=>{relayout();controls?.sync();}):null;
     let controls;
     const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     const cssColor = (rgb) => '#' + rgb.toString(16).padStart(6, '0');
@@ -50,7 +50,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (lcd?.active||crt?.on) [nx,ny]=thPlane(frame,clientX,clientY);
         if (lcd?.active) [nx,ny]=lcd.invert(nx,ny);
         const [ux, uy] = crt && crt.on ? crt.screenUv(nx, ny) : [nx, ny], [px, py, pw, ph] = padBounds;
-        const col=Math.floor((ux-px)*f.cols/pw), row=Math.floor((uy-py)*f.rows/ph);
+        const col=Math.floor((ux-px)*f.cols/pw+1e-5), row=Math.floor((uy-py)*f.rows/ph+1e-5);
         return col>=0&&col<f.cols&&row>=0&&row<f.rows?{col,row}:null;
     };
 
@@ -216,7 +216,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         update(0);
     }, fail);
     let originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
-    const surface=thSurface(stage,root,()=>[source,liveSource||root.hasAttribute('data-search')?null:
+    const surface=thSurface(stage,root,lens,()=>[source,liveSource||root.hasAttribute('data-search')?null:
         source===lines?lines:recording?.history],()=>{search.resume();update(0);},fail);
 
     function update(dtSec) {
@@ -296,7 +296,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             invalidateMonitor: () => { if (monitorCtl) monitorCtl.invalidate(); },
             onLayoutChanged: relayout,
             sync: () => controls?.sync(), close: () => controls?.close(),
-            timeline,goToChapter,pointer,lcd,surface,
+            timeline,goToChapter,pointer,lcd,surface,lens,
             monitor: monitorCtl, scene: c => controls.scene(c), views: () => controls.choices.slice(),
             setLiveSource: (src) => {
                 liveSource = src; root.dataset.live = src ? 'yes' : '';
@@ -474,7 +474,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     try {
         const hasStatic = loadSegmentData(0, null);
         if (hasStatic) status.hidden = true; else status.textContent = 'Waiting for stream…';
-        controls = thControls(root, monitorCtl, crt, crtCtl,lcd,relayout);
+        controls = thControls(root, monitorCtl, crt, crtCtl,lcd,relayout,lens);
         if(lcd&&!monitorCtl&&(!(Number(root.dataset.views)&1)||head.startLcd)) controls.scene({view:'lcd'});
         crtCtl.initFromHead();
         if (source) update(0);

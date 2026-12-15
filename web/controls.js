@@ -35,7 +35,7 @@ function thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio) {
     };
 }
 
-function thControls(root, monitor, crt, ctl,lcd,refresh) {
+function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
     const $ = (s) => root.querySelector(s),
         panel = $('[data-options]'),
         open = $('[data-settings]');
@@ -68,9 +68,6 @@ function thControls(root, monitor, crt, ctl,lcd,refresh) {
     } else group.hidden = true;
     function sync() {
         const on = !!crt?.on, display=lcd?.active;
-        const fit = $('[data-fit-toggle]');
-        fit.title = (display?lcd.info().zoom:monitor?.zoom) >= 0.99 ? 'Show whole monitor' : 'Fit screen';
-        fit.setAttribute('aria-label', fit.title);
         view.value = display?'lcd':on ? auto?'auto':monitor.view : 'terminal';
         angle.hidden = !visible || (!display && !ctl.hasMonitorBody());
         group.hidden = !visible || !on;
@@ -98,15 +95,17 @@ function thControls(root, monitor, crt, ctl,lcd,refresh) {
         if(name==='lcd'||(!name&&lcd?.active)){
             const entering=!lcd.active;
             if(c.preset&&!lcd.info().presets.includes(c.preset)) return false;
+            lens.set(zoom,duration);
             if(crt?.on) ctl.disable();
             lcd.show(true);
             if(entering&&c.reveal&&ratio>=1&&(c.mode||lcd.info().mode).toLowerCase()==='transition'){
-                lcd.set({zoom:1});
-                lcd.set({...c,zoom:c.zoom??0,duration:c.duration??1.25});
+                lcd.set({flat:1});
+                lcd.set({...c,flat:0,duration:c.duration??1.25});
             }else if(!lcd.set(c)) return false;
             sync();
             return true;
         }
+        lens.set(zoom,duration);
         if(name&&lcd?.active){lcd.show(false);refresh();}
         if (name === 'terminal') {
             if (crt?.on) ctl.disable();
@@ -116,17 +115,13 @@ function thControls(root, monitor, crt, ctl,lcd,refresh) {
             ctl.setMonitorBody(true);
             if (!crt.on) ctl.applyProfile(ctl.getProfile() === 'modern' ? 'classic' : ctl.getProfile());
         }
-        if(monitor&&Number.isFinite(c.tilt)) monitor.tilt=c.tilt;
-        if (zoom !== undefined || degrees !== undefined || c.tilt!==undefined) monitor?.camera(zoom, degrees, duration);
+        if (degrees !== undefined || c.tilt!==undefined) monitor?.camera(degrees, duration, c.tilt);
         sync();
         return true;
     }
     view.onchange = () => scene({view:view.value,reveal:view.value==='lcd'&&!crt?.on});
-    const zoom=()=>lcd?.active?lcd.info().zoom:monitor?.zoom;
-    $('[data-fit-toggle]').onclick = () => scene({zoom:zoom()>=.99?0:1,angle:0,duration:.36});
-    for(const k of ['zoom','angle']) $('[data-'+k+']').oninput=e=>scene({[k]:+e.target.value});
+    $('[data-angle]').oninput=e=>scene({angle:+e.target.value});
     $('[data-home]').onclick=()=>scene({zoom:0,angle:0,tilt:0,duration:.36});
-    $('[data-fit]').onclick=()=>scene({zoom:1,angle:0,tilt:0,duration:.36});
     function toggle(on) {
         panel.hidden = !on;
         open.setAttribute('aria-expanded', String(on));
@@ -147,13 +142,13 @@ function thControls(root, monitor, crt, ctl,lcd,refresh) {
     // Leave the text label as the last child for playback and search updates.
     $('[data-playback]').insertAdjacentHTML('afterbegin',
         '<svg width="30" height="30" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="currentColor"/><g stroke="#11231d"><path fill="#11231d" stroke-width="2" stroke-linejoin="round" d="M9 7.5 16.8 12 9 16.5Z"/><path stroke-linecap="round" stroke-width="2.6" d="M9.4 7.8v8.4m5.2-8.4v8.4"/></g></svg>');
-    const lens='M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6';
+    const glassIcon='M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6';
     const glyphs = {
-        find: lens,
+        find: glassIcon,
         settings: 'M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
         full: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
         display: 'M3 4h18v13H3zM8 21h8m-4-4v4',
-        'fit-toggle': lens+'M7 10h6M10 7v6',
+        'fit-toggle': glassIcon+'M7 10h6M10 7v6',
     };
     for (const [name, d] of Object.entries(glyphs)) {
         $('[data-' + name + ']').insertAdjacentHTML(
@@ -177,4 +172,41 @@ function thNoSearch() {
         exact: () => null,
         resume() {},
     };
+}
+
+// A single optical zoom for all views. The point under the wheel stays
+// fixed. Offsets are fractions of the viewport so resizing preserves focus.
+function thLens(root,stage) {
+    const slider=root.querySelector('[data-zoom]'), key=root.querySelector('[data-fit-toggle]');
+    let zoom=0,x=0,y=0,anim;
+    function set(z,duration,e){
+        if(!Number.isFinite(z)) return;
+        cancelAnimationFrame(anim);
+        z=Math.max(-1,Math.min(2,z));
+        const start=performance.now(),a=zoom,u=x,v=y;
+        const box=stage.parentElement.getBoundingClientRect();
+        const dx=e?(e.clientX-box.left)/box.width-.5:0,dy=e?(e.clientY-box.top)/box.height-.5:0;
+        function step(now){
+            let t=duration>0&&!matchMedia('(prefers-reduced-motion: reduce)').matches?
+                Math.min(1,Math.max(0,(now-start)/(1000*duration))):1;
+            if(t<1) anim=requestAnimationFrame(step);
+            t=t*t*(3-2*t);
+            zoom=t===1?z:a+(z-a)*t;
+            const k=2**(zoom-a);
+            x=e?dx+(u-dx)*k:u*(1-t);
+            y=e?dy+(v-dy)*k:v*(1-t);
+            stage.style.transform=`translate(${100*x}%,${100*y}%) scale(${2**zoom})`;
+            slider.value=zoom;
+            slider.setAttribute('aria-valuetext',(2**zoom).toFixed(2)+'×');
+            key.title=zoom||x||y?'Reset zoom':'Zoom in';
+            key.setAttribute('aria-label',key.title);
+        }
+        step(start);
+    }
+    slider.oninput=()=>{
+        const b=stage.parentElement.getBoundingClientRect();
+        set(+slider.value,0,{clientX:b.x+b.width/2,clientY:b.y+b.height/2});
+    };
+    key.onclick=()=>set(zoom||x||y?0:1,.3);
+    return {set,get zoom(){return zoom;},get scale(){return 2**zoom;}};
 }

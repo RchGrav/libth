@@ -1,6 +1,7 @@
 [data-th-recording]{
  &[data-housing]{background:radial-gradient(ellipse at 48% 80%,#44494a 0%,#24292c 37%,#111417 76%,#0a0c0f)}
- & [data-shadow]{position:absolute;height:6%;transform:translateY(-39%);background:radial-gradient(ellipse,#000d 28%,transparent 70%);filter:blur(5px)}
+ & [data-shadow] path:first-child{filter:blur(18px)}
+ & [data-shadow] path:last-child{filter:blur(4px)}
  & [data-case]{position:absolute;top:50%;left:50%;cursor:grab;touch-action:none;user-select:none}
  & [data-case]:active{cursor:grabbing}
  & [data-case]>div,& [data-case]>svg{position:absolute;inset:0;transform-origin:0 50%}

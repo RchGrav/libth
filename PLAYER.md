@@ -16,7 +16,7 @@ This document describes the shipped interface. **Acceptance** means a behavior t
 | Cell | Column first, row second. Indices start at zero. Cell centers add 0.5 to each coordinate. |
 | Chapter | Zero-based API index. A blank label displays a one-based chapter number. |
 | Geometry | Degrees for all angles, inches for panel diagonals, millimeters for radius and stand height. |
-| Zoom | 0 shows the whole housing. 1 moves up to the active display. |
+| Zoom | Each unit doubles magnification. −1 is 0.5×, 0 is 1×, 1 is 2× and 2 is 4×. |
 | Playback rate | Signed multiplier. Zero pauses, negative goes backward. |
 
 The recorder decides what happened and which writes are one observable update. The decoder reconstructs those states. The player controls when and where to show them. The viewer can inspect history without changing the recording. Presentation cues and hardware bindings belong to a player instance.
@@ -25,7 +25,7 @@ The recorder decides what happened and which writes are one observable update. T
 
 ### Backmux
 
-In Record Manager, select a recording, press **x** and mark the range. The whole run starts selected. Space changes the endpoint under adjustment, Left and Right move it finely, Up and Down move by a block. A press or drag on the timeline moves the nearer endpoint.
+Press **Ctrl-Space**, then **r** to open Record Manager. Select a recording, press **x** and mark the range. The whole run starts selected. Space changes the endpoint under adjustment, Left and Right move it finely, Up and Down move by a block. A press or drag on the timeline moves the nearer endpoint.
 
 | Context | Input | Result |
 | --- | --- | --- |
@@ -39,6 +39,8 @@ In Record Manager, select a recording, press **x** and mark the range. The whole
 | Save Export | Tab or Shift-Tab, Space, Enter | Navigate fields, toggle a choice, submit. Escape returns one step. |
 
 The chapter queue holds up to 32 entries in Backmux. It can mix runs, ranges and mux recordings. An empty filename shows the extension as a hint. The user supplies a name. Save Export accepts a destination or an absolute filename. The compact dialog hides advanced choices. Use at least 54 columns and 20 available rows for the full HTML dialog.
+
+In Save Export, choose the displays and optional features under **Include with terminal**. **CRT view** sets the initial view. **Display controls** makes the view selector available when more than one display ships. **Pointer** packs recorded mouse playback. Keep **Live client** off for ordinary recordings.
 
 With the default prefix, Ctrl-Space R cycles mux capture through screen only, screen with effects, and off. Effects are opt-in and become part of captured frames. Export cannot subsequently remove them.
 
@@ -110,7 +112,7 @@ A chapter change resets the prior clip's search and history context, selects the
 | Jog | Drag left for reverse or right for forward. Nonzero jog starts playback. Center stops. |
 | Time | Elapsed and total. Below 0.01× the clock exposes sub-beat progress to six decimal places. |
 | Find / f | Find toggles search. The f key opens it during playback. |
-| Display / zoom | Choose an included view or toggle the camera between fit and whole display. |
+| Display / zoom | Choose a view. The magnifier doubles the default scale or resets the zoom and its offset. |
 | Settings / fullscreen | Open settings or toggle browser fullscreen when supported. Escape dismisses settings. |
 
 The logarithmic jog slider has normalized position x from −1 to +1. Let p be its absolute value. Multiply the following magnitude by the sign of x.
@@ -146,7 +148,7 @@ The program's request for mouse reporting and the presence of recorded motion ar
 
 ### Scrollback and search
 
-Reconstruct history only through the current playback cut. Respect active screen, resize and region identity, including adjacent rectangles with overlapping row numbers. A wheel gesture moves three rows. Preserve an anchor while its referenced row remains available. Do not draw a history track outside a CRT.
+Reconstruct history only through the current playback cut. Respect active screen, resize and region identity, including adjacent rectangles with overlapping row numbers. Click inside a region with available history to give it the wheel. Each wheel event moves three rows. Clicking another region changes the target. Clicking outside a region restores zoom. A drag on the case does not select a region. Preserve an anchor while its referenced row remains available. Do not draw a history track outside a CRT.
 
 With mouse reporting, target the smallest matching active region and keep neighboring panels, headers and prompts stationary. Without it, order available rows as terminal history. A full-width scroll starting at row zero moves the entire terminal, including a prompt below the scrolling area. A single full-width region starting below row zero retains its vertical bounds. History cannot recover discarded or unmatched rows.
 
@@ -184,9 +186,11 @@ Coordinates are relative to a 1,000-unit front width. The glass dimensions deter
 
 A tube reserves 7% of the aperture width and 9% of its height for the safe area around the picture before fitting the grid. The molded lip, black glass border and physical case are separate. Cases carry no brand names. `fit-browser` removes the physical case. A custom SVG can supply a different aperture.
 
-The case, ribs, ventilation and glass share a perspective transform. Cross-sections specify depth, top, bottom, corner radius and half-width. Connect corresponding vertices to close the top, bottom, back slopes and plinth. Reuse one drawing for the ventilation on either side. The visible face of the side approaches zero projected width as the viewing ray becomes tangent. The glass remains interactive. Angle is limited to ±42° and pitch to ±12°. A drag turns and tilts the case. Zoom runs from 0 to 1.
+The case, ribs, ventilation and glass share a perspective transform. Cross-sections specify depth, top, bottom, corner radius and half-width. Connect corresponding vertices to close the top, bottom, back slopes and plinth. Reuse one drawing for the ventilation on either side. The visible face of the side approaches zero projected width as the viewing ray becomes tangent. The glass remains interactive. Angle is limited to ±42° and pitch to ±12°. Dragging changes the view around a fixed point. The lens keeps the same scale through the drag.
 
-CRT Auto (`view:'auto'`) chooses Wide above the geometric midpoint `sqrt(64/27)` of 4:3 and 16:9 when included. Otherwise it uses the first available 4:3 case, falling back to the available case. The selector offers Auto with multiple cases. A grid change may cause a cut. There is no mechanical pivot on a CRT.
+Classic tilts on a separate base. Its mechanical stops are −4° and +8°. The camera supplies the remaining pitch. Wide and Studio stay rigid. Wide uses a smaller camera rise. In all three, the camera approaches desk height without crossing it. The same projection places the contact shadow and each lower support edge. A scene duration applies to pitch as well as swivel and zoom.
+
+CRT Auto (`view:'auto'`) chooses Wide above the geometric midpoint `sqrt(64/27)` of 4:3 and 16:9 when included. Otherwise it uses the first available 4:3 case, falling back to the available case. The selector offers Auto with multiple cases. A grid change may cause a cut. CRTs do not rotate into portrait.
 
 WebGL implements the full signal model. The 2D fallback retains the image, glass, scanlines, case and power state. It cannot simulate the full phosphor and signal model.
 
@@ -230,15 +234,15 @@ For diagonal D inches and aspect X:Y, the unbent width W in mm equals `25.4 × D
 | `pivot` | ±90° | Rotate the panel about its normal. Fixed stands clamp to zero. |
 | `content` | −90°, 0°, +90° on the slider | Rotate the signal within the panel. Intermediate script angles can crop corners. |
 | `power` | 0–1 | Display brightness multiplier. Playback continues independently. |
-| `zoom` | 0–1 | Move from framed case to the viewport. The curve flattens as the image fills the viewport. |
+| `zoom` | −1 to 2 | Magnify the entire scene by `2 ** zoom`. Preserves panel shape, tilt, rotation and height. |
 | `duration` | Seconds | Interpolate numeric values. Zero applies immediately. |
 | `reveal` | Boolean | Request a pullback on entry to landscape Transition mode. |
 
-**Manual** keeps the chosen preset and pose. Adjusting height translates the panel. The foot stays in place and the display scale is unchanged. Pitch does not extend the rail. At extreme manual heights or magnification a panel can leave the viewport. Framing adjusts with pivot, viewport and preset.
+**Manual** keeps the chosen preset and pose. Adjusting height translates the panel. The foot stays in place and the display scale is unchanged. Pitch does not extend the rail. At extreme manual heights or magnification a panel can leave the viewport. A new preset or viewport sets the framing. Manual rotation keeps the scale fixed, so raise the panel for clearance or zoom out for room before rotating.
 
 **Auto** selects `ark` at +90° with −90° signal rotation below a grid ratio of 0.68. Otherwise minimize the absolute log ratio error among `desktop`, `wide34`, `panorama`, `dual` and `standard`. The ratio is columns times the measured cell width-to-height ratio divided by rows.
 
-**Transition** is the initial LCD mode. Only 16:9 stands offer it. Entering from Terminal on a landscape grid can start at zoom 1 and pull back over 1.25 seconds. A portrait grid below 1 changes the signal to −90°, raises the display to 170 mm in the first 24% of a 1.45-second move, then pivots to +90°. Returning to landscape reverses the order, finishing at 80 mm. The signal changes before the physical move. Reduced-motion preference skips LCD tweens. There is no rotation message, volume control, or floating tutorial.
+**Transition** is the initial LCD mode. Only 16:9 stands offer it. Entering from Terminal on a landscape grid can start with borderless flat content and pull back over 1.25 seconds. A portrait grid below 1 changes the signal to −90°, raises the display to 170 mm in the first 24% of a 1.45-second move, then pivots to +90°. Returning to landscape reverses the order, finishing at 80 mm. The signal changes before the physical move. Reduced-motion preference skips LCD tweens. There is no rotation message, volume control, or floating tutorial.
 
 ### Pointer interaction
 
@@ -250,8 +254,9 @@ The nearest edge in the outer 10% of the panel owns an edge drag. Invert the per
 | Drag across a visible left or right edge | Swivel only. |
 | Drag across a visible top or bottom edge | Pitch only. |
 | Drag the middle or stand vertically | Adjust the height alone. |
-| Two-finger pinch on the LCD | Adjust zoom. Doubling the finger separation traverses one zoom range. |
-| Wheel over recorded content | Scroll the region at that cell. Never rotate, zoom or move the stand. |
+| Two-finger pinch on the LCD | Adjust zoom. Doubling the finger separation doubles magnification around the initial midpoint. |
+| Wheel | Zoom around the pointer. A click in available history assigns the wheel to that region until another click or the end of that region. |
+| Zoom slider | Magnify around the center of the viewport. Reset view restores 1× and zeroes pitch and swivel. |
 | Drag a dial | Right or up increases its setting. Arrow keys adjust it by 0.05. |
 
 Manual geometry gestures select Manual mode. Search and live input take precedence over panel drags. A physical key owns its press even near the edge. Enter and Space activate focused keys.
@@ -403,19 +408,20 @@ Use the same recording, build options and theme for comparisons. Count bytes bef
 
 | Same nyan.th5 input | Search | Pointer | Complete HTML bytes |
 | --- | --- | --- | ---: |
-| Terminal | Off | Off | 70,299 |
-| Terminal | Off | On | 74,239 |
-| Terminal | On | On | 85,505 |
-| Terminal and Classic | On | On | 106,981 |
-| All five views | On | On | 119,270 |
+| Terminal | Off | Off | 71,509 |
+| Terminal | Off | On | 75,605 |
+| Terminal | On | On | 86,871 |
+| Terminal and Classic | On | On | 108,739 |
+| All five views | On | On | 121,300 |
 
 These figures use default transport options. The published demos also carry presentation or loop settings. Per-module source and frame sizes are in [A39](SPEC.md#a39-chaptered-html-display-controls-and-optional-input-modules).
 
 | Acceptance | Evidence to reproduce |
 | --- | --- |
-| Recorded motion and exact redraw | `examples/pointer.rs` and the Backmux `tests/check_html_chapters.cjs` test sample eight cuts per beat for both synthetic chapters. |
-| Playback surface | `examples/panes.rs` records two independently updating regions and a terminal. `tests/check_html_surface.cjs` checks real wheel events at the pointer, grid text, scoped search, exclusion undo, seek and prompt displacement. |
-| Panel movement | `tests/check_html_chapters.cjs` drags each visible edge in both orientations and measures the foot and panel during vertical motion. |
+| Recorded motion and exact redraw | `examples/pointer.rs` and the Backmux `tests/check_html_chapters.cjs` test cover both synthetic chapters. Check sub-beat samples, the curved path, clicks and the projected tip at ±0.0001×. |
+| Playback surface | `examples/panes.rs` records two independently updating regions and a terminal. `tests/check_html_surface.cjs` checks wheel zoom, click selection, grid text, scoped search, exclusion undo, seek and prompt displacement. |
+| CRT contact | `tests/check_crt_ground.cjs` compares projected SVG and CSS contact points in 90 positions. |
+| Panel movement | `tests/check_html_chapters.cjs` drags each visible edge in both orientations and checks the post in the socket and the fixed foot through height, curve and manual pivot changes. |
 | Controls | `tests/check_player_controls.cjs` operates hardware, dials, settings, script bindings and handoff. |
 | Views and embedding | `tests/check_html_views.cjs` checks tube proportions, side visibility, jog, search, viewport widths and two independent embeds. |
 | Format and return channel | Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo build --lib --target wasm32-unknown-unknown` in libth. |

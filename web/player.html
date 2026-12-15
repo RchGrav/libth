@@ -5,7 +5,7 @@ body[data-th-standalone]>[data-th-recording]{height:100vh;height:100dvh}
 [data-th-recording] nav{visibility:hidden}
 </style>
 <figure>
-    <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i><span data-history-track hidden><i></i></span></div>
+    <div data-stage><div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i><span data-history-track hidden><i></i></span></div></div>
     <p role="status">Loading recording…</p>
     <button type="button" data-show-controls hidden>Show Controls</button>
     <noscript>Enable JavaScript to play this recording.</noscript>
@@ -30,14 +30,14 @@ body[data-th-standalone]>[data-th-recording]{height:100vh;height:100dvh}
         </select></label>
         <button type="button" data-find title="Search the recording (f). Right-click a region to filter its history.">Find</button>
         <label data-display title="Choose display"><select data-view aria-label="Display"></select></label>
-        <button type="button" data-fit-toggle title="Switch between screen and whole monitor" aria-label="Toggle zoom"></button>
+        <button type="button" data-fit-toggle title="Zoom in" aria-label="Toggle zoom"></button>
         <button type="button" data-settings title="Playback and display settings" aria-label="Settings" aria-expanded="false"></button>
         <button type="button" data-full title="Full screen" aria-label="Full screen"></button>
     </div>
     <div data-options hidden role="group" aria-label="Player settings">
         <div data-camera>
-            <header><strong>Camera</strong><button type="button" data-home>Whole monitor</button><button type="button" data-fit>Fit screen</button></header>
-            <label>Zoom <input type="range" min="0" max="1" step=".01" value="0" data-zoom></label>
+            <header><strong>Camera</strong><button type="button" data-home>Reset view</button></header>
+            <label>Zoom <input type="range" min="-1" max="2" step=".01" value="0" data-zoom></label>
             <label>Angle <input type="range" min="-42" max="42" value="0" data-angle></label>
         </div>
         <div data-crt-group>

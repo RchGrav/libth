@@ -251,7 +251,7 @@ function thTerminalModes(root, meta, lines, originalAgent, originalMouse) {
 
 // The visible grid is the single source of coordinates for the viewer,
 // script controls and the optional return channel.
-function thSurface(stage, root, current, render, fail) {
+function thSurface(stage, root, lens, current, render, fail) {
     function scrollAt(col,row,rows) {
         const [src,history]=current(), f=src?.f;
         if(!f||!history||![col,row,rows].every(Number.isInteger)||col<0||col>=f.cols||row<0||row>=f.rows) return false;
@@ -259,13 +259,37 @@ function thSurface(stage, root, current, render, fail) {
         render();
         return true;
     }
-    stage.addEventListener('wheel',event=>{
-        if (!event.deltaY||event.ctrlKey||!current()[1]) return;
-        const pos=root._thCellAt(event.clientX,event.clientY);
-        if(!pos) return;
-        event.preventDefault();
-        try { scrollAt(pos.col,pos.row,-Math.sign(event.deltaY)*3); }
-        catch(error){fail(error);}
+    // A click gives the wheel to one history. Compare the region's
+    // lifetime key because updates rebuild the rectangles during playback.
+    let down,focus;
+    const port=stage.parentElement;
+    root.addEventListener('pointerdown',e=>{
+        focus=down=null;
+        if(e.isPrimary&&!e.button&&stage.contains(e.target)&&!e.target.closest('[data-hw]'))
+            down=[e.clientX,e.clientY];
+    },true);
+    root.addEventListener('pointermove',e=>{
+        if(down&&Math.hypot(e.clientX-down[0],e.clientY-down[1])>=3) down=null;
+    },true);
+    stage.addEventListener('click',e=>{
+        const h=current()[1],p=down&&root._thCellAt(e.clientX,e.clientY);
+        down=null;
+        if(!p||!h) return;
+        const {row,col}=p,r=h.hit?.(row,col);
+        if(r?r.rows.length&&row>=r.top&&row<=r.bottom:h.bar()?.count)
+            focus={h,row,col,key:r?.key};
+    });
+    port.addEventListener('wheel',e=>{
+        if(!e.deltaY||e.ctrlKey||e.defaultPrevented||root.dataset.live||root.hasAttribute('data-search')) return;
+        e.preventDefault();
+        try {
+            const h=current()[1];
+            if(focus&&focus.h===h&&focus.key===h.hit?.(focus.row,focus.col)?.key)
+                return scrollAt(focus.col,focus.row,-Math.sign(e.deltaY)*3);
+            focus=null;
+            const delta=e.deltaY*(e.deltaMode?0.06:.002);
+            lens.set(lens.zoom-Math.max(-.5,Math.min(.5,delta)),0,e);
+        }catch(error){fail(error);}
     },{passive:false});
     return {
         cellAt:(x,y)=>root._thCellAt(x,y),scrollAt,

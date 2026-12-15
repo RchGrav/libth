@@ -46,7 +46,6 @@ fn main() {
     );
     for step in 0..=40u16 {
         let t = (1 + 4 * u64::from(step)) * B;
-        f.recorder().mouse(t, 11, 14 + step, 11).unwrap();
         for i in 0..2u16 {
             if i == 1 && step % 2 == 1 {
                 continue;
@@ -89,6 +88,14 @@ fn main() {
                 write(&mut f, t, 5 + j, left, &text, color);
             }
             f.recorder().try_end_change().unwrap();
+        }
+        // The log ticks every four beats. Record the crossing independently
+        // so it never hits the 125 ms idle threshold at either turn.
+        for i in 0..if step == 40 { 1 } else { 4 } {
+            let a = (f64::from(step * 4 + i) - 84.) * std::f64::consts::TAU / 128.;
+            let x = (39.5 - 32. * a.cos()).round() as u16;
+            let y = (11.5 + 6. * (2. * a).sin()).round() as u16;
+            f.recorder().mouse(t + u64::from(i) * B, 11, x, y).unwrap();
         }
     }
     f.finish(193 * B).unwrap();

@@ -2614,8 +2614,8 @@ and the separate level-18 frames built by build.rs, before base64.
 
 | Module | Source bytes | Frame bytes |
 | --- | ---: | ---: |
-| LCD and its stylesheet | 19,731 | 7,334 |
-| Trajectory and pointer | 9,239 | 2,954 |
+| LCD and its stylesheet | 20,262 | 7,499 |
+| Trajectory and pointer | 9,402 | 3,073 |
 | Mouse encoder and live client | 30,920 | 7,591 |
 
 Grouping moves for live display changes packet boundaries only. A discrete
@@ -2644,3 +2644,17 @@ The HTML player uses a shared inverse projection for wheel, scoped search
 and live input. `cellAt` rejects coordinates outside the grid. `getRegions`,
 `scrollAt` and `getRowText` expose the composed view. [PLAYER.md](PLAYER.md)
 defines the controls and host interface.
+
+### A41. Manual camera and wheel focus
+
+This supersedes the original scene zoom mapping. The player uses
+`2 ** zoom` magnification over −1 through 2. The wheel keeps the point
+under the cursor fixed. Click a region with history to scroll it and
+click outside it to return to zoom. Search and live input take precedence.
+Manual movement keeps the projection scale fixed. The automatic LCD
+reveal has its own transition. See [PLAYER.md](PLAYER.md) for the controls.
+
+The recording and transport bytes stay unchanged. A38 still determines
+the path between recorded cells. On the same demo input, the complete
+HTML with all views grew from 119,270 to 121,300 bytes. The minimal
+terminal export grew from 70,299 to 71,509 bytes.

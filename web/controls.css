@@ -6,6 +6,7 @@
  & *{box-sizing:border-box}
  & [hidden],& [data-size][data-spatial],& [data-history-track]{display:none!important}
  & figure{position:relative;display:grid;place-items:center;margin:0;min-width:0;min-height:0;overflow:hidden}
+ & [data-stage]{position:absolute;inset:0;display:grid;place-items:center}
  & [data-frame]{position:relative;line-height:0}
  & canvas{display:block;width:100%;height:100%}
  & [data-cursor]{position:absolute;background:white;pointer-events:none;mix-blend-mode:difference}

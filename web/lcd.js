@@ -1,6 +1,6 @@
 // Physical sizes are inches, distances are millimetres and angles are degrees.
 // Only supported 16:9 pedestals pivot. The content has its own rotation.
-function thLcd(root,stage,frame,source,refresh) {
+function thLcd(root,stage,frame,source,lens,refresh) {
     const panels={
         ark:[55,16,9,1000,true], desktop:[27,16,9,0,true], gaming:[32,16,9,1500,true],
         panorama:[49,32,9,1000], oled:[49,32,9,1800], cinema:[57,32,9,1000],
@@ -40,8 +40,8 @@ function thLcd(root,stage,frame,source,refresh) {
     const [preset,mode]=config.querySelectorAll('select');
     for(const [name,[d,x,y,r]] of Object.entries(panels)) preset.add(new Option(d+'″ '+x+':'+y+' · '+(r?r+'R':'flat'),name));
     $('[data-options]').prepend(config);
-    let active=false, id='ark', aspect=1, state={pivot:0,content:0,tilt:0,height:80,angle:0,zoom:0,radius:1000,power:1},
-        tween,transitionKey='',arc=0,eye,columns,top,span,cache='',turn=0,dim,drag;
+    let active=false, id='ark', aspect=1, state={pivot:0,content:0,tilt:0,height:80,angle:0,flat:0,radius:1000,power:1},
+        rest=0,tween,transitionKey='',arc=0,eye,columns,top,span,cache='',turn=0,dim,drag;
     const inputs={};
     const ranges={radius:[0,3800,50],height:[25,400,1],tilt:[-20,20,1],pivot:[-90,90,1],content:[-90,90,90]};
     for(const [name,[min,max,step]] of Object.entries(ranges)){
@@ -63,7 +63,6 @@ function thLcd(root,stage,frame,source,refresh) {
             field.value=state[k];
             field.nextSibling.value=k==='radius'?state[k]?Math.round(state[k])+'R':'Flat':Math.round(state[k])+(k==='height'?' mm':'°');
         }
-        $('[data-zoom]').value=state.zoom;
         $('[data-angle]').value=state.angle;
         power.setAttribute('aria-pressed',String(!!state.power));
     }
@@ -73,13 +72,14 @@ function thLcd(root,stage,frame,source,refresh) {
         cancelAnimationFrame(tween);
         if(c.preset){
             id=c.preset;
+            rest=panels[id][4]&&Math.abs(c.pivot||0)>45?90:0;
             state.radius=panels[id][3];
             state.pivot=state.content=0;
         }
         if(c.mode){mode.value=namesMode(c.mode);transitionKey="";}
         if(!panels[id][4]&&mode.value==='Transition') mode.value='Manual';
-        const a={...state},b={...a};
-        for(const [k,[lo,hi]] of Object.entries({...ranges,angle:[-42,42],zoom:[0,1],power:[0,1]}))
+        const a={...state},b={...a,flat:0};
+        for(const [k,[lo,hi]] of Object.entries({...ranges,angle:[-42,42],flat:[0,1],power:[0,1]}))
             if(Number.isFinite(c[k])) b[k]=clamp(c[k],lo,hi);
         if(!panels[id][4]) b.pivot=0;
         if(b.radius) b.radius=Math.max(800,b.radius);
@@ -123,7 +123,7 @@ function thLcd(root,stage,frame,source,refresh) {
             if(p!==state.pivot) set({pivot:p,content:-p,height:p?170:80,rotate:true,duration:1.45});
         }
     }
-    mode.onchange=()=>{transitionKey='';fit(aspect);};
+    mode.onchange=()=>{transitionKey='';if(mode.value==='Manual')set();else fit(aspect);};
     preset.onchange=()=>manual({preset:preset.value});
     function actuate(e) {
         const id=e.currentTarget.dataset.hw;
@@ -227,18 +227,23 @@ function thLcd(root,stage,frame,source,refresh) {
     function layout(sw,sh){
         const [d,x,y]=panels[id];
         const mm=25.4*d*x/Math.hypot(x,y);
-        const {radius:r,pivot:p,zoom:z,angle,tilt,height}=state;
+        const {radius:r,pivot:p,flat:z,angle,tilt,height}=state;
         arc=r?mm*(1-z)/(2*r):0;
-        const ar=x/y*(arc?Math.sin(arc)/arc:1);
+        // Frame the preset once. Bending its glass changes only the chord.
+        const half=panels[id][3]?mm/(2*panels[id][3]):0;
+        const chord=a=>a?Math.sin(a)/a:1;
+        const ar=x/y*chord(half);
         const a=angle*rad,t=tilt*rad,b=p*rad;
-        const cos=Math.abs(Math.cos(b)),sin=Math.abs(Math.sin(b));
-        // Frame the neutral position. Neither pitch nor lift moves the camera.
+        // Only the automatic sequence reframes the shot during a pivot.
+        if(mode.value!=='Manual') rest=p;
+        const cos=Math.abs(Math.cos(rest*rad)),sin=Math.abs(Math.sin(rest*rad));
         const reserve=(140+35*sin)/mm+.085;
         const fw=.87*Math.min((ar>2 ? .88 : 1)*sw/(cos+sin/ar),sh/(sin+cos/ar+reserve));
-        const w=fw+(sw-fw)*z,h=fw/ar+(sh-fw/ar)*z;
-        const unit=w/mm, tall=w*sin+h*cos;
-        const floor=Math.min(.45*sh,.5*(tall+w*(.08+80/mm)));
-        const center=(floor-tall/2-w*.08-height*unit)*(1-z);
+        const spanW=fw*chord(arc)/chord(half);
+        const w=spanW+(sw-spanW)*z,h=fw/ar+(sh-fw/ar)*z;
+        const unit=fw/mm, tall=fw*(sin+cos/ar);
+        const floor=Math.min(.45*sh,.5*(tall+fw*(.08+80/mm)));
+        const center=(floor-tall/2-fw*.08-height*unit)*(1-z);
         // Rotate around the rear mounting plate, keeping its center on the post.
         const depth=Math.tan(arc/2)/2+.068, dist=3+depth;
         const X=-dist*Math.sin(a),Y=dist*Math.sin(t)*Math.cos(a);
@@ -250,7 +255,7 @@ function thLcd(root,stage,frame,source,refresh) {
             eye={x:X*Math.cos(b)+Y*Math.sin(b),y:(Y*Math.cos(b)-X*Math.sin(b))*w/h,z:dist*Math.cos(a)*Math.cos(t)-depth};
             housing(w,h);
         }
-        Object.assign(rig.style,{width:w*.28+'px',height:floor-center+'px',top:`calc(50% + ${center}px)`,opacity:clamp(1-3*z,0,1)});
+        Object.assign(rig.style,{width:fw*.28+'px',height:floor-center+'px',top:`calc(50% + ${center}px)`,opacity:clamp(1-3*z,0,1)});
         turn=state.content;
         const sideways=Math.abs(turn)>45;
         const width=sideways?h:w,heightPx=sideways?w:h;
@@ -315,16 +320,16 @@ function thLcd(root,stage,frame,source,refresh) {
         if(drag.kind==='pivot'){
             const delta=Math.atan2(x*dy-y*dx,x*(x+dx)+y*(y+dy))/rad;
             manual({pivot:start.pivot+delta});
-        }else if(drag.kind==='height') manual({height:start.height-dy/dim.unit});
-        else if(drag.kind==='angle') manual({angle:start.angle+dx*125/dim.w});
-        else manual({tilt:start.tilt-dy*80/dim.h});
+        }else if(drag.kind==='height') manual({height:start.height-dy/(dim.unit*lens.scale)});
+        else if(drag.kind==='angle') manual({angle:start.angle+dx*125/(dim.w*lens.scale)});
+        else manual({tilt:start.tilt-dy*80/(dim.h*lens.scale)});
     };
     panel.onlostpointercapture=()=>drag=null;
     rig.onpointerdown=e=>{
         if(e.button||!e.isPrimary)return;
         const y=e.clientY,h=state.height;
         rig.setPointerCapture(e.pointerId);
-        rig.onpointermove=e=>manual({height:h+(y-e.clientY)/dim.unit});
+        rig.onpointermove=e=>manual({height:h+(y-e.clientY)/(dim.unit*lens.scale)});
     };
     rig.onlostpointercapture=()=>rig.onpointermove=null;
     let pinch;
@@ -333,13 +338,14 @@ function thLcd(root,stage,frame,source,refresh) {
         pinch=null;
         if(e.touches.length===2&&!root.dataset.live&&!root.hasAttribute('data-search')){
             drag=null;
-            pinch={gap:gap(e.touches),zoom:state.zoom};
+            const [a,b]=e.touches;
+            pinch={gap:gap(e.touches),zoom:lens.zoom,clientX:(a.clientX+b.clientX)/2,clientY:(a.clientY+b.clientY)/2};
         }
     });
     panel.addEventListener('touchmove',e=>{
-        if(pinch&&e.touches.length===2) manual({zoom:pinch.zoom+Math.log2(gap(e.touches)/pinch.gap)});
+        if(pinch&&e.touches.length===2) lens.set(pinch.zoom+Math.log2(gap(e.touches)/pinch.gap),0,pinch);
     });
     sync();
     return {show,set,layout,draw,project,invert,fit,get active(){return active;},
-        info:()=>({...state,preset:id,mode:mode.value,presets:names.slice()})};
+        info:()=>({...state,zoom:lens.zoom,preset:id,mode:mode.value,presets:names.slice()})};
 }

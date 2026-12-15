@@ -294,7 +294,7 @@ function thPlayerController(env) {
                 view: hooks.lcd?.active?'lcd':crt?.on ? monitor.view : 'terminal',
                 tilt: hooks.lcd?.active?hooks.lcd.info().tilt:monitor?.tilt||0,
                 angle: hooks.lcd?.active?hooks.lcd.info().angle:monitor?.yaw||0,
-                zoom: hooks.lcd?.active?hooks.lcd.info().zoom:monitor?.zoom||0,
+                zoom: hooks.lens.zoom,
                 lcd: hooks.lcd?.active?hooks.lcd.info():undefined,
                 streaming: Boolean(streamSession),
             }),
