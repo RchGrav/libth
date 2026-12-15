@@ -271,7 +271,11 @@ pub fn find_best_scroll(
     if cand_ks.is_empty() {
         return None;
     }
-    cand_ks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.abs().cmp(&b.0.abs())));
+    cand_ks.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.abs().cmp(&b.0.abs()))
+            .then_with(|| b.0.cmp(&a.0))
+    });
     cand_ks.truncate(6);
 
     // Precompute in-place cost and from-empty cost for each row.

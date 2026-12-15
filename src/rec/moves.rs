@@ -88,6 +88,14 @@ impl Glyphs {
         self.ids.insert(text.to_vec(), id);
         Ok(id)
     }
+    pub(crate) fn truncate(&mut self, keep: u32) {
+        let keep = (keep as usize).max(FIRST_DEFINED as usize);
+        while self.texts.len() > keep {
+            if let Some(removed) = self.texts.pop() {
+                self.ids.remove(&removed);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -111,6 +119,10 @@ impl MoveWriter {
     /// At a keyframe.
     pub fn reset(&mut self) {
         self.pen = Pen::default();
+    }
+
+    pub(super) fn pen(&self) -> &Pen {
+        &self.pen
     }
 
     pub fn go(&mut self, out: &mut Vec<u8>, f: &mut Frame, row: u16, col: u16) {

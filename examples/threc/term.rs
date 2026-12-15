@@ -50,6 +50,10 @@ pub struct Term {
     /// 1 shown, 2 blinks, and the shape in the next two bits.
     cursor_flags: u8,
     last: Option<char>,
+    pub mouse_mask: u8,
+    pub bracketed_paste: bool,
+    pub sync_update: bool,
+    pub title: Vec<u8>,
 }
 
 /// The terminal with the recorder it reports to, for one run of bytes.
@@ -62,7 +66,12 @@ pub struct Feed<'a> {
 impl Term {
     pub fn new(rows: u16, cols: u16) -> Term {
         let cells = vec![Cell::default(); usize::from(rows) * usize::from(cols)];
-        Term { rows, cols, grids: [cells.clone(), cells], alternate: false, row: 0, col: 0, wrap_next: false, pen: Pen::default(), top: 0, bottom: rows - 1, saved: [(0, 0, Pen::default()); 2], cursor_flags: 1, last: None }
+        Term {
+            rows, cols, grids: [cells.clone(), cells], alternate: false, row: 0, col: 0,
+            wrap_next: false, pen: Pen::default(), top: 0, bottom: rows - 1,
+            saved: [(0, 0, Pen::default()); 2], cursor_flags: 1, last: None,
+            mouse_mask: 0, bracketed_paste: false, sync_update: false, title: Vec::new(),
+        }
     }
 }
 
@@ -290,15 +299,40 @@ impl Feed<'_> {
         }
     }
 
+    fn emit_meta(&mut self) {
+        let mut extra = Vec::with_capacity(6 + self.term.title.len());
+        extra.extend_from_slice(b"\0BM6T");
+        extra.push(if self.term.mouse_mask != 0 { 2 } else { 0 });
+        extra.extend_from_slice(&self.term.title);
+        let _ = self.rec.extra(self.now_ns, &extra);
+    }
+
     fn mode(&mut self, params: &Params, on: bool) {
+        let prev_mouse = self.term.mouse_mask != 0;
         for p in params.iter() {
             match p[0] {
                 25 => self.term.cursor_flags = self.term.cursor_flags & !1 | u8::from(on),
                 12 => self.term.cursor_flags = self.term.cursor_flags & !2 | u8::from(on) << 1,
                 47 | 1047 => self.screen(on, false),
                 1049 => self.screen(on, true),
+                1000 => if on { self.term.mouse_mask |= 1 } else { self.term.mouse_mask &= !1 },
+                1002 => if on { self.term.mouse_mask |= 2 } else { self.term.mouse_mask &= !2 },
+                1003 => if on { self.term.mouse_mask |= 4 } else { self.term.mouse_mask &= !4 },
+                2004 => self.term.bracketed_paste = on,
+                2026 => {
+                    if on && !self.term.sync_update {
+                        self.term.sync_update = true;
+                        self.rec.begin_change();
+                    } else if !on && self.term.sync_update {
+                        self.term.sync_update = false;
+                        self.rec.end_change();
+                    }
+                }
                 _ => {}
             }
+        }
+        if (self.term.mouse_mask != 0) != prev_mouse {
+            self.emit_meta();
         }
     }
 }
@@ -411,6 +445,15 @@ impl Perform for Feed<'_> {
                 self.term.cursor_flags = self.term.cursor_flags & 1 | u8::from(kind % 2 == 1) << 1 | shape << 2;
             }
             _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if let [b"0" | b"2", title, ..] = params {
+            if self.term.title != *title {
+                self.term.title = title.to_vec();
+                self.emit_meta();
+            }
         }
     }
 

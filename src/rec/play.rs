@@ -130,6 +130,8 @@ pub struct Player {
     pub(crate) partial: bool,
     /// Within one change: no limit stops the player until it ends.
     pub(crate) inside: bool,
+    /// True when `run_inner` stopped at an `OP_SLICE` marker.
+    pub(crate) slice_ended: bool,
 }
 
 enum GlyphTable<'a> {
@@ -181,6 +183,7 @@ impl Player {
     }
 
     fn run_inner(&mut self, rd: &mut Rd, f: &mut Frame, mut glyphs: GlyphTable<'_>, until: u32, mut notes: Option<&mut Vec<Note>>) -> Result<bool> {
+        self.slice_ended = false;
         while !rd.end() {
             let at = rd.i;
             self.good = at;
@@ -206,6 +209,7 @@ impl Player {
                 }
                 OP_SLICE => {
                     self.inside = false;
+                    self.slice_ended = true;
                     break;
                 }
                 _ => {

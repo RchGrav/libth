@@ -202,7 +202,13 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
         <span data-crt-group>
             <label data-crt title="Enable CRT display emulation"><input type="checkbox" disabled> CRT</label>
             <select data-crt-profile aria-label="CRT display profile" disabled hidden></select>
-            <button type="button" data-crt-tune title="Adjust CRT display effects" disabled hidden>Tune</button>
+            <select data-aspect aria-label="Display aspect ratio" title="Display aspect ratio" disabled hidden>
+                <option value="fit-video" selected>Fit video</option>
+                <option value="4:3">4:3</option>
+                <option value="16:9">16:9</option>
+                <option value="fit-browser">Fit browser</option>
+            </select>
+            <button type="button" data-crt-tune title="Adjust CRT curve, bezel, and phosphor" disabled hidden>Tune</button>
         </span>
         <output data-time>0.00 / 0.00 s</output>
     </div>

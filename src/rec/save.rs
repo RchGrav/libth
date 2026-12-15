@@ -13,7 +13,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use super::chunk::{pack, LeadIn};
+use super::chunk::LeadIn;
 use super::file::{beside, index_bytes, io, live, load, scan, Entry, Scan, Src, HEADER, TAIL_HEADER, TAIL_MAGIC};
 use super::recorder::Recorder;
 use crate::{Error, Result, BEAT_NS};
@@ -176,8 +176,15 @@ impl FileRecorder {
     /// a chunk the compressor finished to the file. It does not force the
     /// disk; `sync` does.
     pub fn flush(&mut self) -> Result<()> {
+        self.flush_tap(|_| Ok(()))
+    }
+
+    /// As `flush`, invoking `tap` on each newly closed uncompressed chunk record
+    /// so a live `StreamHost` can broadcast `ChunkSealed` alongside disk archival.
+    pub fn flush_tap(&mut self, mut tap: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         self.collect(false)?;
         for record in self.rec.take_chunks() {
+            tap(&record)?;
             if self.spool {
                 let name = format!(".chunk-{:016x}", LeadIn::parse(&record)?.start_ns);
                 put_whole(&beside(&self.path, &name), &record)?;
@@ -261,12 +268,17 @@ pub fn recover(path: &Path, level: i32) -> Result<bool> {
     let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
     let Scan { mut entries, end, .. } = scan(&mut src)?;
     let chunks = live(&mut src, &entries, closing.as_deref(), tail.as_deref());
+    let mut seed = if entries.is_empty() {
+        Vec::new()
+    } else {
+        super::seed::first(&mut src)?
+    };
     let Src::File(mut main) = src else { unreachable!("opened as a file") };
     io(main.set_len(end))?;
     io(main.seek(SeekFrom::Start(end)))?;
     let (mut pos, mut end_ns) = (end, entries.last().map_or(0, |e| e.start_ns));
     for c in &chunks {
-        let record = pack(&c.record()?, level)?;
+        let record = super::seed::pack(&c.record()?, level, &mut seed)?;
         io(main.write_all(&record))?;
         entries.push(Entry { start_ns: c.start_ns, offset: pos, map: c.map() });
         pos += record.len() as u64;

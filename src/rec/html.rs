@@ -28,8 +28,10 @@ const CRT: &str = include_str!("../../web/crt.js");
 const JOG: &str = include_str!("../../web/jog.js");
 const ORCHESTRATOR: &str = include_str!("../../web/orchestrator.js");
 const SHAPES: &str = include_str!("../../web/shapes.js");
+const STREAM: &str = include_str!("../../web/stream.js");
 const SEARCH_WORKER: &str = include_str!("../../web/search_worker.js");
 const SEARCH: &str = include_str!("../../web/search.js");
+const PLAYER_CRT: &str = include_str!("../../web/player_crt.js");
 const PLAYER: &str = include_str!("../../web/player.js");
 
 /// Bitmask constants for visible HTML player controls.
@@ -60,6 +62,10 @@ pub struct HtmlOptions {
     pub control_visibility: Option<String>,
     /// Optional JSON presentation timeline (see `rec::presentation`).
     pub presentation_json: Option<String>,
+    /// Optional display aspect ratio: `"fit-video"`, `"4:3"`, `"16:9"`, or `"fit-browser"`.
+    pub aspect_ratio: Option<String>,
+    /// True (default) to embed the interactive log filter (`web/search*.js`).
+    pub embed_filter: bool,
 }
 
 impl Default for HtmlOptions {
@@ -76,6 +82,8 @@ impl Default for HtmlOptions {
             crt_params_json: None,
             control_visibility: None,
             presentation_json: None,
+            aspect_ratio: None,
+            embed_filter: true,
         }
     }
 }
@@ -228,6 +236,9 @@ pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -
     if (c & HTML_CTRL_PLAYBACK) == 0 {
         markup = markup.replacen("<button type=\"button\" data-playback disabled>", "<button type=\"button\" data-playback hidden disabled>", 1);
     }
+    if !opts.embed_filter {
+        markup = markup.replacen("<button type=\"button\" data-find ", "<button type=\"button\" data-find hidden ", 1);
+    }
     if (c & HTML_CTRL_SPEED) == 0 {
         markup = markup.replacen("<label data-speed>", "<label data-speed hidden>", 1);
     }
@@ -249,11 +260,19 @@ pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -
     out.write_all(markup.as_bytes()).map_err(|_| Error::Io)
 }
 
-pub(crate) fn write_scripts(out: &mut dyn Write) -> Result<()> {
-    write!(
-        out,
-        "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{SEARCH_WORKER}\n/* end worker */\n{SEARCH}\n{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{PLAYER}</script>\n</section>\n"
-    )
+pub(crate) fn write_scripts(out: &mut dyn Write, embed_filter: bool) -> Result<()> {
+    const NO_SEARCH: &str = "function thSearch(){return{reset(){},show(s,l,r,a,sm){s.show(a,sm);return s;},paint:s=>s,action(){},exact:()=>null,resume(){}};}\n";
+    if embed_filter {
+        write!(
+            out,
+            "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{SEARCH_WORKER}\n/* end worker */\n{SEARCH}\n{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{STREAM}\n{PLAYER_CRT}\n{PLAYER}</script>\n</section>\n"
+        )
+    } else {
+        write!(
+            out,
+            "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{NO_SEARCH}{CRT_PROFILES}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{STREAM}\n{PLAYER_CRT}\n{PLAYER}</script>\n</section>\n"
+        )
+    }
     .map_err(|_| Error::Io)
 }
 
@@ -420,6 +439,12 @@ impl Recording {
         if let Some(ref vis) = opts.control_visibility {
             io(write!(out, ",\"controlVisibility\":{}", json_string(vis)))?;
         }
+        if let Some(ref aspect) = opts.aspect_ratio {
+            io(write!(out, ",\"aspect\":{}", json_string(aspect)))?;
+        }
+        if !opts.embed_filter {
+            io(out.write_all(b",\"filter\":false"))?;
+        }
         io(out.write_all(b"}</script>\n"))?;
         if let Some(ref pres_json) = opts.presentation_json {
             io(writeln!(out, "<script type=\"application/json\" data-th-presentation>{}</script>", safe_json_script(pres_json)))?;
@@ -453,6 +478,6 @@ impl Recording {
             io(base64(out, &bytes))?;
             io(out.write_all(b"</script>\n"))?;
         }
-        write_scripts(out)
+        write_scripts(out, opts.embed_filter)
     }
 }

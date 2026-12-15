@@ -2390,3 +2390,96 @@ the new clock origin. Use it for the corresponding run in the archive.
 This keeps the logical and spatial timelines together after recovery.
 A regression test records five runs within one beat and reads each one
 back in reverse order. The archive and screen formats are unchanged.
+
+### A34. Multi-region motion inference and dynamic region bounds
+
+A screen redraw inside one change (`OP_ONE`) can scroll several independent
+rectangles or panes without host `th_rec_region` calls. `MotionStage`
+partitions row damage into horizontal column bands and searches vertical
+displacements `k` in `-16..=16` on each band. Full-width displacements emit
+`OP_SCROLL` when the move encoding saves bytes, or a 13-byte `\0BM6M`
+marker in `OP_EXTRA` when in-place cell writes are shorter. Sub-width
+rectangular displacements emit a 20-byte `\0BM6R` marker (`id = 0`,
+`action = 0`) before the replacement cell writes. Sub-width candidate
+scoring omits full-width vacated-row clear penalties because `\0BM6R`
+does not clear cells outside the rectangle.
+
+An application with a growing or shrinking bottom status area changes the
+bottom row of its scrolling region without assigning a nonzero region id.
+When `Regions::select` in Rust or `thHistory` in `web/history.js` receives
+an upward move (`id = 0`, `action = 0`, `k > 0`) that matches no existing
+bounds, it reuses a unique `id = 0` region sharing `(left, right, top)` if
+the new bounds do not overlap another populated region. Downward-only
+untracked moves (`id = 0`, `action = 0`, `k < 0`) with no matching region
+do not allocate empty regions, preventing a contracting footer from
+blocking subsequent growth of the main region.
+
+Crash recovery (`FileRecorder::recover`) preserves `SEEDED` (Codec 2)
+chunks by passing the first closed chunk's decompressed payload as the
+Zstandard dictionary when sealing `.closing` or subsequent chunks.
+
+In the seven-phase `v6_stress` conformance benchmark on an 80 by 24
+screen (656 recorded frames across fixed footer, dynamic footer, fixed
+header, sidebars, side-by-side split panes, stacked split panes and
+bidirectional scroll reversal), Rust and JavaScript decoders match with
+zero cell mismatches across all 656 frames and compress to 19,200 bytes.
+
+### A35. Live Format 6 streaming transport and input backchannel
+
+A recorder can stream an active Format 6 session over any reliable byte
+transport (`rec::stream`). A connection optionally begins with the 8-byte
+greeting `THSTRM06`, followed by framed packets. Each packet carries a
+12-byte header: 2-byte magic `T6`, 1-byte tag, 1-byte flags (bit 0 selects
+Zstandard payload compression), 4-byte little-endian payload length and
+4-byte little-endian Castagnoli CRC-32C over the first 8 header bytes and
+the payload.
+
+Server tags carry session metadata (`0x01` `ServerHello`), late-joiner
+state (`0x02` `Bootstrap`), incremental open-chunk bytes (`0x03`
+`TailDelta`), closed Format 6 chunks (`0x04` `ChunkSealed`), interleaved
+logical archive records (`0x05` `LogicalThst`), keepalive replies (`0x06`
+`Pong`) and termination (`0x07` `End`). `Bootstrap` encodes the current
+6-layer `Frame`, the active full keyframe, the open chunk's defined glyphs
+and the `MoveWriter` pen state at `tail_offset`, allowing a late subscriber
+to decode subsequent `TailDelta` packets without replaying prior moves.
+
+Client tags carry subscription flags (`0x81` `ClientHello`), upstream
+control (`0x82` `Input`) and keepalive probes (`0x83` `Ping`). `InputEvent`
+encodes raw VT bytes, structured keyboard keys with Shift/Alt/Ctrl
+modifiers, zero-based cell-coordinate mouse events (press, release, drag,
+move and four-way wheel), bracketed-paste payloads and viewport resize
+requests. `StreamClient` in Rust and `thStream` in `web/stream.js` share
+the wire encoding.
+
+When capturing a two-pane 100 by 26 `backmux` compositor scrolling 60
+lines while an outer `ripple` effect animates, pre-effect GUI capture
+writes 2,031 compressed bytes (39 `\0BM6R` regional scrolls, 0 bytes per
+second while panes are idle). Post-effect compositor capture writes
+157,594 compressed bytes in 0.8 seconds (77.6 times larger), so post-effect
+capture remains session-transient and is never persisted to configuration.
+
+### A36. Era display presets, optional log filter and standalone binaries
+
+`CrtProfile` and `web/crt_profiles.js` define twelve presets (`modern`,
+`classic`, `ibm-3278`, `ibm-3279`, `green`, `amber`, `white`, `rgb-15khz`,
+`composite`, `rf`, `vga` and `svga`) with physical bezel geometry,
+horizontal chroma bleed and four aspect modes (`fit-video`, `4:3`, `16:9`
+and `fit-browser`). Exported pages expose external JavaScript control on
+`section.thPlayer` and `window.THPlayer`, including live `attachStream`
+with bezel and barrel-curvature pointer unprojection.
+
+Setting `HtmlOptions::embed_filter` to `false` (`no_filter = true` in
+`th_html_export_opts`) omits `web/search_worker.js` and `web/search.js`
+from the exported HTML page, reducing single-file player size by over
+25 KiB. Building `libth` without the default `log-filter` Cargo feature
+compiles `rec::native_player` without `search::Search`. When `log-filter`
+is enabled, `scan_source` also traverses standalone `.th5` files and
+in-memory bundles that have no `.thst` archive.
+
+`rec::bundle` turns a compiled player executable into a self-contained
+recording binary in two ways. Structured export appends `[.th5][optional
+.thst][BundleOptions]` followed by a 32-byte footer (`th5_len: u64`,
+`thst_len: u64`, `opts_len: u32`, `crc32c: u32`, magic `THBIN006`). Raw
+concatenation (`cat runner session.th5 > out`) is also recognized when a
+trailing `THREC005` stream and its chunk records or `THIX` index reach
+exact end-of-file.

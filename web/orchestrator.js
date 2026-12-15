@@ -93,6 +93,7 @@
             const seg = segments[idx];
             host.loadSegment(idx, seg);
             if (seg.controlVisibility) applyVisibility(seg.controlVisibility);
+            if (seg.aspect && host.setAspect) host.setAspect(seg.aspect);
             if (seg.crtProfile && crtProfiles) {
                 const p = crtProfiles.resolveProfile(seg.crtProfile, seg.crtParams);
                 host.setCrtProfile(seg.crtProfile, p);
@@ -140,6 +141,8 @@
             } else if (act === 'controls') {
                 if (c.mode) applyVisibility(c.mode);
                 else host.setControlsVisible(Boolean(c.visible));
+            } else if (act === 'aspect') {
+                if (host.setAspect) host.setAspect(c.mode || c.aspect || 'fit-video');
             } else if (act === 'crt') {
                 host.setCrtEnabled(Boolean(c.enabled));
             } else if (act === 'crt-profile' && crtProfiles) {

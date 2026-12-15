@@ -24,12 +24,16 @@ pub mod html;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod motion;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod motion_rect;
+#[cfg(not(target_arch = "wasm32"))]
 mod motion_stage;
 pub mod moves;
 pub mod play;
 pub mod playhead;
 #[cfg(unix)]
 pub mod viewport;
+#[cfg(unix)]
+pub mod native_player;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod page_lines;
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,7 +69,11 @@ pub mod v6_track_ab;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod v6_track_cde;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod bundle;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod receive;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod stream;
 
 use crate::{Error, Result};
 

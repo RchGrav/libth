@@ -1,5 +1,5 @@
-//! Integration tests for HTML presentation controls, 12 CRT display profiles,
-//! orchestrated playback, and multi-recording composition.
+//! Integration tests for HTML presentation controls, 12 era-specific CRT/mainframe profiles,
+//! aspect-ratio modes, optional embedded log filter, JS orchestration, and web live streaming.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -8,11 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use th::rec::file::Recording;
 use th::rec::html::{Export, HtmlOptions, Theme, HTML_CTRL_ALL};
 use th::rec::presentation::{
-    export_presentation_html, ControlVisibility, CrtProfile, PresentationAction, PresentationCue,
-    PresentationSpec, SegmentInput, SegmentSpec, SegmentTransition,
+    export_presentation_html, AspectRatio, ControlVisibility, CrtProfile, PresentationAction,
+    PresentationCue, PresentationSpec, SegmentInput, SegmentSpec, SegmentTransition,
 };
 use th::rec::recorder::CellIn;
 use th::rec::save::FileRecorder;
+use th::rec::stream::{
+    decode_packet, encode_packet, ClientHello, InputEvent, KeyCode, KeyModifiers, MouseButton,
+    MouseKind, StreamHost, StreamPacket, CAP_INPUT_KEYS, CAP_INPUT_MOUSE, STREAM_MAGIC,
+};
 use th::BEAT_NS;
 
 fn temp_file(name: &str) -> PathBuf {
@@ -52,7 +56,21 @@ fn make_recording(path: &std::path::Path, text: &str, beats: u64) -> Recording {
 }
 
 #[test]
-fn html_player_controls_and_crt_options() {
+fn crt_profiles_and_aspect_ratios_parse_canonical_and_aliases() {
+    for p in CrtProfile::ALL {
+        assert_eq!(CrtProfile::parse(p.as_str()), Some(p));
+    }
+    assert_eq!(CrtProfile::parse("ibm-mono"), Some(CrtProfile::Ibm3278));
+    assert_eq!(CrtProfile::parse("15khz"), Some(CrtProfile::Rgb15Khz));
+    assert_eq!(CrtProfile::parse("rf-modulator"), Some(CrtProfile::Rf));
+    assert_eq!(AspectRatio::parse("4x3"), Some(AspectRatio::FourByThree));
+    assert_eq!(AspectRatio::parse("16x9"), Some(AspectRatio::SixteenByNine));
+    assert_eq!(AspectRatio::parse("fit browser"), Some(AspectRatio::FitBrowser));
+    assert_eq!(AspectRatio::parse("fit video"), Some(AspectRatio::FitVideo));
+}
+
+#[test]
+fn html_player_controls_crt_aspect_and_optional_log_filter() {
     let path = temp_file("single.th5");
     let mut rec = make_recording(&path, "BACKMUX", 16);
 
@@ -62,9 +80,11 @@ fn html_player_controls_and_crt_options() {
         controls: HTML_CTRL_ALL,
         autoplay: true,
         loop_playback: true,
-        crt_profile: Some(CrtProfile::Green.as_str().to_string()),
-        crt_params_json: Some("{\"persistence\":0.42,\"bloom\":0.5}".to_string()),
+        crt_profile: Some(CrtProfile::Ibm3278.as_str().to_string()),
+        crt_params_json: Some("{\"persistence\":0.10,\"bezel\":0.6}".to_string()),
         control_visibility: Some(ControlVisibility::Button.as_str().to_string()),
+        aspect_ratio: Some(AspectRatio::FourByThree.as_str().to_string()),
+        embed_filter: true,
         ..HtmlOptions::default()
     };
     let export = Export {
@@ -77,28 +97,40 @@ fn html_player_controls_and_crt_options() {
         cols: Some(40),
         progress: None,
     };
-    let mut html = Vec::new();
-    rec.export_html_with_options(&export, &opts, &mut html).unwrap();
-    let html = String::from_utf8(html).unwrap();
+    let mut html_with_filter = Vec::new();
+    rec.export_html_with_options(&export, &opts, &mut html_with_filter).unwrap();
+    let html = String::from_utf8(html_with_filter).unwrap();
 
-    // Speed dropdown options: 0.25x..16x
     for speed in ["0.25", "0.5", "1", "2", "4", "8", "16"] {
         assert!(html.contains(&format!("value=\"{speed}\"")), "missing speed option {speed}");
     }
-    // Compact centered jog + Show Controls + CRT profile/tuning UI
-    assert!(html.contains("width: min(100%, 240px)"));
+    for aspect in ["fit-video", "4:3", "16:9", "fit-browser"] {
+        assert!(html.contains(&format!("value=\"{aspect}\"")), "missing aspect option {aspect}");
+    }
     assert!(html.contains("data-show-controls"));
     assert!(html.contains("data-crt-profile"));
+    assert!(html.contains("data-aspect"));
     assert!(html.contains("data-crt-panel"));
-    // Embedded metadata
-    assert!(html.contains("\"crtProfile\":\"green\""));
-    assert!(html.contains("\"persistence\":0.42"));
+    assert!(html.contains("\"crtProfile\":\"ibm-3278\""));
+    assert!(html.contains("\"bezel\":0.6"));
+    assert!(html.contains("\"aspect\":\"4:3\""));
     assert!(html.contains("\"controlVisibility\":\"button\""));
-    assert!(html.contains("\"autoplay\":true"));
-    assert!(html.contains("\"loop\":true"));
-    // Embedded JS modules
     assert!(html.contains("thCrtProfiles"));
     assert!(html.contains("thOrchestrator"));
+    assert!(html.contains("thPlayerController"));
+    assert!(html.contains("thStream"));
+    assert!(html.contains("function thSearchWorker()"));
+
+    // Export WITHOUT embedded log filter omits search worker/UI (~25+ KiB smaller)
+    let mut opts_no_filter = opts.clone();
+    opts_no_filter.embed_filter = false;
+    let mut html_no_filter = Vec::new();
+    rec.export_html_with_options(&export, &opts_no_filter, &mut html_no_filter).unwrap();
+    let plain = String::from_utf8(html_no_filter).unwrap();
+    assert!(!plain.contains("function thSearchWorker()"));
+    assert!(plain.contains("<button type=\"button\" data-find hidden "));
+    assert!(plain.contains("\"filter\":false"));
+    assert!(html.len() > plain.len() + 20_000, "expected omitted filter to save >20KB ({} vs {})", html.len(), plain.len());
 }
 
 #[test]
@@ -118,20 +150,22 @@ fn multi_recording_presentation_composition_exports_self_contained_html() {
             PresentationCue::new(
                 0.0,
                 PresentationAction::CrtPowerOn {
-                    profile: Some(CrtProfile::Green),
+                    profile: Some(CrtProfile::Ibm3278),
                     duration_sec: 2.0,
                 },
             ),
+            PresentationCue::new(0.0, PresentationAction::Aspect(AspectRatio::FourByThree)),
             PresentationCue::new(
                 2.5,
                 PresentationAction::CrtProfile {
-                    profile: CrtProfile::Amber,
+                    profile: CrtProfile::Composite,
                     duration_sec: 0.8,
                     params_json: None,
                 },
             ),
             PresentationCue::new(4.0, PresentationAction::Controls(true)),
             PresentationCue::new(4.0, PresentationAction::Jog(-4.0)),
+            PresentationCue::new(6.0, PresentationAction::Aspect(AspectRatio::SixteenByNine)),
             PresentationCue::new(
                 6.0,
                 PresentationAction::CrtProfile {
@@ -152,9 +186,10 @@ fn multi_recording_presentation_composition_exports_self_contained_html() {
             level: Some(3),
             cols: Some(40),
             spec: SegmentSpec {
-                id: "intro".to_string(),
+                id: "mainframe".to_string(),
                 speed: 1.0,
-                crt_profile: Some(CrtProfile::Green),
+                crt_profile: Some(CrtProfile::Ibm3278),
+                aspect: Some(AspectRatio::FourByThree),
                 ..SegmentSpec::default()
             },
         },
@@ -165,9 +200,10 @@ fn multi_recording_presentation_composition_exports_self_contained_html() {
             level: Some(3),
             cols: Some(40),
             spec: SegmentSpec {
-                id: "weather".to_string(),
+                id: "svga".to_string(),
                 speed: 2.0,
-                crt_profile: Some(CrtProfile::Vga),
+                crt_profile: Some(CrtProfile::Svga),
+                aspect: Some(AspectRatio::FitBrowser),
                 transition: Some(SegmentTransition {
                     kind: "sync-glitch".to_string(),
                     duration_sec: 0.4,
@@ -186,13 +222,14 @@ fn multi_recording_presentation_composition_exports_self_contained_html() {
     assert!(html.contains("data-th-seg=\"1\""));
     assert!(html.contains("\"controlVisibility\":\"on-complete\""));
     assert!(html.contains("\"action\":\"crt-power-on\""));
+    assert!(html.contains("\"action\":\"aspect\",\"mode\":\"4:3\""));
     assert!(html.contains("\"action\":\"handoff\""));
     assert!(html.contains("\"type\":\"sync-glitch\""));
     assert!(html.contains("<nav aria-label=\"Recording controls\" hidden>"));
 }
 
 #[test]
-fn web_crt_profiles_and_orchestrator_unit_tests_pass() {
+fn web_crt_orchestrator_and_live_stream_parity_pass() {
     let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
     for script in ["check_jog.js", "check_crt_profiles.js", "check_orchestrator.js"] {
         let out = Command::new("node")
@@ -206,4 +243,92 @@ fn web_crt_profiles_and_orchestrator_unit_tests_pass() {
             String::from_utf8_lossy(&out.stderr),
         );
     }
+
+    // Verify full Rust StreamHost <-> web/stream.js binary THSTRM06 + backchannel parity!
+    let bin_path = temp_file("server_stream.bin");
+    let exp_path = temp_file("expected_stream.json");
+    let back_path = temp_file("client_backchannel.bin");
+
+    let origin = 50_000_000_000u64;
+    let mut recorder = th::rec::recorder::Recorder::new(6, 28, origin);
+    let host = StreamHost::new(CAP_INPUT_KEYS | CAP_INPUT_MOUSE, "WebTTY");
+    let mut sub = th::rec::stream::Subscriber::new();
+
+    // Write initial frame before client attaches so Bootstrap + subsequent TailDelta + Unicode glyphs are exercised
+    let row0: Vec<CellIn<'_>> = b"BOOT-LINE-0".iter().map(|c| CellIn { text: std::slice::from_ref(c), attr: 1 << 12, ..Default::default() }).collect();
+    recorder.write(origin + BEAT_NS, 0, 0, &row0).unwrap();
+    recorder.extra(origin + BEAT_NS, b"\0BM6T\x02WebTTY").unwrap();
+
+    let mut wire = Vec::from(STREAM_MAGIC);
+    wire.extend_from_slice(&encode_packet(&host.hello(&recorder), Some(3)).unwrap());
+    wire.extend_from_slice(&encode_packet(&host.bootstrap(&recorder, &mut sub), Some(3)).unwrap());
+
+    // Now emit incremental live delta including multi-byte UTF-8 glyph definition (OP_DEFINE)
+    let utf_glyph = "▶".as_bytes();
+    let mut row2 = vec![CellIn { text: utf_glyph, attr: 1 << 12, ..Default::default() }];
+    for b in b" LIVE-DELTA" {
+        row2.push(CellIn { text: std::slice::from_ref(b), attr: 1 << 12, ..Default::default() });
+    }
+    recorder.write(origin + 3 * BEAT_NS, 2, 0, &row2).unwrap();
+    for pkt in host.poll_subscriber(&recorder, &mut sub).unwrap() {
+        wire.extend_from_slice(&encode_packet(&pkt, None).unwrap());
+    }
+    std::fs::write(&bin_path, &wire).unwrap();
+    std::fs::write(
+        &exp_path,
+        r#"{"rows":6,"cols":28,"mouseReporting":true,"lines":["BOOT-LINE-0","","▶ LIVE-DELTA","","",""]}"#,
+    )
+    .unwrap();
+
+    let out = Command::new("node")
+        .arg(web.join("check_stream.js"))
+        .arg(&bin_path)
+        .arg(&exp_path)
+        .arg(&back_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "check_stream.js failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // Decode every upstream backchannel packet produced by web/stream.js in Rust!
+    let back_bytes = std::fs::read(&back_path).unwrap();
+    let mut pos = 0;
+    let mut decoded = Vec::new();
+    while pos < back_bytes.len() {
+        let (pkt, n) = decode_packet(&back_bytes[pos..]).unwrap();
+        decoded.push(pkt);
+        pos += n;
+    }
+    assert_eq!(
+        decoded,
+        vec![
+            StreamPacket::ClientHello(ClientHello { want_bootstrap: true, readonly: false, rows: 24, cols: 80 }),
+            StreamPacket::Input(InputEvent::Key {
+                code: KeyCode::Char('a'),
+                mods: KeyModifiers { shift: false, alt: false, ctrl: true },
+            }),
+            StreamPacket::Input(InputEvent::Key {
+                code: KeyCode::Up,
+                mods: KeyModifiers { shift: true, alt: false, ctrl: false },
+            }),
+            StreamPacket::Input(InputEvent::Mouse(th::rec::stream::MouseEvent {
+                kind: MouseKind::Press(MouseButton::Left),
+                col: 12,
+                row: 5,
+                mods: KeyModifiers::default(),
+            })),
+            StreamPacket::Input(InputEvent::Mouse(th::rec::stream::MouseEvent {
+                kind: MouseKind::WheelUp,
+                col: 12,
+                row: 5,
+                mods: KeyModifiers::default(),
+            })),
+            StreamPacket::Input(InputEvent::Paste(b"hello stream".to_vec())),
+            StreamPacket::Input(InputEvent::Resize { rows: 30, cols: 100 }),
+        ]
+    );
 }

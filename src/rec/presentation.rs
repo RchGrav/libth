@@ -43,59 +43,100 @@ impl ControlVisibility {
     }
 }
 
-/// Twelve built-in CRT and digital display presets (matches `web/crt_profiles.js`).
+/// Display aspect ratio modes for the HTML player and CRT generator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AspectRatio {
+    FitVideo,
+    FourByThree,
+    SixteenByNine,
+    FitBrowser,
+}
+
+impl AspectRatio {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FitVideo => "fit-video",
+            Self::FourByThree => "4:3",
+            Self::SixteenByNine => "16:9",
+            Self::FitBrowser => "fit-browser",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
+            "fit-video" | "video" => Some(Self::FitVideo),
+            "4:3" | "4x3" => Some(Self::FourByThree),
+            "16:9" | "16x9" => Some(Self::SixteenByNine),
+            "fit-browser" | "browser" | "fill" => Some(Self::FitBrowser),
+            _ => None,
+        }
+    }
+}
+
+/// Twelve era-specific CRT, mainframe, and digital display presets (`web/crt_profiles.js`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrtProfile {
     Modern,
     Classic,
+    Ibm3278,
+    Ibm3279,
     Green,
     Amber,
     White,
-    LongPersistence,
-    IbmMono,
-    Cga,
-    Ega,
+    Rgb15Khz,
+    Composite,
+    Rf,
     Vga,
-    Broadcast,
-    Oscilloscope,
+    Svga,
 }
 
 impl CrtProfile {
     pub const ALL: [Self; 12] = [
         Self::Modern,
         Self::Classic,
+        Self::Ibm3278,
+        Self::Ibm3279,
         Self::Green,
         Self::Amber,
         Self::White,
-        Self::LongPersistence,
-        Self::IbmMono,
-        Self::Cga,
-        Self::Ega,
+        Self::Rgb15Khz,
+        Self::Composite,
+        Self::Rf,
         Self::Vga,
-        Self::Broadcast,
-        Self::Oscilloscope,
+        Self::Svga,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Modern => "modern",
             Self::Classic => "classic",
+            Self::Ibm3278 => "ibm-3278",
+            Self::Ibm3279 => "ibm-3279",
             Self::Green => "green",
             Self::Amber => "amber",
             Self::White => "white",
-            Self::LongPersistence => "long-persistence",
-            Self::IbmMono => "ibm-mono",
-            Self::Cga => "cga",
-            Self::Ega => "ega",
+            Self::Rgb15Khz => "rgb-15khz",
+            Self::Composite => "composite",
+            Self::Rf => "rf",
             Self::Vga => "vga",
-            Self::Broadcast => "broadcast",
-            Self::Oscilloscope => "oscilloscope",
+            Self::Svga => "svga",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         let key = s.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|p| p.as_str() == key)
+        if let Some(p) = Self::ALL.into_iter().find(|p| p.as_str() == key) {
+            return Some(p);
+        }
+        match key.as_str() {
+            "15khz" | "rgb" | "broadcast" | "cga" => Some(Self::Rgb15Khz),
+            "rf-modulator" => Some(Self::Rf),
+            "ibm-mono" | "3278" | "long-persistence" => Some(Self::Ibm3278),
+            "3279" => Some(Self::Ibm3279),
+            "oscilloscope" => Some(Self::Green),
+            "ega" => Some(Self::Vga),
+            _ => None,
+        }
     }
 }
 
@@ -117,6 +158,7 @@ pub enum PresentationAction {
     Seek(f64),
     Controls(bool),
     ControlsMode(ControlVisibility),
+    Aspect(AspectRatio),
     Crt(bool),
     CrtProfile { profile: CrtProfile, duration_sec: f64, params_json: Option<String> },
     CrtParams { params_json: String, duration_sec: f64 },
@@ -156,6 +198,9 @@ impl PresentationCue {
             PresentationAction::Controls(v) => s.push_str(&format!(",\"action\":\"controls\",\"visible\":{v}")),
             PresentationAction::ControlsMode(m) => {
                 s.push_str(&format!(",\"action\":\"controls\",\"mode\":{}", json_string(m.as_str())))
+            }
+            PresentationAction::Aspect(a) => {
+                s.push_str(&format!(",\"action\":\"aspect\",\"mode\":{}", json_string(a.as_str())))
             }
             PresentationAction::Crt(e) => s.push_str(&format!(",\"action\":\"crt\",\"enabled\":{e}")),
             PresentationAction::CrtProfile { profile, duration_sec, params_json } => {
@@ -213,6 +258,7 @@ pub struct SegmentSpec {
     pub loop_segment: bool,
     pub crt_profile: Option<CrtProfile>,
     pub crt_params_json: Option<String>,
+    pub aspect: Option<AspectRatio>,
     pub control_visibility: Option<ControlVisibility>,
     pub transition: Option<SegmentTransition>,
     pub actions: Vec<PresentationCue>,
@@ -228,6 +274,7 @@ impl Default for SegmentSpec {
             loop_segment: false,
             crt_profile: None,
             crt_params_json: None,
+            aspect: None,
             control_visibility: None,
             transition: None,
             actions: Vec::new(),
@@ -252,6 +299,9 @@ impl SegmentSpec {
         }
         if let Some(ref pj) = self.crt_params_json {
             s.push_str(&format!(",\"crtParams\":{pj}"));
+        }
+        if let Some(a) = self.aspect {
+            s.push_str(&format!(",\"aspect\":{}", json_string(a.as_str())));
         }
         if let Some(vis) = self.control_visibility {
             s.push_str(&format!(",\"controlVisibility\":{}", json_string(vis.as_str())));
@@ -430,5 +480,5 @@ pub fn export_presentation_html(
             io(out.write_all(b"</script>\n"))?;
         }
     }
-    write_scripts(out)
+    write_scripts(out, page_opts.embed_filter)
 }

@@ -101,7 +101,15 @@ function thHistory(rec) {
                 if (e.action === 1) continue;
             }
             let r = regions.find(matches);
+            if (!r && !e.id && !e.action && e.k > 0) {
+                const cands = regions.filter(x => !x.id && x.left === e.left && x.right === e.right && x.top === e.top);
+                if (cands.length === 1 && !regions.some(o => o !== cands[0] && (o.id || o.rows.length) &&
+                    o.left <= e.right && e.left <= o.right && o.top <= e.bottom && e.top <= o.bottom)) {
+                    r = cands[0];
+                }
+            }
             if (!r) {
+                if (!e.id && !e.action && e.k < 0) continue;
                 r = {key: i, id: e.id, rows: [], skip: Math.max(0, skip - e.top)};
                 regions.push(r);
             }
@@ -116,8 +124,12 @@ function thHistory(rec) {
             }
         }
         if (!mouse) {
+            const active = regions.filter(r => r.rows.length);
+            const single = active.length === 1 && !active[0].left && active[0].right >= f.cols - 1;
+            const top = single ? Math.min(active[0].top, f.rows - 1) : 0;
+            const bottom = single ? Math.min(active[0].bottom, f.rows - 1) : f.rows - 1;
             const rows = regions.flatMap(r => r.rows).sort((a, b) => a.i - b.i);
-            regions = [{key: 'terminal/' + boundary, top: 0, left: 0, bottom: f.rows - 1, right: f.cols - 1, rows}];
+            regions = [{key: 'terminal/' + boundary, top, left: 0, bottom, right: f.cols - 1, rows}];
         }
         regions = regions.filter(r => r.top < f.rows && r.left < f.cols);
         for (const r of regions) {
@@ -151,8 +163,14 @@ function thHistory(rec) {
         return last < first ? 0 : last - first + 1;
     }
 
+    function findHit(y, x) {
+        const f = rec.f;
+        if (!f || y < 0 || x < 0 || y >= f.rows || x >= f.cols) return undefined;
+        return regions.findLast(r => contains(r, y, x)) || (!mouse ? regions[0] : undefined);
+    }
+
     function wheel(y, x, delta) {
-        const r = regions.findLast(r => contains(r, y, x));
+        const r = findHit(y, x);
         if (!r) return false;
         const up = Math.max(0, Math.min(r.rows.length, r.up + delta));
         if (!up) anchors.delete(r.key);
@@ -215,7 +233,7 @@ function thHistory(rec) {
         cached = {cut, frame: rec.f, result};
         return result;
     }
-    return {select, wheel, view, hit: (y,x) => regions.findLast(r => contains(r,y,x)), bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
+    return {select, wheel, view, hit: findHit, bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
 }
 
 function thScrollBar(root, bar, rows) {

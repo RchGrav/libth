@@ -239,9 +239,11 @@ const thRecording = inflate => {
             case 236:
                 this.put(rd.var());
                 break;
-            case 237: // a character of the code page: the chunk's trailer has them all
-                rd.take(rd.var());
+            case 237: { // a character of the code page: trailer has them in sealed chunks; live stream defines inline
+                const def = rd.take(rd.var());
+                if (this.defining) this.glyphs.push(new TextDecoder().decode(def));
                 break;
+            }
             case 238: {
                 const rows = rd.var(), cols = rd.var();
                 if (!rows || !cols || rows > 65535 || cols > 65535 || rows * cols > MAX_CELLS) throw bad('size');

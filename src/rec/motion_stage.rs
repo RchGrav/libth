@@ -1,11 +1,12 @@
-//! Staged change buffering and exact byte verification for Format 5 vertical
-//! motion compensation at `begin_change()` / `end_change()` boundaries.
+//! Staged change buffering, multi-region/sub-rectangle motion compensation,
+//! and exact byte verification at `begin_change()` / `end_change()` boundaries.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use super::frame::Frame;
-use super::motion::{cell_hash, find_best_scroll, row_equals_slice, MotionStats, RowHashes, ScrollCandidate};
+use super::motion::{cell_hash, row_equals_slice, MotionStats, RowHashes};
+use super::motion_rect::{find_all_scrolls, RectScroll};
 use super::moves::{Glyphs, MoveWriter, FIRST_DEFINED};
 use super::{Cell, L_GLYPH};
 use crate::{Error, Result};
@@ -20,6 +21,8 @@ pub struct InferredScroll {
     pub screen: u8,
     pub top: u16,
     pub bottom: u16,
+    pub left: u16,
+    pub right: u16,
     pub k: i32,
     pub matched_rows: u16,
     pub encoded_as_scroll: bool,
@@ -32,6 +35,7 @@ pub(super) struct MotionStage {
     pub hashes: RowHashes,
     pub stats: MotionStats,
     pub inferred: Vec<InferredScroll>,
+    pub skip_search_once: bool,
     active: bool,
     staged_ns: u64,
     staged_beat: u64,
@@ -51,6 +55,7 @@ impl MotionStage {
             hashes: RowHashes::new(rows, cols),
             stats: MotionStats::default(),
             inferred: Vec::new(),
+            skip_search_once: false,
             active: false,
             staged_ns: 0,
             staged_beat: 0,
@@ -206,9 +211,9 @@ impl MotionStage {
         any
     }
 
-    /// Finalizes glyph IDs (resolving pending glyphs and any chunk renumbering),
-    /// runs vertical motion search, verifies exact byte savings, and emits either
-    /// `[OP_SCROLL, residual]` or in-place writes into `body`.
+    /// Finalizes glyph IDs, runs multi-region & sub-rectangle motion search,
+    /// emits `BM6R`/`BM6M` markers before cell mutations, and commits full-width
+    /// `OP_SCROLL`s plus residual or `OP_BITMAP_GS` cell writes.
     #[allow(clippy::too_many_arguments)]
     pub fn commit(
         &mut self,
@@ -226,8 +231,7 @@ impl MotionStage {
         self.stats.changes_seen += 1;
 
         // Resolve pending glyphs and remap if chunk renumbering occurred.
-        let need_remap = old_glyphs.is_some() || !self.pending_glyphs.is_empty();
-        if need_remap {
+        if old_glyphs.is_some() || !self.pending_glyphs.is_empty() {
             for r in 0..nrows {
                 if !self.dirty[r] {
                     continue;
@@ -264,28 +268,51 @@ impl MotionStage {
             }
         }
 
-        // Run vertical motion search.
         let t_search = Instant::now();
-        let cand = if self.dirty.iter().filter(|&&d| d).count() >= 2 {
+        let skip_motion = std::mem::replace(&mut self.skip_search_once, false);
+        let all_cands = if !skip_motion && self.dirty.iter().filter(|&&d| d).count() >= 2 {
             self.stats.changes_searched += 1;
-            find_best_scroll(
-                &frame.screens[s],
-                frame.rows,
-                frame.cols,
-                &self.hashes.hashes[s],
-                &self.staged_hashes,
-                &self.staged_rows,
-                &self.dirty,
-            )
+            find_all_scrolls(&frame.screens[s], frame.rows, frame.cols, glyphs, &self.staged_rows, &self.dirty)
         } else {
-            None
+            Vec::new()
         };
         self.stats.search_ns += t_search.elapsed().as_nanos() as u64;
 
-        let chosen = if let Some(c) = cand {
+        let mut chosen_full: Vec<RectScroll> = Vec::new();
+
+        for c in all_cands {
             self.stats.candidates_found += 1;
-            // Fast path: saving >= 48 cells always beats 5-byte OP_SCROLL + 3-byte OP_MOVE.
-            let (use_scroll, inplace_len, scroll_len) = if c.saved_cells >= 48 {
+            if !c.is_full_width(frame.cols) {
+                // Sub-rectangle scroll: emit atomic BM6R marker before any cell
+                // writes mutate `frame`, so playback viewports and search read
+                // the displaced cells from the intact pre-change frame.
+                let mut mark = Vec::with_capacity(20);
+                mark.extend_from_slice(b"\0BM6R\x00\0\0");
+                for word in [c.top, c.bottom, c.left, c.right] {
+                    mark.extend_from_slice(&word.to_le_bytes());
+                }
+                mark.extend_from_slice(&c.k.to_le_bytes());
+                let old = std::mem::take(&mut frame.extra);
+                w.extra(body, frame, &mark);
+                w.extra(body, frame, &old);
+                self.stats.displaced_rows += u64::from(c.matched_rows);
+                self.inferred.push(InferredScroll {
+                    time_ns: staged_ns,
+                    screen: frame.active,
+                    top: c.top,
+                    bottom: c.bottom,
+                    left: c.left,
+                    right: c.right,
+                    k: c.k,
+                    matched_rows: c.matched_rows,
+                    encoded_as_scroll: false,
+                    inplace_bytes: 0,
+                    scroll_bytes: 0,
+                });
+                continue;
+            }
+
+            let (use_scroll, inplace_len, scroll_len) = if c.saved_cells >= 160 {
                 (true, 0, 0)
             } else {
                 let t_verify = Instant::now();
@@ -301,13 +328,13 @@ impl MotionStage {
                 self.stats.verify_ns += t_verify.elapsed().as_nanos() as u64;
                 (sl < il, il, sl)
             };
-            // Decouple motion discovery from encoding selection: record every
-            // verified displacement regardless of whether OP_SCROLL won on bytes.
             self.inferred.push(InferredScroll {
                 time_ns: staged_ns,
                 screen: frame.active,
                 top: c.top,
                 bottom: c.bottom,
+                left: c.left,
+                right: c.right,
                 k: c.k,
                 matched_rows: c.matched_rows,
                 encoded_as_scroll: use_scroll,
@@ -315,10 +342,8 @@ impl MotionStage {
                 scroll_bytes: scroll_len,
             });
             if use_scroll {
-                Some(c)
+                chosen_full.push(c);
             } else {
-                // Keep the displacement inside the same atomic change even
-                // when writing the cells in place costs fewer bytes.
                 let mut mark = b"\0BM6M".to_vec();
                 mark.extend(c.top.to_le_bytes());
                 mark.extend(c.bottom.to_le_bytes());
@@ -327,24 +352,26 @@ impl MotionStage {
                 w.extra(body, frame, &mark);
                 w.extra(body, frame, &old);
                 self.stats.scrolls_rejected_bytes += 1;
-                None
             }
-        } else {
-            None
-        };
+        }
 
-        if let Some(c) = chosen {
-            // Snapshot target rows for any non-dirty rows inside [top..=bottom] that OP_SCROLL will move/zero.
+        if !chosen_full.is_empty() {
             let mut targets: Vec<Option<Vec<Cell>>> = std::mem::take(&mut self.staged_rows);
-            let top = usize::from(c.top);
-            for (offset, target) in targets[top..=usize::from(c.bottom)].iter_mut().enumerate() {
-                if target.is_none() {
-                    let base = (top + offset) * ncols;
-                    *target = Some((0..ncols).map(|col| frame.screens[s].cell(base + col)).collect());
+            for c in &chosen_full {
+                let top = usize::from(c.top);
+                for (offset, target) in targets[top..=usize::from(c.bottom)].iter_mut().enumerate() {
+                    if target.is_none() {
+                        let base = (top + offset) * ncols;
+                        *target = Some((0..ncols).map(|col| frame.screens[s].cell(base + col)).collect());
+                    }
                 }
             }
-            w.scroll(body, frame, c.top, c.bottom, c.k)?;
-            self.hashes.apply_scroll(frame.active, c.top, c.bottom, c.k);
+            for c in &chosen_full {
+                w.scroll(body, frame, c.top, c.bottom, c.k)?;
+                self.hashes.apply_scroll(frame.active, c.top, c.bottom, c.k);
+                self.stats.scrolls_emitted += 1;
+                self.stats.displaced_rows += u64::from(c.matched_rows);
+            }
             for (r, target) in targets.iter().enumerate() {
                 if let Some(ref row) = target {
                     let base = r * ncols;
@@ -357,8 +384,6 @@ impl MotionStage {
                     w.write(body, frame, r as u16, 0, row)?;
                 }
             }
-            self.stats.scrolls_emitted += 1;
-            self.stats.displaced_rows += u64::from(c.matched_rows);
         } else {
             let bitmap = super::bitmap::candidate(frame, &self.staged_rows);
             let start = body.len();
@@ -397,13 +422,12 @@ impl MotionStage {
     }
 }
 
-/// Measures exact uncompressed MoveWriter byte lengths for in-place vs scroll+residual.
 fn measure_encoded_bytes(
     w: &MoveWriter,
     frame: &Frame,
     staged_rows: &[Option<Vec<Cell>>],
     dirty: &[bool],
-    cand: ScrollCandidate,
+    cand: RectScroll,
     last_cursor: Option<(u16, u16)>,
     restore_cursor: bool,
 ) -> Result<(usize, usize)> {
@@ -411,7 +435,6 @@ fn measure_encoded_bytes(
     let nrows = usize::from(frame.rows);
     let ncols = usize::from(frame.cols);
 
-    // 1. In-place bytes.
     let mut w1 = w.clone();
     let mut f1 = frame.clone();
     let mut b1 = Vec::new();
@@ -430,7 +453,6 @@ fn measure_encoded_bytes(
         }
     }
 
-    // 2. Scroll + residual bytes.
     let mut w2 = w.clone();
     let mut f2 = frame.clone();
     let mut b2 = Vec::new();
@@ -460,6 +482,5 @@ fn measure_encoded_bytes(
             }
         }
     }
-
     Ok((b1.len(), b2.len()))
 }

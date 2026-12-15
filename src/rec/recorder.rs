@@ -92,37 +92,22 @@ impl Recorder {
         }
     }
 
-    /// Enables or disables vertical motion compensation at
-    /// `begin_change()` / `end_change()` boundaries.
     pub fn set_motion_compensation(&mut self, enabled: bool) {
         self.motion.enabled = enabled;
-        if enabled {
-            self.motion.hashes.recompute_from_frame(&self.frame);
-        } else {
-            self.motion.clear_stage();
-        }
+        if enabled { self.motion.hashes.recompute_from_frame(&self.frame); } else { self.motion.clear_stage(); }
     }
 
-    pub fn motion_stats(&self) -> MotionStats {
-        self.motion.stats
-    }
-    /// Verified displacements in the open chunk.
-    pub fn motion_inferred_scrolls(&self) -> &[InferredScroll] {
-        &self.motion.inferred
-    }
-
-    pub fn motion_memory_bytes(&self) -> usize {
-        self.motion.memory_bytes()
-    }
-
-    /// The committed screen, before any staged change.
-    pub fn frame(&self) -> &Frame {
-        &self.frame
-    }
-
-    /// The current chunk's glyph code page.
-    pub fn glyphs(&self) -> &Glyphs {
-        &self.glyphs
+    pub fn motion_stats(&self) -> MotionStats { self.motion.stats }
+    pub fn motion_inferred_scrolls(&self) -> &[InferredScroll] { &self.motion.inferred }
+    pub fn motion_memory_bytes(&self) -> usize { self.motion.memory_bytes() }
+    pub fn frame(&self) -> &Frame { &self.frame }
+    pub fn glyphs(&self) -> &Glyphs { &self.glyphs }
+    pub fn origin_ns(&self) -> u64 { self.origin_ns }
+    #[allow(clippy::type_complexity)]
+    pub(super) fn live_snapshot(&self) -> (&Frame, Option<&Frame>, &Glyphs, u32, &super::moves::Pen, Option<(u64, u8, u32, usize)>, bool) {
+        let time = |index: u64| self.origin_ns + index * BEAT_NS;
+        let open_meta = self.open.as_ref().map(|o| (time(o.index), o.offsets.len() as u8, o.beat, o.body.len()));
+        (&self.frame, self.full.as_ref().map(|(f, _, _)| f), &self.glyphs, self.base_glyphs, self.w.pen(), open_meta, self.one == One::Begun)
     }
 
     /// The chunk being written, uncompressed, for a host that saves it as
@@ -155,9 +140,11 @@ impl Recorder {
 
     pub fn end_change(&mut self) { let _ = self.try_end_change(); }
     pub(super) fn changing(&self) -> bool { self.one != One::No }
+    pub(super) fn skip_inferred_motion_in_change(&mut self) { self.motion.skip_search_once = true; }
 
     pub fn try_end_change(&mut self) -> Result<()> {
         self.flush_motion(true)?;
+        self.motion.skip_search_once = false;
         if self.one == One::Begun {
             MoveWriter::one(&mut self.open.as_mut().expect("a change is begun in the open chunk").body);
         }
@@ -274,6 +261,9 @@ impl Recorder {
     pub fn scroll_rows(&mut self, now_ns: u64, top: u16, bottom: u16, k: i32, wraps: Option<u64>) -> Result<()> {
         if self.motion.has_staged() {
             self.flush_motion(true)?;
+        }
+        if self.one != One::No {
+            self.motion.skip_search_once = true;
         }
         if top > bottom || bottom >= self.frame.rows || k == 0 || i64::from(k).abs() > i64::from(bottom - top) + 1 {
             return Err(Error::InvalidArg);

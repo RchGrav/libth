@@ -1,9 +1,10 @@
 // Multi-pass WebGL CRT display renderer for the HTML recording player.
 // Pass 1 maintains elapsed-time per-channel phosphor persistence and slow burn-in
-// in ping-pong framebuffers. Pass 2 renders curvature, corner rounding, bloom,
-// scanlines, shadow mask/aperture grille, chromatic aberration, RGB convergence,
-// monochrome tint, analog noise, sync distortion, flicker, refresh sweep,
-// vignette, glass reflection, and power-on/power-off beam animation.
+// in ping-pong framebuffers. Pass 2 renders physical monitor bezel housing, barrel
+// curvature, corner rounding, NTSC chroma bleed, bloom, scanlines, shadow mask /
+// aperture grille, chromatic aberration, RGB convergence, monochrome tint, analog
+// noise, sync distortion, flicker, refresh sweep, vignette, glass reflection, and
+// power-on/power-off beam animation.
 function thCrt(frame, source) {
     const canvas = document.createElement('canvas');
     canvas.dataset.crt = '';
@@ -51,13 +52,15 @@ function thCrt(frame, source) {
         uniform float uTime;
         uniform vec2 uCurv;
         uniform float uCorner;
+        uniform float uBezel;
+        uniform vec3 uBezelCol;
         uniform float uBloom;
         uniform float uScanlines;
         uniform float uVignette;
         uniform vec3 uGrade;      // brightness, contrast, saturation
         uniform float uMono;
         uniform vec3 uTint;
-        uniform vec3 uAnalog;     // noise, hsyncJitter, vsyncPhase
+        uniform vec4 uAnalog;     // noise, hsyncJitter, vsyncPhase, chromaBleed
         uniform float uVsyncAmt;
         uniform vec3 uOptics;     // chromaticAberration, convX, convY
         uniform vec2 uMask;       // maskType, maskStrength
@@ -69,47 +72,70 @@ function thCrt(frame, source) {
             return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
         }
 
-        float roundedBoxMask(vec2 uv, float radius) {
+        float roundedBoxSdf(vec2 uv, float radius) {
             vec2 q = abs(uv - 0.5) - (0.5 - radius);
-            float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
-            return 1.0 - smoothstep(-0.003, 0.003, d);
+            return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+        }
+
+        vec3 renderBezel(vec2 rawUv, float screenDist, float radius) {
+            vec2 o = rawUv * 2.0 - 1.0;
+            float outer = roundedBoxSdf(rawUv, 0.02 + uBezel * 0.025);
+            if (outer > 0.0) return vec3(0.012, 0.013, 0.016);
+            // Molded monitor housing with directional top-left lighting & inner chamfer
+            float light = 0.88 + 0.18 * (0.5 - rawUv.y) + 0.08 * (0.5 - rawUv.x);
+            float chamfer = exp(-max(0.0, screenDist) * 38.0);
+            float lipLight = 0.55 + 0.65 * clamp((rawUv.y - 0.5) * 1.4 + (rawUv.x - 0.5) * 0.6, -0.6, 0.8);
+            vec3 housing = uBezelCol * light * (1.0 - 0.22 * dot(o, o));
+            vec3 innerLip = uBezelCol * lipLight * 0.72;
+            vec3 col = mix(housing, innerLip, chamfer);
+            // Dark recessed shadow seal right where bezel meets CRT glass
+            float recess = smoothstep(0.0, 0.014 + uBezel * 0.01, max(0.0, screenDist));
+            col *= mix(0.18, 1.0, recess);
+            float grain = (hash(rawUv * uSize) - 0.5) * 0.012;
+            return clamp(col + grain, 0.0, 1.0);
         }
 
         vec3 sampleMask(vec2 fragCoord, float mType) {
             if (mType < 0.5) return vec3(1.0);
             if (mType < 1.5) {
-                // Aperture grille: vertical RGB triads
                 float m = mod(floor(fragCoord.x), 3.0);
-                return m < 0.5 ? vec3(1.2, 0.75, 0.75) : (m < 1.5 ? vec3(0.75, 1.2, 0.75) : vec3(0.75, 0.75, 1.2));
+                return m < 0.5 ? vec3(1.18, 0.78, 0.78) : (m < 1.5 ? vec3(0.78, 1.18, 0.78) : vec3(0.78, 0.78, 1.18));
             }
             if (mType < 2.5) {
-                // Shadow mask: staggered RGB dots
                 float rowOff = mod(floor(fragCoord.y), 2.0) * 1.5;
                 float m = mod(floor(fragCoord.x + rowOff), 3.0);
-                float dim = 0.85 + 0.15 * sin(fragCoord.y * 3.14159);
-                vec3 rgb = m < 0.5 ? vec3(1.2, 0.7, 0.7) : (m < 1.5 ? vec3(0.7, 1.2, 0.7) : vec3(0.7, 0.7, 1.2));
+                float dim = 0.88 + 0.12 * sin(fragCoord.y * 3.14159);
+                vec3 rgb = m < 0.5 ? vec3(1.18, 0.74, 0.74) : (m < 1.5 ? vec3(0.74, 1.18, 0.74) : vec3(0.74, 0.74, 1.18));
                 return rgb * dim;
             }
-            // Slot mask
             float slot = mod(floor(fragCoord.y * 0.5), 2.0);
             float m = mod(floor(fragCoord.x + slot * 1.5), 3.0);
             float bar = smoothstep(0.0, 0.3, abs(fract(fragCoord.y * 0.25) - 0.5));
-            vec3 rgb = m < 0.5 ? vec3(1.2, 0.72, 0.72) : (m < 1.5 ? vec3(0.72, 1.2, 0.72) : vec3(0.72, 0.72, 1.2));
-            return rgb * mix(0.7, 1.05, bar);
+            vec3 rgb = m < 0.5 ? vec3(1.18, 0.75, 0.75) : (m < 1.5 ? vec3(0.75, 1.18, 0.75) : vec3(0.75, 0.75, 1.18));
+            return rgb * mix(0.74, 1.04, bar);
         }
 
         void main() {
-            if (uPower <= 0.001) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
-
-            // Barrel curvature (independent horizontal & vertical)
-            vec2 c = vUv * 2.0 - 1.0;
+            float margin = clamp(uBezel, 0.0, 1.0) * 0.072;
+            float scale = max(0.5, 1.0 - margin * 2.0);
+            vec2 c = (vUv - 0.5) / scale * 2.0;
             vec2 curved = c * (1.0 + vec2(uCurv.x * c.y * c.y, uCurv.y * c.x * c.x));
             vec2 uv = curved * 0.5 + 0.5;
 
-            float cornerMask = roundedBoxMask(uv, max(0.002, uCorner));
-            if (cornerMask <= 0.001) { gl_FragColor = vec4(0.02, 0.02, 0.025, 1.0); return; }
+            float radius = max(0.002, uCorner);
+            float sdf = roundedBoxSdf(uv, radius);
+            float cornerMask = 1.0 - smoothstep(-0.003, 0.003, sdf);
+            if (cornerMask <= 0.001) {
+                vec3 bCol = uBezel > 0.005 ? renderBezel(vUv, sdf, radius) : vec3(0.02, 0.02, 0.025);
+                gl_FragColor = vec4(bCol, 1.0);
+                return;
+            }
+            if (uPower <= 0.001) {
+                vec3 bCol = uBezel > 0.005 ? renderBezel(vUv, sdf, radius) : vec3(0.02, 0.02, 0.025);
+                gl_FragColor = vec4(mix(bCol, vec3(0.015), cornerMask), 1.0);
+                return;
+            }
 
-            // Power-on / power-off CRT beam expansion
             float powerFlash = 0.0;
             if (uPower < 0.999) {
                 if (uPower < 0.35) {
@@ -118,22 +144,23 @@ function thCrt(frame, source) {
                     float dy = abs(uv.y - 0.5) * 140.0;
                     float line = exp(-dy * dy) * smoothstep(1.0, 0.85, dx);
                     vec3 beam = mix(vec3(1.0), uTint, 0.35) * line * 1.4;
-                    gl_FragColor = vec4(beam * cornerMask, 1.0);
+                    vec3 bCol = uBezel > 0.005 ? renderBezel(vUv, sdf, radius) : vec3(0.02, 0.02, 0.025);
+                    gl_FragColor = vec4(mix(bCol, beam, cornerMask), 1.0);
                     return;
                 }
                 float expand = smoothstep(0.35, 1.0, uPower);
-                float yScale = max(0.015, expand);
-                float sy = (uv.y - 0.5) / yScale + 0.5;
+                float sy = (uv.y - 0.5) / max(0.015, expand) + 0.5;
                 if (sy < 0.0 || sy > 1.0) {
                     float edgeGlow = exp(-abs(uv.y - 0.5) * 28.0) * (1.0 - expand);
-                    gl_FragColor = vec4(mix(vec3(1.0), uTint, 0.4) * edgeGlow, 1.0);
+                    vec3 beam = mix(vec3(1.0), uTint, 0.4) * edgeGlow;
+                    vec3 bCol = uBezel > 0.005 ? renderBezel(vUv, sdf, radius) : vec3(0.02, 0.02, 0.025);
+                    gl_FragColor = vec4(mix(bCol, beam, cornerMask), 1.0);
                     return;
                 }
                 uv.y = sy;
                 powerFlash = (1.0 - expand) * 0.55;
             }
 
-            // H-sync jitter and V-sync drift
             float jitter = 0.0;
             if (uAnalog.y > 0.001) {
                 float rowBand = floor(uv.y * 120.0);
@@ -149,7 +176,6 @@ function thCrt(frame, source) {
                 sampleUv.y = rolled;
             }
 
-            // Chromatic aberration + RGB convergence offsets
             vec2 px = 1.0 / max(vec2(1.0), uSize);
             vec2 ca = (sampleUv - 0.5) * uOptics.x * 0.014;
             vec2 conv = vec2(uOptics.y, uOptics.z) * 0.006;
@@ -159,10 +185,25 @@ function thCrt(frame, source) {
             float b = texture2D(uTex, clamp(sampleUv - ca - conv, 0.0, 1.0)).b;
             vec3 col = vec3(r, g, b);
 
-            // 8-tap radial phosphor bloom
+            // Composite / RF horizontal YIQ chroma low-pass bleed (keeps luma sharper than color)
+            if (uAnalog.w > 0.001) {
+                float dx1 = px.x * (1.8 + uAnalog.w * 2.4);
+                float dx2 = dx1 * 2.1;
+                vec3 cL1 = texture2D(uTex, clamp(sampleUv - vec2(dx1, 0.0), 0.0, 1.0)).rgb;
+                vec3 cR1 = texture2D(uTex, clamp(sampleUv + vec2(dx1, 0.0), 0.0, 1.0)).rgb;
+                vec3 cL2 = texture2D(uTex, clamp(sampleUv - vec2(dx2, 0.0), 0.0, 1.0)).rgb;
+                vec3 cR2 = texture2D(uTex, clamp(sampleUv + vec2(dx2, 0.0), 0.0, 1.0)).rgb;
+                vec3 lowChroma = (col * 0.28 + (cL1 + cR1) * 0.24 + (cL2 + cR2) * 0.12);
+                float yOrig = dot(col, vec3(0.299, 0.587, 0.114));
+                float yBlur = dot(lowChroma, vec3(0.299, 0.587, 0.114));
+                vec3 chromaOnly = lowChroma - vec3(yBlur);
+                float yMix = mix(yOrig, yBlur, uAnalog.w * 0.28);
+                col = mix(col, vec3(yMix) + chromaOnly, min(1.0, uAnalog.w));
+            }
+
             if (uBloom > 0.001) {
-                vec2 step1 = px * 2.2;
-                vec2 step2 = px * 4.8;
+                vec2 step1 = px * 2.0;
+                vec2 step2 = px * 4.4;
                 vec3 blur = (
                     texture2D(uTex, clamp(sampleUv + vec2(step1.x, 0.0), 0.0, 1.0)).rgb +
                     texture2D(uTex, clamp(sampleUv - vec2(step1.x, 0.0), 0.0, 1.0)).rgb +
@@ -176,12 +217,10 @@ function thCrt(frame, source) {
                 col += blur * uBloom;
             }
 
-            // Burn-in ghosting
             if (uTemporal.z > 0.001) {
                 col += vec3(sG.a) * uTemporal.z * 0.35;
             }
 
-            // Contrast, brightness, saturation, and monochrome phosphor tint
             col = (col - 0.5) * uGrade.y + 0.5;
             col *= uGrade.x;
             float luma = dot(max(vec3(0.0), col), vec3(0.299, 0.587, 0.114));
@@ -192,19 +231,16 @@ function thCrt(frame, source) {
                 col *= uTint;
             }
 
-            // Scanlines
             if (uScanlines > 0.001) {
                 float sl = 0.5 + 0.5 * sin(uv.y * uSize.y * 3.14159);
-                col *= mix(1.0, 1.0 - uScanlines * (0.45 + 0.55 * sl), 1.0);
+                col *= 1.0 - uScanlines * (0.45 + 0.55 * sl);
             }
 
-            // Shadow mask / aperture grille / slot mask
             if (uMask.y > 0.001 && uMask.x > 0.5) {
                 vec3 mask = sampleMask(gl_FragCoord.xy, uMask.x);
                 col *= mix(vec3(1.0), mask, uMask.y);
             }
 
-            // Refresh sweep band & flicker
             if (uTemporal.y > 0.001) {
                 float sweepPos = fract(uTime * 0.35);
                 float band = exp(-pow((uv.y - sweepPos) * 14.0, 2.0));
@@ -215,23 +251,22 @@ function thCrt(frame, source) {
                 col *= flk;
             }
 
-            // Static & analog noise
             if (uAnalog.x > 0.001) {
                 float n = (hash(uv * uSize + vec2(uTime * 97.3, uTime * 41.7)) - 0.5) * 2.0;
                 vec3 grain = mix(vec3(n), vec3(n) * uTint, uMono);
                 col += grain * uAnalog.x;
             }
 
-            // Vignette & subtle glass reflection
-            float vig = 1.0 - dot(c, c) * (0.35 * uVignette);
+            float vig = 1.0 - dot(curved, curved) * (0.35 * uVignette);
             col *= max(0.0, vig) * blankBar;
             if (uTemporal.w > 0.001) {
-                vec2 g = uv - vec2(0.32, 0.22);
-                float spec = exp(-dot(g * vec2(1.4, 2.2), g * vec2(1.4, 2.2)) * 4.5);
+                vec2 g2 = uv - vec2(0.32, 0.22);
+                float spec = exp(-dot(g2 * vec2(1.4, 2.2), g2 * vec2(1.4, 2.2)) * 4.5);
                 col += vec3(0.85, 0.92, 1.0) * spec * uTemporal.w * 0.22;
             }
-            col += vec3(powerFlash);
-            gl_FragColor = vec4(clamp(col, 0.0, 1.0) * cornerMask, 1.0);
+            col = clamp(col + vec3(powerFlash), 0.0, 1.0);
+            vec3 bezelBg = uBezel > 0.005 ? renderBezel(vUv, sdf, radius) : vec3(0.02, 0.02, 0.025);
+            gl_FragColor = vec4(mix(bezelBg, col, cornerMask), 1.0);
         }`;
 
     function compile(type, src) {
@@ -307,6 +342,8 @@ function thCrt(frame, source) {
         uTime: gl.getUniformLocation(tubeProg, 'uTime'),
         uCurv: gl.getUniformLocation(tubeProg, 'uCurv'),
         uCorner: gl.getUniformLocation(tubeProg, 'uCorner'),
+        uBezel: gl.getUniformLocation(tubeProg, 'uBezel'),
+        uBezelCol: gl.getUniformLocation(tubeProg, 'uBezelCol'),
         uBloom: gl.getUniformLocation(tubeProg, 'uBloom'),
         uScanlines: gl.getUniformLocation(tubeProg, 'uScanlines'),
         uVignette: gl.getUniformLocation(tubeProg, 'uVignette'),
@@ -325,16 +362,15 @@ function thCrt(frame, source) {
     const sctx = scratch.getContext('2d');
     const profiles = typeof thCrtProfiles !== 'undefined' ? thCrtProfiles : null;
     let params = profiles ? profiles.resolveProfile('classic') : {
-        enabled: true, persistence: 0.08, excitation: 1.0, decayR: 1, decayG: 1, decayB: 1,
-        bloom: 0.25, scanlines: 0.25, curvatureX: 0.075, curvatureY: 0.075, cornerRadius: 0.035,
-        vignette: 0.35, brightness: 1.06, contrast: 1.02, saturation: 1.0, monochrome: 0.0,
-        tintR: 1, tintG: 1, tintB: 1, noise: 0.015, hsyncJitter: 0, vsyncDrift: 0,
-        chromaticAberration: 0.16, convergenceX: 0, convergenceY: 0, maskType: 0, maskStrength: 0,
-        flicker: 0.01, refreshSweep: 0.02, burnIn: 0.03, glassReflection: 0.06, power: 1.0,
+        enabled: true, persistence: 0.05, excitation: 1.03, decayR: 1, decayG: 1, decayB: 1,
+        bloom: 0.16, scanlines: 0.22, curvatureX: 0.065, curvatureY: 0.065, cornerRadius: 0.035,
+        vignette: 0.28, bezel: 0.36, bezelR: 0.14, bezelG: 0.14, bezelB: 0.15,
+        brightness: 1.05, contrast: 1.03, saturation: 1.0, monochrome: 0.0,
+        tintR: 1, tintG: 1, tintB: 1, chromaBleed: 0, noise: 0.012, hsyncJitter: 0, vsyncDrift: 0,
+        chromaticAberration: 0.12, convergenceX: 0, convergenceY: 0, maskType: 0, maskStrength: 0,
+        flicker: 0.008, refreshSweep: 0.015, burnIn: 0.02, glassReflection: 0.05, power: 1.0,
     };
-    let on = false;
-    let elapsed = 0;
-    let vsyncPhase = 0;
+    let on = false, elapsed = 0, vsyncPhase = 0;
 
     return {
         get on() { return on; },
@@ -343,6 +379,17 @@ function thCrt(frame, source) {
             params = profiles ? profiles.mergeParams(params, next) : Object.assign(params, next);
         },
         resetPhosphor() { needReset = true; },
+        // Maps normalized [0..1] frame pointer coordinates through bezel inset & tube curvature.
+        screenUv(nx, ny) {
+            if (!on) return [nx, ny];
+            const margin = Math.max(0, Math.min(1, params.bezel || 0)) * 0.072;
+            const scale = Math.max(0.5, 1.0 - margin * 2.0);
+            const cx = (nx - 0.5) / scale * 2.0;
+            const cy = (ny - 0.5) / scale * 2.0;
+            const ux = cx * (1.0 + (params.curvatureX || 0) * cy * cy) * 0.5 + 0.5;
+            const uy = cy * (1.0 + (params.curvatureY || 0) * cx * cx) * 0.5 + 0.5;
+            return [ux, uy];
+        },
         set(v) {
             const next = Boolean(v);
             if (next && !on) needReset = true;
@@ -360,24 +407,14 @@ function thCrt(frame, source) {
             if (!on || !source.width || !source.height) return;
             const dt = Math.max(0, Math.min(0.25, Number(dtSec) || 0.016));
             elapsed += dt;
-            if (params.vsyncDrift > 0.001) {
-                vsyncPhase = (vsyncPhase + dt * params.vsyncDrift * 1.4) % 1.0;
-            } else {
-                vsyncPhase = 0;
-            }
+            vsyncPhase = params.vsyncDrift > 0.001 ? (vsyncPhase + dt * params.vsyncDrift * 1.4) % 1.0 : 0;
             const w = source.width, h = source.height;
-            if (canvas.width !== w || canvas.height !== h) {
-                canvas.width = w;
-                canvas.height = h;
-            }
+            if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
             ensureFbos(w, h);
 
             let input = source;
             if (cursor && cursorShown) {
-                if (scratch.width !== w || scratch.height !== h) {
-                    scratch.width = w;
-                    scratch.height = h;
-                }
+                if (scratch.width !== w || scratch.height !== h) { scratch.width = w; scratch.height = h; }
                 sctx.drawImage(source, 0, 0);
                 sctx.save();
                 sctx.globalCompositeOperation = 'difference';
@@ -396,7 +433,6 @@ function thCrt(frame, source) {
             gl.bindTexture(gl.TEXTURE_2D, srcTex);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, input);
 
-            // Pass 1: Phosphor persistence & burn-in update into fbos[1 - ping]
             const dst = 1 - ping;
             gl.bindFramebuffer(gl.FRAMEBUFFER, fbos[dst]);
             gl.viewport(0, 0, w, h);
@@ -416,7 +452,6 @@ function thCrt(frame, source) {
             needReset = false;
             ping = dst;
 
-            // Pass 2: CRT tube shader to screen
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, w, h);
             gl.useProgram(tubeProg);
@@ -429,13 +464,15 @@ function thCrt(frame, source) {
             gl.uniform1f(tLoc.uTime, elapsed);
             gl.uniform2f(tLoc.uCurv, params.curvatureX, params.curvatureY);
             gl.uniform1f(tLoc.uCorner, params.cornerRadius);
+            gl.uniform1f(tLoc.uBezel, params.bezel || 0);
+            gl.uniform3f(tLoc.uBezelCol, params.bezelR || 0.14, params.bezelG || 0.14, params.bezelB || 0.15);
             gl.uniform1f(tLoc.uBloom, params.bloom);
             gl.uniform1f(tLoc.uScanlines, params.scanlines);
             gl.uniform1f(tLoc.uVignette, params.vignette);
             gl.uniform3f(tLoc.uGrade, params.brightness, params.contrast, params.saturation);
             gl.uniform1f(tLoc.uMono, params.monochrome);
             gl.uniform3f(tLoc.uTint, params.tintR, params.tintG, params.tintB);
-            gl.uniform3f(tLoc.uAnalog, params.noise, params.hsyncJitter, vsyncPhase);
+            gl.uniform4f(tLoc.uAnalog, params.noise, params.hsyncJitter, vsyncPhase, params.chromaBleed || 0);
             gl.uniform1f(tLoc.uVsyncAmt, params.vsyncDrift);
             gl.uniform3f(tLoc.uOptics, params.chromaticAberration, params.convergenceX, params.convergenceY);
             gl.uniform2f(tLoc.uMask, params.maskType, params.maskStrength);

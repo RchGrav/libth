@@ -265,7 +265,7 @@ impl SpatialScrollback {
             if Some(e.top) != active_top { continue; }
             if e.screen != latest_active || e.k == 0 || e.bottom < e.top { continue; }
             if e.k < 0 {
-                if last_region == Some((e.top, e.bottom)) {
+                if last_region.is_some_and(|(lt, _)| lt == e.top) {
                     self.evicted.truncate(self.evicted.len().saturating_sub(e.k.unsigned_abs() as usize));
                 }
                 continue;

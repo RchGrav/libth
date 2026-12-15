@@ -12,6 +12,12 @@ name = "th"
 # rlib for Rust callers and the tests; staticlib is what the C backmux links.
 crate-type = ["rlib", "staticlib"]
 
+[features]
+default = ["log-filter"]
+# Embeds the interactive log filter (`th::search` + FNV-1a word-profile exclusions)
+# in the native Rust player (`rec::native_player`) and standalone binary runner.
+log-filter = []
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # RFC 8878 Zstandard (SPEC.md section 11). The C library is built into this
 # crate, so the static library the C backmux links carries it. The default
@@ -35,3 +41,15 @@ unicode-width = "0.2"
 [[example]]
 name = "threc"
 path = "examples/threc/main.rs"
+
+[[example]]
+name = "v6_stress"
+path = "examples/v6_stress/main.rs"
+
+[[example]]
+name = "stream_probe"
+path = "examples/stream_probe.rs"
+
+[[example]]
+name = "th"
+path = "examples/th/main.rs"

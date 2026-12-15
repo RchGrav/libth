@@ -256,8 +256,16 @@ impl Regions {
                     continue;
                 }
             }
-            let i = self.regions.iter().position(matches).unwrap_or(self.regions.len());
+            let i = self
+                .regions
+                .iter()
+                .position(matches)
+                .or_else(|| self.find_resizable_zero_id(event, rect))
+                .unwrap_or(self.regions.len());
             if i == self.regions.len() {
+                if event.id == 0 && event.action == 0 && e.k < 0 {
+                    continue;
+                }
                 serial += 1;
                 self.regions.push(Region {
                     origin: at,
@@ -294,6 +302,13 @@ impl Regions {
             }
         }
         if !mouse {
+            let mut active_iter = self.regions.iter().filter(|r| !r.rows.is_empty());
+            let (top, bottom) = match (active_iter.next(), active_iter.next()) {
+                (Some(r), None) if r.rect.left == 0 && r.rect.right >= f.cols - 1 => {
+                    (r.rect.top.min(f.rows - 1), r.rect.bottom.min(f.rows - 1))
+                }
+                _ => (0, f.rows - 1),
+            };
             let mut rows: Vec<_> = self.regions.drain(..).flat_map(|r| r.rows).collect();
             rows.sort_by_key(|r| r.sequence);
             for row in &mut rows {
@@ -301,8 +316,8 @@ impl Regions {
                 row.right = u16::MAX;
             }
             let rect = Rect {
-                top: 0,
-                bottom: f.rows - 1,
+                top,
+                bottom,
                 left: 0,
                 right: f.cols - 1,
             };
@@ -329,7 +344,17 @@ impl Regions {
 
     pub fn wheel(&mut self, rec: &mut Recording, ph: &Playhead, row: u16, col: u16, delta: i32) -> Result<bool> {
         self.select(rec, ph)?;
-        let Some(r) = self.regions.iter().rev().find(|r| r.rect.contains(row, col)) else {
+        let f = ph.frame().ok_or(Error::NotFound)?;
+        if row >= f.rows || col >= f.cols {
+            return Ok(false);
+        }
+        let Some(r) = self
+            .regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(row, col))
+            .or_else(|| (!self.mouse).then(|| self.regions.first()).flatten())
+        else {
             return Ok(false);
         };
         let prev = self.offset(r);
@@ -438,55 +463,8 @@ impl Regions {
     }
 }
 
-/// Optional region identity from the host. Zero identifies a region by
-/// its bounds. A stable nonzero id lets a region move or change size.
-#[repr(C)]
-pub struct RegionChange {
-    pub id: u16,
-    pub top: u16,
-    pub bottom: u16,
-    pub left: u16,
-    pub right: u16,
-    pub rows_up: i32,
-    pub action: u8,
-}
-
-impl super::recorder::Recorder {
-    /// Record the displacement before the host reports replacement cells.
-    /// Reapply the previous title so consecutive identical moves stay distinct.
-    pub fn region(&mut self, now: u64, change: &RegionChange) -> Result<()> {
-        let c = change;
-        if c.action > 3
-            || c.top > c.bottom
-            || c.left > c.right
-            || (c.action == 0 && (c.bottom >= self.frame().rows || c.right >= self.frame().cols))
-            || c.rows_up.unsigned_abs() > 1 + u32::from(c.bottom - c.top)
-        {
-            return Err(Error::InvalidArg);
-        }
-        let mut mark = Vec::from(&b"\0BM6R"[..]);
-        mark.push(c.action);
-        for n in [c.id, c.top, c.bottom, c.left, c.right] {
-            mark.extend(n.to_le_bytes());
-        }
-        mark.extend(c.rows_up.to_le_bytes());
-        self.marker(now, &mark)
-    }
-
-    pub(crate) fn marker(&mut self, now: u64, mark: &[u8]) -> Result<()> {
-        let old = self.frame().extra.clone();
-        let single = !self.changing();
-        if single {
-            self.begin_change();
-        }
-        self.extra(now, mark)?;
-        self.extra(now, &old)?;
-        if single {
-            self.try_end_change()?;
-        }
-        Ok(())
-    }
-}
+mod marker;
+pub use marker::RegionChange;
 
 #[cfg(unix)]
 pub(crate) mod search;

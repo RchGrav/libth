@@ -31,6 +31,8 @@ pub struct th_html_export_opts {
     pub crt_params_json: *const c_char,
     pub control_visibility: *const c_char,
     pub presentation_json: *const c_char,
+    pub aspect_ratio: *const c_char,
+    pub no_filter: bool,
 }
 
 unsafe fn opt_cstr(ptr: *const c_char) -> Result<Option<String>> {
@@ -133,6 +135,8 @@ pub unsafe extern "C" fn th_play_export_html_opts_fd(
             crt_params_json: opt_cstr(opts.crt_params_json)?,
             control_visibility: opt_cstr(opts.control_visibility)?,
             presentation_json: opt_cstr(opts.presentation_json)?,
+            aspect_ratio: opt_cstr(opts.aspect_ratio)?,
+            embed_filter: !opts.no_filter,
         };
         export_opts(
             p, archive, &mut out, title, theme, from_ns, to_ns, level, opts.crt, opts.cols,

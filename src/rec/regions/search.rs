@@ -101,6 +101,7 @@ fn region(rec: &mut Recording, s: Scope, at: u64, sink: &mut impl Sink) -> Resul
         .iter()
         .rev()
         .find(|r| r.rect.contains(s.row as u16, s.col as u16))
+        .or_else(|| (!regions.mouse).then(|| regions.regions.first()).flatten())
     else {
         sink.bounds([u16::MAX, 0, 0, 0]);
         return Ok(());
@@ -144,16 +145,26 @@ mod lines;
 use lines::lines;
 
 pub(crate) fn scan_source<S: Sink>(source: &dyn Source, s: Scope, sink: &mut S) -> Result<()> {
-    let mut r = Reader::open(FileStorage::new(source.archive()?))?;
+    let mut reader = match source.archive() {
+        Ok(file) => Some(Reader::open(FileStorage::new(file))?),
+        Err(Error::NotFound) => None,
+        Err(e) => return Err(e),
+    };
     let mut spans = Vec::new();
-    for i in 1.. {
-        match r.span(i) {
-            Ok(span) if span.start_ns <= s.end => spans.push(span),
-            Ok(_) | Err(Error::NotFound) => break,
-            Err(e) => return Err(e),
+    if let Some(ref mut r) = reader {
+        for i in 1.. {
+            match r.span(i) {
+                Ok(span) if span.start_ns <= s.end => spans.push(span),
+                Ok(_) | Err(Error::NotFound) => break,
+                Err(e) => return Err(e),
+            }
         }
     }
+    let has_reader = reader.is_some();
     let spatial = |at| {
+        if !has_reader {
+            return true;
+        }
         spans
             .iter()
             .rev()
@@ -161,13 +172,16 @@ pub(crate) fn scan_source<S: Sink>(source: &dyn Source, s: Scope, sink: &mut S) 
             .is_some_and(|p| p.representation != REPR_LOGICAL)
     };
     if s.row >= 0 {
-        if !spatial(s.center) {
-            return lines(&mut r, s, sink);
+        if let Some(ref mut r) = reader {
+            if !spatial(s.center) {
+                return lines(r, s, sink);
+            }
+            return region(&mut source.screens()?, s, r.beat_time(s.center)?, sink);
         }
-        return region(&mut source.screens()?, s, r.beat_time(s.center)?, sink);
+        return region(&mut source.screens()?, s, s.center, sink);
     }
     let scan_screens = |sink: &mut S| -> Result<()> {
-        if !spans.iter().any(|p| p.representation != REPR_LOGICAL) {
+        if has_reader && !spans.iter().any(|p| p.representation != REPR_LOGICAL) {
             return Ok(());
         }
         let mut rec = source.screens()?;
@@ -317,9 +331,14 @@ pub(crate) fn scan_source<S: Sink>(source: &dyn Source, s: Scope, sink: &mut S) 
     };
     if spatial(s.center) {
         scan_screens(sink)?;
-        lines(&mut r, s, sink)
+        if let Some(ref mut r) = reader {
+            lines(r, s, sink)?;
+        }
+        Ok(())
     } else {
-        lines(&mut r, s, sink)?;
+        if let Some(ref mut r) = reader {
+            lines(r, s, sink)?;
+        }
         scan_screens(sink)
     }
 }
