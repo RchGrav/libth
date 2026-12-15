@@ -250,7 +250,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         source = original;
         seek.value = elapsed;
         seek.style.setProperty('--pos', (duration ? 100 * elapsed / duration : 0) + '%');
-        time.value = thFormatTimePair(elapsed, duration);
+        time.value = thFormatTimePair(elapsed, duration, jog.rate());
         time.title = elapsed.toFixed(2) + 's / ' + duration.toFixed(2) + 's';
     }
 
@@ -258,7 +258,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         return {
             search: search.action, play: () => start(), pause: () => stop(),
             setSpeed: (r) => jog.setRate(r, false),
-            setJog: (r) => { jog.setRate(r, false); if (r !== 0 && !playing && duration > 0) start(); },
+            setJog: jog.drive,
             seekSec: (s) => { search.resume(); elapsed = Math.max(0, Math.min(duration, s)); update(0); },
             setControlsVisible: (v) => { nav.hidden = !v || head.controls === 0; if (nav.hidden) crtCtl.closePanel(); },
             setShowControlsButton: (v) => { showControlsBtn.hidden = !v; },
@@ -280,7 +280,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             play: () => { if (jog.rate() === 0) jog.setRate(1, false); start(); }, pause: () => stop(),
             seek: (s) => { search.resume(); stop(); elapsed = Math.max(0, Math.min(duration, Number(s) || 0)); update(0); },
             setSpeed: (r) => jog.setRate(Number(r) || 0, false),
-            setJog: (r) => { const v = Number(r) || 0; jog.setRate(v, false); if (v !== 0 && !playing && duration > 0) start(); },
+            setJog: jog.drive,
             setLoop: (on) => { loopPlayback = Boolean(on); },
             ensureLoop: () => ensureLoop(), redrawCursor: () => { if (source) drawCursor(0); },
             currentFrame: () => (source && source.f) || null,

@@ -2121,10 +2121,11 @@ Web player. `web/player.html` extends the font-size menu to `8..128` plus
 inserts custom initial font sizes in sorted numeric order. Omitted controls
 receive the `hidden` attribute (`display: none !important`), and `<nav>` is
 hidden when all controls are omitted. `web/jog.js` adds a horizontal
-bidirectional exponential jog slider with `0` (pause) at center and
-`magnitude = 10 ^ (-3 + 6 * position)` outward for reverse (`-1000×` to
-`-0.001×`) and forward (`+0.001×` to `+1000×`) playback, synchronized with
-the speed dropdown. `<section data-th-recording>` carries neutral
+bidirectional jog slider synchronized with the speed dropdown. The
+center pauses. Each half covers 0.0001× to 100×. Each half uses a logarithmic
+scale from 5% to 44% of the distance from center, holds 1× through 56%,
+then rises logarithmically to 100×. The playback clock uses the unrounded rate.
+`<section data-th-recording>` carries neutral
 `data-agent-harness="yes|no"` and `data-mouse-reporting="on|off"` attributes.
 
 Tests. `web/check_jog.js` checks exponential jog math and control sync.
@@ -2517,5 +2518,7 @@ view returns false. A presentation's `scene` action takes the same fields.
 
 For the 3,550-byte Backmux player-demo/nyan.th5 sample, default playback
 settings produced 249,632 bytes at 8bea837. With the same recording the
-packed default is 99,661 bytes, all views 101,950 bytes and terminal
-alone 80,649 bytes. Omitting search from terminal saves 10,810 bytes.
+packed default at 733884b was 99,661 bytes, all views 101,950 bytes
+and terminal alone 80,649 bytes. With the expanded jog control these
+measure 100,365, 102,658 and 81,357 bytes respectively. Omitting search
+from terminal saves 10,814 bytes.

@@ -1,30 +1,35 @@
-// Bidirectional exponential jog control for the HTML recording player.
-// Slider value v in [-1, 1]: center 0 is stationary; outward position p = |v| in (0, 1]
-// maps logarithmically to magnitude = 10 ^ (-2 + 4 * p) (0.01x..100x), signed by v.
+// Mirror the same logarithmic curve on both sides of pause. Short flat
+// ranges make the slowest speed and normal speed reachable on touchscreens.
 function thJog(slider, readout, speedSelect, onRate) {
-    const DEAD = 1e-5;
-    const MIN_MAG = 0.01;
-    const MAX_MAG = 100;
+    const MIN_MAG = 0.0001, MAX_MAG = 100;
+    // Each side has four decades below 1x and two above. The 1x hold
+    // spans 12% of each half of the track, centered on the quarter marks.
+    const slow = .05, normal = .44, fast = .56;
     function posToRate(v) {
-        const n = Number(v);
-        if (!Number.isFinite(n) || Math.abs(n) < DEAD) return 0;
-        const pos = Math.min(1, Math.abs(n));
-        const mag = Math.pow(10, -2 + 4 * pos);
-        return n < 0 ? -mag : mag;
+        const n = Number(v), p = Math.abs(n);
+        if (!Number.isFinite(n) || p < .012) return 0;
+        const sign = Math.sign(n);
+        if (p <= slow) return sign * MIN_MAG;
+        if (p < normal) return sign * 10 ** (4 * (p - normal) / (normal - slow));
+        if (p <= fast) return sign;
+        return sign * 10 ** (2 * (Math.min(1, p) - fast) / (1 - fast));
     }
     function rateToPos(rate) {
-        const r = Number(rate);
-        if (!Number.isFinite(r) || r === 0) return 0;
-        const mag = Math.max(MIN_MAG, Math.min(MAX_MAG, Math.abs(r)));
-        const pos = Math.max(1e-4, Math.min(1, (Math.log10(mag) + 2) / 4));
-        return r < 0 ? -pos : pos;
+        const r = Number(rate), mag = Math.abs(r);
+        if (!Number.isFinite(r) || !r) return 0;
+        const sign = Math.sign(r);
+        if (mag <= MIN_MAG) return sign * .03;
+        if (mag === 1) return sign * .5;
+        if (mag >= MAX_MAG) return sign;
+        const log = Math.log10(mag);
+        return sign * (mag < 1 ? normal + log * (normal - slow) / 4 : fast + log * (1 - fast) / 2);
     }
     function formatRate(rate) {
         if (!Number.isFinite(rate) || Math.abs(rate) < 1e-9) return '0.00\u00d7';
         const sign = rate > 0 ? '+' : '\u2212';
         const mag = Math.abs(rate);
-        const digits = mag >= 10 ? 1 : 2;
-        return sign + mag.toFixed(digits) + '\u00d7';
+        const digits = mag >= 10 ? 1 : Math.max(2, 1 - Math.floor(Math.log10(mag)));
+        return sign + (mag < .1 ? String(Number(mag.toFixed(digits))) : mag.toFixed(digits)) + '\u00d7';
     }
     function syncSelect(rate) {
         if (!speedSelect) return;
@@ -54,9 +59,11 @@ function thJog(slider, readout, speedSelect, onRate) {
     let current = 1;
     function setRate(rate, fromSlider) {
         const r = Number.isFinite(rate) ? Math.max(-MAX_MAG, Math.min(MAX_MAG, rate)) : 1;
-        current = Math.abs(r) < 1e-9 ? 0 : r;
+        current = r === 0 ? 0 : Math.sign(r) * Math.max(MIN_MAG, Math.abs(r));
         if (slider && !fromSlider) slider.value = String(rateToPos(current));
-        if (readout) readout.value = formatRate(current);
+        const label = formatRate(current);
+        if (readout) readout.value = label;
+        slider?.setAttribute('aria-valuetext', current ? label : 'Paused');
         syncSelect(current);
         return current;
     }
@@ -77,13 +84,14 @@ function thJog(slider, readout, speedSelect, onRate) {
         rateToPos,
         formatRate,
         setRate,
+        drive: (v) => onRate(setRate(Number(v) || 0, false), true),
         rate: () => current,
         setDisabled(disabled) {
             if (slider) slider.disabled = disabled;
         },
     };
 }
-function thFormatTimePair(cur, tot) {
+function thFormatTimePair(cur, tot, rate = 1) {
     const fmt = (sec, hours, subsec) => {
         const s = Math.max(0, Number(sec) || 0);
         const whole = subsec ? Math.floor(s + 1e-6) : Math.floor(s + 0.5);
@@ -94,6 +102,11 @@ function thFormatTimePair(cur, tot) {
         return base + '.' + String(Math.min(99, Math.floor((s - Math.floor(s + 1e-6)) * 100 + 0.5))).padStart(2, '0');
     };
     const hours = tot >= 3600 || cur >= 3600;
+    // At 0.0001x the usual hundredths would stand still for 100 seconds.
+    if (rate && Math.abs(rate) < .01) {
+        const us = Math.round(cur * 1e6);
+        return fmt(Math.floor(us / 1e6), hours, false) + '.' + String(us % 1e6).padStart(6, '0');
+    }
     const subsec = tot > 0 && tot < 60 && !hours;
     return fmt(cur, hours, subsec) + ' / ' + fmt(tot, hours, subsec);
 }
