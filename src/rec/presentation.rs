@@ -9,7 +9,7 @@ use std::io::Write;
 use super::file::Recording;
 use super::html::{
     base64, extract_segment, json_string, safe_json_script, write_markup, write_page_open,
-    write_scripts, HtmlOptions, Theme,
+    HtmlOptions, Theme,
 };
 use crate::{Error, Result};
 
@@ -48,12 +48,14 @@ impl ControlVisibility {
 pub enum AspectRatio {
     #[default]
     FourByThree,
+    SixteenByNine,
     FitBrowser,
 }
 
 impl AspectRatio {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::SixteenByNine => "16:9",
             Self::FourByThree => "4:3",
             Self::FitBrowser => "fit-browser",
         }
@@ -61,6 +63,7 @@ impl AspectRatio {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
+            "16:9" | "16x9" => Some(Self::SixteenByNine),
             "4:3" | "4x3" | "auto" => Some(Self::FourByThree),
             "fit-browser" | "browser" | "fill" => Some(Self::FitBrowser),
             _ => None,
@@ -154,6 +157,7 @@ pub enum PresentationAction {
     Controls(bool),
     ControlsMode(ControlVisibility),
     Aspect(AspectRatio),
+    Scene { view: String, angle: f64, zoom: f64, duration_sec: f64 },
     Crt(bool),
     CrtProfile { profile: CrtProfile, duration_sec: f64, params_json: Option<String> },
     CrtParams { params_json: String, duration_sec: f64 },
@@ -196,6 +200,10 @@ impl PresentationCue {
             }
             PresentationAction::Aspect(a) => {
                 s.push_str(&format!(",\"action\":\"aspect\",\"mode\":{}", json_string(a.as_str())))
+            }
+            PresentationAction::Scene { view, angle, zoom, duration_sec } => {
+                s.push_str(&format!(",\"action\":\"scene\",\"view\":{},\"angle\":{angle},\"zoom\":{zoom},\"duration\":{duration_sec}",
+                    json_string(view)));
             }
             PresentationAction::Crt(e) => s.push_str(&format!(",\"action\":\"crt\",\"enabled\":{e}")),
             PresentationAction::CrtProfile { profile, duration_sec, params_json } => {
@@ -415,6 +423,9 @@ pub fn export_presentation_html(
     }
 
     let mut page_opts = opts.clone();
+    if page_opts.views == 0 && merged_spec.segments.iter().any(|s| s.aspect == Some(AspectRatio::SixteenByNine)) {
+        page_opts.views = super::html::VIEW_TERMINAL | super::html::VIEW_CLASSIC | super::html::VIEW_WIDE;
+    }
     page_opts.control_visibility = Some(merged_spec.control_visibility.as_str().to_string());
     let first_crt = merged_spec
         .segments
@@ -475,5 +486,5 @@ pub fn export_presentation_html(
             io(out.write_all(b"</script>\n"))?;
         }
     }
-    write_scripts(out, page_opts.embed_filter)
+    super::player::write_scripts(out, &page_opts)
 }

@@ -26,7 +26,10 @@ Exports a .th5 recording to self-contained HTML, a standalone executable binary,
   --crt / --no-crt        Enable or disable CRT emulation on HTML open (default: on)
   --profile NAME          CRT preset: modern, classic, ibm-3278, ibm-3279, green, amber,
                           white, rgb-15khz, composite, rf, vga, svga
-  --aspect MODE           Display aspect: 4:3 (default) or fit-browser
+  --aspect MODE           Display aspect: 4:3 (default), 16:9 or fit-browser
+  --views LIST            Include terminal,classic,studio,wide or all (comma-separated)
+  --presentation FILE     Read HTML playback and camera cues from JSON
+  --fragment              Write only the embeddable HTML section
   --filter / --no-filter  Include or omit the embedded interactive log filter (default: on)
   -s, --speed RATE        Initial playback speed (default: 1.0)
   --autoplay              Start HTML playback automatically
@@ -42,6 +45,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut crt = true;
     let mut profile: Option<CrtProfile> = None;
     let mut aspect: Option<AspectRatio> = None;
+    let mut views = 0;
+    let mut presentation = None;
+    let mut page = true;
     let mut embed_filter = true;
     let mut speed = 1.0f64;
     let mut autoplay = false;
@@ -69,6 +75,15 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 let m = args.get(i).ok_or(USAGE)?;
                 aspect = Some(AspectRatio::parse(m).ok_or_else(|| format!("unknown aspect ratio '{m}'"))?);
             }
+            "--views" => {
+                i += 1;
+                views = th::rec::html::parse_views(args.get(i).ok_or(USAGE)?).ok_or("invalid --views")?;
+            }
+            "--fragment" => page = false,
+            "--presentation" => {
+                i += 1;
+                presentation = Some(std::fs::read_to_string(args.get(i).ok_or(USAGE)?).map_err(|e| e.to_string())?);
+            }
             "--filter" => embed_filter = true,
             "--no-filter" => embed_filter = false,
             "-s" | "--speed" => { i += 1; speed = args.get(i).ok_or(USAGE)?.parse().map_err(|_| "invalid --speed")?; }
@@ -89,6 +104,17 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         p.exists().then_some(p)
     });
     let fmt = format.unwrap_or_else(|| detect_format(&out_path));
+    if fmt != "html" && (views != 0 || !page || presentation.is_some()) {
+        return Err("--views, --fragment and --presentation require HTML output".into());
+    }
+    if views != 0 {
+        use th::rec::html::{VIEW_CLASSIC, VIEW_STUDIO, VIEW_WIDE};
+        if (aspect == Some(AspectRatio::SixteenByNine) && views & VIEW_WIDE == 0)
+            || (aspect == Some(AspectRatio::FourByThree) && views & (VIEW_CLASSIC | VIEW_STUDIO) == 0)
+        {
+            return Err("--views does not include the requested --aspect".into());
+        }
+    }
     let resolved_title = title.unwrap_or_else(|| {
         in_path.file_stem().and_then(|s| s.to_str()).unwrap_or("Format 6 Recording").to_string()
     });
@@ -101,12 +127,14 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 theme: &Theme::default(),
                 range_ns: None,
                 level: None,
-                page: true,
+                page,
                 crt,
                 cols: None,
                 progress: None,
             };
             let opts = HtmlOptions {
+                views,
+                presentation_json: presentation,
                 initial_speed: speed,
                 initial_font: None,
                 controls: HTML_CTRL_ALL,

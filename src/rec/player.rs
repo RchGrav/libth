@@ -1,0 +1,88 @@
+// The browser's recording decoder also reads the compressed player modules.
+// Never splice recording data, presentation JSON or user strings into code.
+use super::html::{base64, HtmlOptions};
+use crate::{Error, Result};
+use std::io::Write;
+
+pub const TERMINAL: u32 = 1;
+pub const CLASSIC: u32 = 2;
+pub const STUDIO: u32 = 4;
+pub const WIDE: u32 = 8;
+pub const ALL: u32 = TERMINAL | CLASSIC | STUDIO | WIDE;
+
+/// Parse the same display selection in both command-line exporters.
+pub fn parse_views(list: &str) -> Option<u32> {
+    if list == "all" {
+        return Some(ALL);
+    }
+    list.split(',').try_fold(0, |mask, name| {
+        let bit = match name {
+            "terminal" => TERMINAL,
+            "classic" => CLASSIC,
+            "studio" => STUDIO,
+            "wide" => WIDE,
+            _ => return None,
+        };
+        Some(mask | bit)
+    })
+}
+
+pub fn views(opts: &HtmlOptions) -> Result<u32> {
+    match opts.views {
+        0 if matches!(opts.aspect_ratio.as_deref(), Some("16:9" | "16x9")) => Ok(TERMINAL | WIDE),
+        0 => Ok(TERMINAL | CLASSIC),
+        n if n & !ALL == 0 => Ok(n),
+        _ => Err(Error::InvalidArg),
+    }
+}
+
+macro_rules! asset {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name)).as_slice()
+    };
+}
+
+pub fn write_scripts(out: &mut dyn Write, opts: &HtmlOptions) -> Result<()> {
+    let mask = views(opts)?;
+    let mut frames = vec![asset!("reader")];
+    if opts.embed_filter {
+        frames.push(asset!("filter"));
+    }
+    frames.push(asset!("core"));
+    if mask != TERMINAL {
+        frames.push(asset!("crt"));
+        for (flag, src) in [
+            (CLASSIC, asset!("classic")),
+            (STUDIO, asset!("studio")),
+            (WIDE, asset!("wide")),
+        ] {
+            if mask & flag != 0 {
+                frames.push(src);
+            }
+        }
+    }
+    frames.push(asset!("player"));
+    // fzstd accepts consecutive frames. The second script gets a private scope
+    // even when two independent recording sections share a document.
+    let inflate = include_str!("../../web/fzstd.js");
+    write!(
+        out,
+        "<script>\n(()=>{{function decoder(self,module,define){{\n{inflate}\nreturn self.fzstd}}\nconst packed='"
+    )
+    .map_err(|_| Error::Io)?;
+    base64(out, &frames.concat()).map_err(|_| Error::Io)?;
+    out.write_all(
+        br#"';
+const here=document.currentScript, run=document.createElement('script');
+run.nonce=here.nonce;
+run.textContent='((globalThis,module,define)=>{const fzstd=('+decoder+')({});\n'+
+ new TextDecoder().decode(decoder({}).decompress(Uint8Array.from(atob(packed),c=>c.charCodeAt(0))))+'\n})({})';
+here.parentNode.append(run);
+run.remove();
+})();
+</script>
+</section>
+"#,
+    )
+    .map_err(|_| Error::Io)
+}

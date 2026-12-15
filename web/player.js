@@ -1,9 +1,10 @@
+const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
 // Embedded by src/rec/html.rs.
 (() => {
     'use strict';
     const root = document.currentScript.parentElement;
     const $ = (sel) => root.querySelector(sel);
-    const stage = $('figure'), monitorEl = $('[data-monitor]'), svgEl = $('[data-monitor-svg]');
+    const stage = $('figure');
     const frame = $('[data-frame]'), canvas = $('canvas');
     const cursor = $('[data-cursor]'), button = $('[data-playback]'), speed = $('[data-speed] select');
     const seek = $('[data-scrub]'), time = $('[data-time]'), status = $('[role=status]');
@@ -11,11 +12,10 @@
     const jogSlider = $('[data-jog]'), jogSpeed = $('[data-jog-speed]');
     const nav = $('nav'), showControlsBtn = $('[data-show-controls]');
     const ctx = canvas.getContext('2d');
-    const crtProfiles = typeof thCrtProfiles !== 'undefined' ? thCrtProfiles : null;
-    const crt = thCrt(frame, canvas);
-    const monitorCtl = typeof thMonitorSvg !== 'undefined' && monitorEl && svgEl
-        ? thMonitorSvg.create(monitorEl, svgEl, frame) : null;
-
+    const crtProfiles = thCrtProfiles;
+    const crt = crtProfiles ? thCrt(frame, canvas) || thGlass(frame) : null;
+    const monitorCtl = crt ? thMonitor(root, stage, frame, () => { relayout(); controls?.sync(); }) : null;
+    let controls;
     const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     const cssColor = (rgb) => '#' + rgb.toString(16).padStart(6, '0');
     const head = JSON.parse($('[data-th-head]').textContent);
@@ -45,7 +45,8 @@
     root._thCellAt = (clientX, clientY, targetF) => {
         const f = targetF || (source && source.f), box = f && frame.getBoundingClientRect();
         if (!box || !box.width || !box.height) return null;
-        const nx = (clientX - box.left) / box.width, ny = (clientY - box.top) / box.height;
+        let nx = (clientX - box.left) / box.width, ny = (clientY - box.top) / box.height;
+        if (monitorCtl) [nx, ny] = monitorCtl.unproject(nx, ny);
         const [ux, uy] = crt && crt.on ? crt.screenUv(nx, ny) : [nx, ny], [px, py, pw, ph] = padBounds;
         return {col: Math.floor(((ux - px) / (pw || 1)) * f.cols), row: Math.floor(((uy - py) / (ph || 1)) * f.rows)};
     };
@@ -91,13 +92,18 @@
     const drawShape = thShapes(ctx);
     const colorEmoji = /\p{Emoji_Presentation}|\uFE0F/u;
 
-    function stageViewport() {
+    function bounds() {
         const sw = stage.clientWidth, sh = stage.clientHeight;
-        const aspect = crtCtl ? crtCtl.getAspect() : '4:3', crtOn = Boolean(crt && crt.on);
-        if (monitorCtl) return monitorCtl.viewport(sw, sh, aspect, crtOn, crtCtl && crtCtl.hasMonitorBody(), crtCtl && crtCtl.getProfile());
-        if (aspect === 'fit-browser' || !crtOn || !sw || !sh) return [sw, sh];
-        const w = Math.min(sw, sh * (4 / 3));
-        return [w, w * 0.75];
+        return monitorCtl ? monitorCtl.layout(sw, sh, crtCtl.getAspect(), crt.on, crtCtl.hasMonitorBody(),
+            crtCtl.getProfile(), crt.getParams().power) : {width: sw, height: sh, fitW: sw, fitH: sh};
+    }
+    function stageViewport() {
+        const {fitW, fitH} = bounds();
+        return crt?.on && crtCtl.getAspect() !== 'fit-browser' ? [fitW * .93, fitH * .91] : [fitW, fitH];
+    }
+    function relayout() {
+        resize();
+        if (source) update(0);
     }
 
     function draw(everything) {
@@ -107,16 +113,10 @@
         const aspect = crtCtl ? crtCtl.getAspect() : '4:3', crtOn = Boolean(crt && crt.on);
         const ratio = window.devicePixelRatio || 1;
         const maxCellH = source === lines || source.logical ? cellHeight() : Infinity;
-        const box = monitorCtl && monitorCtl.resolveBox({
-            sw: stage.clientWidth, sh: stage.clientHeight, aspect, crtOn,
-            bodyOn: Boolean(crtCtl && crtCtl.hasMonitorBody()),
-            profile: crtCtl && crtCtl.getProfile(), power: crt && crt.getParams().power,
-            cols, rows, cellRatio, maxCellH, ratio,
-        });
+        const box = thBox(bounds(), cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio);
         if (!box) return;
-        const {boxW, boxH, pw: pixelsWide, ph: pixelsHigh, padX, padY, contentW, contentH, useBody} = box;
-        root.toggleAttribute('data-crt-stage', crtOn && aspect === '4:3');
-        if (crt) crt.setExternalHousing(useBody);
+        const {boxW, boxH, pw: pixelsWide, ph: pixelsHigh, padX, padY, contentW, contentH} = box;
+        if (crt) crt.setExternalHousing(crtCtl.hasMonitorBody());
         frame.style.width = boxW + 'px';
         frame.style.height = boxH + 'px';
         padBounds = [padX / pixelsWide, padY / pixelsHigh, contentW / pixelsWide, contentH / pixelsHigh];
@@ -205,7 +205,7 @@
         if (crt) crt.draw(lastCursorBox, lastCursorShown, dtSec);
     }
 
-    const search = thSearch(root, stage, frame, () => ({
+    const search = typeof thSearch === 'undefined' ? thNoSearch() : thSearch(root, stage, frame, () => ({
         f: source.f, lines, rec: recording, at: segFrom + elapsed, start: segFrom, end: segTo,
         place: lines ? lines.place(segFrom + elapsed, recording?.starts || []) : {at: segFrom + elapsed, lines: false},
         smooth: elapsed < duration || clipped,
@@ -249,6 +249,7 @@
         drawCursor(dtSec || 0);
         source = original;
         seek.value = elapsed;
+        seek.style.setProperty('--pos', (duration ? 100 * elapsed / duration : 0) + '%');
         time.value = thFormatTimePair(elapsed, duration);
         time.title = elapsed.toFixed(2) + 's / ' + duration.toFixed(2) + 's';
     }
@@ -259,11 +260,12 @@
             setSpeed: (r) => jog.setRate(r, false),
             setJog: (r) => { jog.setRate(r, false); if (r !== 0 && !playing && duration > 0) start(); },
             seekSec: (s) => { search.resume(); elapsed = Math.max(0, Math.min(duration, s)); update(0); },
-            setControlsVisible: (v) => { nav.hidden = !v; if (!v) crtCtl.closePanel(); },
+            setControlsVisible: (v) => { nav.hidden = !v || head.controls === 0; if (nav.hidden) crtCtl.closePanel(); },
             setShowControlsButton: (v) => { showControlsBtn.hidden = !v; },
+            setScene: c => controls.scene(c),
             setAspect: (m) => crtCtl.setAspect(m), isCrtEnabled: () => Boolean(crt && crt.on),
             setCrtEnabled: (v) => {
-                if (crt) { crt.set(v); if (crtBox) crtBox.checked = v; crtCtl.syncChrome(); if (source) { draw(true); drawCursor(0); } ensureLoop(); }
+                if (crt) { crt.set(v); crtBox.checked = v; crtCtl.syncChrome(); relayout(); ensureLoop(); }
             },
             getCrtParams: () => (crt ? crt.getParams() : {}),
             setCrtParams: (p) => { if (crt) { crt.setParams(p); crtCtl.syncSliders(); ensureLoop(); } },
@@ -283,9 +285,11 @@
             ensureLoop: () => ensureLoop(), redrawCursor: () => { if (source) drawCursor(0); },
             currentFrame: () => (source && source.f) || null,
             invalidateMonitor: () => { if (monitorCtl) monitorCtl.invalidate(); },
-            onLayoutChanged: () => { if (lines) resize(); if (source) { draw(true); drawCursor(0); } },
+            onLayoutChanged: relayout,
+            sync: () => controls?.sync(), close: () => controls?.close(),
+            monitor: monitorCtl, scene: c => controls.scene(c), views: () => controls.choices.slice(),
             setLiveSource: (src) => {
-                liveSource = src;
+                liveSource = src; root.dataset.live = src ? 'yes' : '';
                 if (src) { stop(); status.hidden = true; source = src; update(0); ensureLoop(); }
                 else if (recording || lines) update(0);
             },
@@ -388,8 +392,8 @@
         }
         if (w <= 0) w = recording ? recording.width(at) : 0;
         if (w <= 0) w = lines ? lines.maxWidth() : 80;
-        const crt43 = Boolean(crt && crt.on) && (crtCtl ? crtCtl.getAspect() : '4:3') === '4:3';
-        return crt43 ? Math.max(80, w) : w;
+        const fixedTube = crt?.on && crtCtl.getAspect() !== 'fit-browser';
+        return fixedTube ? Math.max(80, w) : w;
     }
     function cellHeight() {
         if (size.value !== 'fit') return Number(size.value) * 1.2;
@@ -401,11 +405,11 @@
     function resize() {
         if (!lines) return;
         const [vw, vh] = stageViewport();
-        const crt43 = Boolean(crt && crt.on) && (crtCtl ? crtCtl.getAspect() : '4:3') === '4:3';
+        const fixedTube = crt?.on && crtCtl.getAspect() !== 'fit-browser';
         const fit = size.value === 'fit' ? fitCols() : 0;
         lastFitCols = fit;
         const height = cellHeight(), width = height * cellRatio;
-        const cols = fit && !crt43
+        const cols = fit && !fixedTube
             ? Math.max(1, Math.min(fit, Math.floor(vw / width + 1e-6)))
             : Math.max(1, Math.floor(vw / width + 1e-6));
         const rows = Math.max(1, Math.floor(vh / height));
@@ -413,9 +417,8 @@
     }
     size.onchange = () => { resize(); try { update(0); } catch (e) { fail(e); } };
     new ResizeObserver(() => {
-        if (!lines) { draw(true); drawCursor(0); return; }
-        resize();
-        try { update(0); } catch (e) { fail(e); }
+        root.style.setProperty('--room', Math.max(48, stage.clientHeight - 18) + 'px');
+        try { relayout(); } catch (e) { fail(e); }
     }).observe(stage);
     root.tabIndex = 0;
     root.onkeydown = (event) => {
@@ -473,6 +476,7 @@
     try {
         const hasStatic = loadSegmentData(0, null);
         if (hasStatic) status.hidden = true; else status.textContent = 'Waiting for stream…';
+        controls = thControls(root, monitorCtl, crt, crtCtl);
         crtCtl.initFromHead();
         crtCtl.registerPublicApi(crtCtl.createPublicApi());
         const presEl = root.querySelector('[data-th-presentation]');

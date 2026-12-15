@@ -143,6 +143,8 @@
                 else host.setControlsVisible(Boolean(c.visible));
             } else if (act === 'aspect') {
                 if (host.setAspect) host.setAspect(c.mode || c.aspect || '4:3');
+            } else if (act === 'scene') {
+                host.setScene(c);
             } else if (act === 'crt') {
                 host.setCrtEnabled(Boolean(c.enabled));
             } else if (act === 'crt-profile' && crtProfiles) {

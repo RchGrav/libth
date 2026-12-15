@@ -109,6 +109,23 @@ pub unsafe extern "C" fn th_play_export_html_opts_fd(
     from_ns: u64, to_ns: u64, level: c_int, opts: *const th_html_export_opts,
     progress: th_progress_fn, ctx: *mut std::ffi::c_void,
 ) -> c_int {
+    th_play_export_html_views_fd(p, archive, fd, title, theme, from_ns, to_ns, level, opts, 0, progress, ctx)
+}
+
+/// Return a view mask or zero for an invalid list.
+#[no_mangle]
+pub unsafe extern "C" fn th_html_views(list: *const c_char) -> u32 {
+    opt_cstr(list).ok().flatten().as_deref().and_then(crate::rec::html::parse_views).unwrap_or(0)
+}
+
+/// As th_play_export_html_opts_fd, with a selection of display views.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn th_play_export_html_views_fd(
+    p: *mut th_play, archive: *mut th_reader, fd: c_int, title: *const c_char, theme: *const u8,
+    from_ns: u64, to_ns: u64, level: c_int, opts: *const th_html_export_opts, views: u32,
+    progress: th_progress_fn, ctx: *mut std::ffi::c_void,
+) -> c_int {
     use std::os::fd::FromRawFd;
     code((|| {
         let p = unique(p)?;
@@ -124,6 +141,7 @@ pub unsafe extern "C" fn th_play_export_html_opts_fd(
             }
         };
         let html_opts = HtmlOptions {
+            views,
             initial_speed: opts.initial_speed,
             initial_font: Some(opts.initial_font),
             controls: opts.controls,

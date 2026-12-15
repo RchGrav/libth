@@ -1,6 +1,6 @@
 // Verifies web/crt_profiles.js: all 12 era-specific terminal/mainframe/monitor profiles,
 // legacy alias mapping, balanced phosphor bounds, bezel/curvature/signal sliders,
-// 4 aspect-ratio modes, and smooth parameter interpolation.
+// 3 aspect-ratio modes, and smooth parameter interpolation.
 'use strict';
 const assert = require('assert');
 const crt = require('./crt_profiles.js');
@@ -43,8 +43,8 @@ assert(crt.hasProfile('ibm-mono'));
 
 const monitorSvg = require('./monitor_svg.js');
 
-// Aspect-ratio modes and spelling normalization (4:3 default + fit-browser)
-assert.deepStrictEqual(crt.ASPECT_MODES.map((m) => m.id), ['4:3', 'fit-browser']);
+// Aspect-ratio modes and spelling normalization (4:3, 16:9 and fit-browser)
+assert.deepStrictEqual(crt.ASPECT_MODES.map((m) => m.id), ['4:3', '16:9', 'fit-browser']);
 assert.strictEqual(crt.normalizeAspect('4x3'), '4:3');
 assert.strictEqual(crt.normalizeAspect('4:3'), '4:3');
 assert.strictEqual(crt.normalizeAspect('fit browser'), 'fit-browser');

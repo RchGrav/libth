@@ -1,316 +1,21 @@
 <section data-th-recording>
 <style>
-[data-th-recording] {
-    --terminal-bg: #16181d;
-    --bar-bg: #101217;
-    --ctrl-bg: #1a1e26;
-    --ctrl-hover: #242a35;
-    --ctrl-border: #2d3442;
-    --accent: #4e9af5;
-    display: grid;
-    grid-template-rows: minmax(0, 1fr) auto;
-    width: 100%;
-    height: min(82vh, 52rem);
-    box-sizing: border-box;
-    color: #e6eaf2;
-    background: var(--terminal-bg);
-    font: 13px/1.35 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    position: relative;
-    user-select: none;
-}
-[data-th-recording][data-crt-stage] {
-    background: radial-gradient(circle at 50% 44%, #1a1e26 0%, #090b0e 100%);
-}
-body[data-th-standalone] { margin: 0; background: #07080b }
-body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
-[data-th-recording] figure {
-    position: relative;
-    display: grid;
-    place-items: center;
-    margin: 0;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-}
-[data-th-recording] [data-monitor] { position: relative; line-height: 0 }
-[data-th-recording] [data-monitor][data-monitor-active] {
-    filter: drop-shadow(0 18px 38px rgba(0, 0, 0, 0.72));
-}
-[data-th-recording] [data-monitor][data-monitor-active] > [data-frame] { position: absolute }
-[data-th-recording] svg[data-monitor-svg] {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    z-index: 4;
-    pointer-events: none;
-}
-[data-th-recording] [data-history-track] { display: none !important }
-[data-th-recording] [data-frame] { position: relative; line-height: 0 }
-[data-th-recording] canvas { display: block; width: 100%; height: 100% }
-[data-th-recording] [data-cursor] {
-    position: absolute;
-    background: white;
-    pointer-events: none;
-    mix-blend-mode: difference;
-}
-[data-th-recording] [role=status] { position: absolute; margin: 1rem; text-align: center; color: #9aa3b2 }
-[data-th-recording] [data-show-controls] {
-    position: absolute;
-    right: 12px;
-    bottom: 12px;
-    z-index: 20;
-    padding: 6px 12px;
-    border: 1px solid rgba(255,255,255,0.2);
-    border-radius: 6px;
-    background: rgba(16, 18, 23, 0.86);
-    color: #eef2f8;
-    font: 12px system-ui, sans-serif;
-    cursor: pointer;
-    backdrop-filter: blur(6px);
-}
-[data-th-recording] [data-show-controls]:hover { background: rgba(28, 33, 42, 0.96) }
-
-/* Redesigned Media Transport Bar: Timeline Scrubber on top, clean single control bar below */
-[data-th-recording] nav {
-    background: var(--bar-bg);
-    display: grid;
-    gap: 6px;
-    padding: 6px 12px 8px;
-    min-width: 0;
-    border-top: 1px solid #1f2430;
-    box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.35);
-    z-index: 10;
-}
-[data-th-recording] [data-scrub-row] {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    padding: 2px 0;
-}
-[data-th-recording] [data-scrub] {
-    flex: 1 1 auto;
-    height: 5px;
-    accent-color: var(--accent);
-    cursor: pointer;
-}
-[data-th-recording] nav [data-controls-row] {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px 10px;
-    align-items: center;
-}
-[data-th-recording] [data-tools-group] {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    margin-inline-start: auto;
-}
-/* Unified dark studio buttons, selects, and pills */
-[data-th-recording] nav button,
-[data-th-recording] [data-crt-panel] button,
-[data-th-recording] nav select {
-    appearance: auto;
-    height: 28px;
-    padding: 0 10px;
-    border: 1px solid var(--ctrl-border);
-    border-radius: 6px;
-    background: var(--ctrl-bg);
-    color: #e6eaf2;
-    font: 500 12px/1 system-ui, -apple-system, sans-serif;
-    cursor: pointer;
-    transition: background 0.12s, border-color 0.12s;
-}
-[data-th-recording] nav select { padding: 0 6px }
-[data-th-recording] nav button:hover:not(:disabled),
-[data-th-recording] [data-crt-panel] button:hover:not(:disabled),
-[data-th-recording] nav select:hover:not(:disabled) {
-    background: var(--ctrl-hover);
-    border-color: #3e485b;
-}
-[data-th-recording] [data-playback] {
-    min-width: 64px;
-    font-weight: 600;
-    background: #212836;
-    border-color: #384459;
-}
-[data-th-recording] [data-playback][data-playing] {
-    background: #1d324d;
-    border-color: var(--accent);
-    color: #fff;
-}
-[data-th-recording] [data-time] {
-    margin: 0 2px;
-    padding: 4px 8px;
-    border-radius: 5px;
-    background: #0b0d11;
-    border: 1px solid #1e232e;
-    color: #cfd6e4;
-    font: 500 12px/1.2 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-}
-[data-th-recording] [data-speed],
-[data-th-recording] [data-size] {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    color: #9aa3b2;
-    font-size: 12px;
-}
-[data-th-recording] [data-size][data-spatial] { display: none }
-[data-th-recording] nav button:disabled,
-[data-th-recording] nav select:disabled,
-[data-th-recording] [data-size]:has(:disabled),
-[data-th-recording] label[data-crt]:has(:disabled) { opacity: 0.45; cursor: default }
-[data-th-recording] input[type=range] { display: block; width: 100%; min-width: 0; margin: 0 }
-[data-th-recording] [hidden] { display: none !important }
-
-/* Inline compact shuttle / jog pill */
-[data-th-recording] [data-th-jog] {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 8px;
-    border-radius: 6px;
-    background: #14171e;
-    border: 1px solid #242a36;
-    min-width: 0;
-}
-[data-th-recording] [data-th-jog] > span {
-    font-size: 10px;
-    color: #7d8697;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-}
-[data-th-recording] [data-jog] {
-    width: 96px;
-    accent-color: var(--accent);
-    cursor: pointer;
-}
-[data-th-recording] [data-jog-speed] {
-    margin: 0;
-    min-width: 44px;
-    text-align: right;
-    font: 600 11px/1 ui-monospace, Menlo, Consolas, monospace;
-    font-variant-numeric: tabular-nums;
-    color: #dce3f0;
-}
-
-/* Unified CRT & Display Hardware capsule */
-[data-th-recording] [data-crt-group] {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 6px;
-    border-radius: 7px;
-    background: #14171e;
-    border: 1px solid #242a36;
-}
-[data-th-recording] label[data-crt],
-[data-th-recording] label[data-crt-body] {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 24px;
-    padding: 0 4px;
-    font-size: 12px;
-    color: #cfd6e4;
-    cursor: pointer;
-}
-[data-th-recording] label[data-crt] input,
-[data-th-recording] label[data-crt-body] input {
-    accent-color: var(--accent);
-    margin: 0;
-    cursor: pointer;
-}
-[data-th-recording] [data-crt-group] select,
-[data-th-recording] [data-crt-group] button {
-    height: 24px;
-    font-size: 11.5px;
-}
-
-/* Floating CRT Tuning Popover */
-[data-th-recording] [data-crt-panel] {
-    position: absolute;
-    right: 12px;
-    bottom: 62px;
-    z-index: 30;
-    width: min(320px, calc(100% - 24px));
-    max-height: min(65vh, 420px);
-    overflow-y: auto;
-    padding: 12px 14px;
-    background: rgba(16, 19, 25, 0.96);
-    border: 1px solid #2f3746;
-    border-radius: 10px;
-    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.7);
-    backdrop-filter: blur(8px);
-    display: grid;
-    gap: 8px;
-    font-size: 12px;
-}
-[data-th-recording] [data-crt-panel-head] {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    padding-bottom: 6px;
-    border-bottom: 1px solid #262c38;
-}
-[data-th-recording] [data-crt-panel-head] span { display: inline-flex; gap: 6px }
-[data-th-recording] [data-crt-panel] button { height: 24px; padding: 0 8px; font-size: 11px }
-[data-th-recording] [data-crt-sliders] { display: grid; gap: 6px }
-[data-th-recording] [data-crt-sliders] label {
-    display: grid;
-    grid-template-columns: 1fr 44px;
-    gap: 3px 8px;
-    align-items: center;
-    color: #cfd6e4;
-}
-[data-th-recording] [data-crt-sliders] input[type=range] {
-    grid-column: 1 / -1;
-    accent-color: var(--accent);
-}
-[data-th-recording] [data-crt-sliders] output {
-    margin: 0;
-    text-align: right;
-    color: #9aa3b2;
-    font: 11px ui-monospace, Menlo, Consolas, monospace;
-}
-/* The CRT tube canvas overlays the terminal canvas without taking layout space. */
-[data-th-recording] canvas[data-crt] { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
-[data-th-recording] [data-crt-on] [data-cursor] { display: none }
+body[data-th-standalone]{margin:0;background:#080a0c}
+body[data-th-standalone]>[data-th-recording]{height:100vh;height:100dvh}
+[data-th-recording] nav{visibility:hidden}
 </style>
 <figure>
-    <div data-monitor>
-        <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i><span data-history-track hidden><i></i></span></div>
-        <svg data-monitor-svg hidden aria-hidden="true"></svg>
-    </div>
+    <div data-frame><canvas role="img" aria-label="Recorded terminal"></canvas><i data-cursor hidden></i><span data-history-track hidden><i></i></span></div>
     <p role="status">Loading recording…</p>
     <button type="button" data-show-controls hidden>Show Controls</button>
     <noscript>Enable JavaScript to play this recording.</noscript>
 </figure>
-<div data-crt-panel hidden role="dialog" aria-label="CRT display settings">
-    <div data-crt-panel-head>
-        <strong>CRT Display Settings</strong>
-        <span>
-            <button type="button" data-crt-reset>Reset</button>
-            <button type="button" data-crt-close aria-label="Close CRT settings">×</button>
-        </span>
-    </div>
-    <div data-crt-sliders></div>
-</div>
 <nav aria-label="Recording controls">
-    <div data-scrub-row>
-        <input type="range" data-scrub aria-label="Seek timeline" min="0" value="0" step="any" disabled>
-    </div>
+    <input type="range" data-scrub aria-label="Seek timeline" min="0" value="0" step="any" disabled>
     <div data-controls-row>
         <button type="button" data-playback disabled>Play</button>
         <output data-time>0:00 / 0:00</output>
-        <label data-speed>Speed <select disabled>
+        <label data-speed><select aria-label="Playback speed" title="Playback speed" disabled>
             <option value="0.25">0.25×</option>
             <option value="0.5">0.5×</option>
             <option value="1" selected>1×</option>
@@ -319,15 +24,40 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
             <option value="8">8×</option>
             <option value="16">16×</option>
         </select></label>
-        <div data-th-jog>
-            <span>−100×</span>
-            <input type="range" data-jog aria-label="Playback jog speed" min="-1" max="1" value="0.5" step="any" disabled>
-            <span>+100×</span>
-            <output data-jog-speed>+1.00×</output>
+        <button type="button" data-find title="Search the recording (f). Right-click a region to filter its history.">Find</button>
+        <label data-display title="Choose display"><select data-view aria-label="Display"></select></label>
+        <button type="button" data-fit-toggle title="Switch between screen and whole monitor" aria-label="Toggle zoom"></button>
+        <button type="button" data-settings title="Playback and display settings" aria-label="Settings" aria-expanded="false"></button>
+        <button type="button" data-full title="Full screen" aria-label="Full screen"></button>
+    </div>
+    <div data-options hidden role="group" aria-label="Player settings">
+        <div data-camera>
+            <header><strong>Camera</strong><button type="button" data-home>Whole monitor</button><button type="button" data-fit>Fit screen</button></header>
+            <label>Zoom <input type="range" min="0" max="1" step=".01" value="0" data-zoom></label>
+            <label>Angle <input type="range" min="-42" max="42" value="0" data-angle></label>
         </div>
-        <div data-tools-group>
-            <button type="button" data-find title="Search the recording (f). Right-click a region to filter its history.">Find</button>
-            <label data-size>Font <select disabled>
+        <div data-crt-group>
+                <label data-crt title="Enable CRT display emulation"><input type="checkbox" disabled> CRT</label>
+                <select data-crt-profile aria-label="CRT display profile" disabled hidden></select>
+                <select data-aspect aria-label="Display aspect ratio" title="Display aspect ratio" disabled hidden>
+                    <option value="4:3" selected>4:3</option>
+                    <option value="16:9">16:9</option>
+                    <option value="fit-browser">Fit browser</option>
+                </select>
+                <label data-crt-body title="Show SVG monitor housing" hidden><input type="checkbox" checked> Housing</label>
+                <button type="button" data-crt-tune title="Adjust CRT curve, bezel, and phosphor" disabled hidden>Tune</button>
+            <div data-crt-panel hidden role="dialog" aria-label="CRT display settings">
+                <header>
+                    <strong>CRT display</strong>
+                    <span>
+                        <button type="button" data-crt-reset>Reset</button>
+                        <button type="button" data-crt-close aria-label="Close CRT settings">×</button>
+                    </span>
+                </header>
+                <div data-crt-sliders></div>
+            </div>
+        </div>
+        <label data-size>Font size <select disabled>
                 <option value="fit">Fit</option>
                 <option value="8">8</option>
                 <option value="10">10</option>
@@ -349,16 +79,11 @@ body[data-th-standalone] > [data-th-recording] { height: 100vh; height: 100dvh }
                 <option value="112">112</option>
                 <option value="128">128</option>
             </select></label>
-            <span data-crt-group>
-                <label data-crt title="Enable CRT display emulation"><input type="checkbox" disabled> CRT</label>
-                <select data-crt-profile aria-label="CRT display profile" disabled hidden></select>
-                <select data-aspect aria-label="Display aspect ratio" title="Display aspect ratio" disabled hidden>
-                    <option value="4:3" selected>4:3</option>
-                    <option value="fit-browser">Fit browser</option>
-                </select>
-                <label data-crt-body title="Show retro 4:3 SVG monitor housing" hidden><input type="checkbox" checked> Housing</label>
-                <button type="button" data-crt-tune title="Adjust CRT curve, bezel, and phosphor" disabled hidden>Tune</button>
-            </span>
+        <div data-th-jog>
+            <span>−100×</span>
+            <input type="range" data-jog aria-label="Playback jog speed" min="-1" max="1" value="0.5" step="any" disabled>
+            <span>+100×</span>
+            <output data-jog-speed>+1.00×</output>
         </div>
     </div>
 </nav>

@@ -1,0 +1,44 @@
+// Keep independent Zstandard frames so exports can omit optional code without
+// decompressing it. Only these build inputs become executable browser code.
+use std::{env, fs, path::PathBuf};
+
+fn bundle(name: &str, sources: &[&str]) {
+    let mut js = String::new();
+    for source in sources {
+        let path = format!("web/{source}.js");
+        println!("cargo:rerun-if-changed={path}");
+        js.push_str(&fs::read_to_string(path).unwrap());
+        js.push('\n');
+        if *source == "search_worker" {
+            js.push_str("/* end worker */\n");
+        }
+    }
+    let style = match name {
+        "core" => Some("web/controls.css"),
+        "crt" => Some("web/housing.css"),
+        _ => None,
+    };
+    if let Some(path) = style {
+        println!("cargo:rerun-if-changed={path}");
+        let css = fs::read_to_string(path).unwrap();
+        js.push_str(&format!(
+            "document.currentScript.parentElement.querySelector('style').textContent+={css:?};\n"
+        ));
+    }
+    let mut buf = Vec::with_capacity(zstd_safe::compress_bound(js.len()));
+    zstd_safe::compress(&mut buf, js.as_bytes(), 18).unwrap();
+    fs::write(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(name), buf).unwrap();
+}
+
+fn main() {
+    bundle("reader", &["chunk", "reader", "history", "lines"]);
+    bundle("filter", &["search_worker", "search"]);
+    bundle(
+        "core",
+        &["jog", "shapes", "stream", "orchestrator", "controls", "player_crt"],
+    );
+    bundle("crt", &["crt_profiles", "crt", "monitor", "monitor_svg"]);
+    for name in ["classic", "studio", "wide", "player"] {
+        bundle(name, &[name]);
+    }
+}

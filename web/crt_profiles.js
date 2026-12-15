@@ -227,11 +227,13 @@
 
     const ASPECT_MODES = [
         {id: '4:3', label: '4:3'},
+        {id: '16:9', label: '16:9'},
         {id: 'fit-browser', label: 'Fit browser'},
     ];
 
     function normalizeAspect(mode) {
         const s = String(mode || '').trim().toLowerCase().replace(/_/g, '-').replace(/\s+/g, '-');
+        if (s === '16x9' || s === '16:9') return '16:9';
         if (s === 'fit-browser' || s === 'browser' || s === 'fill') return 'fit-browser';
         return '4:3';
     }

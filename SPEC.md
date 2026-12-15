@@ -2472,8 +2472,8 @@ with bezel and barrel-curvature pointer unprojection.
 
 Setting `HtmlOptions::embed_filter` to `false` (`no_filter = true` in
 `th_html_export_opts`) omits `web/search_worker.js` and `web/search.js`
-from the exported HTML page, reducing single-file player size by over
-25 KiB. Building `libth` without the default `log-filter` Cargo feature
+from the exported HTML page, saving over 25 KiB before the
+packing change in A37. Building `libth` without the default `log-filter` Cargo feature
 compiles `rec::native_player` without `search::Search`. When `log-filter`
 is enabled, `scan_source` also traverses standalone `.th5` files and
 in-memory bundles that have no `.thst` archive.
@@ -2485,3 +2485,37 @@ recording binary in two ways. Structured export appends `[.th5][optional
 concatenation (`cat runner session.th5 > out`) is also recognized when a
 trailing `THREC005` stream and its chunk records or `THIX` index reach
 exact end-of-file.
+
+### A37. Selectable HTML displays and camera
+
+Exporters can bound the fixed cost of a standalone player. The build
+packs the reader, common code, search, CRT renderer, individual SVG cases
+and player into independent Zstandard frames. The exporter concatenates
+the selected frames and the browser decodes them with the existing
+decoder. Only build inputs supply code. Presentation cues, title and
+recording data stay separate. Recording and bundle formats are unchanged.
+
+In `rec::html`, `HtmlOptions.views` is a bit mask. `parse_views` accepts
+a comma-separated list of `terminal` (1), `classic` (2), `studio` (4)
+and `wide` (8), or `all` (15). Unknown bits are invalid. Zero selects
+terminal and classic, or terminal and wide for 16:9. The C interface
+adds `th_html_views` (zero on parse failure) and
+`th_play_export_html_views_fd` (explicit mask). The existing options
+structure and entry points keep their ABI. Terminal alone omits the CRT
+renderer. Search remains independently selectable with `embed_filter`.
+
+Classic and Studio use 4:3 apertures. Wide uses 16:9. Fixed apertures
+preserve screen cell proportions within a 93% by 91% safe area. The
+camera projects the front and one reversible side together. Zooming
+does not reflow text. Without WebGL the case remains available with
+simpler CSS effects. The existing fit-browser mode hides the case.
+
+Each section's `thPlayer.getViews()` lists its choices. `setScene` takes
+optional `view`, `angle` (degrees from -42 to 42), `zoom` (0 for the
+whole monitor, 1 for the glass) and `duration` (seconds). An unavailable
+view returns false. A presentation's `scene` action takes the same fields.
+
+For the 3,550-byte Backmux player-demo/nyan.th5 sample, default playback
+settings produced 249,632 bytes at 8bea837. With the same recording the
+packed default is 99,661 bytes, all views 101,950 bytes and terminal
+alone 80,649 bytes. Omitting search from terminal saves 10,810 bytes.

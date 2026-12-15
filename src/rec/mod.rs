@@ -22,6 +22,8 @@ pub mod frame;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod html;
 #[cfg(not(target_arch = "wasm32"))]
+mod player;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod motion;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod motion_rect;

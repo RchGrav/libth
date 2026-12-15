@@ -63,10 +63,24 @@ fn crt_profiles_and_aspect_ratios_parse_canonical_and_aliases() {
     assert_eq!(CrtProfile::parse("ibm-mono"), Some(CrtProfile::Ibm3278));
     assert_eq!(CrtProfile::parse("15khz"), Some(CrtProfile::Rgb15Khz));
     assert_eq!(CrtProfile::parse("rf-modulator"), Some(CrtProfile::Rf));
+    assert_eq!(AspectRatio::parse("16x9"), Some(AspectRatio::SixteenByNine));
     assert_eq!(AspectRatio::parse("4x3"), Some(AspectRatio::FourByThree));
     assert_eq!(AspectRatio::parse("4:3"), Some(AspectRatio::FourByThree));
     assert_eq!(AspectRatio::parse("auto"), Some(AspectRatio::FourByThree));
     assert_eq!(AspectRatio::parse("fit browser"), Some(AspectRatio::FitBrowser));
+}
+
+// Decode the shipped frames with the same decoder the browser uses.
+fn player_source(html: &str) -> String {
+    let path = temp_file("player.html");
+    std::fs::write(&path, html).unwrap();
+    let js = r#"const html=require('fs').readFileSync(process.argv[1],'utf8');
+        const bytes=Buffer.from(/const packed='([^']+)'/.exec(html)[1], 'base64');
+        process.stdout.write(require('./web/fzstd.js').decompress(bytes));"#;
+    let out = Command::new("node").args(["-e", js]).arg(&path).output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
 }
 
 #[test]
@@ -104,11 +118,12 @@ fn html_player_controls_crt_aspect_and_optional_log_filter() {
     for speed in ["0.25", "0.5", "1", "2", "4", "8", "16"] {
         assert!(html.contains(&format!("value=\"{speed}\"")), "missing speed option {speed}");
     }
-    for aspect in ["4:3", "fit-browser"] {
+    for aspect in ["4:3", "16:9", "fit-browser"] {
         assert!(html.contains(&format!("value=\"{aspect}\"")), "missing aspect option {aspect}");
     }
     assert!(!html.contains("value=\"fit-video\""), "fit-video must not be offered");
-    assert!(html.contains("thMonitorSvg"));
+    let js = player_source(&html);
+    assert!(js.contains("thMonitorSvg"));
     assert!(html.contains("data-show-controls"));
     assert!(html.contains("data-crt-profile"));
     assert!(html.contains("data-aspect"));
@@ -117,22 +132,37 @@ fn html_player_controls_crt_aspect_and_optional_log_filter() {
     assert!(html.contains("\"bezel\":0.6"));
     assert!(html.contains("\"aspect\":\"4:3\""));
     assert!(html.contains("\"controlVisibility\":\"button\""));
-    assert!(html.contains("thCrtProfiles"));
-    assert!(html.contains("thOrchestrator"));
-    assert!(html.contains("thPlayerController"));
-    assert!(html.contains("thStream"));
-    assert!(html.contains("function thSearchWorker()"));
+    assert!(js.contains("thCrtProfiles"));
+    assert!(js.contains("thOrchestrator"));
+    assert!(js.contains("thPlayerController"));
+    assert!(js.contains("thStream"));
+    assert!(js.contains("function thSearchWorker()"));
 
-    // Export WITHOUT embedded log filter omits search worker/UI (~25+ KiB smaller)
+    // The filter and worker share one optional compressed frame.
     let mut opts_no_filter = opts.clone();
     opts_no_filter.embed_filter = false;
     let mut html_no_filter = Vec::new();
     rec.export_html_with_options(&export, &opts_no_filter, &mut html_no_filter).unwrap();
     let plain = String::from_utf8(html_no_filter).unwrap();
-    assert!(!plain.contains("function thSearchWorker()"));
+    assert!(!player_source(&plain).contains("function thSearchWorker()"));
     assert!(plain.contains("<button type=\"button\" data-find hidden "));
     assert!(plain.contains("\"filter\":false"));
-    assert!(html.len() > plain.len() + 20_000, "expected omitted filter to save >20KB ({} vs {})", html.len(), plain.len());
+    assert!(html.len() > plain.len() + 8_000);
+    let mut last_len = 0;
+    for views in ["terminal", "terminal,classic", "terminal,classic,studio", "all"] {
+        let mask = th::rec::html::parse_views(views).unwrap();
+        let mut data = Vec::new();
+        let options = HtmlOptions { views: mask, aspect_ratio: None, ..opts.clone() };
+        rec.export_html_with_options(&export, &options, &mut data).unwrap();
+        let text = String::from_utf8(data).unwrap();
+        let source = player_source(&text);
+        assert_eq!(source.contains("function thCrt("), mask != 1);
+        for (name, bit) in [("classic", 2), ("studio", 4), ("wide", 8)] {
+            assert_eq!(source.contains(&format!("cases.set('{name}'")), mask & bit != 0);
+        }
+        assert!(text.len() > last_len);
+        last_len = text.len();
+    }
 }
 
 #[test]

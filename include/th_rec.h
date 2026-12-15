@@ -186,6 +186,16 @@ th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, 
 #define TH_HTML_CTRL_CRT       (1u << 6)
 #define TH_HTML_CTRL_ALL       0x7fu
 
+/* Select the views to include. Zero includes terminal and classic. */
+#define TH_VIEW_TERMINAL 1u
+#define TH_VIEW_CLASSIC  2u
+#define TH_VIEW_STUDIO   4u
+#define TH_VIEW_WIDE     8u
+#define TH_VIEWS_ALL    15u
+
+/* Borrow list for this call. Return zero for an invalid selection. */
+uint32_t th_html_views(const char *list);
+
 /* Export options for th_play_export_html_opts_fd. */
 typedef struct {
     double initial_speed;           /* initial playback rate in [-100, 100] */
@@ -201,7 +211,7 @@ typedef struct {
     const char *crt_params_json;    /* optional JSON object of CRT overrides, or NULL */
     const char *control_visibility; /* optional: "always", "button", "on-complete", "hidden", or NULL */
     const char *presentation_json;  /* optional JSON presentation timeline, or NULL */
-    const char *aspect_ratio;       /* optional: "4:3" (default), "fit-browser", or NULL */
+    const char *aspect_ratio;       /* optional: "4:3" (default), "16:9", "fit-browser", or NULL */
     bool no_filter;                 /* true to omit the embedded log filter from the exported page */
 } th_html_export_opts;
 
@@ -213,6 +223,9 @@ typedef void (*th_progress_fn)(void *ctx, unsigned percent);
 th_status th_play_export_html_fd(th_play *p, th_reader *archive, int fd, const char *title,
                                  const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level, bool crt,
                                  uint16_t cols, th_progress_fn progress, void *ctx);
+th_status th_play_export_html_views_fd(th_play *p, th_reader *archive, int fd, const char *title,
+                                       const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level,
+                                       const th_html_export_opts *opts, uint32_t views, th_progress_fn progress, void *ctx);
 th_status th_play_export_html_opts_fd(th_play *p, th_reader *archive, int fd, const char *title,
                                       const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level,
                                       const th_html_export_opts *opts, th_progress_fn progress, void *ctx);

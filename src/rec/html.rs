@@ -18,22 +18,9 @@ use crate::zstd_native::compress_stepped;
 use crate::{Error, Result};
 
 const MARKUP: &str = include_str!("../../web/player.html");
-const INFLATE: &str = include_str!("../../web/fzstd.js");
-const CHUNK: &str = include_str!("../../web/chunk.js");
-const HISTORY: &str = include_str!("../../web/history.js");
-const READER: &str = include_str!("../../web/reader.js");
-const LINES: &str = include_str!("../../web/lines.js");
-const CRT_PROFILES: &str = include_str!("../../web/crt_profiles.js");
-const MONITOR_SVG: &str = include_str!("../../web/monitor_svg.js");
-const CRT: &str = include_str!("../../web/crt.js");
-const JOG: &str = include_str!("../../web/jog.js");
-const ORCHESTRATOR: &str = include_str!("../../web/orchestrator.js");
-const SHAPES: &str = include_str!("../../web/shapes.js");
-const STREAM: &str = include_str!("../../web/stream.js");
-const SEARCH_WORKER: &str = include_str!("../../web/search_worker.js");
-const SEARCH: &str = include_str!("../../web/search.js");
-const PLAYER_CRT: &str = include_str!("../../web/player_crt.js");
-const PLAYER: &str = include_str!("../../web/player.js");
+pub use super::player::{parse_views, ALL as VIEWS_ALL, CLASSIC as VIEW_CLASSIC, STUDIO as VIEW_STUDIO,
+                        TERMINAL as VIEW_TERMINAL, WIDE as VIEW_WIDE};
+use super::player::{views, write_scripts};
 
 /// Bitmask constants for visible HTML player controls.
 pub const HTML_CTRL_PLAYBACK: u32 = 1 << 0;
@@ -48,6 +35,8 @@ pub const HTML_CTRL_ALL: u32 = 0x7f;
 /// Initial playback, control visibility, CRT, and presentation metadata for HTML export.
 #[derive(Clone)]
 pub struct HtmlOptions {
+    /// Bitwise union of VIEW_* constants. Zero includes the terminal and classic CRT.
+    pub views: u32,
     pub initial_speed: f64,
     pub initial_font: Option<u16>,
     pub controls: u32,
@@ -63,7 +52,7 @@ pub struct HtmlOptions {
     pub control_visibility: Option<String>,
     /// Optional JSON presentation timeline (see `rec::presentation`).
     pub presentation_json: Option<String>,
-    /// Optional display aspect ratio: `"4:3"` (default) or `"fit-browser"`.
+    /// Optional display aspect ratio: `"4:3"` (default), `"16:9"` or `"fit-browser"`.
     pub aspect_ratio: Option<String>,
     /// True (default) to embed the interactive log filter (`web/search*.js`).
     pub embed_filter: bool,
@@ -72,6 +61,7 @@ pub struct HtmlOptions {
 impl Default for HtmlOptions {
     fn default() -> Self {
         Self {
+            views: 0,
             initial_speed: 1.0,
             initial_font: None,
             controls: HTML_CTRL_ALL,
@@ -179,6 +169,7 @@ pub(crate) fn json_string(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            '<' => out.push_str("\\u003c"),
             c => out.push(c),
         }
     }
@@ -201,16 +192,18 @@ pub(crate) fn write_page_open(out: &mut dyn Write, page: bool, title: &str) -> R
 }
 
 pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -> Result<()> {
+    let mask = views(opts)?;
     let mut markup = MARKUP.replacen(
         "<section data-th-recording>",
         &format!(
-            "<section data-th-recording data-agent-harness=\"{}\" data-mouse-reporting=\"{}\">",
+            "<section data-th-recording data-agent-harness=\"{}\" data-mouse-reporting=\"{}\" data-views=\"{mask}\">",
             if opts.agent_harness { "yes" } else { "no" },
             if opts.mouse_reporting { "on" } else { "off" },
         ),
         1,
     );
-    let crt_on = crt || opts.crt_profile.as_deref().is_some_and(|p| p != "modern");
+    let crt_on = mask & VIEW_TERMINAL == 0
+        || (mask != VIEW_TERMINAL && opts.crt_profile.as_deref().map_or(crt, |p| p != "modern"));
     if crt_on {
         markup = markup.replacen(
             "<input type=\"checkbox\" disabled> CRT",
@@ -231,7 +224,7 @@ pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -
             1,
         );
     }
-    if (c & (HTML_CTRL_PLAYBACK | HTML_CTRL_SPEED | HTML_CTRL_FONT_SIZE | HTML_CTRL_CRT | HTML_CTRL_TIME)) == 0 {
+    if (c & (HTML_CTRL_PLAYBACK | HTML_CTRL_JOG | HTML_CTRL_SPEED | HTML_CTRL_FONT_SIZE | HTML_CTRL_CRT | HTML_CTRL_TIME)) == 0 {
         markup = markup.replacen("<div data-controls-row>", "<div data-controls-row hidden>", 1);
     }
     if (c & HTML_CTRL_PLAYBACK) == 0 {
@@ -258,23 +251,10 @@ pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -
     if (c & HTML_CTRL_SCRUB) == 0 {
         markup = markup.replacen("<input type=\"range\" data-scrub ", "<input type=\"range\" data-scrub hidden ", 1);
     }
-    out.write_all(markup.as_bytes()).map_err(|_| Error::Io)
-}
-
-pub(crate) fn write_scripts(out: &mut dyn Write, embed_filter: bool) -> Result<()> {
-    const NO_SEARCH: &str = "function thSearch(){return{reset(){},show(s,l,r,a,sm){s.show(a,sm);return s;},paint:s=>s,action(){},exact:()=>null,resume(){}};}\n";
-    if embed_filter {
-        write!(
-            out,
-            "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{SEARCH_WORKER}\n/* end worker */\n{SEARCH}\n{CRT_PROFILES}\n{MONITOR_SVG}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{STREAM}\n{PLAYER_CRT}\n{PLAYER}</script>\n</section>\n"
-        )
-    } else {
-        write!(
-            out,
-            "<script>\n{INFLATE}\n{CHUNK}\n{READER}\n{HISTORY}\n{LINES}\n{NO_SEARCH}{CRT_PROFILES}\n{MONITOR_SVG}\n{CRT}\n{JOG}\n{ORCHESTRATOR}\n{SHAPES}\n{STREAM}\n{PLAYER_CRT}\n{PLAYER}</script>\n</section>\n"
-        )
+    for line in markup.lines() {
+        writeln!(out, "{}", line.trim()).map_err(|_| Error::Io)?;
     }
-    .map_err(|_| Error::Io)
+    Ok(())
 }
 
 pub(crate) struct ExtractedSegment {
@@ -479,6 +459,6 @@ impl Recording {
             io(base64(out, &bytes))?;
             io(out.write_all(b"</script>\n"))?;
         }
-        write_scripts(out, opts.embed_filter)
+        write_scripts(out, opts)
     }
 }

@@ -53,3 +53,7 @@ path = "examples/stream_probe.rs"
 [[example]]
 name = "th"
 path = "examples/th/main.rs"
+
+[build-dependencies]
+# Pack the player with the same codec used by recordings.
+zstd-safe = { version = "7.2", default-features = false, features = ["std"] }

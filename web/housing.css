@@ -1,0 +1,19 @@
+[data-th-recording]{
+ &[data-housing]{background:radial-gradient(ellipse at 48% 80%,#44494a 0%,#24292c 37%,#111417 76%,#0a0c0f)}
+ & [data-shadow]{position:absolute;height:6%;transform:translateY(-39%);background:radial-gradient(ellipse,#000d 28%,transparent 70%);filter:blur(5px)}
+ & [data-case]{position:absolute;top:50%;left:50%;transform-style:preserve-3d;cursor:grab;touch-action:pan-y;user-select:none}
+ & [data-case]:active{cursor:grabbing}
+ & [data-case]>div,& [data-case]>svg{position:absolute;inset:0;transform-origin:0 50%}
+ & [data-case]>svg{top:0;left:100%}
+ & [data-case]>div>svg{width:100.12%;margin-left:-.06%}
+ & [data-case] svg{display:block;pointer-events:none}
+ & [data-off] [data-led]{fill:#505346;filter:none!important}
+ & [data-glass]{position:absolute;overflow:hidden;background:#080b0c}
+ & [data-glass]>[data-frame]{width:100%!important;height:100%!important}
+ & [data-glass]:after{content:'';pointer-events:none;position:absolute;inset:0;border-radius:inherit;
+    box-shadow:inset 0 6px 13px #000b,inset 0 -2px 6px #0008;
+    background:radial-gradient(ellipse at 25% -12%,#cfecff25,transparent 56%),linear-gradient(116deg,#b5deed0c 14%,transparent 42%)}
+ & canvas[data-crt]{position:absolute;inset:0;pointer-events:none}
+ & [data-crt-on] [data-cursor]{display:none}
+ & [data-fallback]:after{content:'';position:absolute;inset:0;background:repeating-linear-gradient(#0000 0 2px,#0003 2px 3px);pointer-events:none}
+}

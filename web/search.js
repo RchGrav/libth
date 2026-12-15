@@ -33,7 +33,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         if (!worker || cell) {
             reset(segment);
             region=cell;
-            const url=URL.createObjectURL(new Blob([script,'\nthSearchWorker();'],{type:'text/javascript'}));
+            const url=URL.createObjectURL(new Blob([script,'\nthSearchWorker();})({});'],{type:'text/javascript'}));
             worker=new Worker(url);
             URL.revokeObjectURL(url);
             worker.onerror=e=>fail(Error(e.message));

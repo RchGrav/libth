@@ -1,4 +1,4 @@
-// CRT monitor controls, 4:3 SVG housing toggle, aspect-ratio controller, external JS API,
+// CRT display controls, monitor housing, aspect ratio, external JS API,
 // and live Format 6 (`THSTRM06`) streaming + keyboard/mouse backchannel for web/player.js.
 function thPlayerController(env) {
     'use strict';
@@ -19,6 +19,15 @@ function thPlayerController(env) {
     let currentProfileId = (crtProfiles && crtProfiles.canonicalId(head.crtProfile)) ||
         (crtBox && crtBox.checked ? 'classic' : 'modern');
     let currentAspect = crtProfiles ? crtProfiles.normalizeAspect(head.aspect) : '4:3';
+    const monitor = hooks.monitor, terminal = !!(Number(root.dataset.views) & 1);
+    function chooseAspect(mode) {
+        if (!monitor || mode === 'fit-browser') return mode;
+        const isWide = mode === '16:9';
+        const candidate = monitor.names.find(n => (n === 'wide') === isWide);
+        if (candidate && (monitor.view === 'wide') !== isWide) monitor.select(candidate);
+        return monitor.view === 'wide' ? '16:9' : '4:3';
+    }
+    currentAspect = chooseAspect(currentAspect);
     let monitorBody = head.monitorBody !== false;
     let manualTween = null;
     let streamSession = null;
@@ -28,9 +37,10 @@ function thPlayerController(env) {
     if (crtGroup && crtCtrlHidden) crtGroup.hidden = true;
 
     function syncChrome() {
+        hooks.sync();
         if (crtBodyBox) crtBodyBox.checked = monitorBody;
         if (crtBodyLabel) {
-            crtBodyLabel.hidden = crtCtrlHidden || !(crt && crt.on) || currentAspect !== '4:3';
+            crtBodyLabel.hidden = crtCtrlHidden || !(crt && crt.on) || currentAspect === 'fit-browser';
         }
     }
 
@@ -48,6 +58,7 @@ function thPlayerController(env) {
 
     function setAspect(mode) {
         currentAspect = crtProfiles ? crtProfiles.normalizeAspect(mode) : (mode === 'fit-browser' ? 'fit-browser' : '4:3');
+        currentAspect = chooseAspect(currentAspect);
         root.dataset.thAspect = currentAspect;
         if (aspectSel) aspectSel.value = currentAspect;
         syncChrome();
@@ -64,7 +75,7 @@ function thPlayerController(env) {
 
     function applyProfile(id, customParams, durationSec) {
         if (!crt || !crtProfiles) return;
-        const nextId = crtProfiles.canonicalId(id) || 'classic';
+        const nextId = !terminal && id === 'modern' ? 'classic' : crtProfiles.canonicalId(id) || 'classic';
         currentProfileId = nextId;
         const resolved = customParams ? crtProfiles.mergeParams(crtProfiles.resolveProfile(nextId), customParams)
             : crtProfiles.resolveProfile(nextId);
@@ -366,6 +377,7 @@ function thPlayerController(env) {
                 applyParams({curvatureX: vx, curvatureY: vy}, durationSec);
             },
             setBezel: (bezel, durationSec) => applyParams({bezel: Math.max(0, Math.min(1, Number(bezel) || 0))}, durationSec),
+            setScene: hooks.scene, getViews: hooks.views,
             setAspect: (mode) => setAspect(mode),
             setMonitorBody: (on) => setMonitorBody(on),
             setMonitorSvg: (idOrFamily, spec) => {
@@ -381,8 +393,9 @@ function thPlayerController(env) {
                 crt: Boolean(crt && crt.on),
                 profile: currentProfileId,
                 aspect: currentAspect,
-                monitorBody: Boolean(monitorBody && crt && crt.on && currentAspect === '4:3'),
+                monitorBody: Boolean(monitorBody && crt && crt.on && currentAspect !== 'fit-browser'),
                 crtParams: crt ? crt.getParams() : null,
+                view: crt?.on ? monitor.view : 'terminal', angle: monitor?.yaw || 0, zoom: monitor?.zoom || 0,
                 streaming: Boolean(streamSession),
             }),
             orchestrate: (spec) => hooks.orchestrate(spec),
@@ -393,7 +406,7 @@ function thPlayerController(env) {
 
     function registerPublicApi(api) {
         root.thPlayer = api;
-        const g = typeof globalThis !== 'undefined' ? globalThis : window;
+        const g = window;
         if (!g.THPlayer) {
             const waiters = [];
             g.THPlayer = {
@@ -401,8 +414,7 @@ function thPlayerController(env) {
                 profiles: crtProfiles,
                 monitorSvg: typeof thMonitorSvg !== 'undefined' ? thMonitorSvg : null,
                 registerMonitorSvg(idOrFamily, spec) {
-                    if (typeof thMonitorSvg !== 'undefined') thMonitorSvg.register(idOrFamily, spec);
-                    for (const p of this.players) p.setMonitorBody(true);
+                    for (const p of this.players) p.setMonitorSvg(idOrFamily,spec);
                 },
                 stream: typeof thStream !== 'undefined' ? thStream : null,
                 first() { return this.players[0] || null; },
@@ -416,6 +428,8 @@ function thPlayerController(env) {
                 },
             };
         }
+        g.THPlayer.profiles ??= crtProfiles;
+        g.THPlayer.monitorSvg ??= thMonitorSvg;
         g.THPlayer._notify(api);
         root.dispatchEvent(new CustomEvent('th:ready', {detail: api, bubbles: true}));
     }
@@ -423,7 +437,8 @@ function thPlayerController(env) {
     return {
         getAspect: () => currentAspect,
         getProfile: () => currentProfileId,
-        hasMonitorBody: () => Boolean(monitorBody && crt && crt.on && currentAspect === '4:3'),
+        disable() { manualTween=null; crt.set(false); crtBox.checked=false; syncChrome(); hooks.onLayoutChanged(); },
+        hasMonitorBody: () => Boolean(monitorBody && crt && crt.on && currentAspect !== 'fit-browser'),
         setAspect,
         setMonitorBody,
         syncChrome,
@@ -432,9 +447,9 @@ function thPlayerController(env) {
         syncSliders,
         tickTween,
         hasActiveTween: () => manualTween !== null,
-        closePanel: () => { if (crtPanel) crtPanel.hidden = true; },
+        closePanel: () => { hooks.close(); if (crtPanel) crtPanel.hidden = true; },
         initFromHead() {
-            if (head.aspect) setAspect(head.aspect);
+            setAspect(currentAspect);
             if (head.monitorBody !== undefined) setMonitorBody(head.monitorBody);
             if (crt && crtProfiles && (head.crtProfile || head.crtParams || (crtBox && crtBox.checked))) {
                 const initId = crtProfiles.canonicalId(head.crtProfile) || (crtBox && crtBox.checked ? 'classic' : 'modern');

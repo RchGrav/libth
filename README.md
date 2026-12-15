@@ -56,6 +56,45 @@ cargo run --release --example threc -- -o demo.html -- htop # one command
 The recording ends when the command ends. `threc` uses recording
 format 5 (`src/rec`): SPEC.md, amendment A17, describes it.
 
+## Export an offline HTML player
+
+Run the exporter directly from this checkout. The result plays offline
+and needs no Backmux installation.
+
+```sh
+cargo run --locked --release --example th -- export session.th5 -o player.html --views all
+cargo run --locked --release --example th -- export session.th5 -o small.html --views terminal --no-filter
+```
+
+The default includes Terminal and Classic (4:3). Use `--aspect 16:9`
+for Wide, or select the exact set with `--views terminal,classic,studio,wide`.
+Search and CRT artwork are separate compressed modules. Only the selected
+modules travel with the recording. Use `--no-crt` to start in Terminal
+when it is included.
+
+Embed the page in an iframe with `allowfullscreen`, or add `--fragment`
+and include the resulting section in the host HTML at page load. The host
+must allow inline scripts and styles. In the player document, try
+
+```js
+const p = document.querySelector('[data-th-recording]').thPlayer
+if (p.getViews().includes('wide')) {
+  p.setScene({view: 'wide', angle: -29, zoom: 0, duration: 0.6})
+}
+```
+
+For a scripted opening, pass `--presentation intro.json` with a cue
+followed by a handoff to the viewer.
+
+```json
+{"actions":[{"at":0,"action":"scene","view":"classic","angle":25},{"at":0,"action":"handoff"}]}
+```
+
+Rust callers can set `rec::html::HtmlOptions.views` to
+`VIEW_TERMINAL | VIEW_WIDE`. C callers can pass the equivalent
+`TH_VIEW_TERMINAL | TH_VIEW_WIDE` to `th_play_export_html_views_fd`.
+See [SPEC.md](SPEC.md) A37 for masks and camera ranges.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
