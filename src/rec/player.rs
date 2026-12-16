@@ -53,6 +53,7 @@ pub fn write_scripts(out: &mut dyn Write, opts: &HtmlOptions) -> Result<()> {
     if opts.controls & super::html::HTML_STREAM != 0 { frames.push(asset!("live")); }
     if opts.controls & super::html::HTML_NO_POINTER == 0 { frames.push(asset!("pointer")); }
     frames.push(asset!("core"));
+    if mask != TERMINAL { frames.push(asset!("buttons")); }
     if mask & LCD != 0 { frames.push(asset!("lcd")); }
     if mask & (CLASSIC | STUDIO | WIDE) != 0 {
         frames.push(asset!("crt"));

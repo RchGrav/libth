@@ -2614,8 +2614,9 @@ and the separate level-18 frames built by build.rs, before base64.
 
 | Module | Source bytes | Frame bytes |
 | --- | ---: | ---: |
-| LCD and its stylesheet | 20,262 | 7,499 |
-| Trajectory and pointer | 9,402 | 3,073 |
+| LCD and its stylesheet | 20,430 | 7,562 |
+| Shared monitor buttons and stylesheet | 890 | 556 |
+| Trajectory and pointer | 9,815 | 3,539 |
 | Mouse encoder and live client | 30,920 | 7,591 |
 
 Grouping moves for live display changes packet boundaries only. A discrete
@@ -2658,3 +2659,24 @@ The recording and transport bytes stay unchanged. A38 still determines
 the path between recorded cells. On the same demo input, the complete
 HTML with all views grew from 119,270 to 121,300 bytes. The minimal
 terminal export grew from 70,299 to 71,509 bytes.
+
+### A42. Recorded pointer display and physical controls
+
+A38 still defines the bytes and the reference sampler. The HTML overlay
+uses a separate display curve because aiming at every cell center makes
+diagonal sweeps alternate between horizontal and vertical movement.
+
+Keep the ordered events and times from A38. Within a connected run,
+reduce changes in velocity by adjusting each interior position by at most
+0.475 cell per axis. Keep the endpoints fixed. Evaluate a Catmull–Rom
+spline in recording time. At each interior point use the secant through
+its two neighbors as the tangent. Use zero end tangents. Anchor every
+press, release and wheel tick at its cell center. Hold across gaps over
+125 ms. At a 15-second boundary, the display may read the next target
+without advancing the decoder or applying the next action early.
+
+The LCD reuses the projected texture for pointer-only frames. Physical
+keys have a stationary socket and a recessed cap. Only monitor exports
+include the shared button module. A39 lists current module sizes. The
+same complete demo input now yields 122,772 bytes with all views and
+71,513 bytes with only the terminal, without search or pointer playback.

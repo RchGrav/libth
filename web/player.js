@@ -126,6 +126,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const line = Math.max(1, Math.round(contentH / rows / 16));
         const fontSize = contentH / rows / 1.2;
         const squeeze = (contentW / cols) < fontSize * cellRatio * 0.98;
+        let dirty = all;
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         if (all && (padX > 0 || padY > 0 || contentW < pixelsWide || contentH < pixelsHigh)) {
             ctx.globalAlpha = 1; ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, pixelsWide, pixelsHigh);
@@ -135,6 +136,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         let font = '';
         for (let row = 0; row < rows; row++) {
             if (!all && !source.rows[row]) continue;
+            dirty = true;
             source.rows[row] = 0;
             const y = edgeY(row), h = edgeY(row + 1) - y, first = row * cols;
             ctx.globalAlpha = 1;
@@ -179,9 +181,9 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         }
         ctx.globalAlpha = 1;
         source.all = false;
+        return dirty;
     }
-
-    function drawCursor(dtSec) {
+    function drawCursor(dtSec, dirty) {
         if (!source || !source.f) return;
         const {cols, rows, col, row, flags} = source.f, shape = flags >> 2;
         cursor.hidden = !(flags & 1) || col >= cols || row >= rows || (flags & 2 && elapsed % 1 >= 0.5);
@@ -193,7 +195,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         });
         lastCursorBox = [left, top, left + width, top + height];
         lastCursorShown = !cursor.hidden;
-        if (lcd?.active) lcd.draw(lastCursorBox,lastCursorShown);
+        if (lcd?.active) lcd.draw(lastCursorBox,lastCursorShown,dirty);
         else if (crt) crt.draw(lastCursorBox, lastCursorShown, dtSec);
     }
 
@@ -226,8 +228,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
             thTerminalModes(root, source.f.extra, false, originalAgent, originalMouse);
             thScrollBar(root);
-            draw();
-            drawCursor(dtSec || 0);
+            drawCursor(dtSec || 0, draw());
             time.value = 'LIVE';
             return;
         }
@@ -250,11 +251,10 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const original = source;
         if(!place.lines) controls?.geometry(source.f.cols*cellRatio/source.f.rows);
         source = search.paint(source);
-        draw();
-        drawCursor(dtSec || 0);
+        drawCursor(dtSec || 0, draw());
         source = original;
         const mouse=recording&&!root.hasAttribute('data-search')&&!place.lines
-            ? recording.mouseSlice?.at(Math.max(0,at-(recording.index/1e9+recording.slice*15))) : null;
+            ? pointer?.read(recording,at) : null;
         pointer?.paint(mouse,source.f,padBounds,crt,lcd?.active?lcd:null);
         if (changed) timeline.notify();
         seek.value = elapsed;

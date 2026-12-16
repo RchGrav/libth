@@ -42,7 +42,7 @@ The chapter queue holds up to 32 entries in Backmux. It can mix runs, ranges and
 
 In Save Export, choose the displays and optional features under **Include with terminal**. **CRT view** sets the initial view. **Display controls** makes the view selector available when more than one display ships. **Pointer** packs recorded mouse playback. Keep **Live client** off for ordinary recordings.
 
-With the default prefix, Ctrl-Space R cycles mux capture through screen only, screen with effects, and off. Effects are opt-in and become part of captured frames. Export cannot subsequently remove them.
+With the default prefix, Ctrl-Space R cycles mux capture through screen only, screen with effects, and off. Both capture modes request unpressed motion across the mux. Each pane still receives only the mouse reports its program requested. A pane recording alone can lack motion between clicks. To include the full mux, press **c** in Clip Selection, then **Enter** on the chapter list. Effects are opt-in and become part of captured frames. Export cannot subsequently remove them.
 
 ```sh
 backmux manager export NAME html small.html --views terminal --no-filter --no-pointer
@@ -142,7 +142,9 @@ The program's request for mouse reporting and the presence of recorded motion ar
 * A38 encodes one event list per active beat. Suppress only redundant consecutive motion with unchanged position, held state and modifiers. Preserve every discrete action, wheel tick, changed modifier and intermediate path cell. Empty beats emit no mouse moves.
 * The payload before compression costs `varint_bytes(N) + 2N + 2E` bytes, excluding the opcode. N is 1–4096 events and E is the number of escaped axes. The control column precedes packed X then Y ZigZag nibbles. Code 15 escapes to a little-endian absolute 16-bit coordinate. Keyframes restore validity, cell, held mask and modifiers.
 * For event i of N, use `beatStart + i × 0.0625 / N` seconds. The timing tradeoff is deliberate. Cell coordinates and ordering are retained. An exact physical timestamp within the beat cannot be recovered. Several actions can occupy one beat.
-* Interpolate connected motion knots at cell centers with monotone cubic Hermite splines. Stop at discrete boundaries and hold across gaps exceeding 125 ms. Sample recording time in both directions. Press changes the held mask until release, even across idle beats. The ring lasts 0.24 seconds of recording time after a discrete action.
+* The reference reader and native API use A38 cell centers and monotone cubic Hermite interpolation. The HTML pointer uses Catmull–Rom interpolation in recording time. It estimates a position inside each motion cell to smooth out the steps on a diagonal. Every recorded cell remains on the path at its assigned time.
+* A press, release or wheel tick pins the pointer to the center of its cell with zero velocity. Gaps longer than 125 ms hold the previous position. A press changes the held mask until release, including across idle beats. The ring lasts 0.24 seconds of recording time. Reverse playback and seeks evaluate the same curve.
+* The player draws the pointer separately. A pointer move alone does not redraw the curved LCD texture. The path estimates motion between recorded samples. It cannot recover the exact path or timing of a physical mouse.
 * The recorded pointer is optional and distinct from the viewer's cursor. Hide it during search, logical text presentation, live attachment, out-of-bounds samples and power-off. The Settings checkbox becomes available after valid recorded mouse data. Disabling the overlay does not erase events.
 * Projection uses content padding, content rotation, surface curvature and the screen transform. Inverse projection returns the cell for regional search, wheel and live input. Never treat a housing click as a terminal cell.
 
@@ -259,7 +261,7 @@ The nearest edge in the outer 10% of the panel owns an edge drag. Invert the per
 | Zoom slider | Magnify around the center of the viewport. Reset view restores 1× and zeroes pitch and swivel. |
 | Drag a dial | Right or up increases its setting. Arrow keys adjust it by 0.05. |
 
-Manual geometry gestures select Manual mode. Search and live input take precedence over panel drags. A physical key owns its press even near the edge. Enter and Space activate focused keys.
+Manual geometry gestures select Manual mode. Search and live input take precedence over panel drags. A physical key owns its press even near the edge. Only the cap and its marking recede. The socket and hit area stay fixed. Keyboard focus follows the rounded socket. Enter and Space activate focused keys once per press.
 
 ### Physical controls
 
@@ -302,7 +304,7 @@ Within a player document, use `THPlayer.first()`, `THPlayer.players` or the `thP
 | `getRowText(row)` | Return the visible playback row after history composition, with trailing whitespace removed. Out-of-range rows return null. Search UI text is excluded. |
 | `getRegions()` | Spatial history rectangles with inclusive `top,bottom,left,right`, region `id`, available row `count` and current `up` offset. Returns an empty list when unavailable. |
 | `scrollAt(col,row,rows)` | Move through history at this cell. Positive integer rows go back. Negative rows move toward the recorded position. Returns whether the view moved. |
-| `getPointer()` | Last sample or null. Includes validity, interpolated x and y, integer col and row, held mask, modifiers and last discrete event age when available. |
+| `getPointer()` | Last displayed sample or null. Includes validity, interpolated x and y, integer col and row, held mask, modifiers and last discrete event age when available. |
 | `showPointer(bool)` | Toggle recorded pointer rendering when packed. |
 | `getViews()` | Included view IDs. CRT Auto is derived from available cases. |
 | `setScene(options)` | Set view, panel, pose or camera. Reject unknown views and LCD presets. An omitted view adjusts the current scene. |
@@ -408,11 +410,11 @@ Use the same recording, build options and theme for comparisons. Count bytes bef
 
 | Same nyan.th5 input | Search | Pointer | Complete HTML bytes |
 | --- | --- | --- | ---: |
-| Terminal | Off | Off | 71,509 |
-| Terminal | Off | On | 75,605 |
-| Terminal | On | On | 86,871 |
-| Terminal and Classic | On | On | 108,739 |
-| All five views | On | On | 121,300 |
+| Terminal | Off | Off | 71,513 |
+| Terminal | Off | On | 76,229 |
+| Terminal | On | On | 87,499 |
+| Terminal and Classic | On | On | 110,127 |
+| All five views | On | On | 122,772 |
 
 These figures use default transport options. The published demos also carry presentation or loop settings. Per-module source and frame sizes are in [A39](SPEC.md#a39-chaptered-html-display-controls-and-optional-input-modules).
 

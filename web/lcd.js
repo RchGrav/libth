@@ -21,7 +21,7 @@ function thLcd(root,stage,frame,source,lens,refresh) {
         <path fill="#14171a" d="M110 1h7v94h-7Zm73 0h7v94h-7Z"/>
         <path stroke="#51575c" d="M117 2h66m-66 1v91M7 118h286"/>
     </svg>`;
-    const key=(id,label,d)=>`<g data-hw="${id}" role="button" tabindex="0" aria-label="${label}"><rect x="-18" y="-13" width="36" height="30" fill="transparent"/><rect x="-14" y="-9" width="28" height="18" rx="6" fill="#101317" stroke="#52595e"/><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></g>`;
+    const key=(id,label,d)=>`<g data-hw="${id}" role="button" tabindex="0" aria-label="${label}"><rect x="-15" y="-10" width="30" height="20" rx="7" fill="url(#${uid})" stroke="#52595e"/><rect x="-18" y="-13" width="36" height="30" fill="transparent"/><g><rect x="-14" y="-9" width="28" height="18" rx="6" fill="url(#${uid}lip)"/><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></g></g>`;
     panel.innerHTML=`<svg preserveAspectRatio="none"><path fill="#343a40" stroke="#535b62" stroke-width="1.5"/><path fill="#25292e" stroke="#505860" stroke-width="1.4" stroke-linejoin="round"/><path stroke-width="14" stroke="#101114" stroke-linejoin="round" fill="#16181a"/><path fill="none" stroke-width="1.4" stroke="#646a70"/>
         <defs><linearGradient id="${uid}lip" x2="0" y2="1"><stop stop-color="#3a4146"/><stop offset=".32" stop-color="#292e32"/><stop offset="1" stop-color="#101215"/></linearGradient></defs>
         <path fill="url(#${uid}lip)" stroke="#080a0c" stroke-width="2"/>
@@ -125,22 +125,21 @@ function thLcd(root,stage,frame,source,lens,refresh) {
     }
     mode.onchange=()=>{transitionKey='';if(mode.value==='Manual')set();else fit(aspect);};
     preset.onchange=()=>manual({preset:preset.value});
-    function actuate(e) {
-        const id=e.currentTarget.dataset.hw;
+    function actuate(el) {
+        const id=el.dataset.hw;
         if(!root.dispatchEvent(new CustomEvent('th:control',{cancelable:true,bubbles:true,detail:{id}}))) return;
         if(id==='power') set({power:state.power>.5?0:1,duration:.35});
         else if(panels[preset.value][4]) manual({pivot:state.pivot?0:90,duration:1.25});
         else manual({content:state.content?0:90});
     }
     for(const button of [power,pivot]){
-        button.onclick=actuate;
-        button.onkeydown=e=>{
-            if(e.key===' '||e.key==='Enter'){e.preventDefault();actuate(e);}
-        };
+        button.onclick=()=>actuate(button);
+        button.onkeydown=e=>thButtonKey(e,actuate);
     }
     function show(v){
         if(v===active) return;
         active=v;
+        painted='';
         root.toggleAttribute('data-lcd-on',v);
         if(v) {svg.after(frame);transitionKey='';}
         else {
@@ -261,8 +260,15 @@ function thLcd(root,stage,frame,source,lens,refresh) {
         const width=sideways?h:w,heightPx=sideways?w:h;
         return dim={w,h,unit,width,height:heightPx,fitW:sideways?fw/ar:fw,fitH:sideways?fw:fw/ar,lcd:true};
     }
-    function draw(cursor,visible){
+    // The pointer has its own layer. Reprojecting every column for a
+    // pointer-only frame can cost more than the entire frame budget.
+    let painted='';
+    function draw(cursor,visible,dirty){
         const s=source, sideways=Math.abs(turn)>45;
+        const key=[cache,turn,s.width,s.height,visible&&cursor].join();
+        screen.style.filter='brightness('+state.power+')';
+        if(!dirty&&painted===key)return;
+        painted=key;
         const w=sideways?s.height:s.width,h=sideways?s.width:s.height;
         if(!w||!h) return;
         if(tex.width!==w||tex.height!==h){tex.width=w;tex.height=h;}
@@ -287,8 +293,6 @@ function thLcd(root,stage,frame,source,lens,refresh) {
                 ctx.drawImage(tex,clamp(u*w-.5,0,w-1),0,1,h,x,(.5+y-k/2-top)*size,1,k*size);
             }
         }
-        if(!state.power) frame.querySelector('[data-pointer]')?.setAttribute('hidden','');
-        screen.style.filter='brightness('+state.power+')';
     }
     // Measure the initial gesture in panel coordinates, including portrait
     // pivot and perspective. Keep its axis locked until pointer release.

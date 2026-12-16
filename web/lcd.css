@@ -11,8 +11,7 @@
  & [data-lcd] [data-frame]{position:absolute;inset:0;width:100%!important;height:100%!important;overflow:visible}
  & [data-surface]{position:absolute;left:0}
  & [data-lcd] canvas:not([data-surface]),& [data-lcd] [data-cursor],& :not([data-lcd])>[data-frame]>[data-surface]{display:none}
- & [data-lcd] [data-hw]{pointer-events:all;cursor:pointer;color:#b7c1c6}
- & [data-lcd] [data-hw]:active path{opacity:.55}
+ & [data-lcd] [data-hw]{color:#b7c1c6}
  & [data-lcd] [aria-pressed=true]{color:var(--mint)}
  & [data-lcd] [aria-pressed=false]{color:#fc9275}
  & [data-geometry]{display:grid;gap:8px}

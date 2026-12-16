@@ -1,0 +1,12 @@
+[data-th-recording] [data-hw]{
+ pointer-events:all;cursor:pointer;touch-action:none;-webkit-tap-highlight-color:transparent;
+ &:focus{outline:none}
+ &:focus-visible>rect:first-of-type{stroke:var(--mint);stroke-width:2}
+ &>g{pointer-events:none;transform-box:fill-box;transform-origin:center;transition:transform .12s ease-out}
+ &>g>rect:first-child{transition:opacity .12s}
+ &:hover>g>rect:first-child{stroke:#fff7}
+ &:is(:active,[data-down])>g{
+    transform:scale(.92);transition:none;
+    &>rect:first-child{opacity:.18;transition:none}
+ }
+}

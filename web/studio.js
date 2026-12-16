@@ -38,8 +38,7 @@ cases.set('studio', {
             );
         }) +
         light(866, 793) +
-        control('power',key(900, 772, 42, 38, 3)) +
-        rect(907, 780, 28, 4, 1, '#db6738'),
+        control('power', key(900, 772, 42, 38, 3, rect(907, 780, 28, 4, 1, '#db6738'))),
     side: ({ path, rect, vents, repeat }) =>
         path('M95 12V838M865 12V838', null, '#090b0e', 6) +
         repeat(3, (i) => vents(174, 88 + i * 88, 48, 62, 13)) +

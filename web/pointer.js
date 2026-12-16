@@ -17,6 +17,7 @@ function thPointer(root,frame,refresh) {
     return {
         sample:()=>sample,
         set(on){input.checked=on;refresh();},
+        read(rec,t){return rec.mouseSlice?.at(t-(rec.index/1e9+rec.slice*15),true);},
         paint(m,f,pad,crt,lcd) {
             sample=m;
             if (!m?.valid) {icon.hidden=true;return;}

@@ -371,7 +371,9 @@ fn rust_and_js_spline_trajectory_parity() {
     fr.recorder().mouse(origin + 4 * BEAT_NS, 0x00, 15, 7).unwrap(); // press anchors segment
     fr.recorder().mouse(origin + 5 * BEAT_NS, 0x08, 18, 10).unwrap();
     fr.recorder().mouse(origin + 6 * BEAT_NS, 0x08, 22, 12).unwrap();
-    // Idle hold across slice boundary into Slice 1 (beat 242), then wheel + release
+    // Resume after an idle hold. Drag continuously across the slice boundary.
+    fr.recorder().mouse(origin + 239 * BEAT_NS, 0x08, 20, 12).unwrap();
+    fr.recorder().mouse(origin + 240 * BEAT_NS, 0x08, 22, 13).unwrap();
     fr.recorder().mouse(origin + 242 * BEAT_NS, 0x08, 24, 13).unwrap();
     fr.recorder().mouse(origin + 243 * BEAT_NS, 0x90, 24, 13).unwrap();
     fr.recorder().mouse(origin + 244 * BEAT_NS, 0x04, 24, 13).unwrap();

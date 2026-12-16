@@ -37,8 +37,10 @@ function thMonitor(root, stage, frame, lens, resize) {
         `<circle data-led cx="${x}" cy="${y}" r="4" fill="#cffa72" stroke="#51613b" style="filter:drop-shadow(0 0 5px #c6ff56)"/>`;
     const control = (id, content, dial=false) =>
         `<g data-hw="${id}" role="${dial?'slider':'button'}" aria-label="${id}" tabindex="0">${content}</g>`;
-    const key = (x, y, w, h, r = 4) =>
-        rect(x - 1, y - 1, w + 2, h + 3, r + 1, '#302d2a', '#fff7') + rect(x, y, w, h, r, 'key');
+    // The fixed socket catches the pointer even as the cap recedes.
+    const key = (x, y, w, h, r = 4, mark = '') =>
+        rect(x - 1, y - 1, w + 2, h + 2, r + 1, 'socket', '#504e4855') +
+        '<g>' + rect(x, y, w, h, r, 'key', '#443f3866') + mark + '</g>';
     const vents = (x, y, n, h, step = 10) =>
         repeat(n, (i) => rect(x + i * step, y, step * 0.48, h, 2, '#151619', '#fff3', 1.3));
     const svg = (w, h, s) => `<svg aria-hidden="true" viewBox="0 0 ${w} ${h}" width="100%" height="100%">${s}</svg>`;
@@ -79,6 +81,7 @@ function thMonitor(root, stage, frame, lens, resize) {
             gradient('shell', p[0]) +
             gradient('wall', p[1], true) +
             gradient('key', p[2]) +
+            gradient('socket', p[2].split(' ').reverse().join(' ')) +
             gradient('rim', model.rim || '393833 726e65 b4b0a5 fbf7ee') +
             gradient('lip', '0c0c0c 212123 353638') +
             gradient('dial', '85847e fbfaf7 99988f 50504c', true);
@@ -393,10 +396,9 @@ function thHardware(root,body) {
         const el=hw(e);
         if(!el)return;
         const id=el.dataset.hw;
-        if(el.getAttribute("role")==='slider'&&e.key.startsWith('Arrow'))
-            adjust(el,+el.getAttribute('aria-valuenow')+(['ArrowUp','ArrowRight'].includes(e.key)?.05:-.05));
-        else if(e.key==='Enter'||e.key===' ')press(el);
-        else return;
+        if(el.getAttribute("role")==='button')return thButtonKey(e,press);
+        if(!e.key.startsWith('Arrow'))return;
+        adjust(el,+el.getAttribute('aria-valuenow')+(['ArrowUp','ArrowRight'].includes(e.key)?.05:-.05));
         e.preventDefault();e.stopPropagation();
     };
     let params={};
