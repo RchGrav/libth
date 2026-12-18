@@ -185,6 +185,7 @@ impl State {
 
     /// A13 bounds replay work by the full capture size. The empty marker
     /// reconstructs both grids, all row metadata and the default palette.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn checkpoint(&self) -> (Vec<u8>, u64) {
         let bytes = self.encode_anchor();
         let size = if bytes.starts_with(&[0; 4]) {
