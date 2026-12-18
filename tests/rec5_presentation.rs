@@ -283,7 +283,7 @@ fn web_crt_orchestrator_and_live_stream_parity_pass() {
 
     let origin = 50_000_000_000u64;
     let mut recorder = th::rec::recorder::Recorder::new(6, 28, origin);
-    let host = StreamHost::new(CAP_INPUT_KEYS | CAP_INPUT_MOUSE, "WebTTY");
+    let mut host = StreamHost::new(CAP_INPUT_KEYS | CAP_INPUT_MOUSE, "WebTTY");
     let mut sub = th::rec::stream::Subscriber::new();
 
     // Write initial frame before client attaches so Bootstrap + subsequent TailDelta + Unicode glyphs are exercised
@@ -305,10 +305,17 @@ fn web_crt_orchestrator_and_live_stream_parity_pass() {
     for pkt in host.poll_subscriber(&recorder, &mut sub).unwrap() {
         wire.extend_from_slice(&encode_packet(&pkt, None).unwrap());
     }
+    // No tail publication between this glyph and the seal.
+    recorder.write(origin + 4 * BEAT_NS, 4, 0, &[CellIn { text: "λ".as_bytes(), ..Default::default() }]).unwrap();
+    recorder.finish().unwrap();
+    host.harvest_recorder(&mut recorder).unwrap();
+    for pkt in host.poll_subscriber(&recorder, &mut sub).unwrap() {
+        wire.extend_from_slice(&encode_packet(&pkt, Some(1)).unwrap());
+    }
     std::fs::write(&bin_path, &wire).unwrap();
     std::fs::write(
         &exp_path,
-        r#"{"rows":6,"cols":28,"mouseReporting":true,"lines":["BOOT-LINE-0","","▶ LIVE-DELTA","","",""]}"#,
+        r#"{"rows":6,"cols":28,"mouseReporting":true,"lines":["BOOT-LINE-0","","▶ LIVE-DELTA","","λ",""]}"#,
     )
     .unwrap();
 

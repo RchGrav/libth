@@ -259,6 +259,10 @@
             }
             if (offset !== tailOffset) throw new Error('Stream: offset mismatch');
 
+            applyMoves(delta);
+        }
+
+        function applyMoves(delta) {
             const drd = new Rd(delta, 0, delta.length);
             rec.rd = drd;
             rec.limit = Infinity;
@@ -321,8 +325,10 @@
                     resetNotes();
                 }
                 if (c.map !== 0) baseGlyphs = rec.glyphs.length;
-            } else if (chunkHasFull) {
-                baseGlyphs = rec.glyphs.length;
+            } else {
+                if (tailOffset > c.bodyLength) throw new Error('Stream: seal shorter than live tail');
+                applyMoves(c.raw.subarray(tailOffset, c.bodyLength));
+                if (chunkHasFull) baseGlyphs = rec.glyphs.length;
             }
         }
 
