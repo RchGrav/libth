@@ -75,6 +75,7 @@ pub struct Reader<S: Storage> {
     commit_offset: u64,
     latest_seen_end: u64,
     pub(crate) components: ComponentReader,
+    pub(crate) line_leaf: crate::btree::LeafCache,
     playhead: Option<Playhead>,
     /// A screen not played from a second: a span's first screen, or a
     /// logical viewport. Its generation tells one held screen from another.
@@ -90,7 +91,7 @@ impl<S: Storage> Reader<S> {
     pub fn open(io: S) -> Result<Reader<S>> {
         read_file_header(&io)?;
         let mut reader = Reader { io, end: FILE_HEADER_LEN, commit: Commit::default(), commit_offset: 0,
-                                  latest_seen_end: FILE_HEADER_LEN, components: ComponentReader::default(), playhead: None,
+                                  latest_seen_end: FILE_HEADER_LEN, components: ComponentReader::default(), line_leaf: Default::default(), playhead: None,
                                   held: None, landed: None, lent: None, generations: 0 };
         reader.refresh()?;
         Ok(reader)

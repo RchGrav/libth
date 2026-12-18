@@ -28,6 +28,12 @@ pub const TREE_TEXT_TIMELINE: u8 = 4;
 
 /// §16.2: the most entries a node holds, and the most levels above a leaf.
 pub const FANOUT: usize = 128;
+/// A logical leaf covers up to one block of ordered changes.
+pub const LOGICAL_FANOUT: usize = crate::logical::ITEMS;
+
+fn capacity(kind: u8, level: u8) -> usize {
+    if logical_leaf(kind, level) { LOGICAL_FANOUT } else { FANOUT }
+}
 pub const MAX_LEVEL: u8 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,7 +79,7 @@ fn read_node(io: &dyn Storage, offset: u64, end: u64, kind: u8, level: Option<u8
         && tree == kind
         && lvl <= MAX_LEVEL
         && level.is_none_or(|want| want == lvl)
-        && (1..=FANOUT).contains(&count)
+        && (1..=capacity(kind, lvl)).contains(&count)
         && reserved == u32::from(packed)
         && (packed || r.remaining() == 32 * count);
     if !shape_ok {
@@ -120,7 +126,41 @@ pub struct Tree {
     pub root: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct LeafCache {
+    root: u64,
+    lower: (u64,u64),
+    upper: (u64,u64),
+    entries: Vec<Entry>,
+}
+
 impl Tree {
+    /// Cache a logical leaf for adjacent seeks. Its upper bound is the
+    /// last key unless the search followed the rightmost path.
+    pub(crate) fn line_floor(&self, io: &dyn Storage, end: u64, key: (u64,u64), cache: &mut LeafCache) -> Result<Option<Entry>> {
+        if self.root == 0 { return Ok(None); }
+        if cache.root != self.root || key < cache.lower || key > cache.upper {
+            let (mut level, mut entries) = read_node(io, self.root, end, self.kind, None)?;
+            let mut offset = self.root;
+            let mut last = true;
+            while level != 0 {
+                let i = entries.partition_point(|e| e.key < key).min(entries.len() - 1);
+                last &= i + 1 == entries.len();
+                let child = entries[i];
+                entries = read_child(io, offset, level, &child, self.kind)?;
+                level -= 1;
+                offset = child.target;
+            }
+            if entries[0].key > key {
+                return self.floor(io, end, key);
+            }
+            let upper = if last { (u64::MAX, u64::MAX) } else { entries[entries.len()-1].key };
+            *cache = LeafCache { root: self.root, lower: entries[0].key, upper, entries };
+        }
+        let i = cache.entries.partition_point(|e| e.key <= key);
+        Ok(i.checked_sub(1).map(|i| cache.entries[i]))
+    }
+
     /// The entry with the greatest key that is not above `key` (§13.3, the
     /// floor lookup). `end` is where trusted bytes stop.
     pub fn floor(&self, io: &dyn Storage, end: u64, key: (u64, u64)) -> Result<Option<Entry>> {
@@ -214,7 +254,7 @@ impl Node {
 
     /// Puts `e` in, over an entry of the same key if there is one. Returns
     /// the right half when the node had to split. Sequential appends split at
-    /// `FANOUT` so finished left nodes stay full instead of half empty.
+    /// capacity so finished left nodes stay full instead of half empty.
     fn insert(&mut self, io: &dyn Storage, end: u64, kind: u8, e: Entry) -> Result<Option<Node>> {
         let at_tail;
         if self.level == 0 {
@@ -254,10 +294,11 @@ impl Node {
             }
         }
         self.dirty = true;
-        if self.entries.len() <= FANOUT {
+        let limit = capacity(kind, self.level);
+        if self.entries.len() <= limit {
             return Ok(None);
         }
-        let half = if at_tail { FANOUT } else { self.entries.len() / 2 };
+        let half = if at_tail { limit } else { self.entries.len() / 2 };
         let kids = if self.level == 0 { Vec::new() } else { self.kids.split_off(half) };
         Ok(Some(Node { level: self.level, entries: self.entries.split_off(half), kids, offset: 0, dirty: true }))
     }

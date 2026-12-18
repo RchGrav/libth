@@ -1,6 +1,6 @@
 //! SPEC.md §13 and §16.2: the indexes as copy-on-write B-trees.
 
-use th::btree::{Entry, Tree, TreeWriter, FANOUT, TREE_CATALOG, TREE_TEXT_TIMELINE};
+use th::btree::{Entry, Tree, TreeWriter, FANOUT, LOGICAL_FANOUT, TREE_CATALOG, TREE_TEXT_TIMELINE};
 use th::io::{MemStorage, Storage};
 use th::record::{read_record, write_file_header, RecordWriter, KIND_INDEX_NODE};
 use th::Error;
@@ -62,10 +62,14 @@ fn appends_in_order_across_many_commits() {
         assert_eq!(tree.floor(&io, end, odd).unwrap(), Some(entry(2 * k)));
     }
     assert_eq!(tree.floor(&io, end, (u64::MAX, u64::MAX)).unwrap(), Some(entry(19_998)));
-    // §16.2: no node is empty or over 128 entries, and the tree stays shallow.
+    // Only logical leaves use the larger capacity for runs.
     let mut nodes = Vec::new();
     shape(&io, tree.root, &mut nodes);
-    assert!(nodes.iter().all(|(_, count)| (1..=FANOUT).contains(count)));
+    for (level, count) in &nodes {
+        let limit = if *level == 0 { LOGICAL_FANOUT } else { FANOUT };
+        assert!((1..=limit).contains(count));
+    }
+    assert_eq!(nodes[1].1, LOGICAL_FANOUT);
     assert_eq!(nodes[0].0, 1, "sequential appends keep completed leaves full");
 }
 

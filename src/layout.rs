@@ -77,44 +77,29 @@ impl<S: Storage> Reader<S> {
 
     /// Line `line_id` as of `cut`: its last version the cut holds.
     pub fn line_version_by(&mut self, line_id: u64, cut: Cut) -> Result<LineVersion> {
-        let t = self.logical();
-        let latest = t.floor(&self.io, self.end, (line_id, u64::MAX))?.filter(|e| e.key.0 == line_id).ok_or(Error::NotFound)?;
-        let when = cut.time_ns;
-        let mut found = if latest.aux > when {
-            let mut lo = t.get(&self.io, self.end, (line_id, 0))?.ok_or(Error::Corrupt)?;
-            if lo.aux > when {
-                return Err(Error::NotFound); // the line had not begun
-            }
-            let mut hi = latest;
-            // Versions are numbered without gaps, and their times never
-            // go back: the last one at or before the moment is found by
-            // halving.
-            while hi.key.1 - lo.key.1 > 1 {
-                let mid = t.get(&self.io, self.end, (line_id, lo.key.1 + (hi.key.1 - lo.key.1) / 2))?.ok_or(Error::Corrupt)?;
-                if mid.aux <= when {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            lo
-        } else {
-            latest
-        };
-        loop {
-            let v = match self.entry(found.target, self.end)? {
-                Entry::Version(v) if v.line_id == line_id && v.version == found.key.1 && v.observed_ns == found.aux => v,
-                _ => return Err(Error::Corrupt),
-            };
-            if cut.holds(v.observed_ns, v.ordinal) {
-                return Ok(v);
-            }
-            // Written at the cut's time, after the cut: the version before.
-            if found.key.1 == 0 {
-                return Err(Error::NotFound);
-            }
-            found = t.get(&self.io, self.end, (line_id, found.key.1 - 1))?.ok_or(Error::Corrupt)?;
+        let latest = self.logical().line_floor(&self.io, self.end, (line_id, u64::MAX), &mut self.line_leaf)?
+            .filter(|e| e.key.0 == line_id).ok_or(Error::NotFound)?;
+        let last = self.line_entry(latest)?;
+        if cut.holds(last.observed_ns, last.ordinal) {
+            return Ok(last);
         }
+        // A single beat may contain thousands of overwrites at the same
+        // timestamp. Search by the full cut, including its ordinal.
+        let (mut lo, mut hi) = (0, last.version);
+        let mut answer = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let v = self.line_version_number(line_id, mid).map_err(|e| {
+                if e == Error::NotFound { Error::Corrupt } else { e }
+            })?;
+            if cut.holds(v.observed_ns, v.ordinal) {
+                answer = Some(v);
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        answer.ok_or(Error::NotFound)
     }
 
     /// Line versions between `first` and `last`, by the index alone, in
@@ -151,7 +136,14 @@ impl<S: Storage> Reader<S> {
 
     /// A specific version of a line.
     pub fn line_version_number(&mut self, line_id: u64, version: u64) -> Result<LineVersion> {
-        let found = self.logical().get(&self.io, self.end, (line_id, version))?.ok_or(Error::NotFound)?;
+        let key = (line_id, version);
+        let found = self.logical().line_floor(&self.io, self.end, key, &mut self.line_leaf)?
+            .filter(|e| e.key == key).ok_or(Error::NotFound)?;
+        self.line_entry(found)
+    }
+
+    fn line_entry(&mut self, found: crate::btree::Entry) -> Result<LineVersion> {
+        let (line_id, version) = found.key;
         match self.entry(found.target, self.end)? {
             Entry::Version(v) if v.line_id == line_id && v.version == version && v.observed_ns == found.aux => Ok(v),
             _ => Err(Error::Corrupt),
