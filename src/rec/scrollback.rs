@@ -203,6 +203,7 @@ pub struct SpatialScrollback {
     evicted: Vec<EvictedRowRef>,
     latest_rows: u16,
     latest_active: u8,
+    mouse: bool,
     region_top: u16,
     region_bottom: u16,
     end_ns: u64,
@@ -244,6 +245,7 @@ impl SpatialScrollback {
         };
         self.latest_rows = latest_rows;
         self.latest_active = latest_active;
+        self.mouse = mouse;
         self.region_top = 0;
         self.region_bottom = latest_rows.saturating_sub(1);
 
@@ -325,6 +327,11 @@ impl SpatialScrollback {
     /// Active scrolling region `(top, bottom)` inclusive; rows outside are fixed chrome/input.
     pub fn region(&self) -> (u16, u16) {
         (self.region_top, self.region_bottom)
+    }
+
+    /// A pane may draw the visible primary rows directly from its emulator.
+    pub fn terminal(&self) -> bool {
+        self.built && self.latest_active == 0 && !self.mouse && self.region_top == 0
     }
 
     /// Renders the application screen scrolled upward by `scroll_up` rows

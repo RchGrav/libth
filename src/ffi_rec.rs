@@ -419,6 +419,12 @@ pub unsafe extern "C" fn th_play_scrollback_count(p: *mut th_play, rows_out: *mu
     })())
 }
 
+/// Whether the last scrollback count or view selected terminal history.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_scrollback_terminal(p: *const th_play) -> bool {
+    shared(p).is_ok_and(|p| p.scrollback.terminal())
+}
+
 /// Renders the active application screen scrolled upward by `scroll_up` rows
 /// into `out`, preserving fixed headers and footers/input areas from the live screen.
 #[no_mangle]

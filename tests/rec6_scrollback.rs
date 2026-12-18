@@ -136,6 +136,7 @@ fn alternate_screen_with_mouse_reporting_preserves_footer_and_launch_boundary() 
     sb.ensure_built(&mut rec, &mut ph).unwrap();
 
     // 16 lines in an 8-row viewport => 8 evicted rows from the application.
+    assert!(!sb.terminal());
     assert_eq!(sb.evicted_count(), 8, "expected exactly 8 evicted rows within the launch boundary");
     assert_eq!(sb.region(), (0, 7), "expected scrolling region 0..=7 preserving 4-row fixed footer");
 
@@ -394,6 +395,7 @@ fn terminal_scrollback_moves_the_prompt_out_of_view() {
         sb.select(Some(at));
         sb.fill_viewport(&mut rec, &mut ph, 1, 6, 24, &mut view).unwrap();
         assert_eq!(sb.evicted_count(), 1);
+        assert_eq!(sb.terminal(), at != mouse);
         let last = if at == mouse { "> prompt" } else { "F" };
         for (row, text) in ["A", "B", "C", "D", "E", last].into_iter().enumerate() {
             assert_eq!(row_text(&view, row as u32), text, "time {at}, row {row}");

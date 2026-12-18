@@ -2782,3 +2782,11 @@ grid intact. Use visible coordinates for hit testing and cursor display.
 Preserve full-grid fitting for search, monitor views, alternate screens
 and mouse reporting. The line font control still governs logical text.
 This changes presentation only. The archive and transport are unchanged.
+
+### A50. Visible live rows during terminal scrollback
+
+After a successful scrollback count or view, `th_play_scrollback_terminal`
+reports whether the primary screen uses terminal history from row zero
+with mouse reporting off. A pane can retain displaced rows from the archive
+and update the visible primary rows from its live emulator. The query
+reads the last selection and does no file I/O. It adds no recording bytes.
