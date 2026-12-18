@@ -92,10 +92,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const {fitW, fitH} = bounds();
         return crt?.on && crtCtl.getAspect() !== 'fit-browser' ? [fitW * .93, fitH * .91] : [fitW, fitH];
     }
-    function relayout() {
-        resize();
-        if (source) update(0);
-    }
+    function relayout() { resize(); if (source) update(0); }
 
     function draw(everything) {
         const f = source && source.f;
@@ -245,7 +242,9 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (source === recording) {
             recording.history ??= thHistory(recording);
             recording.history.select(root.dataset.mouseReporting === 'on');
-            if (!search.exact()) source = recording.history.view();
+            const fit = !crt?.on && !lcd?.active && !root.hasAttribute('data-search');
+            const rows = Math.floor(stage.clientHeight * source.f.cols * cellRatio / Math.max(1, stage.clientWidth));
+            if (!search.exact()) source = recording.history.view(fit ? rows : Infinity);
         }
         thScrollBar(root);
         const original = source;
@@ -255,7 +254,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         source = original;
         const mouse=recording&&!root.hasAttribute('data-search')&&!place.lines
             ? pointer?.read(recording,at) : null;
-        pointer?.paint(mouse,source.f,padBounds,crt,lcd?.active?lcd:null);
+        pointer?.paint(mouse,source.f,padBounds,crt,lcd?.active?lcd:null,source.rowOffset);
         if (changed) timeline.notify();
         seek.value = elapsed;
         seek.style.setProperty('--pos', (duration ? 100 * elapsed / duration : 0) + '%');

@@ -80,7 +80,15 @@ fn pointer_history_at_each_move() {
     w.extra(12 * B, b"\0BM6T\x00").unwrap();
     w.write(13 * B, 0, 0, &[CellIn { text: b"X", ..Default::default() }; 4]).unwrap();
     w.scroll(14 * B, 1, 2, 1).unwrap();
-    file.finish(15 * B).unwrap();
+    w.screen(15 * B, true).unwrap();
+    w.screen(16 * B, false).unwrap();
+    for row in 0..7 {
+        let ch = [b'A' + row as u8];
+        w.write(17 * B, row, 0, &[CellIn { text: &ch, ..Default::default() }; 4]).unwrap();
+    }
+    w.scroll(18 * B, 0, 6, 1).unwrap();
+    w.scroll(19 * B, 0, 6, 1).unwrap();
+    file.finish(20 * B).unwrap();
 
     let mut rec = Recording::open(&path).unwrap();
     let mut ph = Playhead::default();

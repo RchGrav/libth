@@ -18,17 +18,18 @@ function thPointer(root,frame,refresh) {
         sample:()=>sample,
         set(on){input.checked=on;refresh();},
         read(rec,t){return rec.mouseSlice?.at(t-(rec.index/1e9+rec.slice*15),true);},
-        paint(m,f,pad,crt,lcd) {
+        paint(m,f,pad,crt,lcd,offset=0) {
             sample=m;
             if (!m?.valid) {icon.hidden=true;return;}
             if(label.hidden){
                 label.hidden=false;
                 root.querySelector('[data-settings]').hidden=false;
             }
-            icon.hidden=!input.checked||m.x>=f.cols||m.y>=f.rows||lcd?.info().power===0
+            const row=m.y-offset;
+            icon.hidden=!input.checked||m.x>=f.cols||row<0||row>=f.rows||lcd?.info().power===0
                 ||(crt?.on&&!crt.getParams().power);
             if(icon.hidden) return;
-            const [x,y,w,h]=pad, u=x+w*m.x/f.cols,v=y+h*m.y/f.rows;
+            const [x,y,w,h]=pad, u=x+w*m.x/f.cols,v=y+h*row/f.rows;
             let a=u,b=v;
             if (lcd) [a,b]=lcd.project(u,v);
             else if (crt?.on) {

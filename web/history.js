@@ -47,7 +47,7 @@ function thRegionEvent(c, index, ref, Rd) {
 function thHistory(rec) {
     const reader = new rec.constructor(rec.starts, rec.fetch);
     const anchors = new Map(), events = [];
-    let cached;
+    let cached, pan, projection, extra = 0, first = 0;
     let loaded = 0, revision, regions = [], mouse = false;
     const rect = e => ({top: e.top, bottom: e.bottom, left: e.left, right: e.right});
     const area = r => (r.bottom - r.top + 1) * (r.right - r.left + 1);
@@ -129,7 +129,8 @@ function thHistory(rec) {
             const top = single ? Math.min(active[0].top, f.rows - 1) : 0;
             const bottom = single && top > 0 ? Math.min(active[0].bottom, f.rows - 1) : f.rows - 1;
             const rows = regions.flatMap(r => r.rows).sort((a, b) => a.i - b.i);
-            regions = [{key: 'terminal/' + boundary, top, left: 0, bottom, right: f.cols - 1, rows}];
+            const terminal = !f.active && active.some(r => !r.top && !r.left && r.right >= f.cols - 1);
+            regions = [{key: 'terminal/' + boundary, top, left: 0, bottom, right: f.cols - 1, rows, terminal}];
         }
         regions = regions.filter(r => r.top < f.rows && r.left < f.cols);
         for (const r of regions) {
@@ -172,6 +173,18 @@ function thHistory(rec) {
     function wheel(y, x, delta) {
         const r = findHit(y, x);
         if (!r) return false;
+        if (extra && r.terminal) {
+            const next = Math.max(-r.rows.length, Math.min(extra, first - r.up - delta));
+            if (next === first - r.up) return false;
+            pan = next >= 0 && next < extra ? {key:r.key, index:r.rows.length + next} : null;
+            first = Math.max(0, next);
+            if (next >= 0 && !r.up) return true;
+            delta = -Math.min(0, next) - r.up;
+        }
+        return move(r, delta);
+    }
+
+    function move(r, delta) {
         const up = Math.max(0, Math.min(r.rows.length, r.up + delta));
         if (!up) anchors.delete(r.key);
         if (up === r.up) return false;
@@ -185,7 +198,51 @@ function thHistory(rec) {
         return true;
     }
 
-    function view() {
+    // Terminal history and the visible portion of the primary grid form
+    // one sequence of rows. A resize changes the window, never the grid.
+    function view(limit = Infinity) {
+        const r = regions[0], live = rec.f;
+        const windowRows = r?.terminal ? Math.min(live.rows, Math.max(1, limit)) : live.rows;
+        extra = live.rows - windowRows;
+        if (!extra) {
+            first = 0;
+            pan = projection = null;
+            return compose();
+        }
+        first = r.up ? 0 : extra;
+        if (pan?.key === r.key && !r.up) {
+            const start = pan.index - r.rows.length;
+            if (start < 0) {
+                move(r, -start);
+                first = 0;
+                pan = null;
+            } else {
+                first = Math.min(extra, start);
+                if (first === extra) pan = null;
+            }
+        }
+        const src = compose(), grid = src.f, row = grid.row - first;
+        const layers = grid.s[grid.active];
+        // Keep dirty-row tracking for ordinary playback at a stable offset.
+        if (projection?.layers !== layers || projection.first !== first || projection.f.rows !== windowRows) {
+            const f = {...grid, s:grid.s.slice(), rows:windowRows};
+            const begin = first * f.cols, end = begin + windowRows * f.cols;
+            f.s[f.active] = layers.map(layer => layer.subarray(begin, end));
+            projection = {f, layers, first, all:true, rows:src.rows.subarray(first, first + windowRows)};
+        }
+        projection.glyphs = src.glyphs;
+        projection.rowOffset = first - r.up;
+        projection.f.row = Math.max(0, row);
+        projection.f.col = grid.col;
+        projection.f.flags = row < 0 || row >= windowRows ? 0 : grid.flags;
+        if (src.all) {
+            projection.all = true;
+            src.all = false;
+        }
+        return projection;
+    }
+
+    function compose() {
         if (!regions.some(r => r.up)) return rec;
         // Reuse an unchanged composition during an idle interval.
         const cut = [rec.index, rec.slice, rec.rd.i, rec.done].join('/');
@@ -233,7 +290,11 @@ function thHistory(rec) {
         cached = {cut, frame: rec.f, result};
         return result;
     }
-    return {select, wheel, view, hit: findHit, regions:()=>regions.map(r=>({...rect(r),id:r.id,up:r.up,count:r.rows.length})), bar: () => mouse ? null : {count: regions[0].rows.length, up: regions[0].up}};
+    function range(r) {
+        return {count:r.rows.length + extra, up:r.up + extra - first};
+    }
+    return {select, wheel, view, hit:findHit, bar:()=>mouse ? null : range(regions[0]),
+        regions:()=>regions.map(r=>({...rect(r), id:r.id, ...range(r), bottom:Math.min(r.bottom, rec.f.rows-extra-1)}))};
 }
 
 function thScrollBar(root) {

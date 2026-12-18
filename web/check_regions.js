@@ -72,3 +72,29 @@ assert(h.wheel(6, 3, 1));
 r.to(13, 1);
 h.select(false);
 assert.equal(row(1), prefix);
+
+// A three-row window over seven primary rows follows the bottom. Wheel
+// through the upper grid rows before entering recorded scrollback.
+const windowed = () => {
+    const v = h.view(3);
+    assert.equal(v.f.rows, 3);
+    return [0,4,8].map(i=>v.glyphs[v.f.s[0][0][i]] || ' ').join('');
+};
+at(18,1);
+assert.equal(windowed(), 'FG ');
+assert(h.wheel(1,0,2));
+assert.equal(windowed(), 'DEF');
+at(19,1);
+assert.equal(windowed(), 'DEF');
+assert(h.wheel(1,0,3));
+assert.equal(windowed(), 'ABC');
+assert(!h.wheel(1,0,1));
+assert(h.wheel(1,0,-3));
+assert.equal(windowed(), 'DEF');
+assert(h.wheel(1,0,-3));
+assert.equal(windowed(), 'G  ');
+assert.equal(h.view().f.rows,7);
+h.select(true);
+assert.equal(h.view(3).f.rows,7);
+at(17,1);
+assert.equal(h.view(3).f.rows,7);
