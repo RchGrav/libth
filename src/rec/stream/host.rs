@@ -10,7 +10,6 @@ use crate::{Error, Result};
 pub struct Subscriber {
     chunk_start_ns: Option<u64>,
     sent_offset: usize,
-    bootstrapped: bool,
 }
 
 impl Subscriber {
@@ -72,9 +71,13 @@ impl StreamHost {
             v
         });
 
-        sub.chunk_start_ns = open_meta.map(|m| m.0);
+        // A newly opened recorder may seal its first chunk before the
+        // subscriber sees any tail. Skip only chunks predating this snapshot.
+        sub.chunk_start_ns = Some(open_meta.map_or_else(
+            || self.sealed_backlog.last().map_or(rec.origin_ns(), |x| x.0.saturating_add(1)),
+            |m| m.0,
+        ));
         sub.sent_offset = tail_len;
-        sub.bootstrapped = true;
 
         StreamPacket::Bootstrap(Box::new(Bootstrap {
             chunk_start_ns,
@@ -130,7 +133,7 @@ impl StreamHost {
                     sub.sent_offset = 0;
                 }
             }
-        } else if !sub.bootstrapped {
+        } else {
             for (start_ns, record) in &self.sealed_backlog {
                 out.push(StreamPacket::ChunkSealed(record.clone()));
                 sub.chunk_start_ns = Some(start_ns.saturating_add(1));
@@ -157,7 +160,6 @@ impl StreamHost {
                 sub.sent_offset = tail.body.len();
             }
         }
-        sub.bootstrapped = true;
         Ok(out)
     }
 }

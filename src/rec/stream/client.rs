@@ -120,10 +120,16 @@ impl StreamClient {
             }
             StreamPacket::ChunkSealed(record) => {
                 let lead = LeadIn::parse(&record)?;
-                // If we were not already tracking this chunk via TailDelta (e.g. cold replay),
-                // play the sealed chunk so `self.frame` advances through it too.
-                if self.chunk_start_ns != Some(lead.start_ns) {
-                    let c = super::super::chunk::Chunk::parse(&record)?.0;
+                let c = super::super::chunk::Chunk::parse(&record)?.0;
+                if self.chunk_start_ns == Some(lead.start_ns) {
+                    // Closing can append writes after the last live publication.
+                    // Consume only the suffix so bells and other events fire once.
+                    let rest = c.body().get(self.tail_offset as usize..).ok_or(Error::Corrupt)?;
+                    self.apply_tail_delta(lead.start_ns, lead.base, self.tail_offset, rest)?;
+                    if self.chunk_has_full {
+                        self.base_glyphs = self.glyphs.len();
+                    }
+                } else {
                     let base = self.last_full.clone();
                     if lead.map != 0 {
                         let top_full = (15 - lead.map.leading_zeros()) as usize;
@@ -141,8 +147,6 @@ impl StreamClient {
                     if lead.map != 0 {
                         self.base_glyphs = self.glyphs.len();
                     }
-                } else if self.chunk_has_full {
-                    self.base_glyphs = self.glyphs.len();
                 }
                 if let Some(ref mut rx) = self.archiver {
                     rx.chunk(&record)?;

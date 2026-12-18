@@ -168,6 +168,11 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn body(&self) -> &[u8] {
+        &self.raw[..self.body_len]
+    }
+
     /// Format version of this chunk (`5` for `THK5`, `6` for `THK6`).
     pub fn version(&self) -> u8 {
         self.version

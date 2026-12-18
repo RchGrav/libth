@@ -2720,3 +2720,17 @@ and 1,063 µs with one atomic update per step. Redrawing mostly unchanged
 rows took 9,832 bytes and 30,495 µs for 177,024 input bytes. Dense redraws
 took 142,104 bytes and 34,285 µs versus 138,296 bytes and 38,935 µs in
 atomic mode. These CPU medians exclude compression and transport.
+
+### A45. Finishing a live stream
+
+A subscriber can receive its first sealed chunk before it receives any
+live tail, or receive more moves at seal time. Keep the starting offset
+from bootstrap. When a seal matches the open chunk, consume the remaining
+body bytes from the last delivered offset before archiving the record.
+Keep the complete standalone chunk for cold readers.
+
+A35 packet compression applies to uncompressed sealed records too. Check
+the decoded size limit before sending. On the A44 dense redraw fixture,
+level 1 reduced the complete stream from 174,890 bytes to 38,472 bytes.
+With compression disabled the same packets use 287,792 bytes, including
+both the live deltas and the complete archive chunk.

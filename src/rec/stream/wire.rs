@@ -306,8 +306,9 @@ pub enum StreamPacket {
 /// Encodes `pkt` into a self-contained, CRC32C-checked frame (`[T6][tag][flags][len:u32][crc:u32][payload]`).
 pub fn encode_packet(pkt: &StreamPacket, zstd_level: Option<i32>) -> Result<Vec<u8>> {
     let (tag, raw) = serialize_payload(pkt)?;
+    if raw.len() > MAX_PACKET_LEN { return Err(Error::BudgetExceeded); }
     let (flags, body) = match zstd_level {
-        Some(lvl) if raw.len() >= 256 && tag != TAG_CHUNK_SEALED => match compress(&raw, lvl)? {
+        Some(lvl) if raw.len() >= 256 => match compress(&raw, lvl)? {
             Some(comp) if comp.len() + 8 < raw.len() => {
                 let mut wrapped = Vec::with_capacity(8 + comp.len());
                 put_var(&mut wrapped, raw.len() as u64);

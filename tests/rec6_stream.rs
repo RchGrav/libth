@@ -307,3 +307,39 @@ fn bidirectional_mouse_keyboard_backchannel_and_unified_thst_over_unix_socket() 
     assert_eq!(srv_vt, raw_tty_bytes);
     assert_eq!(srv_resizes, vec![(30, 100)]);
 }
+
+#[test]
+fn sealed_chunk_includes_the_suffix_since_the_last_live_packet() {
+    for partial in [true, false] {
+        let mut host = StreamHost::new(0, "seal");
+        let mut sub = Subscriber::new();
+        let mut rec = Recorder::new(4, 80, 0);
+        let mut rx = StreamClient::new(4, 80);
+        rx.apply(host.bootstrap(&rec, &mut sub)).unwrap();
+        for i in 0..12u64 {
+            rec.begin_ordered();
+            for col in 0..80u16 {
+                let g = [b'a' + ((i + u64::from(col)) % 26) as u8];
+                let c = CellIn { text: &g, ..Default::default() };
+                rec.write(i * BEAT_NS, 0, col, &[c]).unwrap();
+            }
+            rec.try_end_change().unwrap();
+            if partial && i == 3 {
+                for packet in host.poll_subscriber(&rec, &mut sub).unwrap() {
+                    rx.apply(packet).unwrap();
+                }
+            }
+        }
+        rec.finish().unwrap();
+        host.harvest_recorder(&mut rec).unwrap();
+        let packets = host.poll_subscriber(&rec, &mut sub).unwrap();
+        assert_eq!(packets.len(), 1);
+        let packet = &packets[0];
+        let raw = encode_packet(packet, None).unwrap();
+        let packed = encode_packet(packet, Some(1)).unwrap();
+        rx.apply(decode_packet(&packed).unwrap().0).unwrap();
+        assert!(rx.frame() == rec.frame(), "missing final writes, partial={partial}");
+        assert!(packed.len() < raw.len());
+        assert!(host.poll_subscriber(&rec, &mut sub).unwrap().is_empty());
+    }
+}
