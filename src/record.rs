@@ -27,11 +27,8 @@ pub const KIND_COMMIT: u16 = 7;
 /// archive has no right to (§16).
 pub const MAX_PAYLOAD: u64 = 64 * 1024 * 1024;
 
-/// §12.1. Version 4 writes each transaction's changes in planes (§6.2,
-/// A15). Version 3 wrote anchors with their cells in planes (§5.2) and the
-/// journals of a second, or of the seconds between two checkpoints, as one
-/// group (§12.3). Earlier versions are not read.
-pub const FILE_VERSION: u16 = 4;
+/// Version 5 stores ordered logical changes and their indexes in runs.
+pub const FILE_VERSION: u16 = 5;
 
 pub fn write_file_header(io: &mut dyn Storage, session_id: &[u8; 16]) -> Result<()> {
     let mut h = Vec::with_capacity(FILE_HEADER_LEN as usize);

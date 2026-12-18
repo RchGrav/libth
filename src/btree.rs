@@ -37,12 +37,24 @@ pub struct Entry {
     pub aux: u64,
 }
 
+fn logical_leaf(kind: u8, level: u8) -> bool {
+    level == 0 && matches!(kind, TREE_LOGICAL_LINES | TREE_TEXT_TIMELINE)
+}
+
 fn encode(kind: u8, level: u8, entries: &[Entry]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + 32 * entries.len());
     out.push(kind);
     out.push(level);
     put_u16(&mut out, entries.len() as u16);
-    put_u32(&mut out, 0);
+    let packed = logical_leaf(kind, level);
+    put_u32(&mut out, u32::from(packed));
+    if packed {
+        let fields: [fn(&Entry) -> u64; 4] = [|e| e.key.0, |e| e.key.1, |e| e.target, |e| e.aux];
+        for field in fields {
+            crate::runs::put(&mut out, entries.iter().map(field));
+        }
+        return out;
+    }
     for e in entries {
         [e.key.0, e.key.1, e.target, e.aux].iter().for_each(|v| put_u64(&mut out, *v));
     }
@@ -56,25 +68,37 @@ fn read_node(io: &dyn Storage, offset: u64, end: u64, kind: u8, level: Option<u8
     let (header, payload) = read_record(io, offset, end)?;
     let mut r = Reader::new(&payload);
     let (tree, lvl, count, reserved) = (r.u8()?, r.u8()?, r.u16()? as usize, r.u32()?);
+    let packed = logical_leaf(kind, lvl);
     let shape_ok = header.kind == KIND_INDEX_NODE
         && tree == kind
         && lvl <= MAX_LEVEL
         && level.is_none_or(|want| want == lvl)
         && (1..=FANOUT).contains(&count)
-        && reserved == 0
-        && r.remaining() == 32 * count;
+        && reserved == u32::from(packed)
+        && (packed || r.remaining() == 32 * count);
     if !shape_ok {
         return Err(Error::Corrupt);
     }
     let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let e = Entry { key: (r.u64()?, r.u64()?), target: r.u64()?, aux: r.u64()? };
+    let columns = if packed {
+        let mut column = || crate::runs::read(&mut r, count);
+        Some([column()?, column()?, column()?, column()?])
+    } else {
+        None
+    };
+    for i in 0..count {
+        let e = if let Some([a, b, targets, aux]) = &columns {
+            Entry { key: (a[i], b[i]), target: targets[i], aux: aux[i] }
+        } else {
+            Entry { key: (r.u64()?, r.u64()?), target: r.u64()?, aux: r.u64()? }
+        };
         let child_ok = lvl == 0 || ((FILE_HEADER_LEN..offset).contains(&e.target) && e.aux == 0);
         if entries.last().is_some_and(|l: &Entry| e.key <= l.key) || !child_ok {
             return Err(Error::Corrupt);
         }
         entries.push(e);
     }
+    r.finish()?;
     Ok((lvl, entries))
 }
 

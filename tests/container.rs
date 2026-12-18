@@ -31,7 +31,7 @@ fn the_file_header_names_the_format() {
     // version 1 kept every cell of an anchor as an entry of its map,
     // version 2 stored a patch and a journal for each beat, and version 3
     // stored each change whole, one after another.
-    for version in [1, 2, 3, 5] {
+    for version in [1, 2, 3, 4, 6] {
         let mut other = io.clone();
         other.bytes[8] = version;
         assert_eq!(read_file_header(&other), Err(Error::Unsupported));
