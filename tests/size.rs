@@ -79,3 +79,19 @@ fn half_a_minute_of_streaming_text_stays_within_budget() {
 /// a quarter more for room.
 const LIVE_BUDGET: u64 = 142_000;
 const EXPORT_BUDGET: u64 = 57_000;
+
+#[test]
+fn closing_an_already_committed_run_adds_no_bytes() {
+    let mut w = Writer::open(MemStorage::default(), WriterConfig::default()).unwrap();
+    w.begin_run(1, TRANSPORT_PTY, b"xterm").unwrap();
+    w.begin_logical_span(1).unwrap();
+    w.end_span(2).unwrap();
+    w.end_run(2, 1, 0).unwrap();
+    let closed = w.storage().clone();
+    w.commit().unwrap();
+    assert_eq!(w.storage().size().unwrap(), closed.size().unwrap());
+    let mut w = Writer::open(w.into_storage(), WriterConfig::default()).unwrap();
+    assert_eq!(w.begin_run(3, TRANSPORT_PTY, b"xterm").unwrap(), 2);
+    w.commit().unwrap();
+    assert!(w.storage().size().unwrap() > closed.size().unwrap());
+}

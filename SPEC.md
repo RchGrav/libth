@@ -2734,3 +2734,10 @@ the decoded size limit before sending. On the A44 dense redraw fixture,
 level 1 reduced the complete stream from 174,890 bytes to 38,472 bytes.
 With compression disabled the same packets use 287,792 bytes, including
 both the live deltas and the complete archive chunk.
+
+### A46. Closing an already published run
+
+When a closed run has no changes to the archive length, index roots,
+observation ordinal or time, a final commit flushes storage and retains the
+last commit locator. This saves 120 bytes per redundant close. The size
+test with one empty logical span now writes 840 bytes instead of 960.

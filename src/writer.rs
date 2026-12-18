@@ -327,6 +327,14 @@ impl<S: Storage> Writer<S> {
             committed_through_ns: self.through_ns,
             last_observation_ordinal: self.ordinal,
         };
+        // end_run already publishes the closed run. A following writer close
+        // still flushes storage, but needs no second locator for the same roots.
+        if self.run.is_none() && self.commit_offset != 0
+            && commit == (Commit { previous_commit_offset: self.commit_offset, ..self.committed })
+            && self.io.size()? == self.committed_end
+        {
+            return self.io.flush();
+        }
         let (commit_offset, committed_end) = write_commit(&mut self.io, &mut self.records, &commit)?;
         self.io.flush()?;
         self.catalog.settle(catalog_root);
