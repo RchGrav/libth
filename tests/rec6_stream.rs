@@ -343,3 +343,34 @@ fn sealed_chunk_includes_the_suffix_since_the_last_live_packet() {
         assert!(host.poll_subscriber(&rec, &mut sub).unwrap().is_empty());
     }
 }
+
+#[test]
+fn sealed_mouse_and_overwrites_play_without_a_tail_packet() {
+    for first in [0, CHUNK_BEATS] {
+        let mut rec = Recorder::new(16, 80, 0);
+        let mut host = StreamHost::new(0, "seal");
+        let mut sub = Subscriber::new();
+        let mut rx = StreamClient::new(16, 80);
+        if first != 0 {
+            rx.apply(host.bootstrap(&rec, &mut sub)).unwrap();
+        }
+        let at = first * BEAT_NS;
+        for glyph in b"|/-\\".iter().cycle().take(1536) {
+            let c = CellIn { text: std::slice::from_ref(glyph), ..Default::default() };
+            rec.write(at, 0, 0, &[c]).unwrap();
+        }
+        let next = at + u64::from(SLICE_BEATS) * BEAT_NS;
+        rec.mouse(next, 0, 7, 3).unwrap();
+        rec.mouse(next, 4, 7, 3).unwrap();
+        rec.mouse(next, 11, 17, 5).unwrap();
+        rec.finish().unwrap();
+        host.harvest_recorder(&mut rec).unwrap();
+        let packets = host.poll_subscriber(&rec, &mut sub).unwrap();
+        assert!(matches!(packets.as_slice(), [StreamPacket::ChunkSealed(_)]));
+        for packet in packets {
+            rx.apply(packet).unwrap();
+        }
+        assert!(rx.frame() == rec.frame());
+        assert_eq!((rx.mouse_state().x, rx.mouse_state().y), (17, 5));
+    }
+}

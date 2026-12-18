@@ -133,12 +133,12 @@ impl StreamClient {
                     let base = self.last_full.clone();
                     if lead.map != 0 {
                         let top_full = (15 - lead.map.leading_zeros()) as usize;
-                        let mut rd_full = Rd::new(c.slice_bytes(top_full));
+                        let mut rd_full = Rd::new(c.slice_record(top_full));
                         self.last_full = Some(Frame::decode(&mut rd_full, base.as_ref())?);
                     }
                     let last_slice = c.slices() - 1;
                     let mut p = Player::default();
-                    let mut rd = Rd::new(c.slice_bytes(last_slice));
+                    let mut rd = Rd::new(c.slice_record(last_slice));
                     let kf_base = if (lead.map >> last_slice) & 1 != 0 { None } else { self.last_full.as_ref().or(base.as_ref()) };
                     let mut f = Frame::decode(&mut rd, kf_base)?;
                     p.run(&mut rd, &mut f, c.glyphs(), u32::MAX, None)?;
