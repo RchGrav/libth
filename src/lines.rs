@@ -14,7 +14,7 @@ use crate::commit::Commit;
 use crate::component::{write_component, ComponentReader, THEME};
 use crate::gop::{SpanRecord, REPR_LOGICAL, STILL_OPEN};
 use crate::io::Storage;
-use crate::record::{KIND_SPAN};
+use crate::record::KIND_SPAN;
 use crate::text::{edit, GlyphRef, Leaf, LineVersion, Node, Tree, ENDING_LAYOUT_BREAK, ENDING_OPEN, ENDING_RUN_EOF, MAX_HEIGHT, NO_CURSOR, SOURCE_PTY};
 use crate::writer::{Writer, OBJECT_SPAN};
 use crate::{Error, Result};

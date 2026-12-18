@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cell::{Cell, Cursor, RowMeta};
+use crate::cell::{Cell, Cursor, RowMeta, ROW_SPATIAL};
 use crate::key::{
     Key, G_ACTIVE, G_COLORS, G_DIMS, G_MODES, G_MOUSE, G_TITLE, KIND_CELL, KIND_CURSOR, KIND_GLOBAL, KIND_HYPERLINK,
     KIND_PALETTE, KIND_ROW,
@@ -164,6 +164,25 @@ impl State {
         Ok(())
     }
 
+    // Only a host placeholder has both buffers marked spatial with all
+    // other values at their defaults. A changed palette alone disqualifies it.
+    fn empty_spatial(&self) -> bool {
+        let (cols, rows) = self.dims();
+        if u64::from(cols) * u64::from(rows) > EMPTY_LIMIT {
+            return false;
+        }
+        let row = RowMeta { ending: ROW_SPATIAL, ..RowMeta::default() }.encode();
+        let cell = Cell::empty().encode().expect("empty cell");
+        self.iter().all(|(k, value)| match k.kind {
+            KIND_CELL => value == cell,
+            KIND_ROW => value == row,
+            KIND_HYPERLINK => false,
+            KIND_GLOBAL if k.index == G_DIMS => true,
+            KIND_GLOBAL if k.index == G_TITLE => value.is_empty(),
+            _ => value.iter().all(|&b| b == 0),
+        })
+    }
+
     /// §5.2: every entry but the cells, in key order, then the cells in
     /// three planes: one shape byte per cell, the styles that are not the
     /// default, and the texts. The state must be whole (`validate`).
@@ -173,6 +192,13 @@ impl State {
     /// entries, each with its own key.
     pub fn encode_anchor(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        if self.empty_spatial() {
+            let (cols, rows) = self.dims();
+            put_u32(&mut out, 0);
+            put_u32(&mut out, cols);
+            put_u32(&mut out, rows);
+            return out;
+        }
         let (mut shapes, mut styles, mut texts) = (Vec::new(), Vec::new(), Vec::new());
         put_u32(&mut out, self.iter().filter(|(key, _)| key.kind != KIND_CELL).count() as u32);
         for (key, value) in self.iter() {
@@ -204,6 +230,22 @@ impl State {
     pub fn decode_anchor(bytes: &[u8]) -> Result<State> {
         let mut r = Reader::new(bytes);
         let count = r.u32()?;
+        if count == 0 {
+            let (cols, rows) = (r.u32()?, r.u32()?);
+            r.finish()?;
+            check_geometry(cols, rows).map_err(|_| Error::Corrupt)?;
+            if u64::from(cols) * u64::from(rows) > EMPTY_LIMIT {
+                return Err(Error::Corrupt);
+            }
+            let mut state = State::new(cols, rows)?;
+            let meta = RowMeta { ending: ROW_SPATIAL, ..RowMeta::default() }.encode();
+            for buffer in 0..2 {
+                for row in 0..rows {
+                    state.map.insert(Key::row(buffer, row), meta.clone());
+                }
+            }
+            return Ok(state);
+        }
         let mut map = BTreeMap::new();
         let mut last: Option<Key> = None;
         for _ in 0..count {
@@ -263,3 +305,8 @@ const SHAPE_MEANINGFUL: u8 = 1 << 4;
 const SHAPE_STYLED: u8 = 1 << 5;
 const SHAPE_TEXT: u8 = 1 << 6;
 const SHAPE_UNUSED: u8 = 1 << 7;
+
+
+// Bound expansion from twelve bytes of untrusted input. Larger grids
+// carry the ordinary shape plane so the decoder checks it before allocation.
+const EMPTY_LIMIT: u64 = 65536;
