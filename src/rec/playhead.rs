@@ -69,7 +69,17 @@ impl Playhead {
     /// Produces a `Frame` bit-identical to `Recording::seek` (`spread = false`)
     /// or `Recording::seek_spread` (`spread = true`).
     pub fn seek(&mut self, rec: &mut Recording, time_ns: u64, spread: bool) -> Result<&Frame> {
-        match self.seek_inner(rec, time_ns, spread, None) {
+        self.seek_clock(rec, time_ns, spread, false)
+    }
+
+    // Span-aware callers already remap a short interval to a whole beat.
+    #[cfg(unix)]
+    pub(crate) fn seek_beat(&mut self, rec: &mut Recording, time_ns: u64, spread: bool) -> Result<&Frame> {
+        self.seek_clock(rec, time_ns, spread, true)
+    }
+
+    fn seek_clock(&mut self, rec: &mut Recording, time_ns: u64, spread: bool, normalized: bool) -> Result<&Frame> {
+        match self.seek_inner(rec, time_ns, spread, None, normalized) {
             Ok(()) => Ok(&self.state.as_ref().expect("set by seek_inner").frame),
             Err(e) => {
                 self.state = None;
@@ -81,7 +91,7 @@ impl Playhead {
     /// Evaluates the reconstructed continuous mouse trajectory and button/modifier
     /// state at `time_ns` (forward, backward, or after an arbitrary seek).
     pub fn mouse_at(&mut self, rec: &mut Recording, time_ns: u64) -> Result<MouseSample> {
-        if let Err(e) = self.seek_inner(rec, time_ns, true, None) {
+        if let Err(e) = self.seek_inner(rec, time_ns, true, None, false) {
             self.state = None;
             return Err(e);
         }
@@ -98,7 +108,7 @@ impl Playhead {
     /// `move_index` top-level moves in that beat (0 = right before the first
     /// move of the beat). Used for exact sub-beat scrollback reconstruction.
     pub fn seek_move(&mut self, rec: &mut Recording, time_ns: u64, move_index: usize) -> Result<&Frame> {
-        match self.seek_inner(rec, time_ns, false, Some(SubBeat::ExactMove(move_index))) {
+        match self.seek_inner(rec, time_ns, false, Some(SubBeat::ExactMove(move_index)), false) {
             Ok(()) => Ok(&self.state.as_ref().expect("set by seek_inner").frame),
             Err(e) => {
                 self.state = None;
@@ -147,11 +157,11 @@ impl Playhead {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn restore(&mut self, rec: &mut Recording, at: Bookmark) -> Result<&Frame> {
         let sub = if at.partial { SubBeat::Cells(at.cells) } else { SubBeat::ExactMove(at.ordinal) };
-        self.seek_inner(rec, at.time, false, Some(sub))?;
+        self.seek_inner(rec, at.time, false, Some(sub), false)?;
         self.frame().ok_or(Error::NotFound)
     }
 
-    fn seek_inner(&mut self, rec: &mut Recording, time_ns: u64, spread: bool, exact_move: Option<SubBeat>) -> Result<()> {
+    fn seek_inner(&mut self, rec: &mut Recording, time_ns: u64, spread: bool, exact_move: Option<SubBeat>, normalized: bool) -> Result<()> {
         let start = rec.prepare_chunk(time_ns)?;
         let c = rec.chunk(start).expect("fetched");
         let (slice, target_beat, sub) = if time_ns < start {
@@ -167,7 +177,11 @@ impl Playhead {
             } else if let Some(m) = exact_move {
                 m
             } else if spread && beats < CHUNK_BEATS {
-                SubBeat::Fraction(((time_ns - start) % BEAT_NS) as f64 / BEAT_NS as f64)
+                SubBeat::Fraction(if normalized {
+                    ((time_ns - start) % BEAT_NS) as f64 / BEAT_NS as f64
+                } else {
+                    rec.beat_fraction(start, time_ns)
+                })
             } else {
                 SubBeat::End
             };

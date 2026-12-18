@@ -443,6 +443,24 @@ impl Recording {
         self.seek_at(time_ns, false, notes)
     }
 
+    // A closed run may end partway through the last beat. The next chunk
+    // bounds an earlier launch even if the file has since been appended.
+    pub(super) fn beat_fraction(&self, start: u64, time: u64) -> f64 {
+        let elapsed = (time - start) % BEAT_NS;
+        let beat = time - elapsed;
+        let mut end = beat.saturating_add(BEAT_NS);
+        if let Some(limit) = self.window.map(|w| w.end_ns).or(self.end_ns) {
+            end = end.min(limit);
+        }
+        let next = self.entries.partition_point(|e| e.start_ns <= start);
+        if let Some(t) = self.entries.get(next).map(|e| e.start_ns)
+            .or_else(|| self.live.iter().find(|c| c.start_ns > start).map(|c| c.start_ns))
+        {
+            end = end.min(t);
+        }
+        if time >= end { 1.0 } else { elapsed as f64 / (end - beat) as f64 }
+    }
+
     /// The screen a player shows at a time while it plays: `seek` with the
     /// moves of the time's beat spread across the beat in the order they
     /// were made, as many as the time has reached (SPEC.md A19).
@@ -458,7 +476,7 @@ impl Recording {
             return c.slice_start(0, base);
         }
         let beats = (time_ns - start) / BEAT_NS;
-        let part = if spread && beats < CHUNK_BEATS { ((time_ns - start) % BEAT_NS) as f64 / BEAT_NS as f64 } else { 1.0 };
+        let part = if spread && beats < CHUNK_BEATS { self.beat_fraction(start, time_ns) } else { 1.0 };
         c.seek_part(beats.min(CHUNK_BEATS - 1) as u32, part, base, notes)
     }
 }

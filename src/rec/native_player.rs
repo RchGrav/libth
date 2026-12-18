@@ -240,7 +240,7 @@ impl NativePlayer {
         if self.exact_frame_locked {
             return Ok(());
         }
-        let spread = self.playing && self.pos_ns < self.end_ns;
+        let spread = self.pos_ns < self.end_ns;
         match self.viewport.playhead.seek(&mut self.viewport.recording, self.pos_ns, spread) {
             Ok(_) => self.viewport.fill(&mut self.state, Some(1)),
             Err(Error::NotFound) => Ok(()),

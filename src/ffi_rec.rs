@@ -342,7 +342,7 @@ pub unsafe extern "C" fn th_play_select_run(
 pub unsafe extern "C" fn th_play_seek(p: *mut th_play, time_ns: u64, spread: bool) -> c_int {
     code((|| {
         let p = unique(p)?;
-        p.playhead.seek(&mut p.recording, time_ns, spread)?;
+        p.playhead.seek_beat(&mut p.recording, time_ns, spread)?;
         Ok(())
     })())
 }

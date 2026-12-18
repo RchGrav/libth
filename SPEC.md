@@ -2680,3 +2680,17 @@ keys have a stationary socket and a recessed cap. Only monitor exports
 include the shared button module. A39 lists current module sizes. The
 same complete demo input now yields 122,772 bytes with all views and
 71,513 bytes with only the terminal, without search or pointer playback.
+
+### A43. Playback within a short final beat
+
+A standalone player distributes the final beat's moves over the available
+recorded interval. Use the selected run's end, the next chunk start or the
+clean file end if any of these falls inside that beat. At the end show the
+complete beat. A pause preserves the current position. This also applies
+when seeking backward while paused.
+
+The archive reader already maps partial spans to a complete beat in
+`th_reader_beat_time`. The C playback and archive search paths use that
+clock directly. Scaling twice would reveal later output too early.
+Whole-beat seeks, exact move ordinals, stream bytes and file versions
+remain unchanged.

@@ -93,7 +93,7 @@ fn implements_marker(body: &[u8], marker: &Event, event: &Event) -> bool {
 
 fn region(rec: &mut Recording, s: Scope, at: u64, sink: &mut impl Sink) -> Result<()> {
     let mut ph = Playhead::default();
-    ph.seek(rec, at, s.center < s.end)?;
+    ph.seek_beat(rec, at, s.center < s.end)?;
     let mut regions = Regions::default();
     regions.select(rec, &ph)?;
     let Some(r) = regions

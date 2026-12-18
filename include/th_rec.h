@@ -159,10 +159,8 @@ th_status th_play_range(th_play *p, uint64_t *origin_ns_out, uint64_t *end_ns_ou
  * export to one recorded run. Run 0 selects the latest run. p may be null
  * for text alone. Both outputs are required. Reapply after a live refresh. */
 th_status th_play_select_run(th_reader *r, th_play *p, uint64_t run, uint64_t *start, uint64_t *end);
-/* The screen at a time. Read it with the two calls below. spread: of the
- * time's beat, as many of the beat's moves as the time has reached, in
- * the order they were made, as a playing player shows them (th.h,
- * th_reader_beat_time); false: all of them, as a paused player shows. */
+/* Pass the time from th_reader_beat_time. Set spread for both playback
+ * and pause inside a beat. Clear it to select the complete beat at the end. */
 th_status th_play_seek(th_play *p, uint64_t time_ns, bool spread);
 th_status th_play_get_screen(const th_play *p, th_play_screen *out);
 /* The cell's text is borrowed: good until the next seek on `p`. */

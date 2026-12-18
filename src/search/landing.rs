@@ -134,7 +134,7 @@ pub(crate) fn logical_frame<S: Storage>(
 pub(crate) fn spatial_frame(h: Hit, p: &mut Viewport, state: &mut State) -> Result<()> {
     if h.op >= u64::MAX - 1 {
         p.playhead
-            .seek(&mut p.recording, h.time, h.op == u64::MAX)?;
+            .seek_beat(&mut p.recording, h.time, h.op == u64::MAX)?;
     } else {
         p.playhead.seek_move(
             &mut p.recording,
