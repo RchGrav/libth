@@ -459,7 +459,7 @@ const thRecording = inflate => {
         mouseAt(seconds = 0) {
             if (!this.starts.length) return mouse.emptySample();
             const sec = Math.max(0, seconds);
-            const now = sec * 1e9;
+            const now = Math.round(sec * 1e9);
             let index = this.starts[0];
             for (const start of this.starts) if (start <= now) index = start;
             if (now < index) return mouse.emptySample();
@@ -467,8 +467,7 @@ const thRecording = inflate => {
             const beat = Math.min(Math.floor((now - index) / BEAT_NS), 16 * SLICE - 1);
             const slice = Math.min(Math.floor(beat / SLICE), slices - 1);
             if (index !== this.index || slice !== this.slice) this.enter(index, slice);
-            const sliceSec = (index + slice * SLICE * BEAT_NS) / 1e9;
-            return this.mouseSlice.at(Math.max(0, sec - sliceSec));
+            return this.mouseSlice.atTime(sec, index + slice * SLICE * BEAT_NS);
         }
     };
 };

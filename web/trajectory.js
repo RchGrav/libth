@@ -60,6 +60,17 @@
         return {
             init, end:state,
             isEmpty: () => isUnused(init) && !knots.length,
+            // Segment times can round to either side of an exact beat.
+            // Resolve the clock in nanoseconds before scaling a short beat.
+            atTime(seconds, startNs, end=Infinity) {
+                const now=Math.round(seconds*1e9)-startNs;
+                if (now<0) return emptySample();
+                const beatNs=62500000, beat=Math.floor(now/beatNs);
+                const elapsed=now-beat*beatNs;
+                const length=Math.min(beatNs,Math.round(end*1e9)-startNs-beat*beatNs);
+                const part=length<=0?0:Math.min(1,elapsed/length);
+                return this.at((beat+part)*BEAT_SEC);
+            },
             at(offsetSec) {
                 const t = Math.max(0,offsetSec);
                 let lo = 0, hi = knots.length;

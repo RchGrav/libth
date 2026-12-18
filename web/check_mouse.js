@@ -136,6 +136,24 @@ function runSelfChecks() {
     assert.strictEqual(reassembled.length, 3);
     assert.deepStrictEqual(reassembled[2], {ctrl: 0x08, x: 12, y: 19}); // L still held because no release yet!
 
+    // Relaunches can start at a nonintegral number of seconds. The exact
+    // end of a full beat must not add another beat to the click pulse.
+    const rapid=thMouse.fromBeats(thMouse.blankState(), [
+        [0,[{ctrl:0,x:5,y:3},{ctrl:4,x:5,y:3}]],
+        [1,[{ctrl:0,x:11,y:6},{ctrl:4,x:11,y:6}]],
+        [2,[{ctrl:11,x:19,y:8}]],
+    ]);
+    for (const ns of [0,188052227,817092347]) {
+        const sec=ns/1e9;
+        const at=(t,end=.1875)=>rapid.atTime(sec+t,ns,sec+end);
+        assert(!at(.062499999).valid);
+        assert.strictEqual(at(.0625).sinceDiscreteSec,0);
+        assert.strictEqual(at(.125).sinceDiscreteSec,0);
+        assert.strictEqual(at(.1875).sinceDiscreteSec,.0625);
+        assert.strictEqual(at(.15,.15).x,19.5);
+        assert.strictEqual(at(.125).x,11.5);
+    }
+
     // 7. Spline L-turn zero overshoot & >125ms stationary hold
     const slice = thMouse.fromBeats(
         {valid: true, held: 0, mods: 0, x: 10, y: 5},
