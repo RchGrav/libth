@@ -1,5 +1,5 @@
 //! A run starts after a glyph and repeats "left one, write a glyph".
-//! Store its glyph XORs, including only one cycle if they repeat. Unpack
+//! Store the glyph XORs with a bounded repeat count. Unpack
 //! before applying offsets so live and sealed move addresses agree.
 use super::{Error, Rd, Result, OP_MOVE};
 
@@ -29,7 +29,9 @@ impl Overwrites {
         }
         let after = &body[at + 1..];
         let count = after
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take_while(|m| m[..3] == LEFT && m[3] < 224)
             .count();
         if count < 4 {
@@ -48,7 +50,7 @@ impl Overwrites {
         let period = (1..=32.min(count / 2))
             .find(|&p| (p..count).all(|i| xor(i) == xor(i - p)))
             .unwrap_or(count);
-        let period = period * count.div_ceil(32 * period);
+        let period = period * count.div_ceil(32).div_ceil(period);
         super::put_var(out, period as u64);
         out.extend((0..period).map(xor));
     }

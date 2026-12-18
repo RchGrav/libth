@@ -1,4 +1,4 @@
-// Reads recording formats 5 and 6 and plays it forward and backward.
+// Reads Format 6 recordings and plays them forward and backward.
 //
 // This is the same reader as src/rec, for a browser. It has no access to a
 // page: web/player.js draws what it reads. tests/rec5.rs checks it against

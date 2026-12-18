@@ -237,3 +237,28 @@ fn incompatible_chunks_cannot_be_played_or_truncated_on_append() {
     }
     fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn a_sealed_overwrite_run_keeps_every_address_in_the_browser() {
+    use std::{fs, process::Command};
+    let mut rec = Recorder::new(16, 80, 0);
+    for g in SPIN.iter().cycle().take(1536) {
+        write(&mut rec, 1, 0, 0, std::slice::from_ref(g));
+    }
+    rec.finish().unwrap();
+    let bytes = rec.take_chunks().pop().unwrap();
+    assert!(bytes.len() < 256, "raw chunk {} bytes", bytes.len());
+    let (c, _) = Chunk::parse(&bytes).unwrap();
+    assert_eq!(c.record().unwrap(), bytes);
+    if Command::new("node").arg("--version").output().is_ok() {
+        let path = std::env::temp_dir().join(format!("th-run-{}.chunk", std::process::id()));
+        fs::write(&path, pack(&bytes, 12).unwrap()).unwrap();
+        let status = Command::new("node")
+            .arg("web/check_overwrites.js")
+            .arg(&path)
+            .status()
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(status.success());
+    }
+}
