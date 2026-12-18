@@ -128,7 +128,7 @@ impl Recorder {
     /// Closes the open chunk.
     pub fn finish(&mut self) -> Result<()> {
         self.try_end_change()?;
-        self.flush_mouse()?;
+        self.mouse_before(u64::MAX)?;
         self.close()
     }
 

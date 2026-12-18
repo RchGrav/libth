@@ -85,6 +85,9 @@ th_status th_rec_mouse(th_rec *r, uint64_t now_ns, uint8_t ctrl, uint16_t col, u
 /* Next pending mouse beat end on the now_ns clock, or UINT64_MAX if idle.
  * Flush at that deadline and check again for a deferred action or move. */
 uint64_t th_rec_mouse_deadline_ns(th_rec *r);
+/* Use the returned end time for the recording and its companion streams.
+ * A deferred action may require a beat after the requested stop. */
+uint64_t th_rec_mouse_end_ns(th_rec *r, uint64_t now_ns);
 th_status th_rec_flush_mouse(th_rec *r, uint64_t now_ns);
 /* The changes reported between th_rec_change_begin and th_rec_change_end
  * are one change: a player shows them at once, where it shows the other

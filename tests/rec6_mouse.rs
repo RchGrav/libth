@@ -442,3 +442,29 @@ fn rust_and_js_spline_trajectory_parity() {
         let _ = fs::remove_file(p);
     }
 }
+
+#[test]
+fn stopping_during_a_drag_preserves_the_release_and_wheel() {
+    let path = temp_path("fast-stop.th5");
+    let origin = 1_000_000;
+    let mut file = FileRecorder::create(&path, 8, 80, origin, 1).unwrap();
+    let r = file.recorder();
+    let now = origin + 42;
+    r.mouse(now, 0, 2, 3).unwrap();
+    assert_eq!(r.mouse_end_ns(now), now);
+    r.mouse(now, 4, 6, 3).unwrap();
+    for _ in 0..70 {
+        r.mouse(now, 16, 7, 4).unwrap();
+    }
+    let end = origin + 3 * BEAT_NS;
+    assert_eq!(r.mouse_end_ns(now), end);
+    file.finish(now).unwrap();
+    let mut rec = Recording::open(&path).unwrap();
+    assert_eq!(rec.end_ns().unwrap(), end);
+    let mut ph = Playhead::default();
+    for (beat, ctrl, x, held) in [(3,16,7,0), (1,0,2,1), (2,4,6,0)] {
+        let m = ph.mouse_at(&mut rec, origin + beat * BEAT_NS).unwrap();
+        assert_eq!((m.last_ctrl, m.col, m.held, m.since_discrete_sec), (ctrl,x,held,0.0));
+    }
+    fs::remove_file(path).unwrap();
+}

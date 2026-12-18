@@ -1,8 +1,8 @@
 //! Per-beat mouse event staging and single-block `OP_MOUSE` flushing for `Recorder`.
 
 use super::{
-    ctrl_is_motion, ctrl_is_press, ctrl_is_release, encode_beat, MouseAcquirer, MouseState,
-    MouseStep, MAX_MOUSE_PER_BEAT,
+    ctrl_is_motion, ctrl_is_press, ctrl_is_release, ctrl_is_wheel, encode_beat, MouseAcquirer,
+    MouseState, MouseStep, MAX_MOUSE_PER_BEAT,
 };
 use crate::rec::moves::{MoveWriter, OP_MOUSE};
 use crate::rec::recorder::{One, Recorder};
@@ -24,6 +24,13 @@ impl MouseStage {
     }
 }
 
+fn click(down: MouseStep, up: MouseStep) -> bool {
+    ctrl_is_press(down.ctrl)
+        && ctrl_is_release(up.ctrl)
+        && up.ctrl & 3 == down.ctrl & 3
+        && (up.x, up.y) == (down.x, down.y)
+}
+
 impl Recorder {
     /// Sample the last position in a beat. A button or wheel action owns
     /// its cell. Motion following it starts the next beat.
@@ -37,7 +44,9 @@ impl Recorder {
             .max(self.mouse_stage.last_beat.map_or(0, |b| b + 1));
         self.settle_mouse(beat)?;
         let stage = &mut self.mouse_stage;
-        let replace = stage.pending.back().is_some_and(|s| ctrl_is_motion(s.ctrl));
+        let replace = stage.pending.back().is_some_and(|s| {
+            ctrl_is_motion(s.ctrl) || (ctrl_is_wheel(s.ctrl) && ctrl_is_wheel(ctrl))
+        });
         if !replace && stage.pending.len() >= MAX_MOUSE_PER_BEAT {
             return Err(Error::BudgetExceeded);
         }
@@ -75,6 +84,27 @@ impl Recorder {
     pub fn mouse_deadline_ns(&self) -> Option<u64> {
         let end = self.mouse_stage.pending_beat?.checked_add(1)?;
         self.origin_ns.checked_add(end.checked_mul(BEAT_NS)?)
+    }
+
+    /// Keep the true stop time for a short final beat. Only extend a
+    /// recording when an action needs a beat that has yet to start.
+    pub fn mouse_end_ns(&self, now_ns: u64) -> u64 {
+        let Some(mut end) = self.mouse_stage.pending_beat else {
+            return now_ns;
+        };
+        let mut pending = self.mouse_stage.pending.iter().copied().peekable();
+        while let Some(first) = pending.next() {
+            pending.next_if(|&next| click(first, next));
+            end += 1;
+        }
+        let start = self
+            .origin_ns
+            .saturating_add((end - 1).saturating_mul(BEAT_NS));
+        if start < now_ns {
+            now_ns
+        } else {
+            start.saturating_add(BEAT_NS)
+        }
     }
 
     /// Flushes any completed mouse beat strictly earlier than `now_ns`'s beat
@@ -134,13 +164,7 @@ impl Recorder {
         // A click has one endpoint. The existing pair of control bytes
         // preserves modifiers and the final held state on the live link.
         let mut n = 1;
-        if ctrl_is_press(first.ctrl)
-            && stage.pending.front().is_some_and(|up| {
-                ctrl_is_release(up.ctrl)
-                    && up.ctrl & 3 == first.ctrl & 3
-                    && (up.x, up.y) == (first.x, first.y)
-            })
-        {
+        if stage.pending.front().is_some_and(|&up| click(first, up)) {
             events[1] = stage.pending.pop_front().unwrap();
             n = 2;
         }
