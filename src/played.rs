@@ -10,6 +10,7 @@ use crate::gop::STILL_OPEN;
 use crate::io::Storage;
 use crate::reader::Reader;
 use crate::state::State;
+use crate::text::{Entry, Glyph, GlyphMeta, LineVersion, ENDING_OPEN, NO_CURSOR};
 use crate::{Error, Result, BEAT_NS};
 
 /// A place in the order line versions were written, which is the order of
@@ -33,6 +34,53 @@ impl Cut {
     /// Whether the cut holds the version written at `time_ns` as `ordinal`.
     pub fn holds(self, time_ns: u64, ordinal: u64) -> bool {
         (time_ns, ordinal) <= (self.time_ns, self.ordinal)
+    }
+}
+
+// Only the display uses an intermediate line. A stored reference and
+// played_cut always identify a complete version.
+pub(crate) struct LineFrame {
+    pub cut: Cut,
+    partial: Option<PartialLine>,
+}
+
+impl From<Cut> for LineFrame {
+    fn from(cut: Cut) -> Self { Self { cut, partial: None } }
+}
+
+struct PartialLine {
+    id: u64,
+    shown: usize,
+    // Keep the old suffix visible until the new text overwrites it.
+    suffix: Vec<Glyph>,
+}
+
+impl LineFrame {
+    fn partial(&self, v: &LineVersion) -> Option<&PartialLine> {
+        self.partial.as_ref().filter(|p| p.id == v.line_id && self.cut.ordinal == v.ordinal)
+    }
+
+    pub(crate) fn metas<S: Storage>(&self, reader: &mut Reader<S>, v: &mut LineVersion) -> Result<Vec<GlyphMeta>> {
+        let mut metas = reader.line_metas(v)?;
+        if let Some(p) = self.partial(v) {
+            metas.truncate(p.shown);
+            metas.extend(p.suffix.iter().map(|g| GlyphMeta { len: g.text.len() as u16, width: g.width, style: g.style }));
+            if v.cursor_glyph != NO_CURSOR { v.cursor_glyph = p.shown as u64; }
+            v.ending = ENDING_OPEN;
+        }
+        Ok(metas)
+    }
+
+    pub(crate) fn glyphs<S: Storage>(&self, reader: &mut Reader<S>, v: &LineVersion, start: u64, end: u64) -> Result<Vec<Glyph>> {
+        let count = (end - start) as usize;
+        let Some(p) = self.partial(v) else { return reader.line_glyphs(v, start, count) };
+        let n = p.shown.saturating_sub(start as usize).min(count);
+        let mut out = reader.line_glyphs(v, start, n)?;
+        if n < count {
+            let from = (start as usize).saturating_sub(p.shown);
+            out.extend_from_slice(p.suffix.get(from..from + count - n).ok_or(Error::Corrupt)?);
+        }
+        Ok(out)
     }
 }
 
@@ -85,23 +133,53 @@ impl<S: Storage> Reader<S> {
     /// of the beat's own, as large a part of them as the time is of the
     /// beat. With `spread` false, include the entire beat.
     pub fn played_cut(&mut self, at_ns: u64, spread: bool) -> Result<Cut> {
+        Ok(self.line_progress(at_ns, spread)?.0)
+    }
+
+    // Each version retains its original interval. Subdivide only the active
+    // edit, so a seek to a complete version keeps its existing meaning.
+    fn line_progress(&self, at_ns: u64, spread: bool) -> Result<(Cut, Option<(u64, u64)>)> {
         let beat = self.beat_start(at_ns)?;
         let end = beat + BEAT_NS;
         if !spread {
-            return Ok(Cut { time_ns: end - 1, ordinal: u64::MAX });
+            return Ok((Cut { time_ns: end - 1, ordinal: u64::MAX }, None));
         }
         let mut keys = Vec::new();
         self.text_timeline().scan(&self.io, self.end, (beat, 0), &mut |e| {
-            let inside = e.key.0 < end;
-            if inside {
-                keys.push(e.key);
-            }
-            inside
+            if e.key.0 >= end { return false; }
+            keys.push((e.key, e.target));
+            true
         })?;
-        let shown = (u128::from(at_ns - beat) * keys.len() as u128 / u128::from(BEAT_NS)) as usize;
-        // Ordinals start at 1: ordinal 0 holds none of the beat.
-        let (time_ns, ordinal) = shown.checked_sub(1).map_or((beat, 0), |i| keys[i]);
-        Ok(Cut { time_ns, ordinal })
+        let progress = u128::from(at_ns - beat) * keys.len() as u128;
+        let shown = (progress / u128::from(BEAT_NS)) as usize;
+        let part = (progress % u128::from(BEAT_NS)) as u64;
+        let (time_ns, ordinal) = shown.checked_sub(1).map_or((beat, 0), |i| keys[i].0);
+        let next = keys.get(shown).filter(|_| part > 0).map(|e| (e.1, part));
+        Ok((Cut { time_ns, ordinal }, next))
+    }
+
+    pub(crate) fn line_frame(&mut self, at_ns: u64, spread: bool) -> Result<LineFrame> {
+        let (cut, next) = self.line_progress(at_ns, spread)?;
+        let Some((target, part)) = next else { return Ok(cut.into()) };
+        let Entry::Version(v) = self.entry(target, self.end)? else { return Err(Error::Corrupt) };
+        let (prefix, inserted, removed, mut old) = if v.version == 0 {
+            (0, self.line_metas(&v)?.len(), 0, Vec::new())
+        } else {
+            let prev = self.line_version_number(v.line_id, v.version - 1)?;
+            if prev.text_root == v.text_root { return Ok(cut.into()); }
+            let old = self.line_glyphs(&prev, 0, usize::MAX)?;
+            let new = self.line_glyphs(&v, 0, usize::MAX)?;
+            let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+            let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+            (prefix, new.len() - prefix - suffix, old.len() - prefix - suffix, old)
+        };
+        let n = (u128::from(part) * inserted as u128 / u128::from(BEAT_NS)) as usize;
+        if n == 0 { return Ok(cut.into()); }
+        old.drain(..prefix + n.min(removed));
+        Ok(LineFrame {
+            cut: Cut { time_ns: v.observed_ns, ordinal: v.ordinal },
+            partial: Some(PartialLine { id: v.line_id, shown: prefix + n, suffix: old }),
+        })
     }
 
     #[cfg(unix)]
@@ -120,8 +198,8 @@ impl<S: Storage> Reader<S> {
     /// The lines a player shows at `at_ns`, a time `beat_time` gave, laid
     /// out as `layout_viewport` lays them out with anchor 0.
     pub fn layout_played(&mut self, width: u32, height: u32, at_ns: u64, spread: bool) -> Result<State> {
-        let cut = self.played_cut(at_ns, spread)?;
-        self.layout_by(0, 0, width, height, cut)
+        let frame = self.line_frame(at_ns, spread)?;
+        self.layout_scoped(0, 0, width, height, &frame, None)
     }
 }
 
@@ -135,6 +213,7 @@ pub(crate) struct LineViewport {
     rows: Vec<(u64, u64)>,
     anchor: Option<(u64, u64)>,
     cut: Option<Cut>,
+    partial_line: Option<u64>,
     width: u32,
     max: usize,
     top: usize,
@@ -161,7 +240,7 @@ impl LineViewport {
         (self.max as u64, (self.max - self.top) as u64)
     }
 
-    pub fn layout<S: Storage>(&mut self, r: &mut Reader<S>, width: u32, height: u32, cut: Cut) -> Result<State> {
+    pub fn layout<S: Storage>(&mut self, r: &mut Reader<S>, width: u32, height: u32, mut frame: LineFrame) -> Result<State> {
         let first = match (self.first, self.window) {
             (Some(id), _) => Some(id),
             (None, Some(window)) => r.first_line_in(window)?,
@@ -170,12 +249,17 @@ impl LineViewport {
         let Some(first) = first else { return State::new(width, height) };
         self.first = Some(first);
         let run = self.window.map(|w| w.id);
-        let cut = self.window.map_or(cut, |w| w.limit(cut));
+        if let Some(w) = self.window {
+            let limited = w.limit(frame.cut);
+            if limited != frame.cut { frame = limited.into(); }
+        }
+        let cut = frame.cut;
+        let partial = frame.partial.as_ref().map(|p| p.id);
         let mut changed = first;
         if let Some(prev) = self.cut.filter(|_| width == self.width) {
             let (mut a, mut b) = ((prev.time_ns, prev.ordinal), (cut.time_ns, cut.ordinal));
             if a > b { std::mem::swap(&mut a, &mut b); }
-            changed = u64::MAX;
+            changed = self.partial_line.into_iter().chain(partial).min().unwrap_or(u64::MAX);
             if a < b {
                 r.text_timeline().scan(&r.io, r.end, a, &mut |e| {
                     if e.key > b { return false; }
@@ -189,20 +273,22 @@ impl LineViewport {
             self.rows.truncate(self.rows.partition_point(|&(id, _)| id < changed));
             if let Some(last) = r.last_line_by(cut)? {
                 for id in changed..=last {
-                    let v = r.line_version_by(id, cut)?;
+                    let mut v = r.line_version_by(id, cut)?;
                     if run.is_some_and(|id| v.run_id != id) { break; }
-                    self.rows.extend(r.line_rows(&v, width)?.into_iter().map(|g| (id, g)));
+                    let metas = frame.metas(r, &mut v)?;
+                    self.rows.extend(crate::text::row_starts(&metas, width).into_iter().map(|g| (id, g)));
                 }
             }
         }
         self.cut = Some(cut);
+        self.partial_line = partial;
         self.width = width;
         self.max = self.rows.len().saturating_sub(height as usize);
         self.top = self.anchor.map_or(self.max, |a| self.rows.partition_point(|&k| k <= a)
             .saturating_sub(1).min(self.max));
-        if self.top == self.max { return r.layout_scoped(0, 0, width, height, cut, run); }
+        if self.top == self.max { return r.layout_scoped(0, 0, width, height, &frame, run); }
         let (line, glyph) = self.rows[self.top];
-        let mut view = r.layout_scoped(line, glyph, width, height, cut, run)?;
+        let mut view = r.layout_scoped(line, glyph, width, height, &frame, run)?;
         let mut cursor = view.cursor(0)?;
         cursor.visible = false;
         view.set_cursor(0, &cursor)?;

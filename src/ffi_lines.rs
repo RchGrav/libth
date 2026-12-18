@@ -273,8 +273,8 @@ pub unsafe extern "C" fn th_layout_playback(r: *mut th_reader, width: u32, heigh
     out: *mut th_state, count: *mut u64, up: *mut u64) -> c_int {
     code((|| {
         let r = unique(r)?;
-        let cut = r.r.played_cut(time_ns, spread)?;
-        unique(out)?.state = r.viewport.layout(&mut r.r, width, height, cut)?;
+        let frame = r.r.line_frame(time_ns, spread)?;
+        unique(out)?.state = r.viewport.layout(&mut r.r, width, height, frame)?;
         (*unique(count)?, *unique(up)?) = r.viewport.scrollbar();
         Ok(())
     })())

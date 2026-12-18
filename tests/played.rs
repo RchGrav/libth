@@ -143,8 +143,8 @@ fn lines_begun_in_one_read_are_shown_one_after_the_other() {
             seen.push(shown);
         }
     }
-    let tail = |s: &Vec<String>| s.iter().skip(2).cloned().collect::<Vec<_>>();
-    assert_eq!(seen.iter().map(tail).collect::<Vec<_>>(), [vec![], vec!["one".to_string()]], "{seen:?}");
+    let tail = |s: &Vec<String>| s.iter().skip(2).cloned().collect::<Vec<_>>().join("/");
+    assert_eq!(seen.iter().map(tail).collect::<Vec<_>>(), ["", "o", "on", "one", "one/t", "one/tw"], "{seen:?}");
     assert_eq!(rows(&a.r.layout_played(20, 6, beat(3), true).unwrap()).last().unwrap(), "two");
 }
 
@@ -166,7 +166,51 @@ fn a_divided_beat_plays_each_side_across_its_own_part() {
         let at = a.r.beat_time(playhead).unwrap();
         rows(&a.r.layout_played(20, 8, at, true).unwrap()).last().cloned().unwrap()
     };
-    assert_eq!(shown(&mut a, beat(10) + 9 * MS), "two");
+    assert_eq!(shown(&mut a, beat(10) + MS), "two");
+    assert_eq!(shown(&mut a, beat(10) + 9 * MS), "earl");
     assert_eq!(shown(&mut a, beat(10) + 11 * MS), "early");
+    assert_eq!(shown(&mut a, beat(10) + 16 * MS), "la");
     assert_eq!(shown(&mut a, beat(11)), "late");
+}
+
+#[test]
+fn partial_edits_reflow_and_reverse_without_changing_stored_versions() {
+    let mut w = Writer::open(MemStorage::default(), WriterConfig::default()).unwrap();
+    w.begin_run(ORIGIN, TRANSPORT_PTY, b"").unwrap();
+    w.begin_logical_span(ORIGIN).unwrap();
+    let theme = w.register_theme(&[7u8; 777]).unwrap();
+    let id = w.begin_line(ORIGIN, 1).unwrap();
+    for (i, (start, removed, text)) in [(0, 0, "abc"), (3, 0, "def"), (0, 3, "XYZ")].into_iter().enumerate() {
+        w.edit_line(beat(i as u64), id, start, removed, &glyphs(text), theme, start + 3).unwrap();
+    }
+    w.advance_time(beat(3)).unwrap();
+    w.commit().unwrap();
+    let mut r = Reader::open(w.into_storage()).unwrap();
+    assert_eq!(r.line_version_number(id, 2).unwrap().version, 2);
+    assert!(r.line_version_number(id, 3).is_err());
+    for (b, want) in [
+        (0, ["", "a", "ab", "abc"]),
+        (1, ["abc", "abcd", "abcde", "abcdef"]),
+        (2, ["abcdef", "Xbcdef", "XYcdef", "XYZdef"]),
+    ] {
+        for i in [0, 1, 2, 3, 2, 1] {
+            let at = beat(b) + (i * BEAT_NS).div_ceil(3);
+            let state = r.layout_played(2, 4, at, true).unwrap();
+            assert_eq!(rows(&state).concat(), want[i as usize], "beat {b}, step {i}");
+            if i == 1 || i == 2 {
+                let c = state.cursor(0).unwrap();
+                assert!(c.visible);
+                let expected = match b {
+                    0 => (0, 1),
+                    1 if i == 1 => (1, 1),
+                    1 => (2, 1),
+                    _ if i == 1 => (0, 1),
+                    _ => (1, 0),
+                };
+                assert_eq!((c.row, c.column), expected);
+                let cut = r.played_cut(at, true).unwrap();
+                assert_eq!(rows(&r.layout_by(0, 0, 20, 4, cut).unwrap()).concat(), want[0]);
+            }
+        }
+    }
 }

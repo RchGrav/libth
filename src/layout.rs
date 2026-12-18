@@ -6,7 +6,7 @@ use crate::cell::{Cell, Cursor, RowMeta, ROW_HARD_LF, ROW_OPEN, ROW_SOFT_WRAP};
 use crate::component::SIDECAR_SLAB;
 use crate::gop::SpanRecord;
 use crate::io::Storage;
-use crate::played::Cut;
+use crate::played::{Cut, LineFrame};
 use crate::reader::Reader;
 use crate::record::FILE_HEADER_LEN;
 use crate::state::{check_geometry, State};
@@ -325,16 +325,17 @@ impl<S: Storage> Reader<S> {
     /// `layout_viewport` as of `cut`, a place in the order the versions
     /// were written.
     pub fn layout_by(&mut self, anchor_line: u64, anchor_glyph: u64, width: u32, height: u32, cut: Cut) -> Result<State> {
-        self.layout_scoped(anchor_line, anchor_glyph, width, height, cut, None)
+        self.layout_scoped(anchor_line, anchor_glyph, width, height, &cut.into(), None)
     }
 
     /// Reflow a single run without filling spare rows from earlier runs.
     pub fn layout_run_by(&mut self, run: u64, width: u32, height: u32, cut: Cut) -> Result<State> {
-        self.layout_scoped(0, 0, width, height, cut, Some(run))
+        self.layout_scoped(0, 0, width, height, &cut.into(), Some(run))
     }
 
     pub(crate) fn layout_scoped(&mut self, anchor_line: u64, anchor_glyph: u64, width: u32, height: u32,
-                     cut: Cut, run: Option<u64>) -> Result<State> {
+                     frame: &LineFrame, run: Option<u64>) -> Result<State> {
+        let cut = frame.cut;
         check_geometry(width, height)?;
         let mut lines: Vec<(LineVersion, Vec<u64>)> = Vec::new();
         let mut plan: Vec<RowPlan> = Vec::new();
@@ -346,7 +347,7 @@ impl<S: Storage> Reader<S> {
             let mut back: Vec<Vec<RowPlan>> = Vec::new();
             let mut count = 0usize;
             while count < height as usize && id > 0 {
-                let v = match self.line_version_by(id, cut) {
+                let mut v = match self.line_version_by(id, cut) {
                     Ok(v) => v,
                     Err(Error::NotFound) => break,
                     Err(e) => return Err(e),
@@ -354,7 +355,7 @@ impl<S: Storage> Reader<S> {
                 if run.is_some_and(|id| v.run_id != id) {
                     break;
                 }
-                let metas = self.line_metas(&v)?;
+                let metas = frame.metas(self, &mut v)?;
                 let starts = row_starts(&metas, width);
                 let rows = rows_of(lines.len(), &starts, metas.len() as u64);
                 count += rows.len();
@@ -369,7 +370,7 @@ impl<S: Storage> Reader<S> {
         } else {
             let mut id = anchor_line;
             while plan.len() < height as usize {
-                let v = match self.line_version_by(id, cut) {
+                let mut v = match self.line_version_by(id, cut) {
                     Ok(v) => v,
                     Err(Error::NotFound) if id == anchor_line => return Err(Error::NotFound),
                     Err(Error::NotFound) => break,
@@ -378,7 +379,7 @@ impl<S: Storage> Reader<S> {
                 if run.is_some_and(|id| v.run_id != id) {
                     break;
                 }
-                let metas = self.line_metas(&v)?;
+                let metas = frame.metas(self, &mut v)?;
                 let starts = row_starts(&metas, width);
                 let mut rows = rows_of(lines.len(), &starts, metas.len() as u64);
                 if id == anchor_line {
@@ -390,16 +391,16 @@ impl<S: Storage> Reader<S> {
             }
             plan.truncate(height as usize);
         }
-        self.render(&lines, &plan, width, height)
+        self.render(&lines, &plan, width, height, frame)
     }
 
-    fn render(&mut self, lines: &[(LineVersion, Vec<u64>)], plan: &[RowPlan], width: u32, height: u32) -> Result<State> {
+    fn render(&mut self, lines: &[(LineVersion, Vec<u64>)], plan: &[RowPlan], width: u32, height: u32, frame: &LineFrame) -> Result<State> {
         let mut state = State::new(width, height)?;
         let mut cursor = Cursor::default();
         for (index, (v, _)) in lines.iter().enumerate() {
             let rows: Vec<(usize, &RowPlan)> = plan.iter().enumerate().filter(|(_, r)| r.line == index).collect();
             let (Some(first), Some(last)) = (rows.first(), rows.last()) else { continue };
-            let glyphs = self.line_glyphs(v, first.1.start, (last.1.end - first.1.start) as usize)?;
+            let glyphs = frame.glyphs(self, v, first.1.start, last.1.end)?;
             for (row, r) in &rows {
                 let mut col = 0u32;
                 let mut prev_col: Option<u32> = None;

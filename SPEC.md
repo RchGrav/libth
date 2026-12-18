@@ -2741,3 +2741,19 @@ When a closed run has no changes to the archive length, index roots,
 observation ordinal or time, a final commit flushes storage and retains the
 last commit locator. This saves 120 bytes per redundant close. The size
 test with one empty logical span now writes 840 bytes instead of 960.
+
+### A47. Playing a logical edit one glyph at a time
+
+A single read can append a whole line. Showing the edit in one step hid
+the intermediate text even at 0.001×. Keep the version intervals in A19.
+Within each interval, compare the old and new styled glyphs, excluding
+their common prefix and suffix. Spread the inserted glyphs evenly across
+the interval. Each replaces one removed glyph while any remain. Retain
+the old suffix and reflow the visible text at the playback width. A visible
+cursor follows the inserted glyphs. At the interval end use the complete
+version, including its recorded cursor and line ending.
+
+This is a display rule. It adds no bytes to the recording. A cut, search
+result or reference still identifies a complete version. Timing within
+an edit is reconstructed. A version alone cannot recover the order of
+disjoint writes that were already combined during capture.

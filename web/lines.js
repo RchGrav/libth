@@ -107,6 +107,7 @@ const thLines = () => {
             this.combined = new Map();
             this.cache = new Map();
             this.shown = -1;
+            this.partial = 0;
             this.all = true;
             this.f = null;
             this.resize(80, 25);
@@ -119,6 +120,7 @@ const thLines = () => {
             this.height = rows;
             this.rows = new Uint8Array(rows); // the rows to draw again: see `all`
             this.shown = -1;
+            this.partial = 0;
         }
 
         // The widest line in the recording, in columns (at least 1). Used
@@ -174,12 +176,16 @@ const thLines = () => {
         // the part of the beat's edits that the time has reached, as
         // web/reader.js spreads a beat's moves; without it, the whole beat
         // (src/played.rs, played_cut).
-        count(seconds, smooth) {
+        progress(seconds, smooth) {
             const ns = Math.max(0, seconds) * 1e9, beat = this.beat(ns);
             const hi = lower(this.at, beat + BEAT_NS);
             if (!smooth) return hi;
             const lo = lower(this.at, beat, 0, hi);
-            return lo + Math.floor((ns - beat) / BEAT_NS * (hi - lo));
+            return lo + (ns - beat) / BEAT_NS * (hi - lo);
+        }
+
+        count(seconds, smooth) {
+            return Math.floor(this.progress(seconds, smooth));
         }
 
         // Line `line` after the first `n` edits: its glyphs, styles and cursor.
@@ -228,7 +234,18 @@ const thLines = () => {
         }
 
         // The screen after the first `n` edits.
-        layout(n) {
+        layout(n, partial = 0) {
+            // Keep the full versions in the cache even when seeking backwards.
+            const edit = partial ? this.edits[n - 1] : null;
+            let preview;
+            if (edit) {
+                const prev = this.content(edit.line, n - 1);
+                const overlay = key => replace(prev[key].slice(), edit.start,
+                    Math.min(edit.removed, partial), edit[key].subarray(0, partial));
+                preview = {glyphs: overlay('glyphs'), styles: overlay('styles'),
+                    cursor: edit.cursor ? edit.start + partial + 1 : 0};
+            }
+            const content = line => edit && edit.line === line ? preview : this.content(line, n);
             const COLS = this.cols, ROWS = this.height;
             const f = {rows: ROWS, cols: COLS, active: 0, row: 0, col: 0, flags: 0, extra: new Uint8Array(0),
                 s: [0, 1].map(() => Array.from({length: LAYERS}, () => new Uint32Array(ROWS * COLS)))};
@@ -237,10 +254,12 @@ const thLines = () => {
             let line = this.shown < 0 ? 0 : lower(this.begun, n);
             for (let i = Math.min(this.shown, n); i >= 0 && i < Math.max(this.shown, n); i++)
                 line = Math.min(line, this.edits[i].line);
+            if (this.partial) line = Math.min(line, this.edits[this.shown - 1].line);
+            if (edit) line = Math.min(line, edit.line);
             const rows = this.plan;
             while (rows.length && rows.at(-1).line >= line) rows.pop();
             for (const end = lower(this.begun, n); line < end; line++) {
-                const c = this.content(line, n), starts = this.rowStarts(c.glyphs);
+                const c = content(line), starts = this.rowStarts(c.glyphs);
                 starts.forEach((start, i) => rows.push({line, start,
                     end: starts[i + 1] ?? c.glyphs.length, last: i + 1 === starts.length}));
             }
@@ -248,7 +267,7 @@ const thLines = () => {
             const a = this.anchor;
             const pos = a ? rows.findLastIndex(r => r.line === a.line && r.start <= a.start) : -1;
             this.top = pos < 0 ? this.max : Math.min(pos, this.max);
-            const plan = rows.slice(this.top, this.top + ROWS).map(r => ({...r, c: this.content(r.line, n)}));
+            const plan = rows.slice(this.top, this.top + ROWS).map(r => ({...r, c: content(r.line)}));
             const lines = [...new Set(plan.map(r => r.c))].reverse();
             // The cursor is the last one found on screen, newest line first,
             // as the archive reader finds it.
@@ -293,11 +312,14 @@ const thLines = () => {
 
         // Shows the lines at `seconds` after the recording began, in `this.f`.
         show(seconds, smooth) {
-            const n = this.count(seconds, smooth);
-            if (n !== this.shown || this.dirty) {
+            const pos = this.progress(seconds, smooth), n = Math.floor(pos);
+            const partial = Math.floor((pos - n) * (this.edits[n]?.glyphs.length ?? 0));
+            const shown = n + (partial ? 1 : 0);
+            if (shown !== this.shown || partial !== this.partial || this.dirty) {
                 this.dirty = false;
-                this.f = this.layout(n);
-                this.shown = n;
+                this.f = this.layout(shown, partial);
+                this.shown = shown;
+                this.partial = partial;
                 this.all = true;
             }
             return this.f;
