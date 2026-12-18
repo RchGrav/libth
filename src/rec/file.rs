@@ -408,7 +408,7 @@ impl Recording {
         Ok(self.chunk(start).ok_or(Error::NotFound)?.glyphs())
     }
 
-    fn fetch(&mut self, start_ns: u64) -> Result<()> {
+    pub(super) fn fetch(&mut self, start_ns: u64) -> Result<()> {
         if self.chunk(start_ns).is_some() {
             return Ok(());
         }

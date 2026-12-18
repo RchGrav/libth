@@ -38,9 +38,9 @@
         return v*v*v*p0 + 3*v*u*(v*b+u*c) + u*u*u*p1;
     }
 
-    function fromBeats(initState, beats) {
+    function fromBeats(initState, beats, previous) {
         const init = cloneState(initState), state = cloneState(init), knots = [];
-        let action = -Infinity;
+        let action = -Infinity, prior;
         function add(t, ctrl) {
             knots.push({t, ctrl, action, x:state.x+.5, y:state.y+.5, mx:0, my:0, held:state.held, mods:state.mods});
         }
@@ -76,15 +76,50 @@
                     x=bezier(u,h,x,k.mx,next.x,next.mx);
                     y=bezier(u,h,y,k.my,next.y,next.my);
                 }
+                let lastCtrl=k.ctrl, sinceDiscreteSec=t-k.action;
+                if (init.valid && previous && k.action===-Infinity) {
+                    prior ??= previous();
+                    if (!lastCtrl) lastCtrl=prior.ctrl;
+                    sinceDiscreteSec=t+prior.age;
+                }
                 return {
                     valid:true, x, y, col:Math.floor(x), row:Math.floor(y),
-                    held:k.held, mods:k.mods, lastCtrl:k.ctrl, sinceDiscreteSec:t-k.action,
+                    held:k.held, mods:k.mods, lastCtrl, sinceDiscreteSec,
                 };
             },
         };
     }
 
-    function fromSliceMoves(initState, RdClass, skipOp, raw, start, end) {
+    // A button action in beat 239 takes effect at the next slice.
+    // Only read the control bytes. A cold seek has no prior display state.
+    function previous(rec,index,slice,RdClass,keyframe,skipOp) {
+        const start = slice ? index : rec.starts[rec.starts.indexOf(index)-1];
+        const result = {ctrl:0, age:Infinity};
+        if (start===undefined) return result;
+        const c=rec.chunk(start), i=slice?slice-1:c.offsets.length-1;
+        const rd=new RdClass(c.raw,c.offsets[i],c.offsets[i+1]??c.bodyLength);
+        keyframe(rd,null,true);
+        const elapsed=(index-start)/1e9+(slice-i)*15;
+        let beat=0;
+        while (rd.i<rd.end) {
+            const op=rd.byte();
+            if (op===243) break;
+            if (op===224) beat++;
+            else if (op===225) beat+=rd.var();
+            else {
+                if (op===248 && (beat+1)*BEAT_SEC<=elapsed) {
+                    const pos=rd.i, ctrls=rd.take(rd.var());
+                    rd.i=pos;
+                    result.ctrl=ctrls.at(-1);
+                    if (ctrls.some(c=>!isMotion(c))) result.age=elapsed-(beat+1)*BEAT_SEC;
+                }
+                skipOp(rd,op);
+            }
+        }
+        return result;
+    }
+
+    function fromSliceMoves(initState, RdClass, skipOp, raw, start, end, rec, keyframe) {
         const rd = new RdClass(raw, start, end);
         const state = cloneState(initState);
         let beat = 0;
@@ -102,7 +137,8 @@
                 } else beats.push([beat, evs]);
             } else skipOp(rd, op);
         }
-        return fromBeats(initState, beats);
+        const index=rec?.index, slice=rec?.slice;
+        return fromBeats(initState, beats, rec && (()=>previous(rec,index,slice,RdClass,keyframe,skipOp)));
     }
 
     Object.assign(mouse,{emptySample,fromBeats,fromSliceMoves});

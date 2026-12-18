@@ -107,11 +107,48 @@ impl MouseSlice {
     /// Scans a slice's raw move stream (starting immediately after its keyframe)
     /// and extracts all `OP_MOUSE` blocks to construct `MouseSlice`.
     pub fn from_slice_moves(init: MouseState, slice_moves: &[u8]) -> Result<Self> {
-        let mut rd = Rd::new(slice_moves);
         let mut state = init;
-        let mut beat = 0u32;
         let mut beats: Vec<(u32, Vec<MouseStep>)> = Vec::new();
+        Self::walk(Rd::new(slice_moves), |beat, rd| {
+            let evs = decode_beat(rd, &mut state)?;
+            if let Some((last_b, last_evs)) = beats.last_mut() {
+                if *last_b == beat {
+                    last_evs.extend_from_slice(&evs);
+                    return Ok(());
+                }
+            }
+            beats.push((beat, evs));
+            Ok(())
+        })?;
+        Ok(Self::from_beats(init, &beats))
+    }
 
+    /// Checkpoints preserve held buttons but omit the age of a click.
+    /// Recover recent controls without replaying the preceding screen.
+    pub(crate) fn prior(bytes: &[u8], elapsed: u64) -> Result<(u8, f64)> {
+        let mut rd = Rd::new(bytes);
+        crate::rec::frame::Frame::skip(&mut rd)?;
+        let mut prior = (0, f64::INFINITY);
+        Self::walk(rd, |beat, rd| {
+            let start = rd.i;
+            super::skip_beat(rd)?;
+            let mut packet = Rd::new(&rd.b[start..rd.i]);
+            let n = packet.var32()? as usize;
+            let ctrls = packet.take(n)?;
+            let end = (u64::from(beat) + 1) * crate::BEAT_NS;
+            if end <= elapsed {
+                prior.0 = ctrls[n - 1];
+                if ctrls.iter().any(|&c| !ctrl_is_motion(c)) {
+                    prior.1 = (elapsed - end) as f64 / 1e9;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(prior)
+    }
+
+    fn walk(mut rd: Rd<'_>, mut visit: impl FnMut(u32, &mut Rd<'_>) -> Result<()>) -> Result<()> {
+        let mut beat = 0u32;
         while !rd.end() {
             let op = rd.byte()?;
             match op {
@@ -123,16 +160,7 @@ impl MouseSlice {
                     let delta = rd.var32()?;
                     beat = beat.checked_add(delta).ok_or(Error::Corrupt)?;
                 }
-                OP_MOUSE => {
-                    let evs = decode_beat(&mut rd, &mut state)?;
-                    if let Some((last_b, last_evs)) = beats.last_mut() {
-                        if *last_b == beat {
-                            last_evs.extend_from_slice(&evs);
-                            continue;
-                        }
-                    }
-                    beats.push((beat, evs));
-                }
+                OP_MOUSE => visit(beat, &mut rd)?,
                 OP_ONE => {}
                 OP_DEFINE | OP_EXTRA | OP_BITMAP_GS => {
                     let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
@@ -156,7 +184,7 @@ impl MouseSlice {
                 _ => {}
             }
         }
-        Ok(Self::from_beats(init, &beats))
+        Ok(())
     }
 
     pub const fn init_state(&self) -> MouseState {

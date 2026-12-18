@@ -33,6 +33,7 @@ struct SliceState {
     marks: Vec<BeatMark>,
     notes: Vec<Note>,
     mouse: MouseSlice,
+    prior_mouse: Option<(u8, f64)>,
 }
 
 /// Stateful playback cursor over a `Recording`.
@@ -95,7 +96,7 @@ impl Playhead {
             self.state = None;
             return Err(e);
         }
-        let s = self.state.as_ref().expect("set by seek_inner");
+        let s = self.state.as_mut().expect("set by seek_inner");
         if time_ns < s.chunk_start {
             return Ok(MouseSample::default());
         }
@@ -103,7 +104,17 @@ impl Playhead {
         let beat = time_ns.saturating_sub(slice_ns) / BEAT_NS;
         let part = if (time_ns - slice_ns).is_multiple_of(BEAT_NS) { 0.0 } else { rec.beat_fraction(s.chunk_start, time_ns) };
         let offset_sec = (beat as f64 + part) * super::mouse::spline::BEAT_SEC;
-        Ok(s.mouse.at(offset_sec))
+        let mut sample = s.mouse.at(offset_sec);
+        if s.mouse.init_state().valid && !sample.since_discrete_sec.is_finite() {
+            if s.prior_mouse.is_none() {
+                s.prior_mouse = Some(previous_mouse(rec, s.chunk_start, slice_ns)?);
+            }
+            if let Some((ctrl, age)) = s.prior_mouse {
+                sample.since_discrete_sec = age + offset_sec;
+                if sample.last_ctrl == 0 { sample.last_ctrl = ctrl; }
+            }
+        }
+        Ok(sample)
     }
 
     /// Seeks to the beat containing `time_ns` and stops after exactly
@@ -241,6 +252,7 @@ impl Playhead {
             marks: vec![mark0],
             notes: Vec::new(),
             mouse,
+            prior_mouse: None,
         });
         Ok(())
     }
@@ -375,4 +387,22 @@ fn to(state: &mut SliceState, chunk: &Chunk, target_beat: i32, sub: SubBeat) -> 
             state.rd_pos = rd.i;
         }
     }
+}
+
+// A click at the end of the previous slice takes effect exactly here.
+// Use the same lookup on a cold seek and when playing across the seam.
+fn previous_mouse(rec: &mut Recording, current: u64, at: u64) -> Result<(u8, f64)> {
+    let start = if current < at { current } else {
+        let Some(ns) = rec.starts().into_iter().rfind(|&ns| ns < at) else {
+            return Ok((0, f64::INFINITY));
+        };
+        rec.fetch(ns)?;
+        ns
+    };
+    let c = rec.chunk(start).ok_or(Error::NotFound)?;
+    let slice_ns = u64::from(SLICE_BEATS) * BEAT_NS;
+    let slice = ((at - start - 1) / slice_ns).min(c.slices() as u64 - 1);
+    let prior = MouseSlice::prior(c.slice_record(slice as usize), at - start - slice * slice_ns);
+    if start != current { rec.fetch(current)?; }
+    prior
 }

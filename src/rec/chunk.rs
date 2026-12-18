@@ -379,6 +379,10 @@ impl Chunk {
         Ok((f, rd.i))
     }
 
+    pub(super) fn slice_record(&self, slice: usize) -> &[u8] {
+        &self.slice_bytes(slice)[self.offsets[slice] as usize..]
+    }
+
     pub(crate) fn slice_bytes(&self, slice: usize) -> &[u8] {
         let end = self.offsets.get(slice + 1).map_or(self.body_len, |&o| o as usize);
         &self.raw[..end]

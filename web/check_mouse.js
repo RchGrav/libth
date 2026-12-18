@@ -166,6 +166,9 @@ function runParityAgainstHtml(htmlPath, wantPath) {
     const rec = new Recording([...blocks.keys()].sort((a, b) => a - b), start => blocks.get(start));
     const want = JSON.parse(fs.readFileSync(wantPath, 'utf8'));
     rec.show(240/16,true);
+    const action = rec.mouseSlice.at(0);
+    assert.strictEqual(action.lastCtrl,16);
+    assert.strictEqual(action.sinceDiscreteSec,0);
     const seam = rec.mouseSlice.at(.5/16);
     assert(Math.abs(seam.x - 127/6) < 1e-10);
     assert(Math.abs(seam.y - 307/24) < 1e-10);

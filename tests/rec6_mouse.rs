@@ -374,7 +374,7 @@ fn rust_and_js_spline_trajectory_parity() {
     fr.recorder().mouse(origin + 5 * BEAT_NS, 0x08, 18, 10).unwrap();
     fr.recorder().mouse(origin + 6 * BEAT_NS, 0x08, 22, 12).unwrap();
     // Resume after an idle hold. Drag continuously across the slice boundary.
-    fr.recorder().mouse(origin + 239 * BEAT_NS, 0x08, 20, 12).unwrap();
+    fr.recorder().mouse(origin + 239 * BEAT_NS, 0x10, 20, 12).unwrap();
     fr.recorder().mouse(origin + 240 * BEAT_NS, 0x08, 22, 13).unwrap();
     fr.recorder().mouse(origin + 242 * BEAT_NS, 0x08, 24, 13).unwrap();
     fr.recorder().mouse(origin + 243 * BEAT_NS, 0x90, 24, 13).unwrap();
@@ -397,7 +397,10 @@ fn rust_and_js_spline_trajectory_parity() {
     fs::write(&html, &page).unwrap();
 
     let mut ph = Playhead::default();
-    let mut times_ns: Vec<u64> = Vec::new();
+    let seam = origin + 240 * BEAT_NS;
+    let sample = ph.mouse_at(&mut rec, seam).unwrap();
+    assert_eq!((sample.last_ctrl, sample.held, sample.since_discrete_sec), (0x10, HELD_LEFT, 0.0));
+    let mut times_ns = vec![seam, seam - 1, seam + 1];
     // Dense sub-millisecond (0.0001x) steps across beats 0..7 and slice boundary 239..246
     for step in 0..220u64 {
         times_ns.push(origin + step * 2_137_000);
