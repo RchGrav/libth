@@ -103,6 +103,39 @@ const thChunk = (inflate, LAYERS, MAX_CELLS) => {
 
     // One chunk record: 32 bytes of lead-in, then the body and its trailer.
     const BLANK_VISIBLE_ATTR = 16 | 64 | (7 << 8);
+    // Restore the original move addresses before applying slice and history offsets.
+    function overwriteBody(bytes) {
+        const rd = new Rd(bytes, 0, bytes.length);
+        const size = rd.var();
+        if (size <= bytes.length || size > Math.min(2 ** 30, bytes.length * 128 + 65536))
+            throw bad('overwrite size');
+        const out = new Uint8Array(size);
+        let at = 0;
+        for (;;) {
+            const n = rd.var();
+            if (n > size - at) throw bad('overwrite prefix');
+            out.set(rd.take(n), at);
+            at += n;
+            if (rd.i === rd.end) {
+                if (at !== size) throw bad('overwrite end');
+                return out;
+            }
+            const count = rd.var(), period = rd.var();
+            if (!n || count < 4 || count > (size - at) / 4 || !period || period > count)
+                throw bad('overwrite run');
+            const deltas = rd.take(period);
+            let glyph = out[at - 1];
+            for (let i = 0; i < count; i++) {
+                glyph ^= deltas[i % period];
+                if (glyph >= 224) throw bad('overwrite glyph');
+                out[at++] = 226;
+                out[at++] = 0;
+                out[at++] = 1;
+                out[at++] = glyph;
+            }
+        }
+    }
+
     function parseChunk(rec) {
         const magic = rec.length >= 4 ? utf8.decode(rec.subarray(0, 4)) : '';
         if (rec.length < 32 || magic !== 'THK6') throw bad('chunk');
@@ -112,10 +145,10 @@ const thChunk = (inflate, LAYERS, MAX_CELLS) => {
         const base = rec[20] === 255 ? null : {ns: view.getBigUint64(12, true), slice: rec[20]};
         const map = view.getUint16(21, true), rawLength = view.getUint32(23, true);
         const data = rec.subarray(32, 32 + view.getUint32(28, true));
-        const raw = rec[27] === 1 ? inflate(data) : rec[27] === 0 ? data : null;
+        let raw = rec[27] === 1 ? inflate(data) : rec[27] === 0 ? data : null;
         if (!raw || raw.length !== rawLength || rawLength < 4) throw bad('chunk');
         const end = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-        const bodyLength = rawLength - 4 - end.getUint32(rawLength - 4, true);
+        let bodyLength = rawLength - 4 - end.getUint32(rawLength - 4, true);
         if (bodyLength < 0) throw bad('trailer');
         const t = new Rd(raw, bodyLength, rawLength - 4);
         // Number 0 is the empty cell; 1 to 95 are ASCII 0x20 to 0x7e.
@@ -123,7 +156,12 @@ const thChunk = (inflate, LAYERS, MAX_CELLS) => {
         for (let c = 0x20; c < 0x7f; c++) glyphs.push(String.fromCharCode(c));
         for (let n = t.var(); n > 0; n--) glyphs.push(utf8.decode(t.take(t.var())));
         const offsets = [];
-        for (let n = t.byte(); n > 0; n--) {
+        const slices = t.byte();
+        if (slices & 128) {
+            raw = overwriteBody(raw.subarray(0, bodyLength));
+            bodyLength = raw.length;
+        }
+        for (let n = slices & 127; n > 0; n--) {
             const offset = end.getUint32(t.i, true);
             t.take(4);
             if (offset > bodyLength) throw bad('trailer');

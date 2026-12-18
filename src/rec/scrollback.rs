@@ -24,7 +24,8 @@ use crate::{Error, Result, BEAT_NS};
 /// Scans a chunk's raw move body and extracts all `OP_SCROLL` events (both
 /// explicit top-level scrolls and `MotionStage`-inferred scrolls inside `OP_ONE`).
 /// Also records screen-switch markers (`k == 0`) so launch boundaries are exact.
-pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) -> ScrollIndex {
+pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32],
+    mut runs: Option<&mut super::chunk::overwrites::Overwrites>) -> ScrollIndex {
     let mut entries = Vec::new();
     for (slice, &off) in offsets.iter().enumerate() {
         let end = offsets.get(slice + 1).map_or(body.len(), |&o| o as usize);
@@ -176,6 +177,9 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32]) ->
                     }
                 }
                 0..=223 | OP_NEXT_ROW | OP_BELL | OP_BLANK => {
+                    if op < 224 && rd.b.get(rd.i) == Some(&OP_MOVE) {
+                        if let Some(runs) = &mut runs { runs.observe(body, pos); }
+                    }
                     if !inside {
                         move_idx = move_idx.saturating_add(1);
                     }

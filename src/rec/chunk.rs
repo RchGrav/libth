@@ -12,6 +12,7 @@
 //!
 //! While nothing changes, nothing is written: no slice, no chunk.
 
+pub(super) mod overwrites;
 mod widths;
 use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
@@ -45,10 +46,14 @@ const MAX_RAW: usize = 1 << 30;
 /// not compressed.
 pub(crate) fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], map: u16, glyphs: &Glyphs) -> Result<Vec<u8>> {
     #[cfg(not(target_arch = "wasm32"))]
-    let scroll_bytes = scan_chunk_scrolls(start_ns, &body, offsets).encode();
+    let (scroll_bytes, mut raw, flag) = {
+        let mut runs = overwrites::Overwrites::default();
+        let index = scan_chunk_scrolls(start_ns, &body, offsets, Some(&mut runs)).encode();
+        let (raw, flag) = runs.finish(body);
+        (index, raw, flag)
+    };
     #[cfg(target_arch = "wasm32")]
-    let scroll_bytes: Vec<u8> = vec![0];
-    let mut raw = body;
+    let (scroll_bytes, mut raw, flag) = (vec![0u8], body, 0);
     let body_len = raw.len();
     put_var(&mut raw, u64::from(glyphs.len() - FIRST_DEFINED));
     for id in FIRST_DEFINED..glyphs.len() {
@@ -56,7 +61,7 @@ pub(crate) fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offset
         put_var(&mut raw, t.len() as u64);
         raw.extend_from_slice(t);
     }
-    raw.push(offsets.len() as u8);
+    raw.push(offsets.len() as u8 | flag);
     for off in offsets {
         raw.extend_from_slice(&off.to_le_bytes());
     }
@@ -200,7 +205,12 @@ impl Chunk {
             let n = usize::try_from(t.var()?).map_err(|_| Error::Corrupt)?;
             glyphs.define(t.take(n)?)?;
         }
-        let n = usize::from(t.byte()?);
+        let slices = t.byte()?;
+        let expanded = if slices & overwrites::FLAG != 0 {
+            Some(overwrites::expand(&raw[..body_len])?)
+        } else { None };
+        let body_len = expanded.as_ref().map_or(body_len, Vec::len);
+        let n = usize::from(slices & !overwrites::FLAG);
         if n == 0 || n > CHUNK_SLICES {
             return Err(Error::Corrupt);
         }
@@ -226,7 +236,7 @@ impl Chunk {
                 version,
                 start_ns,
                 base,
-                raw,
+                raw: expanded.unwrap_or(raw),
                 body_len,
                 offsets,
                 map,
@@ -283,7 +293,7 @@ impl Chunk {
         body.truncate(cut);
         let body_len = body.len();
         #[cfg(not(target_arch = "wasm32"))]
-        let scrolls = scan_chunk_scrolls(start_ns, &body, &offsets);
+        let scrolls = scan_chunk_scrolls(start_ns, &body, &offsets, None);
         Ok(Chunk {
             version: 6,
             start_ns,
