@@ -3,14 +3,12 @@
 
 use crate::btree::{Tree as Index, TREE_LOGICAL_LINES};
 use crate::cell::{Cell, Cursor, RowMeta, ROW_HARD_LF, ROW_OPEN, ROW_SOFT_WRAP};
-use crate::component::SIDECAR_SLAB;
 use crate::gop::SpanRecord;
 use crate::io::Storage;
 use crate::played::{Cut, LineFrame};
 use crate::reader::Reader;
-use crate::record::FILE_HEADER_LEN;
 use crate::state::{check_geometry, State};
-use crate::text::{decode_entry, row_starts, Entry, Glyph, GlyphMeta, LeafRecord, LineVersion, NO_CURSOR};
+use crate::text::{row_starts, Entry, Glyph, GlyphMeta, LeafRecord, LineVersion, NO_CURSOR};
 use crate::{Error, Result};
 
 /// What a parent says of a child, checked when the child is read (§16.6).
@@ -39,12 +37,7 @@ impl<S: Storage> Reader<S> {
     /// The sidecar entry `slab_ref` names; `bound` is where the record that
     /// named it is (§16.1).
     pub(crate) fn entry(&mut self, slab_ref: u64, bound: u64) -> Result<Entry> {
-        let at = slab_ref >> 16;
-        if !(FILE_HEADER_LEN..bound).contains(&at) {
-            return Err(Error::Corrupt);
-        }
-        let slab = self.components.read(&self.io, at, bound, SIDECAR_SLAB)?;
-        decode_entry(&slab, (slab_ref & 0xffff) as usize, at)
+        self.components.entry(&self.io, slab_ref, bound)
     }
 
     /// The first and the last line the archive holds, by id. (Filled in:
@@ -200,8 +193,7 @@ impl<S: Storage> Reader<S> {
         }
     }
 
-    /// The width and style of every glyph of a version. No text is read:
-    /// a leaf's slab entry holds them (§7.3).
+    /// The width and style of every glyph of a version.
     pub fn line_metas(&mut self, v: &LineVersion) -> Result<Vec<GlyphMeta>> {
         let mut out = Vec::new();
         if v.text_root != 0 {
@@ -225,8 +217,13 @@ impl<S: Storage> Reader<S> {
         self.visit(v.text_root, end, any, start, start.saturating_add(max as u64), &mut |me, l, slab_at, a, b| {
             let skip: u64 = l.glyphs[..a].iter().map(|g| g.len as u64).sum();
             let len: u64 = l.glyphs[a..b].iter().map(|g| g.len as u64).sum();
-            let from = l.byte_offset.checked_add(skip).ok_or(Error::Corrupt)?;
-            let text = me.components.read_range(&me.io, l.text_component, slab_at, from, len)?;
+            let external;
+            let text = if l.text_component == 0 {
+                l.text.get(skip as usize..(skip + len) as usize).ok_or(Error::Corrupt)?
+            } else {
+                external = me.components.read_range(&me.io, l.text_component, slab_at, skip, len)?;
+                &external
+            };
             let mut at = 0;
             for g in &l.glyphs[a..b] {
                 let slice = text.get(at..at + g.len as usize).ok_or(Error::Corrupt)?;
@@ -247,7 +244,11 @@ impl<S: Storage> Reader<S> {
         if v.text_root != 0 {
             let root = Expect { height: None, glyphs: None, bytes: None };
             self.visit(v.text_root, self.end, root, 0, u64::MAX, &mut |me, leaf, slab, _, _| {
-                let bytes = me.components.read_range(&me.io, leaf.text_component, slab, leaf.byte_offset, leaf.byte_length as u64)?;
+                let bytes = if leaf.text_component == 0 {
+                    leaf.text.clone()
+                } else {
+                    me.components.read_range(&me.io, leaf.text_component, slab, 0, leaf.byte_length as u64)?
+                };
                 std::str::from_utf8(&bytes).map_err(|_| Error::Corrupt)?;
                 out.extend(bytes);
                 Ok(())

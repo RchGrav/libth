@@ -2,7 +2,7 @@
 //! hyperlinks, and the flush that writes them (§7.3, §12.4, §13.2).
 //!
 //! A version is held in memory until the next commit, then written: the
-//! text bytes first, then slabs of leaves, of nodes by height, and of
+//! text changes first, then nodes by height, followed by ordered
 //! versions, so that every reference points back to something already in
 //! the file (§12.4, §16.1); then each version goes into both line indexes.
 
@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use crate::btree::{Entry, Tree as Index, TreeWriter, TREE_CATALOG, TREE_LOGICAL_LINES, TREE_TEXT_TIMELINE};
 use crate::commit::Commit;
-use crate::component::{write_component, ComponentReader, PAGE_SIZE, SIDECAR_SLAB, TEXT_BYTES, THEME};
+use crate::component::{write_component, ComponentReader, THEME};
 use crate::gop::{SpanRecord, REPR_LOGICAL, STILL_OPEN};
 use crate::io::Storage;
-use crate::record::{RecordWriter, KIND_SPAN};
-use crate::text::{decode_entry, edit, encode_hyperlink, encode_leaf, encode_node, GlyphRef, Leaf, LineVersion, Node, Tree, ENDING_LAYOUT_BREAK, ENDING_OPEN, ENDING_RUN_EOF, MAX_HEIGHT, NO_CURSOR, SOURCE_PTY};
+use crate::record::{KIND_SPAN};
+use crate::text::{edit, GlyphRef, Leaf, LineVersion, Node, Tree, ENDING_LAYOUT_BREAK, ENDING_OPEN, ENDING_RUN_EOF, MAX_HEIGHT, NO_CURSOR, SOURCE_PTY};
 use crate::writer::{Writer, OBJECT_SPAN};
 use crate::{Error, Result};
 
@@ -100,12 +100,11 @@ impl LineBook {
                 let bytes = components.read(io, e.target, end, THEME)?;
                 book.themes.insert(bytes.to_vec(), id);
                 book.next_theme = book.next_theme.max(id + 1);
+            } else if let crate::text::Entry::Hyperlink { id_param, uri, .. } = components.entry(io, e.target, end)? {
+                book.links.insert((id_param, uri), id);
+                book.next_link = book.next_link.max(id + 1);
             } else {
-                let slab = components.read(io, e.target >> 16, end, SIDECAR_SLAB)?;
-                if let crate::text::Entry::Hyperlink { id_param, uri, .. } = decode_entry(&slab, (e.target & 0xffff) as usize, e.target >> 16)? {
-                    book.links.insert((id_param, uri), id);
-                    book.next_link = book.next_link.max(id + 1);
-                }
+                return Err(Error::Corrupt);
             }
         }
         Ok(book)
@@ -116,76 +115,20 @@ impl LineBook {
     }
 }
 
-/// Entries packed into one slab, and what each one is, so that its
-/// reference can be handed out once the slab is written.
-#[derive(Default)]
-struct Slab {
-    buf: Vec<u8>,
-    items: Vec<(usize, Item)>,
-}
-
-enum Item {
-    Leaf(Arc<Leaf>),
-    Node(Arc<Node>),
-    Version(usize),
-    Link(u32),
-}
-
-struct Packer<'a> {
-    io: &'a mut dyn Storage,
-    records: &'a mut RecordWriter,
-    level: i32,
-    slab: Slab,
-    version_refs: Vec<u64>,
-    link_refs: Vec<(u32, u64)>,
-}
-
-impl Packer<'_> {
-    fn put(&mut self, entry: Vec<u8>, item: Item) -> Result<()> {
-        if self.slab.buf.len() + entry.len() > PAGE_SIZE {
-            self.close()?;
-        }
-        self.slab.items.push((self.slab.buf.len(), item));
-        self.slab.buf.extend_from_slice(&entry);
-        Ok(())
-    }
-
-    /// Writes the slab and gives each entry in it its `slab_ref` (§5.1).
-    fn close(&mut self) -> Result<()> {
-        if self.slab.buf.is_empty() {
-            return Ok(());
-        }
-        let at = write_component(self.io, self.records, SIDECAR_SLAB, &self.slab.buf, self.level)?;
-        if at >= 1 << 48 {
-            return Err(Error::BudgetExceeded); // a slab_ref holds 48 bits of offset
-        }
-        for (intra, item) in std::mem::take(&mut self.slab).items {
-            let r = (at << 16) | intra as u64;
-            match item {
-                Item::Leaf(l) => l.slab_ref.store(r),
-                Item::Node(n) => n.slab_ref.store(r),
-                Item::Version(i) => self.version_refs[i] = r,
-                Item::Link(id) => self.link_refs.push((id, r)),
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The parts of `t` not yet written, leaves and nodes, each once.
-fn collect(t: &Tree, seen: &mut HashSet<usize>, leaves: &mut Vec<Arc<Leaf>>, nodes: &mut [Vec<Arc<Node>>]) {
+fn collect(t: &Tree, line: u64, seen: &mut HashSet<usize>, leaves: &mut Vec<(u64, Arc<Leaf>)>, nodes: &mut [Vec<Arc<Node>>]) {
     if t.slab_ref() != 0 {
         return; // written before, with all below it
     }
     match t {
         Tree::Leaf(l) => {
             if seen.insert(Arc::as_ptr(l) as usize) {
-                leaves.push(l.clone());
+                leaves.push((line, l.clone()));
             }
         }
         Tree::Node(n) => {
             if seen.insert(Arc::as_ptr(n) as usize) {
-                n.children.iter().for_each(|c| collect(c, seen, leaves, nodes));
+                n.children.iter().for_each(|c| collect(c, 0, seen, leaves, nodes));
                 nodes[n.height as usize].push(n.clone());
             }
         }
@@ -388,60 +331,32 @@ impl<S: Storage> Writer<S> {
         let (mut seen, mut leaves, mut nodes) = (HashSet::new(), Vec::new(), vec![Vec::new(); MAX_HEIGHT as usize + 1]);
         for p in &pending {
             if let Some(root) = &p.root {
-                collect(root, &mut seen, &mut leaves, &mut nodes);
+                collect(root, p.v.line_id, &mut seen, &mut leaves, &mut nodes);
             }
         }
-        let level = self.cfg.zstd_level;
-        let mut bytes = Vec::new();
-        let mut starts = Vec::with_capacity(leaves.len());
-        for l in &leaves {
-            starts.push(bytes.len() as u64);
-            bytes.extend_from_slice(&l.text);
-        }
-        let text_at = if bytes.is_empty() { 0 } else { write_component(&mut self.io, &mut self.records, TEXT_BYTES, &bytes, level)? };
-        let mut p = Packer { io: &mut self.io, records: &mut self.records, level, slab: Slab::default(), version_refs: vec![0; pending.len()], link_refs: Vec::new() };
-        for (id, id_param, uri) in std::mem::take(&mut self.book.pending_links) {
-            let mut e = Vec::new();
-            encode_hyperlink(id, &id_param, &uri, &mut e);
-            p.put(e, Item::Link(id))?;
-        }
-        for (l, start) in leaves.iter().zip(starts) {
-            let mut e = Vec::new();
-            encode_leaf(l, text_at, start, &mut e);
-            p.put(e, Item::Leaf(l.clone()))?;
-        }
-        // Every entry names only records written before its own slab (§16.1),
-        // so leaves close first, then each non-empty node height, then versions.
-        p.close()?;
+        let mut blocks = crate::logical_write::Blocks {
+            io: &mut self.io, records: &mut self.records, level: self.cfg.zstd_level,
+        };
+        let links = std::mem::take(&mut self.book.pending_links);
+        let link_refs = blocks.links(&links)?;
+        blocks.leaves(&leaves)?;
         for height in nodes.iter().skip(1) {
-            if height.is_empty() {
-                continue;
-            }
-            for n in height {
-                let mut e = Vec::new();
-                encode_node(n, &mut e);
-                p.put(e, Item::Node(n.clone()))?;
-            }
-            p.close()?;
+            blocks.nodes(height)?;
         }
         let mut versions = Vec::with_capacity(pending.len());
-        for (i, mut item) in pending.into_iter().enumerate() {
+        for mut item in pending {
             self.ordinal += 1;
             item.v.ordinal = self.ordinal;
             item.v.text_root = item.root.as_ref().map_or(0, Tree::slab_ref);
-            let mut e = Vec::with_capacity(crate::text::LINE_VERSION_LEN);
-            item.v.encode(&mut e);
-            p.put(e, Item::Version(i))?;
             versions.push(item.v);
         }
-        p.close()?;
-        let (version_refs, link_refs) = (p.version_refs, p.link_refs);
+        let version_refs = blocks.versions(&versions)?;
         let end = self.committed_end;
         for (v, r) in versions.iter().zip(version_refs) {
             self.book.logical.insert(&self.io, end, Entry { key: (v.line_id, v.version), target: r, aux: v.observed_ns })?;
             self.book.text.insert(&self.io, end, Entry { key: (v.observed_ns, v.ordinal), target: r, aux: v.line_id })?;
         }
-        for (id, r) in link_refs {
+        for ((id, _, _), r) in links.into_iter().zip(link_refs) {
             self.catalog.insert(&self.io, end, Entry { key: (OBJECT_HYPERLINK, id as u64), target: r, aux: 0 })?;
         }
         self.book.lines.values_mut().for_each(|l| l.pending = None);

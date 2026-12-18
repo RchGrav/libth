@@ -119,6 +119,7 @@ fn decode_page(io: &dyn Storage, at: u64, named_by: u64, index: u32) -> Result<V
 /// playing a group of seconds reads its journals beat by beat.
 #[derive(Default)]
 pub struct ComponentReader {
+    logical: HashMap<u64, Vec<crate::text::Entry>>,
     anchors: HashMap<u64, Arc<Vec<u8>>>,
     groups: HashMap<u64, Arc<Vec<u8>>>,
     /// Slabs and pages of text decoded lately. Why: a screen of lines reads
@@ -148,6 +149,18 @@ const ANCHORS_MAX: usize = 16;
 const GROUPS_MAX: usize = 4;
 
 impl ComponentReader {
+    pub(crate) fn entry(&mut self, io: &dyn Storage, reference: u64, bound: u64) -> Result<crate::text::Entry> {
+        let at = reference >> 16;
+        if !(FILE_HEADER_LEN..bound).contains(&at) { return Err(Error::Corrupt); }
+        if !self.logical.contains_key(&at) {
+            let bytes = self.read(io, at, bound, SIDECAR_SLAB)?;
+            let entries = crate::logical::decode(&bytes, at)?;
+            if self.logical.len() >= 32 { self.logical.clear(); }
+            self.logical.insert(at, entries);
+        }
+        self.logical[&at].get((reference & 0xffff) as usize).cloned().ok_or(Error::Corrupt)
+    }
+
     /// The component at `offset`, which must be of kind `want`. `end` is
     /// where trusted bytes stop: the committed end, or the offset of the
     /// record that named this component.
@@ -307,6 +320,7 @@ impl ComponentReader {
 
     /// Lets go of the captures kept, when the reader has moved on.
     pub fn forget(&mut self) {
+        self.logical.clear();
         self.anchors.clear();
         self.groups.clear();
         self.recent.clear();

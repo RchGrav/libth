@@ -18,23 +18,11 @@ use std::sync::Mutex;
 use std::sync::Arc;
 
 use crate::style::Style;
-use crate::wire::{put_u16, put_u32, put_u64, Reader};
 use crate::{Error, Result};
 
 pub const MAX_LEAF_GLYPHS: usize = 256;
 pub const MAX_NODE_CHILDREN: usize = 128;
 pub const MAX_HEIGHT: u8 = 16;
-
-pub const TAG_LINE_VERSION: u8 = 1;
-pub const TAG_TEXT_LEAF: u8 = 2;
-pub const TAG_TEXT_NODE: u8 = 3;
-pub const TAG_HYPERLINK: u8 = 4;
-
-pub const LINE_VERSION_LEN: usize = 75;
-pub const LEAF_HEADER_LEN: usize = 27;
-pub const LEAF_GLYPH_LEN: usize = 27;
-pub const NODE_HEADER_LEN: usize = 4;
-pub const NODE_CHILD_LEN: usize = 24;
 
 pub const SOURCE_PTY: u8 = 3;
 pub const ENDING_OPEN: u8 = 0;
@@ -307,44 +295,11 @@ pub struct LineVersion {
     pub text_root: u64,
 }
 
-impl LineVersion {
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(TAG_LINE_VERSION);
-        for v in [self.line_id, self.version, self.run_id, self.span_id, self.first_ns, self.observed_ns, self.ordinal] {
-            put_u64(out, v);
-        }
-        out.push(self.source);
-        out.push(self.ending);
-        put_u64(out, self.cursor_glyph);
-        put_u64(out, self.text_root);
-    }
-
-    fn decode(r: &mut Reader) -> Result<LineVersion> {
-        let v = LineVersion {
-            line_id: r.u64()?,
-            version: r.u64()?,
-            run_id: r.u64()?,
-            span_id: r.u64()?,
-            first_ns: r.u64()?,
-            observed_ns: r.u64()?,
-            ordinal: r.u64()?,
-            source: r.u8()?,
-            ending: r.u8()?,
-            cursor_glyph: r.u64()?,
-            text_root: r.u64()?,
-        };
-        if v.line_id == 0 || v.source > SOURCE_PTY || v.ending > ENDING_LAYOUT_BREAK || v.observed_ns < v.first_ns {
-            return Err(Error::Corrupt);
-        }
-        Ok(v)
-    }
-}
-
 /// A `TEXT_LEAF` as read back: where its bytes are, and its glyphs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LeafRecord {
     pub text_component: u64,
-    pub byte_offset: u64,
+    pub text: Vec<u8>,
     pub byte_length: u32,
     pub theme_id: u32,
     pub glyphs: Vec<GlyphMeta>,
@@ -363,99 +318,6 @@ pub enum Entry {
     Leaf(LeafRecord),
     Node(NodeRecord),
     Hyperlink { id: u32, id_param: Vec<u8>, uri: Vec<u8> },
-}
-
-pub fn encode_leaf(l: &Leaf, text_component: u64, byte_offset: u64, out: &mut Vec<u8>) {
-    out.push(TAG_TEXT_LEAF);
-    put_u64(out, text_component);
-    put_u64(out, byte_offset);
-    put_u32(out, l.text.len() as u32);
-    put_u32(out, l.theme_id);
-    put_u16(out, l.glyphs.len() as u16);
-    for g in &l.glyphs {
-        put_u16(out, g.len);
-        out.push(g.width);
-        g.style.put(out);
-    }
-}
-
-pub fn encode_node(n: &Node, out: &mut Vec<u8>) {
-    out.push(TAG_TEXT_NODE);
-    out.push(n.height);
-    put_u16(out, n.children.len() as u16);
-    for c in &n.children {
-        put_u64(out, c.slab_ref());
-        put_u64(out, c.bytes());
-        put_u64(out, c.glyphs());
-    }
-}
-
-pub fn encode_hyperlink(id: u32, id_param: &[u8], uri: &[u8], out: &mut Vec<u8>) {
-    out.push(TAG_HYPERLINK);
-    put_u32(out, id);
-    crate::wire::put_blob(out, id_param);
-    crate::wire::put_blob(out, uri);
-}
-
-/// The entry at byte `at` of a slab. `slab_offset` is where the slab is in
-/// the file: everything an entry names lies before it (§16.1).
-pub fn decode_entry(slab: &[u8], at: usize, slab_offset: u64) -> Result<Entry> {
-    let mut r = Reader::new(slab.get(at..).ok_or(Error::Corrupt)?);
-    let behind = |o: u64| (crate::record::FILE_HEADER_LEN..slab_offset).contains(&o);
-    let entry = match r.u8()? {
-        TAG_LINE_VERSION => {
-            let v = LineVersion::decode(&mut r)?;
-            if v.text_root != 0 && !behind(v.text_root >> 16) {
-                return Err(Error::Corrupt);
-            }
-            Entry::Version(v)
-        }
-        TAG_TEXT_LEAF => {
-            let (text_component, byte_offset, byte_length, theme_id, count) = (r.u64()?, r.u64()?, r.u32()?, r.u32()?, r.u16()? as usize);
-            if !(1..=MAX_LEAF_GLYPHS).contains(&count) || !behind(text_component) || theme_id == 0 {
-                return Err(Error::Corrupt);
-            }
-            let mut glyphs = Vec::with_capacity(count);
-            let mut sum = 0u64;
-            for _ in 0..count {
-                let g = GlyphMeta { len: r.u16()?, width: r.u8()?, style: Style::get(&mut r)? };
-                if g.len == 0 || g.width > 2 {
-                    return Err(Error::Corrupt);
-                }
-                sum += g.len as u64;
-                glyphs.push(g);
-            }
-            if sum != byte_length as u64 {
-                return Err(Error::Corrupt);
-            }
-            Entry::Leaf(LeafRecord { text_component, byte_offset, byte_length, theme_id, glyphs })
-        }
-        TAG_TEXT_NODE => {
-            let (height, count) = (r.u8()?, r.u16()? as usize);
-            if !(1..=MAX_HEIGHT).contains(&height) || !(1..=MAX_NODE_CHILDREN).contains(&count) {
-                return Err(Error::Corrupt);
-            }
-            let mut children = Vec::with_capacity(count);
-            for _ in 0..count {
-                let c = (r.u64()?, r.u64()?, r.u64()?);
-                if !behind(c.0 >> 16) {
-                    return Err(Error::Corrupt);
-                }
-                children.push(c);
-            }
-            Entry::Node(NodeRecord { height, children })
-        }
-        TAG_HYPERLINK => {
-            let id = r.u32()?;
-            let (id_param, uri) = (r.blob()?.to_vec(), r.blob()?.to_vec());
-            if id == 0 || id_param.len() > 1024 || uri.len() > 16384 {
-                return Err(Error::Corrupt);
-            }
-            Entry::Hyperlink { id, id_param, uri }
-        }
-        _ => return Err(Error::Corrupt),
-    };
-    Ok(entry)
 }
 
 /// §8.2: where each visual row of a line starts at `width` columns. Glyphs

@@ -44,6 +44,9 @@ pub mod journal;
 pub mod io;
 pub mod key;
 pub mod layout;
+mod logical;
+#[cfg(not(target_arch = "wasm32"))]
+mod logical_write;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lines;
 pub mod played;
