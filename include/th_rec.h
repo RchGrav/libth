@@ -175,7 +175,7 @@ typedef struct {
 } th_play_mouse_sample;
 th_status th_play_mouse(th_play *p, uint64_t time_ns, th_play_mouse_sample *out);
 /* One HTML page that plays the recording with no server. `archive`: the
- * version 4 archive of the same terminal, on the same clock, or null. The
+ * version 5 archive of the same terminal, on the same clock, or null. The
  * page plays the archive's lines for the moments the archive holds as
  * lines of text, filling the player at a font size the viewer chooses,
  * and the recording's screens for the rest. `theme`: 774 bytes (default

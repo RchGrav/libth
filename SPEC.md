@@ -370,7 +370,7 @@ Semantics:
 
 ### 6.2 Beat Journals, `BEAT_GROUP`, and Atomic Transactions
 
-A `BEAT_GROUP` (`component_kind = 3`) payload holds the journals of one or more consecutive `GOP` records of one span. Each `GOP` record's journals begin at its `group_at` byte: one `blob` (a `u32` length, then the bytes) for each of its beats that has a journal, in increasing beat order. Each journal is (version 4, A15):
+A `BEAT_GROUP` (`component_kind = 3`) payload holds the journals of one or more consecutive `GOP` records of one span. Each `GOP` record's journals begin at its `group_at` byte: one `blob` (a `u32` length, then the bytes) for each of its beats that has a journal, in increasing beat order. Each journal is (A15):
 
 ```text
 event_count:u32             // > 0; MUST equal the GOP slot's event_count
@@ -599,7 +599,7 @@ Decoders MUST configure `ZSTD_d_windowLogMax = 23` (`8 MiB`), rejecting any fram
 | Offset | Field | Type / Value | Size |
 |---:|---|---|---:|
 | 0 | Magic | ASCII `"THST0001"` | 8 |
-| 8 | Version | `u16 = 4` (versions 1 to 3 are rejected; see A12 and A15) | 2 |
+| 8 | Version | `u16 = 5` (A52) | 2 |
 | 10 | Header bytes | `u16 = 32` | 2 |
 | 12 | Flags | `u32 = 0` | 4 |
 | 16 | `session_id` | `u8[16]` | 16 |
@@ -2151,7 +2151,7 @@ Tests. `web/check_jog.js` checks exponential jog math and control sync.
 ### A26. Format 6 screen history and playback
 
 The spatial file retains the THREC005 envelope. New chunks carry THK6.
-Readers accept THK5 and earlier THK6 chunks. This extension applies to
+A52 requires THK6 chunks. This extension applies to
 the move stream, independently of the THST archive version.
 
 A beat lasts 62.5 ms. Move ordinals preserve stream order. For playback
@@ -2807,3 +2807,90 @@ for 6.75 seconds. The corrected reader keeps 9,298 rows available during
 the redraw and 9,299 after the next terminal scroll. The live, native
 and browser readers use the existing scroll index. The recording and
 transport sizes are unchanged.
+
+### A52. Ordered text edits and repeated screen writes
+
+The THST archive header requires version 5. Readers and appenders reject other versions.
+Screen files retain the THREC005 envelope and require THK6 chunks.
+These identifiers describe separate files. Use an updated reader for sealed chunks with the overwrite flag.
+
+#### Logical history
+
+This amendment replaces the logical slab and logical index leaf layouts.
+One edit previously required a 75-byte revision and two 32-byte index entries, before glyph metadata.
+Group successive edits into bounded blocks. Each block decodes independently.
+Preserve observation times and ordinals so writes within a 62.5 ms beat remain distinguishable.
+
+Use unsigned base-128 varints for counts and columns unless a field specifies another type.
+A column starts with its first value. Subtract successive values from their successors modulo 2^64.
+Encode each signed difference with ZigZag. A run header holds twice the run length plus a repeat bit.
+A set bit means one difference repeats throughout the run. Otherwise read one difference per step.
+Require positive runs totaling exactly the remaining count.
+
+A SIDECAR_SLAB has one page, a tag byte, a count from 1 through 2,048 and the corresponding payload.
+A reference holds the component offset in its high 48 bits and the zero-based slot in its low 16 bits.
+
+| Tag | Payload in order |
+| --- | --- |
+| 4 | For each link, a u32 identifier, parameter blob and URI blob |
+| 5 | Text leaves as described below |
+| 6 | Ten columns for line, revision, run, span, first and observed nanoseconds, ordinal, source × 4 + ending, cursor + 1 and text root |
+| 7 | Per node, height byte, child count, then columns for child references, byte counts and glyph counts |
+| 8 | One external leaf with a TEXT_BYTES component offset followed by the leaf fields |
+
+The cursor column wraps the absent cursor to zero. Ordinals increase strictly and observation times never decrease within each revision block.
+Nodes have at most 128 children each and 8,192 children per block.
+Logical index leaves in trees 3 and 4 use flag 1 and up to 2,048 entries.
+Write four columns for both key parts, target and auxiliary value. Other nodes retain their layout.
+
+Each text block starts with columns for glyph counts and theme identifiers.
+Allow up to 256 glyphs per leaf, 8,192 per block and 65,536 decoded inline text bytes per block.
+One column across all glyphs holds four times the byte length plus the cell width.
+Style runs encode twice the count plus a bit indicating whether a 24-byte style follows. Otherwise use the default style.
+Two more columns give the change start and byte count for each leaf.
+
+A zero start stores independent bytes. The first leaf starts this way.
+Other starts are one-based offsets into the preceding leaf.
+Zero-extend both texts to the larger length and XOR the changed byte range.
+Derive the new length from glyph lengths and require any discarded bytes to be zero after decoding.
+Concatenate changes in leaf order. Store a period followed by bytes through the end of the block.
+Period zero means literal bytes. Otherwise repeat the last period until the change counts are satisfied.
+An external leaf has zero start and length fields and omits the period and inline data.
+
+#### Spatial history
+
+An anchor may use three u32 values for zero, columns and rows.
+This represents the default state with every row in both buffers marked ROW_SPATIAL.
+Limit this marker to 65,536 cells per grid. Larger grids use ordinary anchors.
+Apply A13 to the size of the full anchor. At 80 columns and 16 rows the marker takes 12 bytes and represents 8,199 bytes.
+
+In the THK6 trailer, bit 7 of the slice count signals a packed body.
+Leave the remaining bits and the move address space unchanged.
+Use this encoding only when it saves bytes. Start with the expanded byte count.
+Write a literal length and its bytes, including the glyph before the first overwrite.
+Follow each nonfinal literal with an overwrite count, period and that many period bytes.
+Each overwrite emits a leftward step of one cell and a page-relative glyph.
+XOR the preceding glyph byte with the next cyclic delta to recover the glyph.
+Require at least four overwrites, a period from one through the count and glyph bytes below 224.
+End with a literal, possibly empty. Bound expansion to 128 times the stored body length plus 65,536 bytes and at most 1 GiB.
+Expand before seeking, searching or matching a live tail to the sealed chunk.
+Live THSTRM06 tail deltas still carry individual moves. This size reduction applies when sealing.
+
+#### Measurements
+
+Backmux recorded 80 × 16 terminals. The table counts both files with every Zstandard page and chunk expanded, including indexes and framing.
+Input counts bytes delivered to the terminal, including control sequences.
+The first build used Backmux ed38d711 and libth f898add. The second used adapter 8a888229 with libth cfcb8e3.
+
+| Workload | Input bytes | Earlier pair | New pair |
+| --- | ---: | ---: | ---: |
+| 128 lines | 6,400 | 197,757 | 2,935 |
+| 1,536 console spinner steps | 3,072 | 302,758 | 2,542 |
+| 1,536 screen spinner steps | 3,078 | 17,521 | 2,192 |
+
+The corresponding random overwrite inputs produced 4,073 and 3,680 bytes.
+Fixed archive overhead can outweigh savings on short, irregular recordings.
+
+A separate release benchmark wrote 1,536 same-time single-glyph edits into memory, then read every revision in reverse.
+Median elapsed times over five runs on Linux x86-64 fell from 2.04 to 0.89 ms for writing.
+Reverse reads fell from 14.70 to 0.52 ms. These times exclude the Backmux adapter and disk I/O.

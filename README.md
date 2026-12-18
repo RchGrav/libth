@@ -30,8 +30,8 @@ leaves out the writer.
 
 ## Archive version
 
-The archive format is version 4. A reader rejects every other version;
-libth does not convert older archives.
+The THST archive format is version 5. Readers reject every other version.
+libth does not convert older archives. Screen playback requires THK6 chunks.
 
 ## Example
 
