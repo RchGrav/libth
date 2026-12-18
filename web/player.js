@@ -239,16 +239,16 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (source === lines && size.value === 'fit' && fitCols() !== lastFitCols) resize();
         source = search.show(source, lines, recording, place.at, elapsed < duration || (source === recording && clipped));
         thTerminalModes(root, source === recording && recording.f.extra, place.lines, originalAgent, originalMouse);
+        if (!place.lines) controls?.geometry(source.f.cols * cellRatio / source.f.rows);
         if (source === recording) {
             recording.history ??= thHistory(recording);
             recording.history.select(root.dataset.mouseReporting === 'on');
-            const fit = !crt?.on && !lcd?.active && !root.hasAttribute('data-search');
-            const rows = Math.floor(stage.clientHeight * source.f.cols * cellRatio / Math.max(1, stage.clientWidth));
-            if (!search.exact()) source = recording.history.view(fit ? rows : Infinity);
+            const [width, height] = stageViewport();
+            const rows = Math.floor(height * source.f.cols * cellRatio / Math.max(1, width));
+            if (!search.exact()) source = recording.history.view(root.hasAttribute('data-search') ? Infinity : rows);
         }
         thScrollBar(root);
         const original = source;
-        if(!place.lines) controls?.geometry(source.f.cols*cellRatio/source.f.rows);
         source = search.paint(source);
         drawCursor(dtSec || 0, draw());
         source = original;

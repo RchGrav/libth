@@ -2771,15 +2771,15 @@ The change affects only the view. It adds no recording or transport bytes.
 ### A49. Width fitting for terminal history in HTML
 
 A tall recording could make text unreadable because the player reduced
-the font until every row fit. In the terminal view, fit the recorded
-columns to the available width when primary history includes a full-width
+the font until every row fit. Fit the recorded columns to the terminal
+width or monitor aperture when primary history includes a full-width
 scroll from row zero and the application has mouse reporting off.
 Show as many complete rows as fit, with at least one visible row.
 The initial view ends at the bottom. Scrolling up reveals the upper
 grid rows and then the displaced rows in order. Keep the recorded
 grid intact. Use visible coordinates for hit testing and cursor display.
 
-Preserve full-grid fitting for search, monitor views, alternate screens
+Preserve full-grid fitting for search, alternate screens
 and mouse reporting. The line font control still governs logical text.
 This changes presentation only. The archive and transport are unchanged.
 

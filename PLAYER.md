@@ -131,7 +131,7 @@ The inverse mapping places 1× at ±0.5 and minimum speed at ±0.03. Each normal
 
 ### Screen state
 
-Preserve alternate buffers, glyphs, colors, attributes, links, cursor state, erasures, scroll rectangles, resizes and recorded ordering. Spatial cells stay in their recorded grid. In the terminal view, fit the columns to the width when primary history includes a full-width scroll from row zero and mouse reporting is off. Show the bottom rows first. Click the grid and scroll up to read the upper rows and earlier history. Search and monitor views keep the full grid visible. Logical text can reflow within the selected font or Fit width. Camera zoom must not silently rewrite a spatial recording. Logical font settings only apply to logical data.
+Preserve alternate buffers, glyphs, colors, attributes, links, cursor state, erasures, scroll rectangles, resizes and recorded ordering. Spatial cells stay in their recorded grid. Fit the columns to the terminal or monitor width when primary history includes a full-width scroll from row zero and mouse reporting is off. Show the bottom rows first. Click the grid and scroll up to read the upper rows and earlier history. Search keeps the full grid visible. Logical text can reflow within the selected font or Fit width. Camera zoom must not silently rewrite a spatial recording. Logical font settings only apply to logical data.
 
 Ungrouped observable moves can appear progressively within a beat. A synchronized redraw uses `begin_change` and `try_end_change` in the recorder. Its `OP_ONE` group must appear together, including in reverse. Do not simulate row selection by typing replacement text. Change the style of the selected cells in one redraw. Pointer events remain outside that group.
 
