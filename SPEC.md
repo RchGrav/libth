@@ -2894,3 +2894,60 @@ Fixed archive overhead can outweigh savings on short, irregular recordings.
 A separate release benchmark wrote 1,536 same-time single-glyph edits into memory, then read every revision in reverse.
 Median elapsed times over five runs on Linux x86-64 fell from 2.04 to 0.89 ms for writing.
 Reverse reads fell from 14.70 to 0.52 ms. These times exclude the Backmux adapter and disk I/O.
+
+### A53. Recorded mouse endpoints and playback time
+
+The recorder samples one mouse endpoint per active 62.5 ms beat.
+This amendment replaces the recording and interpolation rules in A38 and A42.
+It preserves the OP_MOUSE byte layout, mouse checkpoints and the live input protocol.
+An application still receives the original reports through the return channel.
+
+#### Sampling and shutdown
+
+1. Retain the last motion in a beat. Omit a return to the same cell with unchanged buttons and modifiers.
+2. A button action replaces preceding motion. Keep the action at its own cell.
+3. Pair a press and matching release at the same cell within the beat as one click. Store both control bytes in one block.
+4. Defer subsequent movement or another action to the next available beat. A release in another cell has its own endpoint.
+5. Sample consecutive wheel reports at the final reported position and direction. Keep at most 4,096 pending reports. Reject overflow with a budget error.
+
+The deadline is the end of the earliest pending beat on the recorder clock.
+The Rust method `mouse_deadline_ns` returns None while idle. The C function `th_rec_mouse_deadline_ns` returns UINT64_MAX while idle.
+After each deadline, flush completed beats and check for another deadline.
+Before finishing, obtain the common end time with `mouse_end_ns(now_ns)` or `th_rec_mouse_end_ns(r, now_ns)`.
+Use that value for the screen file, companion archive and live end packet.
+If the last queued beat has started, preserve the stop time. Otherwise extend playback through the last deferred beat.
+For example, a press, release elsewhere and wheel report at once can occupy three beats even on immediate exit.
+
+#### Playback
+
+Apply the button state at beat end. A short final beat reaches its endpoint at the recording end.
+For blocks with multiple reports, apply the controls in order and use the final position.
+Keep mouse time independent of character writes. The visible pointer and the native reader use the same cubic Bézier curve.
+At a slice boundary, start at the checkpoint position and recover the last control and action age from the preceding slice when needed.
+
+Hold a position across a gap until two beats before the next endpoint.
+Keep actions, holds and slice endpoints fixed at their cell centers.
+At each interior motion sample, interpolate linearly between its neighbors at the sample time.
+Move the center halfway toward that estimate, limited to 0.45 cell per axis.
+Use the secant through the adjusted neighbors as the derivative on each axis.
+Limit its magnitude to three times the smaller adjacent speed on that axis.
+Use zero for direction changes, holds, actions and slice endpoints.
+For a segment lasting h seconds, offset the first control point by h/3 times the starting derivative.
+Offset the second control point backwards from the endpoint by h/3 times the ending derivative.
+
+#### Measurements
+
+Run `cargo run --release -p libth --example pointer_cost` on Linux.
+The fixture sweeps row six of an 80 × 16 grid over 128 beats.
+The table compares e7f1821 and 74176b0 on Linux x86-64. Each size includes the sealed THK6 chunk before Zstandard.
+Times are median process CPU times for staging and sealing over 31 runs.
+
+| Reports per beat | Earlier bytes | Current bytes | Earlier µs | Current µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 733 | 733 | 49 | 48 |
+| 32 | 8,669 | 955 | 108 | 87 |
+| 256 | 66,141 | 961 | 576 | 401 |
+
+The native and browser tests compare forward, backward and scattered samples across a slice boundary.
+The capture tests compare 9,600 motion reports in one beat with the same final position reported once.
+Both recordings contain identical bytes.
