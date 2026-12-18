@@ -198,7 +198,7 @@ impl Regions {
         if rec.shown() != Some(cut.0) {
             rec.prepare_chunk(cut.0)?;
         }
-        let mouse = matches!(f.extra.strip_prefix(b"\0BM6T"), Some([flags, ..]) if flags & 2 != 0);
+        let mouse = f.mouse_reporting();
         let count = self.events.partition_point(|event| event.visible(cut));
         let revision = (count, f.rows, f.cols, f.active, mouse);
         if self.revision == Some(revision) {

@@ -91,7 +91,7 @@ impl StreamClient {
 
     /// Whether the active remote screen currently requests terminal mouse reporting (`BM6T` bit 1).
     pub fn mouse_reporting(&self) -> bool {
-        matches!(self.frame.extra.strip_prefix(b"\0BM6T"), Some([flags, ..]) if flags & 2 != 0)
+        self.frame.mouse_reporting()
     }
 
     /// Remote window title extracted from `BM6T` extra metadata, if present.

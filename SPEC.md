@@ -2757,3 +2757,13 @@ This is a display rule. It adds no bytes to the recording. A cut, search
 result or reference still identifies a complete version. Timing within
 an edit is reconstructed. A version alone cannot recover the order of
 disjoint writes that were already combined during capture.
+
+### A48. Live terminal scrollback
+
+Apply A40 to live pane history. Previously the last scroll rectangle
+could pin an input prompt in place while a user inspected terminal
+history. For a full-width scroll beginning at row zero, use the entire
+pane when mouse reporting is off. When reporting is on, keep the recorded
+bounds. A region below a fixed header retains its bounds in either case.
+Use the selected frame's reporting flag when seeking in either direction.
+The change affects only the view. It adds no recording or transport bytes.

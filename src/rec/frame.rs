@@ -47,6 +47,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// BM6T bit 1 records whether the application requested mouse reports.
+    pub(crate) fn mouse_reporting(&self) -> bool {
+        matches!(self.extra.strip_prefix(b"\0BM6T"), Some([flags, ..]) if flags & 2 != 0)
+    }
+
     pub fn new(rows: u16, cols: u16) -> Frame {
         let cells = usize::from(rows) * usize::from(cols);
         Frame { rows, cols, screens: [Screen::new(cells), Screen::new(cells)], active: 0, cursor: (0, 0), cursor_flags: 1, extra: Vec::new(), mouse: MouseState::default() }

@@ -2,8 +2,8 @@
 //!
 //! Reconstructs evicted terminal rows on demand from `.th5` spatial history using
 //! `ScrollIndex` references and `Playhead::seek_move`, avoiding duplicate cell storage.
-//! Scopes scrollback to the active application's launch boundary and preserves
-//! fixed interface regions (headers and footers/input areas) from the live screen.
+//! The active application sets the launch boundary. The selected frame's
+//! mouse reporting mode determines whether a prompt stays fixed (A40).
 
 use super::file::Recording;
 use super::bitmap::OP_BITMAP_GS;
@@ -235,10 +235,12 @@ impl SpatialScrollback {
             return Ok(());
         }
         self.evicted.clear();
-        let (latest_rows, latest_active) = if end_ns > 0 {
-            playhead.seek(rec, end_ns, false).map(|f| (f.rows, f.active)).unwrap_or((0, 0))
+        let (latest_rows, latest_active, mouse) = if end_ns > 0 {
+            playhead.seek(rec, end_ns, false)
+                .map(|f| (f.rows, f.active, f.mouse_reporting()))
+                .unwrap_or_default()
         } else {
-            (0, 0)
+            (0, 0, false)
         };
         self.latest_rows = latest_rows;
         self.latest_active = latest_active;
@@ -304,7 +306,11 @@ impl SpatialScrollback {
         }
         if let Some((top, bottom)) = last_region {
             self.region_top = top;
-            self.region_bottom = bottom;
+            // A redraw above a prompt can displace fewer rows than the
+            // terminal moves when the user scrolls back through history.
+            if mouse || top != 0 {
+                self.region_bottom = bottom;
+            }
         }
         self.end_ns = end_ns;
         self.built = true;

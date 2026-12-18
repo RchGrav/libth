@@ -1,6 +1,6 @@
 //! End-to-end tests for production Format 6 (`THK6`) recording, vertical motion
 //! compensation, Zstd level 12 packing, and application-scoped spatially derived
-//! scrollback with fixed-region preservation (Gemini CLI / TUI pattern).
+//! scrollback with and without mouse reporting.
 
 use std::fs;
 use std::path::PathBuf;
@@ -67,8 +67,8 @@ fn row_text(state: &State, row: u32) -> String {
 }
 
 #[test]
-fn format6_thk6_gemini_fixed_footer_scrollback_and_launch_boundary() {
-    let path = temp("gemini_sim.th5");
+fn alternate_screen_with_mouse_reporting_preserves_footer_and_launch_boundary() {
+    let path = temp("alternate.th5");
     let origin = 1_000_000_000u64;
     let rows = 12u16;
     let cols = 40u16;
@@ -78,7 +78,7 @@ fn format6_thk6_gemini_fixed_footer_scrollback_and_launch_boundary() {
     // Pre-launch primary-screen activity (parent shell prompt before app switches to alt screen).
     let t0 = origin;
     fr.recorder().begin_change();
-    write_row(&mut fr, t0, 0, cols as usize, "user@host:~$ gemini", 1 + 2);
+    write_row(&mut fr, t0, 0, cols as usize, "user@host:~$ app", 1 + 2);
     fr.recorder().end_change();
     fr.recorder().scroll(origin + BEAT_NS, 0, rows - 1, 1).unwrap();
 
@@ -86,11 +86,12 @@ fn format6_thk6_gemini_fixed_footer_scrollback_and_launch_boundary() {
     let t_launch = origin + 4 * BEAT_NS;
     fr.recorder().screen(t_launch, true).unwrap();
 
-    // Simulate 16 atomic redraws of a Gemini-style viewport:
+    fr.recorder().extra(t_launch, b"\0BM6T\x02").unwrap();
+    // Simulate 16 atomic redraws of an application with mouse reporting.
     // rows 0..8 = scrolling conversation (8 rows), rows 8..12 = fixed input footer (4 rows).
     let samples = [
         "User: inspect the recording pipeline",
-        "Gemini: checking THK6 chunk headers...",
+        "Checking THK6 chunk headers...",
         "Found 4 chunks packed at zstd level 12",
         "Analyzing vertical motion compensation",
         "Detected fixed 4-row footer at bottom",
@@ -117,8 +118,8 @@ fn format6_thk6_gemini_fixed_footer_scrollback_and_launch_boundary() {
             write_row(&mut fr, t, r, cols as usize, line, 1 + 7);
         }
         write_row(&mut fr, t, 8, cols as usize, "----------------------------------------", 1 + 8);
-        write_row(&mut fr, t, 9, cols as usize, "> Ask Gemini anything...", 1 + 6);
-        write_row(&mut fr, t, 10, cols as usize, "[model: gemini-2.5-pro]", 1 + 4);
+        write_row(&mut fr, t, 9, cols as usize, "> Enter a question", 1 + 6);
+        write_row(&mut fr, t, 10, cols as usize, "[model: test]", 1 + 4);
         write_row(&mut fr, t, 11, cols as usize, "status: ready", 1 + 2);
         fr.recorder().end_change();
     }
@@ -134,26 +135,26 @@ fn format6_thk6_gemini_fixed_footer_scrollback_and_launch_boundary() {
     let mut sb = SpatialScrollback::default();
     sb.ensure_built(&mut rec, &mut ph).unwrap();
 
-    // 16 lines in an 8-row viewport => 8 evicted rows from Gemini (NEVER the pre-launch shell scroll!).
-    assert_eq!(sb.evicted_count(), 8, "expected exactly 8 evicted rows within Gemini launch boundary");
+    // 16 lines in an 8-row viewport => 8 evicted rows from the application.
+    assert_eq!(sb.evicted_count(), 8, "expected exactly 8 evicted rows within the launch boundary");
     assert_eq!(sb.region(), (0, 7), "expected scrolling region 0..=7 preserving 4-row fixed footer");
 
-    // 3. Scroll up to the very beginning of Gemini's history (scroll_up = 8, and clamped at 99).
+    // 3. Scroll up to the very beginning of the application's history (scroll_up = 8, and clamped at 99).
     let mut view = State::new(u32::from(cols), u32::from(rows)).unwrap();
     sb.fill_viewport(&mut rec, &mut ph, 99, u32::from(rows), u32::from(cols), &mut view).unwrap();
 
-    // Top of viewport shows samples[0] (launch boundary), NEVER "user@host:~$ gemini"!
+    // Top of viewport shows samples[0] (launch boundary), NEVER "user@host:~$ app"!
     assert_eq!(row_text(&view, 0), samples[0]);
     assert_eq!(row_text(&view, 7), samples[7]);
     // Fixed input footer (rows 8..11) remains intact while scrolled!
-    assert_eq!(row_text(&view, 9), "> Ask Gemini anything...");
+    assert_eq!(row_text(&view, 9), "> Enter a question");
     assert_eq!(row_text(&view, 11), "status: ready");
 
     // 4. Scroll up by 3 rows: shows samples[5..12] with fixed footer intact.
     sb.fill_viewport(&mut rec, &mut ph, 3, u32::from(rows), u32::from(cols), &mut view).unwrap();
     assert_eq!(row_text(&view, 0), samples[5]);
     assert_eq!(row_text(&view, 7), samples[12]);
-    assert_eq!(row_text(&view, 9), "> Ask Gemini anything...");
+    assert_eq!(row_text(&view, 9), "> Enter a question");
 
     let _ = fs::remove_file(&path);
 }
@@ -166,7 +167,8 @@ fn primary_screen_app_scrollback_without_alt_buffer() {
     let cols = 40u16;
     let mut fr = FileRecorder::create(&path, rows, cols, origin, 12).unwrap();
 
-    // Application stays on the primary screen (never calls screen(true)) with a 2-row fixed input bar.
+    // Mouse reporting also supports a fixed input bar on the primary screen.
+    fr.recorder().extra(origin, b"\0BM6T\x02").unwrap();
     let lines = [
         "alpha: initializing workspace context",
         "bravo: loading model configuration",
@@ -225,7 +227,7 @@ fn zero_history_app_leaves_display_unchanged() {
 
     // App draws a single screen with no scrolling yet.
     fr.recorder().begin_change();
-    write_row(&mut fr, origin + BEAT_NS, 0, cols as usize, "Welcome to Gemini CLI", 1 + 6);
+    write_row(&mut fr, origin + BEAT_NS, 0, cols as usize, "Welcome to the application", 1 + 6);
     write_row(&mut fr, origin + BEAT_NS, 6, cols as usize, "----------------------------------------", 1 + 8);
     write_row(&mut fr, origin + BEAT_NS, 7, cols as usize, "> Type a prompt...", 1 + 2);
     fr.recorder().end_change();
@@ -239,7 +241,7 @@ fn zero_history_app_leaves_display_unchanged() {
     assert_eq!(sb.evicted_count(), 0);
     let mut view = State::new(u32::from(cols), u32::from(rows)).unwrap();
     sb.fill_viewport(&mut rec, &mut ph, 10, u32::from(rows), u32::from(cols), &mut view).unwrap();
-    assert_eq!(row_text(&view, 0), "Welcome to Gemini CLI");
+    assert_eq!(row_text(&view, 0), "Welcome to the application");
     assert_eq!(row_text(&view, 7), "> Type a prompt...");
 
     let _ = fs::remove_file(&path);
@@ -253,6 +255,7 @@ fn multiple_evictions_in_one_primary_update_survive_seek_and_reopen() {
     write_row(&mut file, t, 0, 16, "shell", 1);
     file.recorder().scroll(t, 0, 4, 1).unwrap();
     file.recorder().extra(t, b"\0BM6A\x01\0").unwrap();
+    file.recorder().extra(t, b"\0BM6T\x02").unwrap();
     let at = t + 250 * BEAT_NS;
     file.recorder().begin_change();
     for label in ["parent", "first", "twice", "twice", "fourth"] {
@@ -360,5 +363,44 @@ fn seeded_chunks_are_independent_on_export() {
     assert_eq!(LeadIn::parse(&bytes[e.offset as usize..]).unwrap().codec, 2);
     Chunk::parse(&rec.record(start).unwrap()).unwrap();
     assert_eq!(Playhead::default().seek(&mut rec, start, false).unwrap().extra, data);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn terminal_scrollback_moves_the_prompt_out_of_view() {
+    let path = temp("terminal-prompt.th5");
+    let t = 1_000_000_000;
+    let mut file = FileRecorder::create(&path, 6, 24, t, 12).unwrap();
+    // The application redraws the conversation above the prompt. The
+    // terminal still owns scrollback, even for a recognized agent.
+    file.recorder().extra(t, b"\0BM6T\x05").unwrap();
+    for (row, line) in ["A", "B", "C", "D", "E", "> prompt"].into_iter().enumerate() {
+        write_row(&mut file, t, row as u16, 24, line, 1);
+    }
+    let scroll = t + BEAT_NS;
+    file.recorder().scroll(scroll, 0, 4, 1).unwrap();
+    write_row(&mut file, scroll, 4, 24, "F", 1);
+    let mouse = scroll + BEAT_NS;
+    file.recorder().extra(mouse, b"\0BM6T\x07").unwrap();
+    let terminal = mouse + BEAT_NS;
+    file.recorder().extra(terminal, b"\0BM6T\x05").unwrap();
+    file.finish(terminal + BEAT_NS).unwrap();
+
+    let mut rec = Recording::open(&path).unwrap();
+    let mut ph = Playhead::default();
+    let mut sb = SpatialScrollback::default();
+    let mut view = State::new(24, 6).unwrap();
+    for at in [scroll, mouse, terminal, mouse, scroll] {
+        sb.select(Some(at));
+        sb.fill_viewport(&mut rec, &mut ph, 1, 6, 24, &mut view).unwrap();
+        assert_eq!(sb.evicted_count(), 1);
+        let last = if at == mouse { "> prompt" } else { "F" };
+        for (row, text) in ["A", "B", "C", "D", "E", last].into_iter().enumerate() {
+            assert_eq!(row_text(&view, row as u32), text, "time {at}, row {row}");
+        }
+        sb.fill_viewport(&mut rec, &mut ph, 0, 6, 24, &mut view).unwrap();
+        assert_eq!(row_text(&view, 0), "B");
+        assert_eq!(row_text(&view, 5), "> prompt");
+    }
     fs::remove_file(path).unwrap();
 }
