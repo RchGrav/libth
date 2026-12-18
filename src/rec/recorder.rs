@@ -365,7 +365,7 @@ impl Recorder {
     /// beat, and the change the move is part of.
     fn at(&mut self, now_ns: u64) -> Result<()> {
         let beats = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
-        if self.mouse_stage.pending_before(beats) { self.flush_mouse()?; }
+        self.mouse_before(beats)?;
         if self.one == One::Begun && self.reached().is_some_and(|b| b < beats) {
             MoveWriter::one(&mut self.open.as_mut().expect("a change is begun in the open chunk").body);
             self.one = One::Asked;

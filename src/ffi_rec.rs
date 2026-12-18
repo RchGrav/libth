@@ -474,9 +474,8 @@ pub unsafe extern "C" fn th_rec_mouse(r: *mut th_rec, now_ns: u64, ctrl: u8, col
 pub unsafe extern "C" fn th_rec_flush_mouse(r: *mut th_rec, now_ns: u64) -> c_int {
     code((|| {
         let fr = &mut unique(r)?.0;
-        if fr.recorder().has_staged_mouse() {
-            fr.recorder().flush_mouse_settled(now_ns)?;
-            if !fr.recorder().has_staged_mouse() { fr.flush()?; }
+        if fr.recorder().has_staged_mouse() && fr.recorder().publish_mouse(now_ns)? {
+            fr.flush()?;
         }
         Ok(())
     })())
@@ -493,4 +492,9 @@ pub unsafe extern "C" fn th_play_mouse(p: *mut th_play, time_ns: u64, out: *mut 
         };
         Ok(())
     })())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_rec_mouse_deadline_ns(r: *mut th_rec) -> u64 {
+    unique(r).ok().and_then(|r| r.0.recorder().mouse_deadline_ns()).unwrap_or(u64::MAX)
 }

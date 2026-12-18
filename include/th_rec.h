@@ -82,6 +82,9 @@ th_status th_rec_bell(th_rec *r, uint64_t now_ns);
  * bits 0-1 button (0 left, 1 middle, 2 right, 3 none) or wheel (0 up, 1 down, 2 left, 3 right);
  * bit 2 release, bit 3 motion, bit 4 wheel, bit 5 Shift, bit 6 Alt, bit 7 Ctrl. */
 th_status th_rec_mouse(th_rec *r, uint64_t now_ns, uint8_t ctrl, uint16_t col, uint16_t row);
+/* Next pending mouse beat end on the now_ns clock, or UINT64_MAX if idle.
+ * Flush at that deadline and check again for a deferred action or move. */
+uint64_t th_rec_mouse_deadline_ns(th_rec *r);
 th_status th_rec_flush_mouse(th_rec *r, uint64_t now_ns);
 /* The changes reported between th_rec_change_begin and th_rec_change_end
  * are one change: a player shows them at once, where it shows the other

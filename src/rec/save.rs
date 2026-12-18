@@ -232,6 +232,7 @@ impl FileRecorder {
     /// Ends the recording at `now_ns`: closes the open chunk, waits for
     /// the compressor, and ends the file with the list of its chunks.
     pub fn finish(mut self, now_ns: u64) -> Result<()> {
+        if self.rec.has_staged_mouse() { self.rec.flush_mouse_settled(now_ns)?; }
         self.rec.finish()?;
         self.flush()?;
         if self.spool {

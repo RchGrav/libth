@@ -1,15 +1,20 @@
 //! Per-beat mouse event staging and single-block `OP_MOUSE` flushing for `Recorder`.
 
-use super::{encode_beat, MouseAcquirer, MouseState, MouseStep};
+use super::{
+    ctrl_is_motion, ctrl_is_press, ctrl_is_release, encode_beat, MouseAcquirer, MouseState,
+    MouseStep, MAX_MOUSE_PER_BEAT,
+};
 use crate::rec::moves::{MoveWriter, OP_MOUSE};
 use crate::rec::recorder::{One, Recorder};
 use crate::{Error, Result, BEAT_NS};
+use std::collections::VecDeque;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MouseStage {
     pub(crate) acquirer: MouseAcquirer,
     pub(crate) pending_beat: Option<u64>,
-    pub(crate) pending: Vec<MouseStep>,
+    pending: VecDeque<MouseStep>,
+    last_beat: Option<u64>,
 }
 
 impl MouseStage {
@@ -20,23 +25,30 @@ impl MouseStage {
 }
 
 impl Recorder {
-    /// Records a single terminal mouse report `(ctrl, x, y)` at `now_ns`.
-    /// Redundant consecutive motion reports at the same cell, held buttons,
-    /// and modifiers are omitted automatically.
+    /// Sample the last position in a beat. A button or wheel action owns
+    /// its cell. Motion following it starts the next beat.
     pub fn mouse(&mut self, now_ns: u64, ctrl: u8, x: u16, y: u16) -> Result<bool> {
-        let raw_beat = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
-        let beat = raw_beat.max(self.reached().unwrap_or(0));
-        if self.mouse_stage.pending_before(beat) {
-            if self.motion.has_staged() {
-                self.flush_motion(true)?;
-            }
-            self.flush_mouse()?;
+        let raw = now_ns
+            .checked_sub(self.origin_ns)
+            .ok_or(Error::InvalidArg)?
+            / BEAT_NS;
+        let beat = raw
+            .max(self.reached().unwrap_or(0))
+            .max(self.mouse_stage.last_beat.map_or(0, |b| b + 1));
+        self.settle_mouse(beat)?;
+        let stage = &mut self.mouse_stage;
+        let replace = stage.pending.back().is_some_and(|s| ctrl_is_motion(s.ctrl));
+        if !replace && stage.pending.len() >= MAX_MOUSE_PER_BEAT {
+            return Err(Error::BudgetExceeded);
         }
-        let Some(step) = self.mouse_stage.acquirer.accept(ctrl, x, y)? else {
+        let Some(step) = stage.acquirer.accept(ctrl, x, y)? else {
             return Ok(false);
         };
-        self.mouse_stage.pending_beat = Some(beat);
-        self.mouse_stage.pending.push(step);
+        if replace {
+            stage.pending.pop_back();
+        }
+        stage.pending_beat.get_or_insert(beat);
+        stage.pending.push_back(step);
         Ok(true)
     }
 
@@ -59,27 +71,52 @@ impl Recorder {
         !self.mouse_stage.pending.is_empty()
     }
 
+    /// End of the next pending beat on the recorder clock.
+    pub fn mouse_deadline_ns(&self) -> Option<u64> {
+        let end = self.mouse_stage.pending_beat?.checked_add(1)?;
+        self.origin_ns.checked_add(end.checked_mul(BEAT_NS)?)
+    }
+
     /// Flushes any completed mouse beat strictly earlier than `now_ns`'s beat
     /// so `.tail` files and live `THSTRM06` subscribers observe mouse-only
     /// beats promptly once their 62.5 ms window closes, without ever splitting
     /// an open beat into multiple blocks.
     pub fn flush_mouse_settled(&mut self, now_ns: u64) -> Result<()> {
-        let beat = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
-        if self.mouse_stage.pending_before(beat) {
-            if self.motion.has_staged() {
-                self.flush_motion(true)?;
-            }
+        self.publish_mouse(now_ns).map(|_| ())
+    }
+
+    fn settle_mouse(&mut self, beat: u64) -> Result<bool> {
+        if !self.mouse_stage.pending_before(beat) {
+            return Ok(false);
+        }
+        if self.motion.has_staged() {
+            self.flush_motion(true)?;
+        }
+        self.mouse_before(beat)?;
+        Ok(true)
+    }
+
+    pub(crate) fn mouse_before(&mut self, beat: u64) -> Result<()> {
+        while self.mouse_stage.pending_before(beat) {
             self.flush_mouse()?;
         }
         Ok(())
     }
 
+    pub(crate) fn publish_mouse(&mut self, now_ns: u64) -> Result<bool> {
+        let beat = now_ns
+            .checked_sub(self.origin_ns)
+            .ok_or(Error::InvalidArg)?
+            / BEAT_NS;
+        self.settle_mouse(beat)
+    }
+
     /// Resets the mouse layer's delta prediction and button/modifier state
     /// (the next mouse report will escape both coordinates).
     pub fn reset_mouse(&mut self, now_ns: u64) -> Result<()> {
+        self.flush_mouse_settled(now_ns)?;
         self.flush_mouse()?;
-        let _ = now_ns;
-        self.mouse_stage.acquirer.set_state(MouseState::default());
+        self.mouse_stage = MouseStage::default();
         self.frame.mouse = MouseState::default();
         Ok(())
     }
@@ -89,19 +126,48 @@ impl Recorder {
         let Some(beat) = self.mouse_stage.pending_beat.take() else {
             return Ok(());
         };
-        let events = std::mem::take(&mut self.mouse_stage.pending);
-        if events.is_empty() {
+        let stage = &mut self.mouse_stage;
+        let Some(first) = stage.pending.pop_front() else {
+            return Ok(());
+        };
+        let mut events = [first; 2];
+        // A click has one endpoint. The existing pair of control bytes
+        // preserves modifiers and the final held state on the live link.
+        let mut n = 1;
+        if ctrl_is_press(first.ctrl)
+            && stage.pending.front().is_some_and(|up| {
+                ctrl_is_release(up.ctrl)
+                    && up.ctrl & 3 == first.ctrl & 3
+                    && (up.x, up.y) == (first.x, first.y)
+            })
+        {
+            events[1] = stage.pending.pop_front().unwrap();
+            n = 2;
+        }
+        if !stage.pending.is_empty() {
+            stage.pending_beat = Some(beat + 1);
+        }
+        let prev = self.frame.mouse;
+        if ctrl_is_motion(first.ctrl)
+            && prev.valid
+            && (first.x, first.y, first.mods()) == (prev.x, prev.y, prev.mods)
+        {
             return Ok(());
         }
+        stage.last_beat = Some(beat);
         if self.one == One::Begun {
             MoveWriter::one(&mut self.open.as_mut().expect("open").body);
             self.one = One::Asked;
         }
-        self.go(self.origin_ns + beat * BEAT_NS)?;
+        let offset = beat.checked_mul(BEAT_NS).ok_or(Error::InvalidArg)?;
+        self.go(self
+            .origin_ns
+            .checked_add(offset)
+            .ok_or(Error::InvalidArg)?)?;
         MoveWriter::mouse(
             &mut self.open.as_mut().expect("open").body,
             &mut self.frame.mouse,
-            &events,
+            &events[..n],
         )
     }
 }
@@ -110,5 +176,53 @@ impl MoveWriter {
     pub fn mouse(out: &mut Vec<u8>, state: &mut MouseState, events: &[MouseStep]) -> Result<()> {
         out.push(OP_MOUSE);
         encode_beat(state, events, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rec::chunk::Chunk;
+
+    fn capture(xs: &[u16]) -> Vec<u8> {
+        let mut r = Recorder::new(8, 100, 0);
+        for &x in xs {
+            r.mouse(1, 11, x, 3).unwrap();
+        }
+        r.finish().unwrap();
+        r.take_chunks().pop().unwrap()
+    }
+
+    #[test]
+    fn a_sweep_costs_one_endpoint_even_after_thousands_of_reports() {
+        let xs: Vec<_> = (0..96).cycle().take(9600).collect();
+        assert_eq!(capture(&xs), capture(&[95]));
+        let mut r = Recorder::new(8, 100, 0);
+        r.mouse(1, 11, 25, 3).unwrap();
+        r.mouse(BEAT_NS, 11, 45, 3).unwrap();
+        r.mouse(BEAT_NS, 11, 25, 3).unwrap();
+        r.finish().unwrap();
+        assert_eq!(r.take_chunks().pop().unwrap(), capture(&[25]));
+    }
+
+    #[test]
+    fn each_click_owns_a_beat_and_motion_follows_the_action() {
+        let mut r = Recorder::new(8, 100, 0);
+        for (ctrl, x) in [(11, 3), (0, 5), (4, 5), (11, 6), (0, 8), (4, 8), (11, 12)] {
+            r.mouse(1, ctrl, x, 3).unwrap();
+        }
+        assert_eq!(r.mouse_deadline_ns(), Some(BEAT_NS));
+        r.flush_mouse_settled(BEAT_NS).unwrap();
+        assert_eq!(r.mouse_deadline_ns(), Some(2 * BEAT_NS));
+        assert_eq!(r.frame().mouse.x, 5);
+        assert!(r.has_staged_mouse());
+        r.bell(3 * BEAT_NS).unwrap();
+        assert_eq!(r.mouse_deadline_ns(), None);
+        r.finish().unwrap();
+        let (c, _) = Chunk::parse(&r.take_chunks()[0]).unwrap();
+        for (beat, x) in [(2, 12), (0, 5), (1, 8)] {
+            let m = c.seek(beat, None, None).unwrap().mouse;
+            assert_eq!((m.x, m.y, m.held), (x, 3, 0));
+        }
     }
 }
