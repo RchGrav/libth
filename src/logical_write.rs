@@ -116,20 +116,25 @@ fn leaves(items: &[Part], external: u64) -> Vec<u8> {
     let mut line = 0;
     for (id, leaf) in items {
         let text = &leaf.text;
-        if line == 0 || line != *id {
+        let start = previous
+            .iter()
+            .zip(text)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut end = text.len().max(previous.len());
+        while end > start && text.get(end - 1) == previous.get(end - 1) {
+            end -= 1;
+        }
+        // A neighboring log row can also supply unchanged bytes. Predict
+        // across lines only when it saves space and preserves row length.
+        if previous.is_empty()
+            || ((line == 0 || line != *id)
+                && (text.len() != previous.len() || end - start + 2 >= text.len()))
+        {
             starts.push(0);
             lengths.push(text.len() as u64);
             changes.extend_from_slice(text);
         } else {
-            let start = previous
-                .iter()
-                .zip(text)
-                .take_while(|(a, b)| a == b)
-                .count();
-            let mut end = text.len().max(previous.len());
-            while end > start && text.get(end - 1) == previous.get(end - 1) {
-                end -= 1;
-            }
             starts.push((start + 1) as u64);
             lengths.push((end - start) as u64);
             for i in start..end {
@@ -143,8 +148,34 @@ fn leaves(items: &[Part], external: u64) -> Vec<u8> {
     }
     runs::put(&mut out, starts);
     runs::put(&mut out, lengths);
-    out.extend(changes);
+    put_changes(&mut out, &changes);
     out
+}
+
+/// A repeating suffix of the XOR stream needs one period, even if the
+/// last cycle is partial. Compute prefix lengths in reverse in linear time.
+fn put_changes(out: &mut Vec<u8>, data: &[u8]) {
+    let mut best = (data.len(), 0usize);
+    if data.len() >= 12 {
+        let mut prefix = vec![0; data.len()];
+        let byte = |i: usize| data[data.len() - 1 - i];
+        for i in 1..data.len() {
+            let mut matched = prefix[i - 1];
+            while matched != 0 && byte(matched) != byte(i) {
+                matched = prefix[matched - 1];
+            }
+            if byte(matched) == byte(i) {
+                matched += 1;
+            }
+            prefix[i] = matched;
+            let period = i + 1 - matched;
+            if matched >= period && matched > 8 && data.len() - matched < best.0 {
+                best = (data.len() - matched, period);
+            }
+        }
+    }
+    put_varint(out, best.1 as u64);
+    out.extend_from_slice(&data[..best.0]);
 }
 
 impl Blocks<'_> {

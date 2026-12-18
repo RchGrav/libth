@@ -101,6 +101,25 @@ fn leaves(r: &mut Reader, n: usize, external: u64) -> Result<Vec<Entry>> {
     }
     let starts = runs::read(r, n)?;
     let lengths = runs::read(r, n)?;
+    let mut changes = vec![];
+    if external == 0 {
+        // The sum of old and new lengths bounds all reversible edits.
+        let mut length = 0;
+        for &len in &lengths {
+            length += size(len, 2 * BYTES - length)?;
+        }
+        let period = size(r.varint()?, length)?;
+        let stored = r.bytes(r.remaining())?;
+        if stored.len() > length || period > stored.len() || (period == 0 && stored.len() != length)
+        {
+            return Err(Error::Corrupt);
+        }
+        changes.extend_from_slice(stored);
+        for i in stored.len()..length {
+            changes.push(changes[i - period]);
+        }
+    }
+    let mut changes = Reader::new(&changes);
     let mut pos = 0;
     let mut budget = BYTES;
     let mut entries = Vec::with_capacity(n);
@@ -117,7 +136,7 @@ fn leaves(r: &mut Reader, n: usize, external: u64) -> Result<Vec<Entry>> {
         let mut text = Vec::new();
         if external == 0 {
             budget = budget.checked_sub(len).ok_or(Error::Corrupt)?;
-            // Zero starts a new line. Otherwise the first changed byte is one-based.
+            // Zero starts an independent value. Otherwise the first changed byte is one-based.
             let previous: &[u8] = match (starts[i], entries.last()) {
                 (0, _) => &[],
                 (_, Some(Entry::Leaf(leaf))) => &leaf.text,
@@ -126,10 +145,10 @@ fn leaves(r: &mut Reader, n: usize, external: u64) -> Result<Vec<Entry>> {
             let start = size(starts[i].saturating_sub(1), previous.len().min(len))?;
             let extent = len.max(previous.len());
             let count = size(lengths[i], extent - start)?;
-            let changes = r.bytes(count)?;
+            let delta = changes.bytes(count)?;
             text.extend_from_slice(previous);
             text.resize(extent, 0);
-            for (b, x) in text[start..].iter_mut().zip(changes) {
+            for (b, x) in text[start..].iter_mut().zip(delta) {
                 *b ^= x;
             }
             if text[len..].iter().any(|&v| v != 0) || (starts[i] == 0 && count != len) {
@@ -146,8 +165,8 @@ fn leaves(r: &mut Reader, n: usize, external: u64) -> Result<Vec<Entry>> {
             glyphs: metadata,
             text,
         }));
-
     }
+    changes.finish()?;
     Ok(entries)
 }
 
