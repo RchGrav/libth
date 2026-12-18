@@ -215,7 +215,7 @@ impl<S: Storage> Writer<S> {
         }
         self.at(time_ns)?;
         let recorder = SpanRecorder::new(time_ns, initial, self.cfg.seal_delay_ns)?.skip_idle();
-        let bytes = recorder.state().encode_anchor();
+        let (bytes, size) = recorder.state().checkpoint();
         let anchor = write_component(&mut self.io, &mut self.records, STATE_ANCHOR, &bytes, self.cfg.zstd_level)?;
         let record = SpanRecord { span_id: self.next_span, run_id, start_ns: time_ns, end_ns: STILL_OPEN, representation: REPR_SPATIAL, initial_state_offset: anchor };
         let sequence = self.records.next_sequence;
@@ -226,7 +226,7 @@ impl<S: Storage> Writer<S> {
         self.next_span += 1;
         (self.span, self.recorder, self.anchor) = (Some(record), Some(recorder), anchor);
         self.checkpoint_beat = 0;
-        (self.journal_bytes, self.capture_bytes) = (0, bytes.len() as u64);
+        (self.journal_bytes, self.capture_bytes) = (0, size);
         self.previous_group = 0;
         Ok(record.span_id)
     }

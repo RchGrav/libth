@@ -132,8 +132,8 @@ impl<S: Storage> Writer<S> {
         self.group.clear();
         let right = match checkpoint {
             Some(state) => {
-                let bytes = state.encode_anchor();
-                (self.journal_bytes, self.capture_bytes) = (0, bytes.len() as u64);
+                let (bytes, size) = state.checkpoint();
+                (self.journal_bytes, self.capture_bytes) = (0, size);
                 write_component(&mut self.io, &mut self.records, STATE_ANCHOR, &bytes, level)?
             }
             None => 0,

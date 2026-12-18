@@ -183,6 +183,24 @@ impl State {
         })
     }
 
+    /// A13 bounds replay work by the full capture size. The empty marker
+    /// reconstructs both grids, all row metadata and the default palette.
+    pub(crate) fn checkpoint(&self) -> (Vec<u8>, u64) {
+        let bytes = self.encode_anchor();
+        let size = if bytes.starts_with(&[0; 4]) {
+            let (cols, rows) = self.dims();
+            let entry = (Key::LEN + 4) as u64;
+            let globals = 6 * entry + 27;
+            let cursors = 2 * (entry + Cursor::LEN as u64);
+            let palette = 256 * (entry + 3);
+            let grids = 2 * u64::from(rows) * (entry + RowMeta::LEN as u64 + u64::from(cols));
+            4 + globals + cursors + palette + grids
+        } else {
+            bytes.len() as u64
+        };
+        (bytes, size)
+    }
+
     /// §5.2: every entry but the cells, in key order, then the cells in
     /// three planes: one shape byte per cell, the styles that are not the
     /// default, and the texts. The state must be whole (`validate`).
