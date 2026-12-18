@@ -17,7 +17,15 @@ function thPointer(root,frame,refresh) {
     return {
         sample:()=>sample,
         set(on){input.checked=on;refresh();},
-        read(rec,t){return rec.mouseSlice?.at(t-(rec.index/1e9+rec.slice*15),true);},
+        read(rec,t,end=Infinity) {
+            const start=rec.index/1e9+rec.slice*15;
+            if (t<start) return null;
+            // A short last beat reaches the action when the recording ends.
+            const beat=Math.floor((t-start)*16)/16;
+            const length=Math.min(1/16,end-start-beat);
+            const part=length<=0?0:Math.min(1,(t-start-beat)/length);
+            return rec.mouseSlice?.at(beat+part/16);
+        },
         paint(m,f,pad,crt,lcd,offset=0) {
             sample=m;
             if (!m?.valid) {icon.hidden=true;return;}

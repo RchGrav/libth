@@ -100,7 +100,9 @@ impl Playhead {
             return Ok(MouseSample::default());
         }
         let slice_ns = s.chunk_start + (s.slice as u64) * u64::from(SLICE_BEATS) * BEAT_NS;
-        let offset_sec = time_ns.saturating_sub(slice_ns) as f64 / 1e9;
+        let beat = time_ns.saturating_sub(slice_ns) / BEAT_NS;
+        let part = if (time_ns - slice_ns).is_multiple_of(BEAT_NS) { 0.0 } else { rec.beat_fraction(s.chunk_start, time_ns) };
+        let offset_sec = (beat as f64 + part) * super::mouse::spline::BEAT_SEC;
         Ok(s.mouse.at(offset_sec))
     }
 

@@ -247,7 +247,9 @@ fn mouse_only_beats_stationary_drag_seek_resize_and_ffi() {
         let mut p = std::ptr::null_mut();
         assert_eq!(th_play_open(c_path.as_ptr(), &mut p), 0);
         let mut sample: th_play_mouse_sample = std::mem::zeroed();
-        assert_eq!(th_play_mouse(p, origin + BEAT_NS + BEAT_NS / 2, &mut sample), 0);
+        assert_eq!(th_play_mouse(p, origin + 2 * BEAT_NS - 1, &mut sample), 0);
+        assert_eq!(sample.held, 0);
+        assert_eq!(th_play_mouse(p, origin + 2 * BEAT_NS + BEAT_NS / 2, &mut sample), 0);
         assert_eq!(sample.valid, 1);
         assert_eq!(sample.held, HELD_LEFT);
         assert!(sample.x > 7.5 && sample.x < 9.5);

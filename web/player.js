@@ -253,7 +253,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         drawCursor(dtSec || 0, draw());
         source = original;
         const mouse=recording&&!root.hasAttribute('data-search')&&!place.lines
-            ? pointer?.read(recording,at) : null;
+            ? pointer?.read(recording,at,clipped?Infinity:segTo) : null;
         pointer?.paint(mouse,source.f,padBounds,crt,lcd?.active?lcd:null,source.rowOffset);
         if (changed) timeline.notify();
         seek.value = elapsed;
