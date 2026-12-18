@@ -90,6 +90,9 @@ th_status th_rec_flush_mouse(th_rec *r, uint64_t now_ns);
  * change still going on as its beat ends goes on as one change of the
  * next beat. */
 th_status th_rec_change_begin(th_rec *r);
+/* Compare rows across ordinary writes and preserve each changed cell in
+ * arrival order. End with th_rec_change_end before a synchronized update. */
+th_status th_rec_ordered_begin(th_rec *r);
 th_status th_rec_change_end(th_rec *r);
 /* The last moment of the beat before the one now_ns falls in, or now_ns
  * when that beat is the recording's first or the recording has reached it

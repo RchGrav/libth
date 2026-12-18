@@ -132,10 +132,13 @@ impl Recorder {
         self.close()
     }
 
+    /// Compare rows across writes while retaining each mutation for playback.
+    pub fn begin_ordered(&mut self) {
+        if self.one == One::No { self.one = One::Asked; self.motion.ordered = true; }
+    }
+
     /// The changes reported until `end_change` are one change: a player
-    /// shows them at once, where it shows the other changes of a beat one
-    /// after another across the beat. A host reports a change it has
-    /// gathered, such as the screen after a synchronized update, as one.
+    /// shows a synchronized update at once.
     /// A change still going on as its beat ends goes on as one change of
     /// the next beat. Without a change reported, nothing is written.
     pub fn begin_change(&mut self) {
@@ -152,6 +155,7 @@ impl Recorder {
         if self.one == One::Begun {
             MoveWriter::one(&mut self.open.as_mut().expect("a change is begun in the open chunk").body);
         }
+        self.motion.ordered = false;
         self.one = One::No;
         Ok(())
     }
@@ -160,7 +164,7 @@ impl Recorder {
         if !self.motion.has_staged() {
             return Ok(());
         }
-        if !self.motion.has_net_changes(&self.frame) {
+        if !self.motion.has_net_changes(&self.frame) && !self.motion.changed_in_order() {
             self.motion.clear_stage();
             return Ok(());
         }
@@ -189,7 +193,7 @@ impl Recorder {
         }
         if self.motion.enabled && self.one != One::No {
             let beat = now_ns.checked_sub(self.origin_ns).ok_or(Error::InvalidArg)? / BEAT_NS;
-            if self.motion.has_staged() && beat > self.motion.staged_beat() {
+            if self.motion.has_staged() && (beat > self.motion.staged_beat() || self.motion.full()) {
                 self.flush_motion(true)?;
             }
             self.motion.stage_write(&self.frame, &self.glyphs, now_ns, beat, (row, col), cells);
@@ -367,7 +371,7 @@ impl Recorder {
             self.one = One::Asked;
         }
         self.go(now_ns)?;
-        if self.one == One::Asked {
+        if self.one == One::Asked && !self.motion.ordered {
             MoveWriter::one(&mut self.open.as_mut().expect("go() opens a chunk").body);
             self.one = One::Begun;
         }

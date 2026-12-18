@@ -80,3 +80,124 @@ fn no_delay_spinner_survives_pause_and_reverse_seek() {
 fn early_exit_uses_the_available_interval() {
     spinner(BEAT_NS / 4);
 }
+
+use th::rec::{
+    chunk::{pack, Chunk},
+    recorder::Recorder,
+};
+
+fn write(rec: &mut Recorder, t: u64, r: u16, c: u16, text: &[u8]) {
+    rec.write(
+        t,
+        r,
+        c,
+        &[CellIn {
+            text,
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+}
+
+fn seal(mut rec: Recorder) -> Chunk {
+    rec.finish().unwrap();
+    let raw = rec.take_chunks();
+    assert_eq!(raw.len(), 1);
+    Chunk::parse(&pack(&raw[0], 12).unwrap()).unwrap().0
+}
+
+#[test]
+fn transient_glyphs_survive_even_if_the_final_row_is_unchanged() {
+    let mut rec = Recorder::new(3, 8, 0);
+    rec.begin_ordered();
+    for text in ["界", "界", "⠙", ""] {
+        write(&mut rec, 1, 0, 0, text.as_bytes());
+    }
+    rec.try_end_change().unwrap();
+    let chunk = seal(rec);
+    let mut seen = Vec::new();
+    for i in 0..=100 {
+        let f = chunk.seek_part(0, i as f64 / 100., None, None).unwrap();
+        let g = f.screens[0].cell(0)[L_GLYPH];
+        let text = chunk.glyphs().text(g).unwrap_or_default();
+        if seen.last() != Some(&text) {
+            seen.push(text);
+        }
+    }
+    assert_eq!(seen, ["", "界", "⠙", ""].map(str::as_bytes));
+}
+
+#[test]
+fn every_mutation_matches_direct_writes_including_repeats_and_false_damage() {
+    let mut direct = Recorder::new(6, 32, 0);
+    let mut ordered = Recorder::new(6, 32, 0);
+    ordered.begin_ordered();
+    for (r, row) in [(4, "abbba"), (0, "abc"), (4, "abxbc"), (2, "aaaaa")] {
+        for (c, g) in row.as_bytes().iter().enumerate() {
+            for rec in [&mut direct, &mut ordered] {
+                write(rec, 1, r, c as u16, std::slice::from_ref(g));
+            }
+        }
+    }
+    let (a, b) = (seal(direct), seal(ordered));
+    for i in 0..=200 {
+        let at = i as f64 / 200.;
+        assert_eq!(
+            a.seek_part(0, at, None, None).unwrap(),
+            b.seek_part(0, at, None, None).unwrap(),
+            "at {at}"
+        );
+    }
+}
+
+#[test]
+fn redraw_split_across_calls_retains_one_region_and_all_intermediate_writes() {
+    let mut rec = Recorder::new(16, 32, 0);
+    let mut seed = 7u32;
+    let data: Vec<_> = (0..17 * 32)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            b'a' + ((seed >> 24) % 26) as u8
+        })
+        .collect();
+    let mut screens = vec![];
+    for beat in 0..2 {
+        rec.begin_ordered();
+        for r in (0..16).rev() {
+            let start = (beat + r) * 32;
+            for (c, g) in data[start..start + 32].iter().enumerate() {
+                write(
+                    &mut rec,
+                    beat as u64 * BEAT_NS + 1,
+                    r as u16,
+                    c as u16,
+                    std::slice::from_ref(g),
+                );
+            }
+        }
+        rec.try_end_change().unwrap();
+        screens.push(rec.frame().clone());
+    }
+    let [region] = rec.motion_inferred_scrolls() else {
+        panic!("{:?}", rec.motion_inferred_scrolls())
+    };
+    assert_eq!(
+        (
+            region.top,
+            region.bottom,
+            region.left,
+            region.right,
+            region.k
+        ),
+        (0, 15, 0, 31, 1)
+    );
+    let chunk = seal(rec);
+    assert_eq!(chunk.seek(1, None, None).unwrap(), screens[1]);
+    assert_eq!(chunk.seek(0, None, None).unwrap(), screens[0]);
+    let part = chunk.seek_part(1, 0.1, None, None).unwrap();
+    assert_eq!(part.screens[0].cell(0), screens[0].screens[0].cell(0));
+    assert_eq!(
+        part.screens[0].cell(15 * 32),
+        screens[1].screens[0].cell(15 * 32)
+    );
+}

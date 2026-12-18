@@ -2694,3 +2694,29 @@ The archive reader already maps partial spans to a complete beat in
 clock directly. Scaling twice would reveal later output too early.
 Whole-beat seeks, exact move ordinals, stream bytes and file versions
 remain unchanged.
+
+### A44. Ordinary writes and motion search
+
+Use `Recorder::begin_ordered` or `th_rec_ordered_begin` for ordinary screen
+output. Keep it open across reads and close it with `try_end_change` or
+`th_rec_change_end` at the publication deadline. The writer compares each
+incoming cell with the staged cell at that position. It omits identical
+writes, retains transient glyphs and emits contiguous runs in arrival order.
+A later write that restores a cell leaves the earlier write observable.
+The adapter supplies the resting cursor. Synchronized updates still use A20.
+
+The writer checks the final rows for motion before applying the mutations.
+A BM6R marker and restoration of the prior metadata form one atomic move
+before the cell writes. The marker lets a reader find displaced text without
+replacing intermediate writes with a single scroll. Explicit scrolls still
+use OP_SCROLL_ROWS. A beat change, a control that needs the committed screen
+or the next write after 65,536 queued mutations starts another comparison.
+The THK6 opcodes, envelopes and exact seek units are unchanged.
+
+Run `cargo run --release --example ordered_cost` to measure 128 beats on
+an 80 by 16 screen. The initial Linux run measured 6,358 raw chunk bytes
+and 438 µs of recorder CPU for 1,536 spinner writes, down from 9,430 bytes
+and 1,063 µs with one atomic update per step. Redrawing mostly unchanged
+rows took 9,832 bytes and 30,495 µs for 177,024 input bytes. Dense redraws
+took 142,104 bytes and 34,285 µs versus 138,296 bytes and 38,935 µs in
+atomic mode. These CPU medians exclude compression and transport.

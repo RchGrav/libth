@@ -1,6 +1,7 @@
 //! Staged change buffering, multi-region/sub-rectangle motion compensation,
 //! and exact byte verification at `begin_change()` / `end_change()` boundaries.
 
+mod ordered;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -32,6 +33,8 @@ pub struct InferredScroll {
 
 pub(super) struct MotionStage {
     pub enabled: bool,
+    pub ordered: bool,
+    writes: ordered::Writes,
     pub hashes: RowHashes,
     pub stats: MotionStats,
     pub inferred: Vec<InferredScroll>,
@@ -52,6 +55,8 @@ impl MotionStage {
     pub fn new(rows: u16, cols: u16) -> Self {
         Self {
             enabled: false,
+            ordered: false,
+            writes: Default::default(),
             hashes: RowHashes::new(rows, cols),
             stats: MotionStats::default(),
             inferred: Vec::new(),
@@ -82,7 +87,7 @@ impl MotionStage {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        let mut bytes = self.hashes.memory_bytes();
+        let mut bytes = self.hashes.memory_bytes() + self.writes.memory_bytes();
         bytes += self.staged_rows.capacity() * std::mem::size_of::<Option<Vec<Cell>>>();
         for row in self.staged_rows.iter().flatten() {
             bytes += row.capacity() * std::mem::size_of::<Cell>();
@@ -98,6 +103,7 @@ impl MotionStage {
 
     pub fn clear_stage(&mut self) {
         self.active = false;
+        self.writes.clear();
         self.staged_rows.clear();
         self.staged_hashes.clear();
         self.dirty.clear();
@@ -164,6 +170,7 @@ impl MotionStage {
             let old_cell = row_buf[c0 + i];
             if old_cell != new_cell {
                 let col_u16 = (c0 + i) as u16;
+                if self.ordered { self.writes.push(row, col_u16, new_cell); }
                 self.staged_hashes[r] ^= cell_hash(col_u16, &old_cell) ^ cell_hash(col_u16, &new_cell);
                 row_buf[c0 + i] = new_cell;
                 self.dirty[r] = true;
@@ -230,43 +237,7 @@ impl MotionStage {
         let staged_ns = self.staged_ns;
         self.stats.changes_seen += 1;
 
-        // Resolve pending glyphs and remap if chunk renumbering occurred.
-        if old_glyphs.is_some() || !self.pending_glyphs.is_empty() {
-            for r in 0..nrows {
-                if !self.dirty[r] {
-                    continue;
-                }
-                if let Some(ref mut row) = self.staged_rows[r] {
-                    let mut h = 0u64;
-                    for (c, cell) in row.iter_mut().enumerate() {
-                        let g = cell[L_GLYPH];
-                        if g & PENDING_BIT != 0 {
-                            let text = &self.pending_glyphs[(g & !PENDING_BIT) as usize];
-                            cell[L_GLYPH] = match glyphs.find(text) {
-                                Some(id) => id,
-                                None => {
-                                    MoveWriter::define(body, text);
-                                    glyphs.define(text).map_err(|_| Error::InvalidArg)?
-                                }
-                            };
-                        } else if let Some(old_g) = old_glyphs {
-                            if g >= FIRST_DEFINED {
-                                let text = old_g.text(g).ok_or(Error::Corrupt)?;
-                                cell[L_GLYPH] = match glyphs.find(text) {
-                                    Some(id) => id,
-                                    None => {
-                                        MoveWriter::define(body, text);
-                                        glyphs.define(text).map_err(|_| Error::InvalidArg)?
-                                    }
-                                };
-                            }
-                        }
-                        h ^= cell_hash(c as u16, cell);
-                    }
-                    self.staged_hashes[r] = h;
-                }
-            }
-        }
+        self.resolve(body, glyphs, old_glyphs)?;
 
         let t_search = Instant::now();
         let skip_motion = std::mem::replace(&mut self.skip_search_once, false);
@@ -282,8 +253,8 @@ impl MotionStage {
 
         for c in all_cands {
             self.stats.candidates_found += 1;
-            if !c.is_full_width(frame.cols) {
-                // Sub-rectangle scroll: emit atomic BM6R marker before any cell
+            if self.ordered || !c.is_full_width(frame.cols) {
+                // Emit the marker before any cell
                 // writes mutate `frame`, so playback viewports and search read
                 // the displaced cells from the intact pre-change frame.
                 let mut mark = Vec::with_capacity(20);
@@ -293,8 +264,10 @@ impl MotionStage {
                 }
                 mark.extend_from_slice(&c.k.to_le_bytes());
                 let old = std::mem::take(&mut frame.extra);
+                if self.ordered { MoveWriter::one(body); }
                 w.extra(body, frame, &mark);
                 w.extra(body, frame, &old);
+                if self.ordered { MoveWriter::one(body); }
                 self.stats.displaced_rows += u64::from(c.matched_rows);
                 self.inferred.push(InferredScroll {
                     time_ns: staged_ns,
@@ -355,7 +328,12 @@ impl MotionStage {
             }
         }
 
-        if !chosen_full.is_empty() {
+        if self.ordered {
+            self.writes.emit(body, w, frame)?;
+            for (r, &dirty) in self.dirty.iter().enumerate() {
+                if dirty { self.hashes.hashes[s][r] = self.staged_hashes[r]; }
+            }
+        } else if !chosen_full.is_empty() {
             let mut targets: Vec<Option<Vec<Cell>>> = std::mem::take(&mut self.staged_rows);
             for c in &chosen_full {
                 let top = usize::from(c.top);

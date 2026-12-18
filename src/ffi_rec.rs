@@ -199,17 +199,8 @@ pub unsafe extern "C" fn th_rec_bell(r: *mut th_rec, now_ns: u64) -> c_int {
     code(unique(r).and_then(|r| r.0.recorder().bell(now_ns)))
 }
 
-/// The changes reported until `th_rec_change_end` are one change: see
-/// `Recorder::begin_change`.
-#[no_mangle]
-pub unsafe extern "C" fn th_rec_change_begin(r: *mut th_rec) -> c_int {
-    code(unique(r).map(|r| r.0.recorder().begin_change()))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn th_rec_change_end(r: *mut th_rec) -> c_int {
-    code(unique(r).and_then(|r| r.0.recorder().try_end_change()))
-}
+mod change;
+pub use change::*;
 
 /// The last moment of the beat before the one `now_ns` falls in, or
 /// `now_ns`: see `Recorder::before_beat`.
