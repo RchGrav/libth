@@ -20,7 +20,7 @@ function thScrollIndex(bytes, start) {
         if (flags & 4) read();
         if (bottom > 65535 || top > bottom || Math.abs(k) > bottom - top + 1)
             throw Error('Invalid scroll region');
-        refs.push({offset: Number(ns - start), move, screen: flags & 1, top, bottom, k});
+        refs.push({offset: Number(ns - start), move, screen: flags & 1, explicit: !!(flags & 2), top, bottom, k});
     }
     return refs;
 }
@@ -74,7 +74,7 @@ function thHistory(rec) {
         revision = key;
         mouse = ownsMouse;
         regions = [];
-        let skip = 0, boundary = -1;
+        let skip = 0, boundary = -1, terminalScroll = false;
         let first = lo;
         while (first && !(events[first - 1].action === 2 && events[first - 1].screen === f.active)) first--;
         for (let i = Math.max(0, first - 1); i < lo; i++) {
@@ -93,6 +93,10 @@ function thHistory(rec) {
                 boundary = i;
                 skip = e.bottom === 65535 ? e.top : 0;
                 continue;
+            }
+            if (!mouse && !f.active && e.right === 65535) {
+                if (e.explicit && e.k > 0) terminalScroll = !e.top;
+                else if (terminalScroll && !e.explicit && e.top) continue;
             }
             const matches = r => e.id ? r.id === e.id :
                 r.top === e.top && r.bottom === e.bottom && r.left === e.left && r.right === e.right;

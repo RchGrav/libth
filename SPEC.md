@@ -2790,3 +2790,20 @@ reports whether the primary screen uses terminal history from row zero
 with mouse reporting off. A pane can retain displaced rows from the archive
 and update the visible primary rows from its live emulator. The query
 reads the last selection and does no file I/O. It adds no recording bytes.
+
+### A51. Interior redraws during terminal scrolling
+
+On a primary screen with mouse reporting off, an explicit upward scroll
+from row zero establishes terminal history. While that is the latest
+explicit upward scroll, inferred motion starting below row zero updates
+the screen without replacing terminal history or adding rows to it.
+An explicit scroll below a fixed header can still establish its own
+bounds. Apply the rule within the current application, using the reporting
+mode at the selected frame. Preserve the recorded motion for playback.
+
+An inline application's redraw moved seven rows inside the bottom ten
+rows of a 34-row screen. The live reader exposed only those seven rows
+for 6.75 seconds. The corrected reader keeps 9,298 rows available during
+the redraw and 9,299 after the next terminal scroll. The live, native
+and browser readers use the existing scroll index. The recording and
+transport sizes are unchanged.

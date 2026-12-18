@@ -211,6 +211,7 @@ impl Regions {
         let mut boundary = (0, 0);
         let mut inherited = 0;
         let mut serial = 0;
+        let mut terminal = false;
         let events = &self.events[..count];
         let first = events.iter().rposition(|e| e.action == 2 && e.reference.screen == f.active).unwrap_or(0);
         for (sequence, event) in events.iter().enumerate().skip(first) {
@@ -241,6 +242,15 @@ impl Regions {
                 boundary = (e.time_ns, e.move_index);
                 inherited = if e.bottom == u16::MAX { e.top } else { 0 };
                 continue;
+            }
+            // Keep inferred interior motion in the frame without appending
+            // it to terminal history. Explicit region metadata still applies.
+            if !mouse && f.active == 0 && rect.right == u16::MAX {
+                if e.explicit && e.k > 0 {
+                    terminal = rect.top == 0;
+                } else if terminal && !e.explicit && rect.top != 0 {
+                    continue;
+                }
             }
             let at = (e.time_ns, e.move_index);
             let matches = |r: &Region| {

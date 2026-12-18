@@ -271,10 +271,20 @@ impl SpatialScrollback {
             if mark.bottom == u16::MAX { mark.top } else { 0 }
         });
         let mut last_region: Option<(u16, u16)> = None;
-        // A transient menu can scroll independently of the enclosing terminal.
-        let active_top = all_events[launch_idx..].iter().rev()
-            .find(|e| e.screen == latest_active && e.k > 0).map(|e| e.top);
-        for e in &all_events[launch_idx..] {
+        // An inferred shift inside a repaint cannot take the wheel away
+        // from a primary terminal that has already scrolled from row zero.
+        let events = &all_events[launch_idx..];
+        let mut upward = events.iter().rev().filter(|e| e.screen == latest_active && e.k > 0);
+        let active_top = upward.next().map(|last| {
+            if latest_active == 0 && !mouse && !last.explicit && last.top != 0
+                && upward.find(|e| e.explicit).is_some_and(|e| e.top == 0)
+            {
+                0
+            } else {
+                last.top
+            }
+        });
+        for e in events {
             if Some(e.top) != active_top { continue; }
             if e.screen != latest_active || e.k == 0 || e.bottom < e.top { continue; }
             if e.k < 0 {

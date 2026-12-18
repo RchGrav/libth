@@ -406,3 +406,70 @@ fn terminal_scrollback_moves_the_prompt_out_of_view() {
     }
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn interior_redraw_does_not_replace_primary_history() {
+    let path = temp("interior.th5");
+    let t = 1_000_000_000;
+    let mut file = FileRecorder::create(&path, 12, 32, t, 12).unwrap();
+    file.recorder().extra(t, b"\0BM6T\x05").unwrap();
+    let line = |n| format!("line {n:02} scrolling output");
+    for y in 0..12 {
+        write_row(&mut file, t, y, 32, &line(y), 1);
+    }
+    let scroll = t + BEAT_NS;
+    file.recorder().scroll(scroll, 0, 11, 4).unwrap();
+    for y in 8..12 {
+        write_row(&mut file, scroll, y, 32, &line(y + 4), 1);
+    }
+    let redraw = scroll + BEAT_NS;
+    file.recorder().begin_change();
+    for y in 4..12 {
+        write_row(&mut file, redraw, y, 32, &line(y + 5), 1);
+    }
+    file.recorder().end_change();
+    let mouse = redraw + BEAT_NS;
+    file.recorder().extra(mouse, b"\0BM6T\x07").unwrap();
+    let resume = mouse + BEAT_NS;
+    file.recorder().extra(resume, b"\0BM6T\x05").unwrap();
+    file.recorder().scroll(resume, 0, 11, 1).unwrap();
+    file.finish(resume + BEAT_NS).unwrap();
+
+    let mut rec = Recording::open(&path).unwrap();
+    let mut ph = Playhead::default();
+    let mut sb = SpatialScrollback::default();
+    let mut view = State::new(32, 12).unwrap();
+    let mut history = th::rec::regions::Regions::default();
+    for at in [scroll, mouse, redraw, resume, redraw, scroll] {
+        sb.select(Some(at));
+        sb.fill_viewport(&mut rec, &mut ph, 99, 12, 32, &mut view).unwrap();
+        if at == mouse {
+            // The same redraw supplies a separate region when the app owns the wheel.
+            assert_eq!(sb.region(), (4, 11));
+            assert_eq!(sb.evicted_count(), 1);
+            assert_eq!(row_text(&view, 4), line(8));
+            continue;
+        }
+        assert!(sb.terminal(), "time {at}, region {:?}", sb.region());
+        assert_eq!(sb.evicted_count(), if at == resume { 5 } else { 4 });
+        ph.seek(&mut rec, at, false).unwrap();
+        history.select(&mut rec, &ph).unwrap();
+        assert_eq!(history.scrollbar(), (sb.evicted_count() as usize, 0));
+        for y in 0..12 {
+            let n = if y >= 8 && at >= redraw { y + 1 } else { y };
+            assert_eq!(row_text(&view, y), line(n as u16), "time {at}, row {y}");
+        }
+    }
+    if std::process::Command::new("node").arg("--version").output().is_ok() {
+        let input = path.with_extension("chunk");
+        fs::write(&input, rec.record(t).unwrap()).unwrap();
+        let status = std::process::Command::new("node")
+            .arg("web/check_redraw.js")
+            .arg(&input)
+            .status()
+            .unwrap();
+        fs::remove_file(input).unwrap();
+        assert!(status.success());
+    }
+    fs::remove_file(path).unwrap();
+}
