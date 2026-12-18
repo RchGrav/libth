@@ -316,7 +316,7 @@ fn benchmark_one(path: &Path, zstd_level: i32) -> Result<()> {
     println!("RECORDING: {name} ({}x{}, {} chunks, {} beats)", loaded.init_rows, loaded.init_cols, loaded.orig_chunks, loaded.beat_timestamps.len());
     println!("  Input structure: OP_ONE_changes={} explicit_scrolls={} resizes={} screen_switches={}",
         loaded.one_changes, loaded.explicit_scrolls, loaded.resizes, loaded.screen_switches);
-    println!("  Original THK5:   raw={} B  compressed={} B", loaded.orig_raw_bytes, loaded.orig_compressed_bytes);
+    println!("  Original THK6:   raw={} B  compressed={} B", loaded.orig_raw_bytes, loaded.orig_compressed_bytes);
     println!("  --- Phase 2: Vertical Motion Compensation ---");
     println!("  Baseline (unmod): raw={} B  zstd{}={} B  file={} B  capture={:.2}ms  pack={:.1}ms",
         base.raw_bytes, zstd_level, base.compressed_bytes, base.file_bytes, base.capture_ms, base.pack_ms);

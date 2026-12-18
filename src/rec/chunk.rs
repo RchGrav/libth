@@ -30,8 +30,7 @@ pub(super) use crate::zstd_native::decompress;
 pub(super) use crate::zstd_web::decompress;
 use crate::{Error, Result, BEAT_NS};
 
-const MAGIC_V5: &[u8; 4] = b"THK5";
-const MAGIC_V6: &[u8; 4] = b"THK6";
+pub(super) const MAGIC_V6: &[u8; 4] = b"THK6";
 /// Magic, time, the base's time and slice, the map, the length
 /// uncompressed, the codec, the length stored.
 pub(crate) const LEAD_IN: usize = 4 + 8 + 8 + 1 + 2 + 4 + 1 + 4;
@@ -126,13 +125,10 @@ impl LeadIn {
     pub fn parse(bytes: &[u8]) -> Result<LeadIn> {
         let mut rd = Rd::new(bytes);
         let magic = rd.take(4)?;
-        let version = if magic == MAGIC_V5 {
-            5
-        } else if magic == MAGIC_V6 {
-            6
-        } else {
-            return Err(Error::Corrupt);
-        };
+        if magic != MAGIC_V6 {
+            return Err(if magic.starts_with(b"THK") { Error::Unsupported } else { Error::Corrupt });
+        }
+        let version = 6;
         let start_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
         let base_ns = u64::from_le_bytes(rd.take(8)?.try_into().expect("8 bytes"));
         let base = match rd.byte()? {
@@ -173,7 +169,7 @@ impl Chunk {
         &self.raw[..self.body_len]
     }
 
-    /// Format version of this chunk (`5` for `THK5`, `6` for `THK6`).
+    /// Format version of this chunk.
     pub fn version(&self) -> u8 {
         self.version
     }
@@ -216,18 +212,12 @@ impl Chunk {
             }
             offsets.push(off);
         }
+        let slen = u32::from_le_bytes(t.take(4)?.try_into().expect("4 bytes")) as usize;
+        let index = t.take(slen)?;
         #[cfg(not(target_arch = "wasm32"))]
-        let scrolls = if version >= 6 {
-            let slen = u32::from_le_bytes(t.take(4)?.try_into().expect("4 bytes")) as usize;
-            ScrollIndex::decode(t.take(slen)?)?
-        } else {
-            scan_chunk_scrolls(start_ns, &raw[..body_len], &offsets)
-        };
+        let scrolls = ScrollIndex::decode(index)?;
         #[cfg(target_arch = "wasm32")]
-        if version >= 6 {
-            let slen = u32::from_le_bytes(t.take(4)?.try_into().expect("4 bytes")) as usize;
-            let _ = t.take(slen)?;
-        }
+        let _ = index;
         if !t.end() || u32::from(map) >> n != 0 {
             return Err(Error::Corrupt);
         }

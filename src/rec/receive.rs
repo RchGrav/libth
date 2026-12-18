@@ -13,7 +13,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::chunk::LeadIn;
-use super::file::{beside, index_bytes, io, scan, Entry, Scan, Src, TAIL_MAGIC};
+use super::file::{beside, index_bytes, io, Entry, Scan, Src, TAIL_MAGIC};
 use super::save::private;
 use crate::Result;
 
@@ -34,15 +34,17 @@ impl Receiver {
     /// stopped (left as `NAME.closing`) goes in first.
     pub fn open(path: &Path, level: i32) -> Result<Receiver> {
         let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
-        let Scan { entries, end, .. } = scan(&mut src)?;
+        let Scan { entries, end, .. } = super::file_index::scan_for_append(&mut src)?;
+        let closing = beside(path, ".closing");
+        let pending = fs::read(&closing).ok();
+        if let Some(record) = &pending { super::file_index::check_chunk(record)?; }
         let seed = if entries.is_empty() { Vec::new() } else { super::seed::first(&mut src)? };
         let Src::File(mut main) = src else { unreachable!("opened as a file") };
         // A list that ended the file goes: chunks may still come.
         io(main.set_len(end))?;
         io(main.seek(SeekFrom::Start(end)))?;
         let mut rx = Receiver { main, seed, path: path.to_owned(), entries, pos: end, level };
-        let closing = beside(path, ".closing");
-        if let Ok(record) = fs::read(&closing) {
+        if let Some(record) = pending {
             rx.put(&record)?;
             let _ = fs::remove_file(&closing);
         }

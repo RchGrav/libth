@@ -201,3 +201,39 @@ fn redraw_split_across_calls_retains_one_region_and_all_intermediate_writes() {
         screens[1].screens[0].cell(15 * 32)
     );
 }
+
+#[test]
+fn incompatible_chunks_cannot_be_played_or_truncated_on_append() {
+    use std::fs;
+    let path = std::env::temp_dir().join(format!("th-unsupported-{}.th5", std::process::id()));
+    let mut file = FileRecorder::create(&path, 3, 20, T, 1).unwrap();
+    file.recorder()
+        .write(
+            T,
+            0,
+            0,
+            &[CellIn {
+                text: b"a",
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    file.finish(T + 1).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(&bytes[16..20], b"THK6");
+    bytes[19] = b'5';
+    let index = bytes.len() - 38;
+    for data in [&bytes[..], &bytes[..index]] {
+        fs::write(&path, data).unwrap();
+        assert!(matches!(
+            Recording::open(&path),
+            Err(th::Error::Unsupported)
+        ));
+        assert!(matches!(
+            FileRecorder::append(&path, 3, 20, T + 2, 1),
+            Err(th::Error::Unsupported)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), data);
+    }
+    fs::remove_file(&path).unwrap();
+}

@@ -78,6 +78,11 @@ pub(crate) fn scan(src: &mut Src) -> Result<Scan> {
     if &head[..8] != FILE_MAGIC {
         return Err(Error::Corrupt);
     }
+    if len >= HEADER + 4 {
+        let mut magic = [0; 4];
+        src.read_at(HEADER, &mut magic)?;
+        check_chunk(&magic)?;
+    }
     let origin_ns = u64::from_le_bytes(head[8..].try_into().expect("8 bytes"));
     if let Some((entries, end, end_ns)) = read_index(src, len) {
         return Ok(Scan { origin_ns, entries, end, end_ns: Some(end_ns) });
@@ -86,6 +91,7 @@ pub(crate) fn scan(src: &mut Src) -> Result<Scan> {
     let mut lead = [0u8; LEAD_IN];
     while pos + LEAD_IN as u64 <= len {
         src.read_at(pos, &mut lead)?;
+        check_chunk(&lead)?;
         let Ok(l) = LeadIn::parse(&lead) else { break };
         if pos + l.len() as u64 > len || entries.last().is_some_and(|e: &Entry| e.start_ns >= l.start_ns) {
             break;
@@ -94,4 +100,26 @@ pub(crate) fn scan(src: &mut Src) -> Result<Scan> {
         pos += l.len() as u64;
     }
     Ok(Scan { origin_ns, entries, end: pos, end_ns: None })
+}
+
+pub(crate) fn check_chunk(bytes: &[u8]) -> Result<()> {
+    if bytes.len() >= 4 && bytes.starts_with(b"THK") && !bytes.starts_with(super::chunk::MAGIC_V6) {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
+/// Check indexed chunks too before dropping the old footer for append.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn scan_for_append(src: &mut Src) -> Result<Scan> {
+    let found = scan(src)?;
+    if found.end_ns.is_some() {
+        for entry in &found.entries {
+            let mut magic = [0; 4];
+            src.read_at(entry.offset, &mut magic)?;
+            check_chunk(&magic)?;
+            if &magic != super::chunk::MAGIC_V6 { return Err(Error::Corrupt); }
+        }
+    }
+    Ok(found)
 }

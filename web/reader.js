@@ -110,7 +110,7 @@ const thRecording = inflate => {
                 this.rd = new Rd(c.raw, c.offsets[slice], end);
                 this.f = keyframe(this.rd, full.frame);
             }
-            Object.assign(this, {c, index, slice, v6: c.version >= 6, glyphs: c.glyphs, pen: [0, 0, 0, 0, 0, 0], page: 0, last: -1});
+            Object.assign(this, {c, index, slice, glyphs: c.glyphs, pen: [0, 0, 0, 0, 0, 0], page: 0, last: -1});
             this.mouseSlice = mouse.fromSliceMoves?.(this.f.mouse, Rd, skipOp, c.raw, this.rd.i, end, this, keyframe);
             this.notes = new Uint32Array(1024);
             this.n = 0;

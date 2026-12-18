@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use super::chunk::LeadIn;
-use super::file::{beside, index_bytes, io, live, load, scan, Entry, Scan, Src, HEADER, TAIL_HEADER, TAIL_MAGIC};
+use super::file::{beside, index_bytes, io, live, load, Entry, Scan, Src, HEADER, TAIL_HEADER, TAIL_MAGIC};
 use super::recorder::Recorder;
 use crate::{Error, Result, BEAT_NS};
 
@@ -72,7 +72,7 @@ impl FileRecorder {
         }
         recover(path, level)?;
         let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
-        let Scan { entries, end, end_ns, .. } = scan(&mut src)?;
+        let Scan { entries, end, end_ns, .. } = super::file_index::scan_for_append(&mut src)?;
         // A clean exit can precede the end of its 62.5 ms beat. Rounding
         // up would reject the first writes of a fast relaunch.
         let mut from = now_ns;
@@ -266,7 +266,8 @@ pub fn recover(path: &Path, level: i32) -> Result<bool> {
         return Ok(false);
     }
     let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
-    let Scan { mut entries, end, .. } = scan(&mut src)?;
+    let Scan { mut entries, end, .. } = super::file_index::scan_for_append(&mut src)?;
+    if let Some(record) = &closing { super::file_index::check_chunk(record)?; }
     let chunks = live(&mut src, &entries, closing.as_deref(), tail.as_deref());
     let mut seed = if entries.is_empty() {
         Vec::new()

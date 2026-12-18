@@ -102,12 +102,11 @@ const thChunk = (inflate, LAYERS, MAX_CELLS) => {
     }
 
     // One chunk record: 32 bytes of lead-in, then the body and its trailer.
-    // Accepts both Format 5 (THK5) and Format 6 (THK6, with scroll index trailer).
     const BLANK_VISIBLE_ATTR = 16 | 64 | (7 << 8);
     function parseChunk(rec) {
         const magic = rec.length >= 4 ? utf8.decode(rec.subarray(0, 4)) : '';
-        if (rec.length < 32 || (magic !== 'THK5' && magic !== 'THK6')) throw bad('chunk');
-        const version = magic === 'THK6' ? 6 : 5;
+        if (rec.length < 32 || magic !== 'THK6') throw bad('chunk');
+        const version = 6;
         const view = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
         const start = view.getBigUint64(4, true);
         const base = rec[20] === 255 ? null : {ns: view.getBigUint64(12, true), slice: rec[20]};
@@ -130,12 +129,9 @@ const thChunk = (inflate, LAYERS, MAX_CELLS) => {
             if (offset > bodyLength) throw bad('trailer');
             offsets.push(offset);
         }
-        let scrollBytes = Uint8Array.of(0);
-        if (version >= 6) {
-            const slen = end.getUint32(t.i, true);
-            t.take(4);
-            scrollBytes = t.take(slen);
-        }
+        const slen = end.getUint32(t.i, true);
+        t.take(4);
+        const scrollBytes = t.take(slen);
         if (!offsets.length || offsets.length > 16 || t.i !== t.end) throw bad('trailer');
         return {version, start, scrollBytes, base, map, raw, bodyLength, offsets, glyphs};
     }

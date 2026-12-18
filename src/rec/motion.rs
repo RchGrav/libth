@@ -1,4 +1,4 @@
-//! Incremental row fingerprints and vertical motion search for Format 5.
+//! Incremental row fingerprints and vertical motion search for Format 6.
 //!
 //! Each row's 64-bit fingerprint is the XOR of positional cell hashes across
 //! all six cell layers, with an empty cell (`[0; 6]`) hashing to 0. Updating

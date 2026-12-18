@@ -42,7 +42,7 @@ pub(super) fn pack(record: &[u8], level: i32, seed: &mut Vec<u8>) -> Result<Vec<
     let independent = super::chunk::pack(record, level)?;
     if seed.is_empty() {
         *seed = dictionary(record)?;
-    } else if head.version == 6 && head.codec == 0 {
+    } else if head.codec == 0 {
         let raw = record.get(LEAD_IN..head.len()).ok_or(Error::Corrupt)?;
         let mut data = Vec::with_capacity(zstd_safe::compress_bound(raw.len()));
         zstd_safe::CCtx::create().compress_using_dict(&mut data, raw, seed, level).map_err(|_| Error::Io)?;
@@ -55,7 +55,7 @@ pub(super) fn pack(record: &[u8], level: i32, seed: &mut Vec<u8>) -> Result<Vec<
 
 pub(super) fn expand(record: &[u8], seed: &[u8]) -> Result<Vec<u8>> {
     let head = LeadIn::parse(record)?;
-    if head.codec != SEEDED || head.version != 6 { return Err(Error::Corrupt); }
+    if head.codec != SEEDED { return Err(Error::Corrupt); }
     let data = record.get(LEAD_IN..head.len()).ok_or(Error::Corrupt)?;
     let raw = decode(data, seed, head.raw_len)?;
     if raw.len() != head.raw_len { return Err(Error::Corrupt); }

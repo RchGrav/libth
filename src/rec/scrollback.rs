@@ -1,4 +1,4 @@
-//! Production spatially derived scrollback over Format 5 (`THK5`) and Format 6 (`THK6`) recordings.
+//! Production spatially derived scrollback over Format 6 (`THK6`) recordings.
 //!
 //! Reconstructs evicted terminal rows on demand from `.th5` spatial history using
 //! `ScrollIndex` references and `Playhead::seek_move`, avoiding duplicate cell storage.

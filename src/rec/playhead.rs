@@ -1,4 +1,4 @@
-//! Stateful playhead with a `Note` undo stack for Format 5 recordings.
+//! Stateful playhead with a `Note` undo stack for Format 6 recordings.
 //!
 //! Mirrors the stateful reader in `web/reader.js`:
 //! - caches the decoded base full keyframe for the current chain of diff slices;

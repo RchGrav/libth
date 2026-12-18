@@ -1,4 +1,4 @@
-//! Replay extractor and equivalence verifier for Format 5 recordings.
+//! Replay extractor and equivalence verifier for Format 6 recordings.
 //!
 //! Decodes `.th5` files or exported `.html` pages into an exact stream of
 //! `Recorder` events preserving timestamps, beats, `OP_ONE` change boundaries,
@@ -59,14 +59,14 @@ pub struct LoadedRecording {
     pub beat_timestamps: Vec<u64>,
 }
 
-/// Loads raw THK5 chunk records from a `.th5` file or exported `.html` file.
+/// Loads raw THK6 chunk records from a `.th5` file or exported `.html` file.
 pub fn load_chunk_records(path: &Path) -> Result<(u64, Vec<Vec<u8>>)> {
     let data = std::fs::read(path).map_err(|_| Error::Io)?;
     if data.len() >= HEADER as usize && &data[..8] == FILE_MAGIC {
         let origin_ns = u64::from_le_bytes(data[8..16].try_into().unwrap());
         let mut pos = HEADER as usize;
         let mut recs = Vec::new();
-        while pos + 4 <= data.len() && matches!(&data[pos..pos + 4], b"THK5" | b"THK6") {
+        while pos + 4 <= data.len() && data[pos..].starts_with(b"THK") {
             let lead = LeadIn::parse(&data[pos..])?;
             let end = pos + lead.len();
             if end > data.len() {
@@ -95,7 +95,7 @@ pub fn load_chunk_records(path: &Path) -> Result<(u64, Vec<Vec<u8>>)> {
         let Some(end_rel) = text[body_start..].find("</script>") else { break };
         let b64 = &text[body_start..body_start + end_rel];
         let raw = decode_base64(b64)?;
-        if raw.len() >= 4 && matches!(&raw[..4], b"THK5" | b"THK6") {
+        if raw.starts_with(b"THK") {
             let lead = LeadIn::parse(&raw)?;
             if origin_ns.is_none() {
                 origin_ns = Some(lead.start_ns);

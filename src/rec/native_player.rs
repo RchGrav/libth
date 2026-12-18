@@ -1,4 +1,4 @@
-//! Native Rust terminal player engine for Format 5/6 recordings (`THK5` / `THK6`).
+//! Native Rust terminal player engine for Format 6 recordings (`THK6`).
 //!
 //! Drives forward and reverse playback, shuttle speeds (`-64x .. +64x`), single-beat
 //! stepping, per-region spatial mouse-wheel scrollback (`Regions`), and optional
@@ -95,7 +95,7 @@ pub(super) enum BackingSource {
     Memory { th5: Arc<Vec<u8>> },
 }
 
-/// Stateful native Rust Format 5/6 player engine.
+/// Stateful native Rust Format 6 player engine.
 pub struct NativePlayer {
     viewport: Viewport,
     lines: Option<Box<dyn Archive>>,

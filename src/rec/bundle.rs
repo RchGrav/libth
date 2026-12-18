@@ -1,6 +1,6 @@
 //! Standalone executable recording bundles (`THBIN006` trailer and raw `.th5` append).
 //!
-//! Supports turning any Format 5/6 recording (plus optional `.thst` logical archive
+//! Supports turning any Format 6 recording (plus optional `.thst` logical archive
 //! and player options) into a single self-contained runnable binary in two ways:
 //! 1. Structured export (`pack_bundle` / `export_standalone_binary`), appending
 //!    `[th5][thst][options][lengths][crc32c]["THBIN006"]` onto a compiled runner binary.
