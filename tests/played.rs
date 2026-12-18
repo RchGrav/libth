@@ -214,3 +214,50 @@ fn partial_edits_reflow_and_reverse_without_changing_stored_versions() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn native_file_and_bundle_play_a_short_logical_span() {
+    use std::fs;
+    use th::rec::bundle::BundlePayload;
+    use th::rec::native_player::{NativePlayer, PlayerConfig, PlayerKey};
+    use th::rec::save::FileRecorder;
+
+    let path = std::env::temp_dir().join(format!("th-lines-{}.th5", std::process::id()));
+    let end = ORIGIN + 12 * MS;
+    FileRecorder::create(&path, 6, 32, ORIGIN, 3).unwrap().finish(end).unwrap();
+    let mut w = Writer::open(MemStorage::default(), WriterConfig::default()).unwrap();
+    w.begin_run(ORIGIN, TRANSPORT_PTY, b"").unwrap();
+    w.begin_logical_span(ORIGIN).unwrap();
+    let theme = w.register_theme(&[7u8; 777]).unwrap();
+    line(&mut w, ORIGIN + MS, "abc", theme);
+    w.end_span(end).unwrap();
+    w.end_run(end, 1, 0).unwrap();
+    w.commit().unwrap();
+    let bytes = w.into_storage().bytes;
+    fs::write(path.with_extension("thst"), &bytes).unwrap();
+    let cfg = PlayerConfig { initial_speed: 0.001, ..Default::default() };
+    let file = NativePlayer::open_files(&path, None, cfg.clone()).unwrap();
+    let payload = BundlePayload {
+        th5: fs::read(&path).unwrap(), thst: Some(bytes),
+        options: Default::default(), raw_appended: false,
+    };
+    let bundle = NativePlayer::from_bundle(payload, Some(cfg)).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(path.with_extension("thst")).unwrap();
+    for mut p in [file, bundle] {
+        p.tick(5_000 * MS).unwrap();
+        assert_eq!(rows(p.state()), ["a"]);
+        p.tick(4_000 * MS).unwrap();
+        assert_eq!(rows(p.state()), ["ab"]);
+        p.handle_key(PlayerKey::Char(' ')).unwrap();
+        assert!(!p.tick(10_000 * MS).unwrap());
+        assert_eq!(rows(p.state()), ["ab"]);
+        p.handle_key(PlayerKey::End).unwrap();
+        assert_eq!(rows(p.state()), ["abc"]);
+        p.handle_key(PlayerKey::Char('r')).unwrap();
+        p.handle_key(PlayerKey::Char(' ')).unwrap();
+        p.tick(7_000 * MS).unwrap();
+        assert_eq!(rows(p.state()), ["a"]);
+    }
+}

@@ -7,6 +7,10 @@
 
 mod ansi;
 mod filter;
+mod lines;
+
+use lines::{Archive, Frame, Lines};
+use crate::io::{FileStorage, MemStorage};
 
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -94,6 +98,8 @@ pub(super) enum BackingSource {
 /// Stateful native Rust Format 5/6 player engine.
 pub struct NativePlayer {
     viewport: Viewport,
+    lines: Option<Box<dyn Archive>>,
+    line_size: (u32, u32),
     state: State,
     backing: BackingSource,
     origin_ns: u64,
@@ -120,26 +126,31 @@ impl NativePlayer {
                 cand.exists().then_some(cand)
             }
         };
+        let lines = inferred_thst.as_ref().map(|path| {
+            let file = std::fs::File::open(path).map_err(|_| Error::Io)?;
+            Lines::open(FileStorage::new(file))
+        }).transpose()?;
         let backing = BackingSource::Files {
             th5: th5.to_path_buf(),
             thst: inferred_thst,
         };
-        Self::new_inner(rec, backing, cfg)
+        Self::new_inner(rec, backing, lines, cfg)
     }
 
     /// Opens a recording directly from an appended standalone executable `BundlePayload`.
     pub fn from_bundle(bundle: BundlePayload, override_cfg: Option<PlayerConfig>) -> Result<Self> {
         let cfg = override_cfg.unwrap_or_else(|| PlayerConfig::from(&bundle.options));
         let rec = Recording::from_bytes(bundle.th5.clone())?;
+        let lines = bundle.thst.map(|bytes| Lines::open(MemStorage { bytes })).transpose()?;
         let backing = BackingSource::Memory {
             th5: Arc::new(bundle.th5),
         };
-        Self::new_inner(rec, backing, cfg)
+        Self::new_inner(rec, backing, lines, cfg)
     }
 
-    fn new_inner(mut rec: Recording, backing: BackingSource, cfg: PlayerConfig) -> Result<Self> {
+    fn new_inner(mut rec: Recording, backing: BackingSource, lines: Option<Box<dyn Archive>>, cfg: PlayerConfig) -> Result<Self> {
         let origin_ns = rec.origin_ns();
-        let end_ns = rec.end_ns()?.max(origin_ns);
+        let end_ns = rec.end_ns()?.max(origin_ns).max(lines.as_ref().map_or(0, |l| l.end()));
         let speed = if cfg.initial_speed.is_finite() && cfg.initial_speed != 0.0 {
             cfg.initial_speed.clamp(-64.0, 64.0)
         } else {
@@ -151,6 +162,8 @@ impl NativePlayer {
         let filter_allowed = cfg.filter_enabled && filter::COMPILED_IN;
         let mut player = Self {
             viewport,
+            lines,
+            line_size: state.dims(),
             state,
             backing,
             origin_ns,
@@ -241,25 +254,39 @@ impl NativePlayer {
             return Ok(());
         }
         let spread = self.pos_ns < self.end_ns;
-        match self.viewport.playhead.seek(&mut self.viewport.recording, self.pos_ns, spread) {
+        let frame = match &mut self.lines {
+            Some(lines) => lines.frame(self.pos_ns, spread, self.line_size)?,
+            None => Frame::Unmapped,
+        };
+        let v = &mut self.viewport;
+        let seek = match frame {
+            Frame::Lines(state) => {
+                v.filled = None;
+                self.state = state;
+                return Ok(());
+            }
+            Frame::Screen(at) => v.playhead.seek_beat(&mut v.recording, at, spread),
+            Frame::Unmapped => v.playhead.seek(&mut v.recording, self.pos_ns, spread),
+        };
+        match seek {
             Ok(_) => self.viewport.fill(&mut self.state, Some(1)),
             Err(Error::NotFound) => Ok(()),
             Err(e) => Err(e),
         }
     }
 
-    /// Scrolls the spatial region containing `(row, col)` by `rows_up` historical rows.
+    /// Scrolls the logical lines or the spatial region containing `(row, col)`.
     pub fn handle_wheel(&mut self, row: u16, col: u16, rows_up: i32) -> Result<bool> {
         if self.filter.is_open() {
             return Ok(self.filter.handle_wheel(rows_up));
         }
-        let changed = self.viewport.regions.wheel(
-            &mut self.viewport.recording,
-            &self.viewport.playhead,
-            row,
-            col,
-            rows_up,
-        )?;
+        let changed = if let Some(changed) = self.lines.as_mut().and_then(|l| l.wheel(rows_up)) {
+            changed
+        } else {
+            self.viewport.regions.wheel(
+                &mut self.viewport.recording, &self.viewport.playhead, row, col, rows_up,
+            )?
+        };
         if changed {
             self.exact_frame_locked = false;
             self.refresh_state()?;
@@ -300,7 +327,15 @@ impl NativePlayer {
                     filter::FilterOutcome::Jump(hit) => {
                         self.playing = false;
                         self.pos_ns = hit.at.clamp(self.origin_ns, self.end_ns);
-                        crate::search::landing::spatial_frame(hit, &mut self.viewport, &mut self.state)?;
+                        if hit.logical {
+                            let lines = self.lines.as_mut().ok_or(Error::NotFound)?;
+                            let (at, state) = lines.jump(hit, self.line_size)?;
+                            self.pos_ns = at.clamp(self.origin_ns, self.end_ns);
+                            self.viewport.filled = None;
+                            self.state = state;
+                        } else {
+                            crate::search::landing::spatial_frame(hit, &mut self.viewport, &mut self.state)?;
+                        }
                         self.exact_frame_locked = true;
                         return Ok(PlayerAction::Redraw);
                     }
@@ -339,7 +374,7 @@ impl NativePlayer {
             }
             PlayerKey::Char('[') | PlayerKey::Char('-') => {
                 let sign = self.speed.signum();
-                self.speed = sign * (self.speed.abs() * 0.5).max(0.125);
+                self.speed = sign * (self.speed.abs() * 0.5).max(0.001);
             }
             PlayerKey::Char('r') | PlayerKey::Char('R') => {
                 self.speed = -self.speed;
@@ -385,6 +420,8 @@ impl NativePlayer {
         term_cols: u16,
         renderer: &mut StateAnsiRenderer,
     ) -> Result<Vec<u8>> {
+        let rows = term_rows.saturating_sub(u16::from(self.show_hud)).max(1);
+        self.line_size = (u32::from(term_cols.max(1)), u32::from(rows));
         self.refresh_state()?;
         let mut composed = self.state.clone();
         if self.filter.is_open() {
@@ -409,7 +446,7 @@ impl NativePlayer {
             format!(" | {}", self.title)
         };
         let mut s = format!(
-            " [{icon}] {:05.2}/{:05.2}s {:+.2}x{loop_tag}  Space:play ,/.:step [/]:spd r:rev{filt_tag} q:quit{title_part}",
+            " [{icon}] {:05.2}/{:05.2}s {:+.3}x{loop_tag}  Space:play ,/.:step [/]:spd r:rev{filt_tag} q:quit{title_part}",
             self.elapsed_sec(),
             self.duration_sec(),
             self.speed,
