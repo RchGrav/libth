@@ -4,27 +4,32 @@
 //! stretches that differ from a full keyframe.
 
 use super::mouse::MouseState;
+use super::plane::Layer;
 use super::{put_var, Cell, Rd, LAYERS};
 use crate::{Error, Result};
 
 /// The largest screen a keyframe may describe, in cells.
 pub(crate) const MAX_CELLS: usize = 1 << 22;
 
+pub(crate) fn valid_size(rows: u16, cols: u16) -> bool {
+    rows != 0 && cols != 0 && usize::from(rows) * usize::from(cols) <= MAX_CELLS
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Screen {
-    pub layers: [Vec<u32>; LAYERS],
+    pub layers: [Layer; LAYERS],
 }
 
 impl Screen {
     fn new(cells: usize) -> Screen {
-        Screen { layers: std::array::from_fn(|_| vec![0; cells]) }
+        Screen { layers: std::array::from_fn(|_| Layer::new(cells)) }
     }
     pub fn cell(&self, i: usize) -> Cell {
-        std::array::from_fn(|l| self.layers[l][i])
+        std::array::from_fn(|l| self.layers[l].get(i))
     }
     pub fn set(&mut self, i: usize, c: &Cell) {
         for (layer, v) in self.layers.iter_mut().zip(c) {
-            layer[i] = *v;
+            layer.set(i, *v);
         }
     }
 }
@@ -73,7 +78,7 @@ impl Frame {
                 for r in 0..rows.min(self.rows) {
                     let n = usize::from(cols.min(self.cols));
                     let (a, b) = (self.index(r, 0), next.index(r, 0));
-                    next.screens[s].layers[l][b..b + n].copy_from_slice(&self.screens[s].layers[l][a..a + n]);
+                    next.screens[s].layers[l].copy(b, &self.screens[s].layers[l], a..a + n);
                 }
             }
         }
@@ -110,7 +115,7 @@ impl Frame {
         self.head(out, true, true, !self.mouse.is_unused());
         for s in &self.screens {
             for layer in &s.layers {
-                put_runs(out, layer);
+                put_runs(out, layer, 0, layer.len());
             }
         }
     }
@@ -139,7 +144,7 @@ impl Frame {
             *x = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
         }
         let [rows, cols, crow, ccol] = v;
-        if usize::from(rows) * usize::from(cols) > MAX_CELLS {
+        if !valid_size(rows, cols) {
             return Err(Error::Corrupt);
         }
         let mut f = if full {
@@ -164,7 +169,7 @@ impl Frame {
         for s in &mut f.screens {
             for layer in &mut s.layers {
                 if full {
-                    get_runs(rd, layer)?;
+                    get_runs(rd, layer, 0, layer.len())?;
                 } else {
                     get_diff(rd, layer)?;
                 }
@@ -182,7 +187,7 @@ impl Frame {
         let _crow = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
         let _ccol = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
         let cells = usize::from(rows) * usize::from(cols);
-        if cells > MAX_CELLS {
+        if !valid_size(rows, cols) {
             return Err(Error::Corrupt);
         }
         if flags & 4 != 0 {
@@ -229,26 +234,25 @@ fn skip_diff(rd: &mut Rd, len: usize) -> Result<()> {
     Ok(())
 }
 
-fn put_runs(out: &mut Vec<u8>, vals: &[u32]) {
-    let mut i = 0;
-    while i < vals.len() {
+fn put_runs(out: &mut Vec<u8>, vals: &Layer, mut i: usize, end: usize) {
+    if vals.bytes() == 0 && i < end { put_var(out, (end - i) as u64); out.push(0); return; }
+    while i < end {
         let mut j = i + 1;
-        while j < vals.len() && vals[j] == vals[i] {
+        while j < end && vals.get(j) == vals.get(i) {
             j += 1;
         }
         put_var(out, (j - i) as u64);
-        put_var(out, u64::from(vals[i]));
+        put_var(out, u64::from(vals.get(i)));
         i = j;
     }
 }
 
-fn get_runs(rd: &mut Rd, dst: &mut [u32]) -> Result<()> {
-    let mut i = 0;
-    while i < dst.len() {
+fn get_runs(rd: &mut Rd, dst: &mut Layer, mut i: usize, limit: usize) -> Result<()> {
+    while i < limit {
         let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
         let v = rd.var32()?;
-        let end = i.checked_add(n).filter(|&e| n > 0 && e <= dst.len()).ok_or(Error::Corrupt)?;
-        dst[i..end].fill(v);
+        let end = i.checked_add(n).filter(|&e| n > 0 && e <= limit).ok_or(Error::Corrupt)?;
+        dst.fill(i..end, v);
         i = end;
     }
     Ok(())
@@ -258,18 +262,18 @@ fn get_runs(rd: &mut Rd, dst: &mut [u32]) -> Result<()> {
 /// numbers.
 const JOIN: usize = 3;
 
-fn put_diff(out: &mut Vec<u8>, base: &[u32], cur: &[u32]) {
+fn put_diff(out: &mut Vec<u8>, base: &Layer, cur: &Layer) {
     let n = cur.len();
     let mut pos = 0;
     while pos < n {
-        let Some(i) = (pos..n).find(|&i| cur[i] != base[i]) else {
+        let Some(i) = (pos..n).find(|&i| cur.get(i) != base.get(i)) else {
             put_var(out, (n - pos) as u64);
             return;
         };
         let (mut j, mut same) = (i + 1, 0);
         let mut end = j;
         while j < n && same < JOIN {
-            if cur[j] != base[j] {
+            if cur.get(j) != base.get(j) {
                 same = 0;
                 end = j + 1;
             } else {
@@ -279,12 +283,12 @@ fn put_diff(out: &mut Vec<u8>, base: &[u32], cur: &[u32]) {
         }
         put_var(out, (i - pos) as u64);
         put_var(out, (end - i) as u64);
-        put_runs(out, &cur[i..end]);
+        put_runs(out, cur, i, end);
         pos = end;
     }
 }
 
-fn get_diff(rd: &mut Rd, dst: &mut [u32]) -> Result<()> {
+fn get_diff(rd: &mut Rd, dst: &mut Layer) -> Result<()> {
     let n = dst.len();
     let mut pos = 0;
     while pos < n {
@@ -295,7 +299,7 @@ fn get_diff(rd: &mut Rd, dst: &mut [u32]) -> Result<()> {
         }
         let len = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
         let end = pos.checked_add(len).filter(|&e| len > 0 && e <= n).ok_or(Error::Corrupt)?;
-        get_runs(rd, &mut dst[pos..end])?;
+        get_runs(rd, dst, pos, end)?;
         pos = end;
     }
     Ok(())

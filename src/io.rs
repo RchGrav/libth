@@ -1,4 +1,4 @@
-//! §17, `th_io`: where an archive is kept. The library appends and reads at
+//! `th_io`: where an archive is kept. The library appends and reads at
 //! offsets and knows nothing else about the place, so the same code works on
 //! a file, in memory, or wherever the host keeps its records.
 
@@ -17,7 +17,7 @@ pub trait Storage {
     /// Fills `buf` from `offset`, or fails: a short read is an error.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
     /// Used once, when a writer reopens an archive after a crash, to cut
-    /// off what was written but never committed (§14.3).
+    /// off what was written but never committed.
     fn truncate(&mut self, new_size: u64) -> Result<()>;
     fn size(&self) -> Result<u64>;
     fn flush(&mut self) -> Result<()>;

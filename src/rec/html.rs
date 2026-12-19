@@ -3,18 +3,15 @@
 //!
 //! The page holds the player (`web/`), and each chunk as its own block of
 //! base64. The player reads a block when its chunk is played, so a long
-//! recording opens as fast as a short one. With the archive of the same
-//! terminal, the page also holds the archive's lines (`page_lines`), and
-//! plays them for the moments the archive holds as lines of text.
+//! recording opens as fast as a short one. Every viewer uses these same
+//! beats for both screen playback and scrollback.
+
+mod clip;
 
 use std::io::Write;
 
 use super::chunk::{pack, Chunk, LeadIn};
 use super::file::Recording;
-use super::page_lines::page_lines;
-use crate::io::{MemStorage, Storage};
-use crate::reader::Reader;
-use crate::zstd_native::compress_stepped;
 use crate::{Error, Result};
 
 const MARKUP: &str = include_str!("../../web/player.html");
@@ -82,10 +79,7 @@ impl Default for HtmlOptions {
     }
 }
 
-/// The Zstandard level of the lines when the export gives none.
-pub(crate) const LINES_LEVEL: i32 = 12;
-/// Of the export's progress, the part that reading the lines takes.
-const READING_PERCENT: u64 = 90;
+const EXPORT_LEVEL: i32 = 12;
 
 /// The colors a page draws with.
 #[derive(Clone)]
@@ -290,34 +284,31 @@ pub(crate) fn extract_segment(
     }
     let starts = rec.starts();
     let before = starts.iter().copied().rfind(|&s| s <= from);
-    let mut keep: Vec<u64> = starts
+    let keep: Vec<u64> = starts
         .iter()
         .copied()
-        .filter(|&s| Some(s) == before || (s > from && s <= to))
+        .filter(|&s| Some(s) == before || (s > from && (s < to || (s == to && to == end))))
         .collect();
-    if keep.is_empty() {
-        keep.extend(starts.first());
-    }
     let mut raw_records = Vec::new();
-    let mut i = 0;
-    while i < keep.len() {
-        let record = rec.record(keep[i])?;
+    for start in keep {
+        let record = rec.record(start)?;
         let chunk = Chunk::parse(&record)?.0;
-        if let Some((base, _)) = chunk.base() {
-            if !keep.contains(&base) {
-                keep.push(base);
-            }
-        }
-        let widths = chunk.widths()?;
-        let packed = match level {
-            Some(lvl) => pack(&chunk.record()?, lvl)?,
-            None if LeadIn::parse(&record)?.is_compressed() => record,
-            None => pack(&record, LINES_LEVEL)?,
+        let (start, record, widths) = if from > origin || to < end {
+            let (start, bytes) = clip::trim(rec, &chunk, from, to, end)?;
+            let widths = Chunk::parse(&bytes)?.0.widths()?;
+            (start, bytes, widths)
+        } else {
+            let widths = chunk.widths()?;
+            let record = if level.is_some() { chunk.record()? } else { record };
+            (start, record, widths)
         };
-        raw_records.push((keep[i], widths, packed));
-        i += 1;
+        let packed = if LeadIn::parse(&record)?.is_compressed() {
+            record
+        } else {
+            pack(&record, level.unwrap_or(EXPORT_LEVEL))?
+        };
+        raw_records.push((start, widths, packed));
     }
-    raw_records.sort_by_key(|r| r.0);
 
     let mut initial = None;
     let mut changes = Vec::new();
@@ -357,36 +348,22 @@ pub(crate) fn extract_segment(
 impl Recording {
     /// Writes the recording's screens as HTML.
     pub fn export_html(&mut self, what: &Export, out: &mut dyn Write) -> Result<()> {
-        self.export_page(what, &HtmlOptions::default(), None::<&mut Reader<MemStorage>>, out)
-    }
-
-    /// Writes the recording as HTML with the lines of `archive`.
-    pub fn export_html_with_lines<S: Storage>(&mut self, what: &Export, archive: &mut Reader<S>, out: &mut dyn Write) -> Result<()> {
-        self.export_page(what, &HtmlOptions::default(), Some(archive), out)
+        self.export_html_with_options(what, &HtmlOptions::default(), out)
     }
 
     /// Writes the recording's screens as HTML with extended player options.
     pub fn export_html_with_options(&mut self, what: &Export, opts: &HtmlOptions, out: &mut dyn Write) -> Result<()> {
-        self.export_page(what, opts, None::<&mut Reader<MemStorage>>, out)
+        self.export_chapter(what, opts, None, (0, 1, ""), out)
     }
 
-    /// Writes the recording and archive lines as HTML with extended player options.
-    pub fn export_html_with_lines_options<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions, archive: &mut Reader<S>, out: &mut dyn Write) -> Result<()> {
-        self.export_page(what, opts, Some(archive), out)
-    }
-
-    fn export_page<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions, archive: Option<&mut Reader<S>>, out: &mut dyn Write) -> Result<()> {
-        self.export_chapter(what, opts, archive, (0, 1, ""), out)
-    }
-
-    /// Write chapters sequentially to one output with identical player options and theme.
-    pub fn export_chapter<S: Storage>(&mut self, what: &Export, opts: &HtmlOptions,
-        mut archive: Option<&mut Reader<S>>, chapter: (usize, usize, &str), out: &mut dyn Write) -> Result<()> {
+    /// Write chapters sequentially to one output. The run index supplies
+    /// only a stop time when a process stayed idle after the final move.
+    pub fn export_chapter(&mut self, what: &Export, opts: &HtmlOptions,
+        extra_end: Option<u64>, chapter: (usize, usize, &str), out: &mut dyn Write) -> Result<()> {
         let (index,count,name) = chapter;
         if index >= count { return Err(Error::InvalidArg); }
         let tag = if count > 1 { format!(" data-th-seg=\"{index}\"") } else { String::new() };
         let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
-        let extra_end = archive.as_deref_mut().map(|a| a.committed_through_ns());
         let seg = extract_segment(self, what.range_ns, what.level, what.cols, extra_end)?;
         let seconds = |ns: u64| (ns - seg.origin) as f64 / 1e9;
         let theme = what.theme.pack_bytes();
@@ -453,33 +430,17 @@ impl Recording {
         if let Some(pres_json) = opts.presentation_json.as_ref().filter(|_| index == 0) {
             io(writeln!(out, "<script type=\"application/json\" data-th-presentation>{}</script>", safe_json_script(pres_json)))?;
         }
-        for (start, record) in &seg.records {
+        let mut reported = 0;
+        for (i, (start, record)) in seg.records.iter().enumerate() {
+            if let Some(progress) = what.progress {
+                let percent = ((i + 1) * 99 / seg.records.len()) as u32;
+                if percent > reported {
+                    progress(percent);
+                    reported = percent;
+                }
+            }
             io(write!(out, "<script type=\"application/octet-stream\"{tag} data-th-chunk=\"{}\">", start - seg.origin))?;
             io(base64(out, record))?;
-            io(out.write_all(b"</script>\n"))?;
-        }
-        if let Some(a) = archive {
-            let mut reported = 0;
-            let mut report = |percent: u64| {
-                if let Some(progress) = what.progress {
-                    let percent = percent.min(99) as u32;
-                    if percent > reported {
-                        reported = percent;
-                        progress(percent);
-                    }
-                }
-            };
-            let block = page_lines(a, seg.origin, seg.from, seg.to, self.window, &mut |done, total| report(done * READING_PERCENT / total.max(1)))?;
-            let level = what.level.unwrap_or(LINES_LEVEL);
-            let squeezed = compress_stepped(&block, level, &mut |done, total| {
-                report(READING_PERCENT + (done as u64) * (100 - READING_PERCENT) / (total.max(1) as u64))
-            })?;
-            let (kind, bytes) = match squeezed {
-                Some(z) => ("zstd", z),
-                None => ("stored", block),
-            };
-            io(write!(out, "<script type=\"application/octet-stream\"{tag} data-th-lines=\"{kind}\">"))?;
-            io(base64(out, &bytes))?;
             io(out.write_all(b"</script>\n"))?;
         }
         if index + 1 == count { write_scripts(out, opts)?; }

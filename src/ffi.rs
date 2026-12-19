@@ -1,28 +1,15 @@
-//! §17: the C interface, `include/th.h`. This is what the C backmux links.
-//!
-//! It holds the part of §17 that is built: the state and its setters, the
-//! writer for a screen recording, and the reader that seeks to a moment. The
-//! header lists what §17 names and is not here yet. Nothing is declared that
-//! does nothing.
-//!
-//! Every call returns a `th_status`. A null pointer where one is needed is
-//! `TH_ERR_INVALID_ARG`, never a crash: the caller is C.
-
+//! Terminal state and run metadata for C hosts.
 #![allow(non_camel_case_types)]
 #![allow(clippy::missing_safety_doc)] // one rule for all of them: pointers are null or valid, as th.h says
 
 use std::ffi::{c_char, c_int, c_void};
 
 use crate::cell::{Cell, Cursor, RowMeta};
-use crate::change::{diff_after_scroll, diff_with_scrolls};
 use crate::io::Storage;
-use crate::key::Key;
 use crate::state::State;
 use crate::style::{Color, Style};
-use crate::txn::{Transaction, EVENT_VIEWPORT_RECONSTRUCT};
 use crate::calls::Calls;
 use crate::ffi_calls::Sink;
-use crate::writer::{Writer, WriterConfig};
 pub use crate::ffi_reader::*;
 use crate::{Error, Result};
 
@@ -164,15 +151,6 @@ pub struct th_row_meta {
     pub ending: u8,
 }
 
-#[repr(C)]
-pub struct th_writer_cfg {
-    pub session_id: [u8; 16],
-    /// 0 is the library's default (3); otherwise 1 to 22.
-    pub zstd_level: c_int,
-}
-
-/// The screen state owns the bytes lent by `th_state_get_cell`. Laid out as
-/// a `State`, so a reader can lend its own screen as one (`th_get_state`).
 #[repr(transparent)]
 pub struct th_state {
     pub(crate) state: State,
@@ -201,9 +179,6 @@ pub(crate) unsafe fn bytes_of<'a>(p: *const c_char, len: usize) -> Result<&'a [u
     Ok(std::slice::from_raw_parts(shared(p.cast::<u8>())? as *const u8, len))
 }
 
-pub(crate) fn style_in(st: &th_style) -> Style {
-    Style { flags: st.flags, underline: st.underline, fg: color_in(st.fg), bg: color_in(st.bg), underline_color: color_in(st.underline_color), hyperlink_id: st.hyperlink_id }
-}
 
 pub(crate) fn style_out(st: &Style) -> th_style {
     th_style { flags: st.flags, underline: st.underline, fg: color_out(st.fg), bg: color_out(st.bg), underline_color: color_out(st.underline_color), hyperlink_id: st.hyperlink_id }
@@ -271,12 +246,11 @@ pub unsafe extern "C" fn th_state_get_cursor(s: *const th_state, buf: u8, out: *
 pub unsafe extern "C" fn th_state_get_cell(s: *const th_state, buf: u8, row: u32, col: u32, out: *mut th_cell) -> c_int {
     code((|| {
         let (s, out) = (shared(s)?, unique(out)?);
-        let cell = s.state.cell(buf, row, col)?;
+        let cell = s.state.cell_ref(buf, row, col)?;
         let utf8 = if cell.text.is_empty() {
             std::ptr::null()
         } else {
-            let bytes = s.state.get(&Key::cell(buf, row, col)).ok_or(Error::Corrupt)?;
-            bytes[Cell::LEN - 4..].as_ptr().cast()
+            cell.text.as_ptr().cast()
         };
         *out = th_cell { role: cell.role, width: cell.width, meaningful: cell.meaningful as u8,
                          style: style_out(&cell.style), utf8, utf8_len: cell.text.len() as u16 };
@@ -292,9 +266,6 @@ pub unsafe extern "C" fn th_state_get_row_meta(s: *const th_state, buf: u8, row:
         Ok(())
     })())
 }
-
-// The setters. §17 as written has none (amendment A5.1): a C host could not
-// build the states it compares.
 
 #[no_mangle]
 pub unsafe extern "C" fn th_state_set_cell(s: *mut th_state, buf: u8, row: u32, col: u32, cell: *const th_cell) -> c_int {
@@ -313,7 +284,7 @@ pub unsafe extern "C" fn th_state_set_cell(s: *mut th_state, buf: u8, row: u32, 
 
 /// What kind of row this is. A host recording a screen marks every row
 /// `TH_ROW_SPATIAL`: on such a row an erased cell and a plain space are one
-/// value (§5.7), so a program that clears a line and one that writes spaces
+/// value, so a program that clears a line and one that writes spaces
 /// over it record the same thing.
 #[no_mangle]
 pub unsafe extern "C" fn th_state_set_row_meta(s: *mut th_state, buf: u8, row: u32, meta: *const th_row_meta) -> c_int {
@@ -358,29 +329,6 @@ pub unsafe extern "C" fn th_state_resize(s: *mut th_state, cols: u32, rows: u32)
 // ---- the writer ------------------------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn th_writer_open(out: *mut *mut th_writer, io: *const th_io, cfg: *const th_writer_cfg) -> c_int {
-    code((|| {
-        let (out, io) = (unique(out)?, *shared(io)?);
-        let mut config = WriterConfig::default();
-        if let Some(c) = cfg.as_ref() {
-            config.session_id = c.session_id;
-            match c.zstd_level {
-                0 => {}
-                1..=22 => config.zstd_level = c.zstd_level,
-                _ => return Err(Error::InvalidArg),
-            }
-        }
-        *out = Box::into_raw(Box::new(th_writer { w: Sink::Archive(Writer::open(HostIo::new(io)?, config)?) }));
-        Ok(())
-    })())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn th_set_keyframe_seconds(w: *mut th_writer, seconds: u32) -> c_int {
-    code(unique(w).and_then(|w| w.w.archive()?.set_keyframe_seconds(seconds)))
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn th_begin_run(w: *mut th_writer, time_ns: u64, transport: c_int, term_model: *const c_char, term_model_len: usize, run_id_out: *mut u64) -> c_int {
     code((|| {
         let w = unique(w)?;
@@ -392,73 +340,6 @@ pub unsafe extern "C" fn th_begin_run(w: *mut th_writer, time_ns: u64, transport
         }
         Ok(())
     })())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn th_begin_spatial_span(w: *mut th_writer, time_ns: u64, initial: *const th_state, span_id_out: *mut u64) -> c_int {
-    code((|| {
-        let (w, initial) = (unique(w)?, shared(initial)?);
-        let id = w.w.begin_spatial_span(time_ns, initial.state.clone())?;
-        if let Some(out) = span_id_out.as_mut() {
-            *out = id;
-        }
-        Ok(())
-    })())
-}
-
-/// Records what differs between `before` and `after` as one transaction.
-/// When nothing differs, nothing is recorded.
-///
-/// `before` may be null, and then it is the screen the writer has: what the
-/// open span holds after everything recorded so far. Why (filled in; §17
-/// takes two states): a host that hands over both must copy the whole screen
-/// for every recording. With the writer's own state as the
-/// before, the host keeps one state and changes only the cells that changed.
-#[no_mangle]
-pub unsafe extern "C" fn th_diff_states(before: *const th_state, after: *const th_state, event_kind: u8, w: *mut th_writer, time_ns: u64) -> c_int {
-    code((|| {
-        let (after, w) = (shared(after)?, unique(w)?);
-        if event_kind > EVENT_VIEWPORT_RECONSTRUCT {
-            return Err(Error::InvalidArg);
-        }
-        let changes = match before.as_ref() {
-            Some(b) => diff_with_scrolls(&b.state, &after.state),
-            None => diff_with_scrolls(w.w.archive_ref()?.state().ok_or(Error::InvalidArg)?, &after.state),
-        };
-        if changes.is_empty() {
-            return Ok(());
-        }
-        w.w.archive()?.record_transaction(time_ns, &Transaction { event_kind, changes, effects: Vec::new() })
-    })())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn th_record_scroll(w: *mut th_writer, after: *const th_state, time_ns: u64,
-                                            source: u32, dest: u32, count: u32) -> c_int {
-    code((|| {
-        let (w, after) = (unique(w)?, shared(after)?);
-        let prior = w.w.archive_ref()?.state().ok_or(Error::InvalidArg)?;
-        let changes = diff_after_scroll(prior, &after.state, source, dest, count);
-        if changes.is_empty() {
-            return Ok(());
-        }
-        w.w.archive()?.record_transaction(time_ns, &Transaction { changes, ..Transaction::default() })
-    })())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn th_advance_time(w: *mut th_writer, time_ns: u64) -> c_int {
-    code((|| unique(w)?.w.advance_time(time_ns))())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn th_publish_idle_time(w: *mut th_writer, time_ns: u64) -> c_int {
-    code((|| unique(w)?.w.publish_idle_time(time_ns))())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn th_end_span(w: *mut th_writer, time_ns: u64) -> c_int {
-    code((|| unique(w)?.w.end_span(time_ns))())
 }
 
 #[no_mangle]
@@ -474,13 +355,6 @@ pub unsafe extern "C" fn th_commit(w: *mut th_writer) -> c_int {
     code((|| unique(w)?.w.commit())())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn th_sync(w: *mut th_writer) -> c_int {
-    code((|| unique(w)?.w.archive()?.sync())())
-}
-
-/// Commits and lets the writer go. The host ends the span and the run
-/// first; what is still open is left open in the archive, as after a crash.
 #[no_mangle]
 pub unsafe extern "C" fn th_writer_close(w: *mut th_writer) -> c_int {
     if w.is_null() {

@@ -183,7 +183,7 @@ function runParityAgainstHtml(htmlPath, wantPath) {
     const Recording = thRecording(fzstd.decompress);
     const rec = new Recording([...blocks.keys()].sort((a, b) => a - b), start => blocks.get(start));
     const want = JSON.parse(fs.readFileSync(wantPath, 'utf8'));
-    rec.show(240/16,true);
+    rec.show(want[0].sec,true);
     const action = rec.mouseSlice.at(0);
     assert.strictEqual(action.lastCtrl,16);
     assert.strictEqual(action.sinceDiscreteSec,0);

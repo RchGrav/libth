@@ -3,11 +3,11 @@ use super::{
     file::Recording,
     frame::Frame,
     playhead::Playhead,
-    regions::Regions,
+    regions::{metadata, wrapped, History},
     scrollback::{state_cell, SpatialScrollback},
 };
 use crate::{
-    cell::{Cursor, RowMeta, ROW_SPATIAL},
+    cell::{Cursor, RowMeta, ROW_SOFT_WRAP, ROW_SPATIAL},
     state::State,
     Error, Result,
 };
@@ -17,7 +17,7 @@ pub struct Viewport {
     pub(crate) recording: Recording,
     pub(crate) playhead: Playhead,
     pub(crate) scrollback: SpatialScrollback,
-    pub(crate) regions: Regions,
+    pub(crate) history: History,
     /// What `fill` last wrote, and where: the next call
     /// writes only the cells that differ.
     pub(crate) filled: Option<(usize, u64, Frame)>,
@@ -29,7 +29,7 @@ impl Viewport {
             recording,
             playhead: Playhead::default(),
             scrollback: SpatialScrollback::default(),
-            regions: Regions::default(),
+            history: History::default(),
             filled: None,
         }
     }
@@ -40,7 +40,7 @@ impl Viewport {
         if self.recording.window.is_none_or(|old| old.id != window.id) {
             self.playhead.reset();
             self.scrollback.reset();
-            self.regions = Regions::default();
+            self.history = History::default();
             self.filled = None;
         }
         self.recording.window = Some(window);
@@ -65,6 +65,25 @@ impl Viewport {
         self.fill(state, None)
     }
 
+    /// Project a run into an independently sized API viewport.
+    pub fn seek_view(
+        &mut self,
+        start: u64,
+        at: u64,
+        rows: u32,
+        cols: u32,
+        state: &mut State,
+    ) -> Result<()> {
+        if at < start {
+            return Err(Error::InvalidArg);
+        }
+        self.playhead.seek(&mut self.recording, at, false)?;
+        if self.recording.shown().ok_or(Error::NotFound)? < start {
+            return Err(Error::NotFound);
+        }
+        self.fill_view(state, 0, rows, cols)
+    }
+
     /// A playback buffer has a stable key. A search cut is independent of
     /// scroll positions and always needs a full frame.
     pub(crate) fn fill(&mut self, s: &mut State, key: Option<usize>) -> Result<()> {
@@ -79,13 +98,22 @@ impl Viewport {
         });
         if old.is_none() {
             s.resize(cols, rows)?;
-            let meta = RowMeta {
-                ending: ROW_SPATIAL,
-                ..RowMeta::default()
+        }
+        let (terminal, wraps, title) = metadata(f);
+        for row in 0..f.rows {
+            let ending = if terminal && wrapped(wraps, row) {
+                ROW_SOFT_WRAP
+            } else {
+                ROW_SPATIAL
             };
-            for row in 0..rows {
-                s.set_row_meta(f.active, row, &meta)?;
-            }
+            s.set_row_meta(
+                f.active,
+                u32::from(row),
+                &RowMeta {
+                    ending,
+                    ..Default::default()
+                },
+            )?;
         }
         s.set_active_buffer(f.active)?;
         let screen = &f.screens[usize::from(f.active)];
@@ -116,21 +144,37 @@ impl Viewport {
             wrap_pending: false,
         };
         s.set_cursor(f.active, &cursor)?;
-        let title = match f.extra.strip_prefix(b"\0BM6") {
-            Some([b'T', _, title @ ..]) => title,
-            Some([b'A', _, _] | [b'R', ..]) => &[],
-            _ => &f.extra[..],
-        };
         s.set_title(title)?;
         if let Some(key) = key {
-            self.regions.select(&mut self.recording, &self.playhead)?;
-            if self.regions.active() {
-                self.regions
+            self.history.select(&mut self.recording, &self.playhead)?;
+            if self.history.active() {
+                self.history
                     .overlay(&mut self.recording, &self.playhead, s)?;
             } else {
                 self.filled = Some((key, shown, f.clone()));
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn fill_view(
+        &mut self,
+        s: &mut State,
+        key: usize,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let f = self.playhead.frame().ok_or(Error::NotFound)?;
+        if cols == 0
+            || rows == 0
+            || (cols == u32::from(f.cols) && rows >= u32::from(f.rows))
+            || !metadata(f).0
+        {
+            self.history.reset_view();
+            return self.fill(s, Some(key));
+        }
+        self.filled = None;
+        self.history
+            .project(&mut self.recording, &self.playhead, rows, cols, s)
     }
 }

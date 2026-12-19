@@ -17,7 +17,6 @@ const FLAG_ZSTD: u8 = 1;
 pub const CAP_INPUT_KEYS: u32 = 1 << 0;
 pub const CAP_INPUT_MOUSE: u32 = 1 << 1;
 pub const CAP_RESIZE: u32 = 1 << 2;
-pub const CAP_LOGICAL_THST: u32 = 1 << 3;
 pub const CAP_COMPOSITOR: u32 = 1 << 4;
 pub const CAP_COMPOSITOR_NO_FX: u32 = 1 << 5;
 
@@ -25,7 +24,6 @@ const TAG_SERVER_HELLO: u8 = 0x01;
 const TAG_BOOTSTRAP: u8 = 0x02;
 const TAG_TAIL_DELTA: u8 = 0x03;
 const TAG_CHUNK_SEALED: u8 = 0x04;
-const TAG_LOGICAL_THST: u8 = 0x05;
 const TAG_PONG: u8 = 0x06;
 const TAG_END: u8 = 0x07;
 
@@ -62,6 +60,7 @@ pub struct Bootstrap {
     pub inside_change: bool,
     pub pen_set: [u32; LAYERS],
     pub pen_page: u32,
+    pub pen_xor: bool,
     pub pen_last: Option<u32>,
     pub defined_glyphs: Vec<Vec<u8>>,
     pub current_frame: Vec<u8>,
@@ -292,8 +291,6 @@ pub enum StreamPacket {
         bytes: Vec<u8>,
     },
     ChunkSealed(Vec<u8>),
-    /// Interleaved `.thst` logical line / call log record for unified streaming.
-    LogicalThst(Vec<u8>),
     Input(InputEvent),
     Ping(u64),
     Pong(u64),
@@ -323,23 +320,24 @@ pub fn encode_packet(pkt: &StreamPacket, zstd_level: Option<i32>) -> Result<Vec<
         return Err(Error::BudgetExceeded);
     }
     let len_le = (body.len() as u32).to_le_bytes();
-    let mut crc_buf = Vec::with_capacity(8 + body.len());
-    crc_buf.extend_from_slice(&PACKET_MAGIC);
-    crc_buf.push(tag);
-    crc_buf.push(flags);
-    crc_buf.extend_from_slice(&len_le);
-    crc_buf.extend_from_slice(&body);
-    let sum = crc32c(&crc_buf).to_le_bytes();
-
     let mut frame = Vec::with_capacity(12 + body.len());
-    frame.extend_from_slice(&crc_buf[..8]);
-    frame.extend_from_slice(&sum);
+    frame.extend_from_slice(&PACKET_MAGIC);
+    frame.push(tag);
+    frame.push(flags);
+    frame.extend_from_slice(&len_le);
+    let sum = crate::crc::extend(crc32c(&frame), &body);
+    frame.extend_from_slice(&sum.to_le_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
 }
 
 /// Decodes a single packet from `frame`, returning `(StreamPacket, consumed_bytes)`.
 pub fn decode_packet(frame: &[u8]) -> Result<(StreamPacket, usize)> {
+    // The native client prefixes its first packet with the stream signature.
+    // WebSocket clients may start directly at a T6 packet.
+    if STREAM_MAGIC.starts_with(frame) { return Err(Error::Eof); }
+    let prefix = if frame.starts_with(STREAM_MAGIC) { STREAM_MAGIC.len() } else { 0 };
+    let frame = &frame[prefix..];
     if frame.len() < 2 {
         return Err(Error::Eof);
     }
@@ -360,23 +358,23 @@ pub fn decode_packet(frame: &[u8]) -> Result<(StreamPacket, usize)> {
         return Err(Error::Eof);
     }
     let expected_crc = u32::from_le_bytes(frame[8..12].try_into().unwrap());
-    let mut check = Vec::with_capacity(8 + len);
-    check.extend_from_slice(&frame[..8]);
-    check.extend_from_slice(&frame[12..total]);
-    if crc32c(&check) != expected_crc {
+    let body = &frame[12..total];
+    if flags & !FLAG_ZSTD != 0 || crate::crc::extend(crc32c(&frame[..8]), body) != expected_crc {
         return Err(Error::Corrupt);
     }
+    let expanded;
     let payload = if flags & FLAG_ZSTD != 0 {
         let mut rd = Rd::new(&frame[12..total]);
         let raw_len = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
         if raw_len > MAX_PACKET_LEN {
             return Err(Error::BudgetExceeded);
         }
-        decompress(&frame[12 + rd.i..total], raw_len)?
+        expanded = decompress(&body[rd.i..], raw_len)?;
+        &expanded[..]
     } else {
-        frame[12..total].to_vec()
+        body
     };
-    Ok((deserialize_payload(tag, &payload)?, total))
+    Ok((deserialize_payload(tag, payload)?, prefix + total))
 }
 
 pub fn write_packet(w: &mut impl Write, pkt: &StreamPacket, zstd_level: Option<i32>) -> Result<()> {
@@ -389,6 +387,10 @@ pub fn read_packet(r: &mut impl Read) -> Result<StreamPacket> {
     let mut head = [0u8; 12];
     if let Err(e) = r.read_exact(&mut head) {
         return Err(if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::Eof } else { Error::Io });
+    }
+    if head.starts_with(STREAM_MAGIC) {
+        head.copy_within(8.., 0);
+        r.read_exact(&mut head[4..]).map_err(|_| Error::Io)?;
     }
     if head[..2] != PACKET_MAGIC {
         return Err(Error::Corrupt);

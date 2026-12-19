@@ -4,7 +4,7 @@ use th::BEAT_NS;
 
 #[test]
 fn several_runs_fit_in_one_beat() {
-    let path = std::env::temp_dir().join(format!("th-relaunch-{}.th5", std::process::id()));
+    let path = std::env::temp_dir().join(format!("th-relaunch-{}.th6", std::process::id()));
     let gap = BEAT_NS / 8;
     for n in 1..=5 {
         let at = gap * n;

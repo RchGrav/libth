@@ -4,16 +4,16 @@ use std::fmt::Write as _;
 
 use crate::cell::{Cell, ROLE_CONTINUATION};
 use crate::state::State;
-use crate::style::{Color, Style, COLOR_DEFAULT, COLOR_INDEXED, COLOR_RGB};
+use crate::style::{Color, Style, COLOR_DEFAULT, COLOR_INDEXED};
 use crate::Result;
 
-/// Diffs successive `State` snapshots into minimal truecolor/indexed ANSI escape
+/// Diffs successive `State` snapshots into minimal indexed ANSI escape
 /// sequences inside `?2026` synchronized-update brackets.
 #[derive(Default)]
 pub struct StateAnsiRenderer {
     prev_rows: u16,
     prev_cols: u16,
-    prev_grid: Vec<Cell>,
+    prev_grid: Option<State>,
     prev_hud: Option<String>,
     prev_cursor: Option<(u32, u32, bool, u8)>,
 }
@@ -22,7 +22,7 @@ impl StateAnsiRenderer {
     pub fn reset(&mut self) {
         self.prev_rows = 0;
         self.prev_cols = 0;
-        self.prev_grid.clear();
+        self.prev_grid = None;
         self.prev_hud = None;
         self.prev_cursor = None;
     }
@@ -40,16 +40,18 @@ impl StateAnsiRenderer {
         let content_rows = if hud.is_some() && rows > 1 { rows - 1 } else { rows };
         let buf = state.active_buffer();
 
-        let full = rows != self.prev_rows || cols != self.prev_cols;
-        let total = usize::from(rows) * usize::from(cols);
+        let full = rows != self.prev_rows || cols != self.prev_cols
+            || self.prev_hud.is_some() != hud.is_some();
         if full {
             self.prev_rows = rows;
             self.prev_cols = cols;
-            self.prev_grid = vec![Cell::empty(); total];
+            self.prev_grid = Some(State::new(u32::from(cols), u32::from(rows))?);
             self.prev_hud = None;
             self.prev_cursor = None;
         }
 
+        let previous = self.prev_grid.as_mut().ok_or(crate::Error::InvalidArg)?;
+        let blank = Cell::empty();
         let mut out = String::with_capacity(1024);
         out.push_str("\x1b[?2026h\x1b[?25l");
         if full {
@@ -60,16 +62,16 @@ impl StateAnsiRenderer {
         for r in 0..content_rows {
             let mut cur_c: Option<u16> = None;
             for c in 0..cols {
-                let cell = if u32::from(r) < srows && u32::from(c) < scols {
-                    state.cell(buf, u32::from(r), u32::from(c)).unwrap_or_else(|_| Cell::empty())
+                let (y, x) = (u32::from(r), u32::from(c));
+                let cell = if y < srows && x < scols {
+                    state.cell_ref(buf, y, x)?
                 } else {
-                    Cell::empty()
+                    &blank
                 };
-                let idx = usize::from(r) * usize::from(cols) + usize::from(c);
-                if !full && self.prev_grid[idx] == cell {
+                if !full && previous.cell_ref(0, y, x)? == cell {
                     continue;
                 }
-                self.prev_grid[idx] = cell.clone();
+                previous.set_cell(0, y, x, cell)?;
                 if cell.role == ROLE_CONTINUATION {
                     continue;
                 }
@@ -155,12 +157,6 @@ fn emit_color(out: &mut String, c: Color, fg: bool) {
     match c.kind {
         COLOR_DEFAULT => {}
         COLOR_INDEXED => { let _ = write!(out, ";{base};5;{}", c.value & 0xff); }
-        COLOR_RGB => {
-            let r = (c.value >> 16) & 0xff;
-            let g = (c.value >> 8) & 0xff;
-            let b = c.value & 0xff;
-            let _ = write!(out, ";{base};2;{r};{g};{b}");
-        }
         _ => {}
     }
 }

@@ -1,4 +1,4 @@
-//! The C interface of format 5 (`include/th_rec.h`), called from C. This
+//! The C interface of format 6 (`include/th_rec.h`), called from C. This
 //! test compiles `tests/ffi_rec.c` against the static library and runs it.
 #![cfg(unix)]
 
@@ -28,7 +28,7 @@ fn a_c_host_records_recovers_plays_and_exports() {
         .output()
         .unwrap();
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    let (file, page) = (dir.join("c.th5"), dir.join("c.html"));
+    let (file, page) = (dir.join("c.th6"), dir.join("c.html"));
     let ran = Command::new(&bin).arg(&file).arg(&page).output().unwrap();
     assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
     let html = std::fs::read_to_string(&page).unwrap();

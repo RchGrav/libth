@@ -27,6 +27,8 @@ th_search_info th_search_page(th_search *s);
 enum { TH_SEARCH_OK, TH_SEARCH_MISSING, TH_SEARCH_NO_TERMS, TH_SEARCH_LIMIT, TH_SEARCH_NO_EXAMPLES };
 int th_search_issue(const th_search *s);
 const char *th_search_row(const th_search *s, size_t index, th_hit *hit);
+/* Resolve the selected plain log line near scope.center within the run.
+ * Text and file are borrowed NUL-terminated strings. Only true sets hit. */
+bool th_search_log_line(const char *file, th_scope scope, const char *text, th_hit *hit);
 uint64_t th_search_time(th_reader *r, th_play *p, th_hit hit, uint64_t first, uint64_t last);
-int th_search_line(th_reader *r, uint64_t line, th_hit *out);
 int th_search_frame(th_hit hit, th_reader *r, th_play *p, th_state *out, uint32_t width, uint32_t height);

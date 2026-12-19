@@ -1,18 +1,47 @@
 //! Playing terminal moves (`moves`) onto a frame, a whole beat or the
 //! part of a beat a player has reached, and stepping back from notes.
 
-use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
 use super::mouse::MouseState;
-use super::moves::{read_scroll, scroll_apply, Glyphs, Pen, BLANK_SENTINEL, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOUSE, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SET, OP_SLICE, PAGE};
-use super::{unzig, Cell, Rd, LAYERS, L_BG, L_GLYPH};
+use super::moves::{read_scroll, scroll_apply, Glyphs, Pen, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOUSE, OP_XOR, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SET, OP_SLICE, PAGE};
+use super::{unzig, Cell, Rd, LAYERS, L_GLYPH};
 use crate::{Error, Result};
 
-/// What a player keeps to step backward: what each move replaced. It is
+/// A byte per layer for ordinary changes. Large glyph dictionaries, links
+/// and combined attributes may need more bytes for a particular delta.
+pub enum Delta {
+    Bytes([u8; LAYERS]),
+    Wide(Box<[u8]>),
+}
+
+impl Delta {
+    fn encode(cell: Cell) -> Self {
+        if cell.iter().all(|&v| v <= 255) {
+            return Self::Bytes(cell.map(|v| v as u8));
+        }
+        let mut bytes = Vec::with_capacity(LAYERS + 1);
+        for v in cell { super::put_var(&mut bytes, v.into()); }
+        Self::Wide(bytes.into_boxed_slice())
+    }
+
+    fn apply(self, cell: &mut Cell) {
+        match self {
+            Self::Bytes(delta) => {
+                for (v, d) in cell.iter_mut().zip(delta) { *v ^= u32::from(d); }
+            }
+            Self::Wide(bytes) => {
+                let mut rd = Rd::new(&bytes);
+                for v in cell { *v ^= rd.var32().expect("internal undo delta"); }
+            }
+        }
+    }
+}
+
+/// The inverse of a cell write is the same XOR applied again. It is
 /// made while playing and is never stored.
 pub enum Note {
-    Cell { screen: u8, index: u32, old: Cell },
-    Scroll { screen: u8, top: u16, bottom: u16, k: i32, gone: [Vec<u32>; LAYERS] },
+    Cell { screen: u8, index: u32, delta: Delta },
+    Scroll { screen: u8, top: u16, bottom: u16, k: i32, gone: Box<[super::plane::Layer; LAYERS]> },
     Cursor((u16, u16)),
     CursorFlags(u8),
     Screen(u8),
@@ -25,8 +54,11 @@ pub enum Note {
 pub fn undo(f: &mut Frame, notes: &mut Vec<Note>, keep: usize) {
     while notes.len() > keep {
         match notes.pop().expect("more than `keep` notes") {
-            Note::Cell { screen, index, old } => {
-                f.screens[usize::from(screen)].set(index as usize, &old);
+            Note::Cell { screen, index, delta } => {
+                let s = &mut f.screens[usize::from(screen)];
+                let mut cell = s.cell(index as usize);
+                delta.apply(&mut cell);
+                s.set(index as usize, &cell);
                 // The write began where the cell is, and moved the cursor on.
                 let cols = u32::from(f.cols);
                 f.cursor = ((index / cols) as u16, (index % cols) as u16);
@@ -41,15 +73,9 @@ pub fn undo(f: &mut Frame, notes: &mut Vec<Note>, keep: usize) {
                 let (a, b) = (f.index(top, 0), f.index(bottom, 0) + usize::from(f.cols));
                 let n = k.unsigned_abs() as usize * usize::from(f.cols);
                 for (l, gone) in gone.iter().enumerate() {
-                    let region = &mut f.screens[usize::from(screen)].layers[l][a..b];
-                    let len = region.len();
-                    if k > 0 {
-                        region.copy_within(..len - n, n);
-                        region[..n].copy_from_slice(gone);
-                    } else {
-                        region.copy_within(n.., 0);
-                        region[len - n..].copy_from_slice(gone);
-                    }
+                    let layer = &mut f.screens[usize::from(screen)].layers[l];
+                    layer.scroll(a..b, n, k < 0, false);
+                    layer.copy(if k > 0 { a } else { b - n }, gone, 0..n);
                 }
             }
         }
@@ -57,7 +83,7 @@ pub fn undo(f: &mut Frame, notes: &mut Vec<Note>, keep: usize) {
 }
 
 fn observable(op: u8) -> bool {
-    !matches!(op, 228..=232 | OP_PAGE | OP_DEFINE | OP_MOUSE)
+    !matches!(op, 228..=232 | OP_PAGE | OP_DEFINE | OP_MOUSE | OP_XOR)
 }
 
 /// The observable changes from `at` to the end of their beat: to the next beat, or to
@@ -84,7 +110,7 @@ pub(super) fn walk_beat(b: &[u8], at: usize, mut visit: impl FnMut(u8, usize)) -
                 n += usize::from(inside);
                 continue;
             }
-            OP_DEFINE | OP_EXTRA | OP_BITMAP_GS => {
+            OP_DEFINE | OP_EXTRA => {
                 let len = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                 rd.take(len)?;
             }
@@ -243,6 +269,7 @@ impl Player {
                 let g = self.pen.page.checked_mul(PAGE).ok_or(Error::Corrupt)? + u32::from(op);
                 self.put(f, glyphs.len(), g, &mut notes)?;
             }
+            OP_XOR => self.pen.xor = true,
             OP_ONE => self.inside = !self.inside,
             OP_MOVE => {
                 let row = i64::from(f.cursor.0) + unzig(rd.var()?);
@@ -265,7 +292,7 @@ impl Player {
                 let (top, bottom, k) = read_scroll(rd, f)?;
                 if op == OP_SCROLL_ROWS { rd.var()?; }
                 let gone = scroll_apply(f, top, bottom, k, notes.is_some());
-                note!(Note::Scroll { screen: f.active, top, bottom, k, gone });
+                note!(Note::Scroll { screen: f.active, top, bottom, k, gone: Box::new(gone) });
             }
             OP_REPEAT => {
                 let g = self.pen.last.ok_or(Error::Corrupt)?;
@@ -277,18 +304,9 @@ impl Player {
                     self.done += n;
                 }
                 for _ in 0..n {
-                    if g == BLANK_SENTINEL {
-                        self.put_blank(f, &mut notes)?;
-                    } else {
-                        self.put(f, glyphs.len(), g, &mut notes)?;
-                    }
+                    self.put(f, glyphs.len(), g, &mut notes)?;
                 }
             }
-            OP_BITMAP_GS => {
-                note!(Note::Whole(Box::new(f.clone())));
-                super::bitmap::apply(rd, f, glyphs.len())?;
-            }
-            OP_BLANK => self.put_blank(f, &mut notes)?,
             OP_PAGE => self.pen.page = rd.var32()?,
             OP_GLYPH => {
                 let g = rd.var32()?;
@@ -302,6 +320,7 @@ impl Player {
             OP_RESIZE => {
                 let rows = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                 let cols = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
+                if !super::frame::valid_size(rows, cols) { return Err(Error::Corrupt); }
                 note!(Note::Whole(Box::new(f.clone())));
                 f.resize(rows, cols);
             }
@@ -330,35 +349,22 @@ impl Player {
         Ok(())
     }
 
-    fn put_blank(&mut self, f: &mut Frame, notes: &mut Option<&mut Vec<Note>>) -> Result<()> {
-        if f.cursor.0 >= f.rows || f.cursor.1 >= f.cols {
-            return Err(Error::Corrupt);
-        }
-        let cell = [0, 0, self.pen.set[L_BG], 0, 0, 0];
-        let (s, i) = (usize::from(f.active), f.index(f.cursor.0, f.cursor.1));
-        if let Some(v) = notes.as_deref_mut() {
-            v.push(Note::Cell { screen: f.active, index: i as u32, old: f.screens[s].cell(i) });
-        }
-        f.screens[s].set(i, &cell);
-        f.cursor.1 += 1;
-        self.pen.last = Some(BLANK_SENTINEL);
-        Ok(())
-    }
-
     fn put(&mut self, f: &mut Frame, glyph_count: u32, g: u32, notes: &mut Option<&mut Vec<Note>>) -> Result<()> {
         if f.cursor.0 >= f.rows || f.cursor.1 >= f.cols {
             return Err(Error::Corrupt);
         }
-        // A recording made before the recorder fix of 4d98304 can carry, in
-        // the first write of a chunk that has its own code page, a number
-        // from the page before it. A number past this chunk's page is drawn
-        // as an empty cell, so the rest of the chunk still plays.
-        let g = if g < glyph_count { g } else { 0 };
         let mut cell = self.pen.set;
         cell[L_GLYPH] = g;
         let (s, i) = (usize::from(f.active), f.index(f.cursor.0, f.cursor.1));
+        let old = f.screens[s].cell(i);
+        if !self.pen.xor { return Err(Error::Corrupt); }
+        let delta = cell;
+        for (value, base) in cell.iter_mut().zip(old) { *value ^= base; }
+        if cell[L_GLYPH] >= glyph_count || [1, 2, 4].iter().any(|&l| cell[l] > 256) {
+            return Err(Error::Corrupt);
+        }
         if let Some(v) = notes.as_deref_mut() {
-            v.push(Note::Cell { screen: f.active, index: i as u32, old: f.screens[s].cell(i) });
+            v.push(Note::Cell { screen: f.active, index: i as u32, delta: Delta::encode(delta) });
         }
         f.screens[s].set(i, &cell);
         f.cursor.1 += 1;

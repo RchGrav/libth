@@ -65,7 +65,7 @@ unsafe fn export_opts(
         cols: (cols > 0).then_some(cols),
         progress,
     };
-    p.recording.export_chapter(&what, opts, archive.as_mut().map(|a| &mut a.r), chapter, out)
+    p.recording.export_chapter(&what, opts, archive.as_mut().map(|a| a.r.committed_through_ns()), chapter, out)
 }
 
 /// As `th_play_export_html`, to an open file. The file stays open.
@@ -184,5 +184,52 @@ pub unsafe extern "C" fn th_play_export_html(
         let mut out = std::io::BufWriter::new(std::fs::File::create(path(page)?).map_err(|_| Error::Io)?);
         export_opts(p, archive, &mut out, title, theme, from_ns, to_ns, level, crt, cols, &HtmlOptions::default(), None, (0, 1, ""))?;
         std::io::Write::flush(&mut out).map_err(|_| Error::Io)
+    })())
+}
+
+/// Export a portable THBIN006 bundle. Stream chunks to bound memory use.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_archive_fd(p: *mut th_play, reader: *const th_reader, fd: c_int) -> c_int {
+    use crate::io::Storage;
+    use crate::rec::{bundle, chunk, file};
+    use std::{io::Write, os::fd::FromRawFd};
+    code((|| {
+        if fd < 0 { return Err(Error::InvalidArg); }
+        let r = &shared(reader)?.r;
+        let rec = &mut unique(p)?.recording;
+        let mut out = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
+        let mut crc = 0;
+        let mut emit = |b: &[u8]| -> Result<()> {
+            out.write_all(b).map_err(|_| Error::Io)?;
+            crc = crate::crc::extend(crc, b);
+            Ok(())
+        };
+        emit(file::FILE_MAGIC)?;
+        emit(&rec.origin_ns().to_le_bytes())?;
+        let mut entries = Vec::new();
+        let mut offset = file::HEADER;
+        for start_ns in rec.starts() {
+            let data = rec.record(start_ns)?;
+            let map = chunk::LeadIn::parse(&data)?.map;
+            entries.push(file::Entry { start_ns, offset, map });
+            emit(&data)?;
+            offset += data.len() as u64;
+        }
+        let index = file::index_bytes(&entries, rec.end_ns()?);
+        emit(&index)?;
+        let mut at = 0;
+        let mut buf = [0; 65536];
+        while at < r.end {
+            let n = (r.end - at).min(buf.len() as u64) as usize;
+            r.io.read_at(at, &mut buf[..n])?;
+            emit(&buf[..n])?;
+            at += n as u64;
+        }
+        let opts = bundle::BundleOptions::default().encode();
+        emit(&opts)?;
+        emit(&(offset + index.len() as u64).to_le_bytes())?;
+        emit(&r.end.to_le_bytes())?;
+        emit(&(opts.len() as u32).to_le_bytes())?;
+        out.write_all(&crc.to_le_bytes()).and_then(|_| out.write_all(bundle::BUNDLE_MAGIC)).map_err(|_| Error::Io)
     })())
 }

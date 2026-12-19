@@ -1,8 +1,8 @@
 //! `th`: Format 6 standalone terminal recorder, native Rust TUI player, live
 //! streaming client, inspector, demo generator, and HTML / standalone-binary exporter.
 //!
-//! Also acts as the self-contained standalone binary runner: when a `.th5` file
-//! (raw `cat th session.th5 > demo`) or a `THBIN006` trailer (`th export --binary`)
+//! Also acts as the self-contained standalone binary runner: when a `.th6` file
+//! (raw `cat th session.th6 > demo`) or a `THBIN006` trailer (`th export --binary`)
 //! is appended onto this executable, running the binary plays its embedded recording!
 
 #[cfg(unix)]
@@ -25,6 +25,10 @@ mod play;
 mod rec;
 #[cfg(unix)]
 mod stream_cli;
+#[cfg(unix)]
+mod send;
+#[cfg(unix)]
+mod winch;
 
 #[cfg(not(unix))]
 fn main() {
@@ -36,23 +40,23 @@ fn main() {
 const USAGE: &str = "usage: th <command> [options]
 
 Commands (asciinema-style workflow + Format 6 engineering suite):
-  rec      Record a terminal session (PTY) into Format 6 (.th5), with optional live --stream
-  play     Play a .th5 recording in the terminal (forward/reverse, region scrollback, log filter)
+  rec      Record a terminal session (PTY) into Format 6 (.th6), with optional live --stream
+  play     Play a .th6 recording in the terminal (forward/reverse, region scrollback, log filter)
   attach   Attach local terminal to a live THSTRM06 Unix/TCP stream with input backchannel
-  export   Export a .th5 recording to self-contained HTML or a standalone executable binary
+  export   Export a .th6 recording to self-contained HTML or a standalone executable binary
   inspect  Inspect Format 6 chunks, codecs, keyframes, ScrollIndex regions, and opcode stats
-  demo     Generate a multi-region Format 6 demo recording (.th5, .html, or standalone binary)
+  demo     Generate a multi-region Format 6 demo recording (.th6, .html, or standalone binary)
 
 Standalone binary runner:
-  Any recording exported via `th export <in.th5> --binary <out>` (or appended directly via
-  `cat th <in.th5> > <out> && chmod +x <out>`) executes directly as a self-contained player.";
+  Any recording exported via `th export <in.th6> --binary <out>` (or appended directly via
+  `cat th <in.th6> > <out> && chmod +x <out>`) executes directly as a self-contained player.";
 
 #[cfg(unix)]
 fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    // 1. Check whether this executable carries an appended recording (`THBIN006` or raw `.th5`).
+    // 1. Check whether this executable carries an appended recording (`THBIN006` or raw `.th6`).
     match th::rec::bundle::detect_self_bundle() {
         Ok(Some(bundle)) => {
             let args: Vec<String> = std::env::args().skip(1).collect();

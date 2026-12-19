@@ -1,22 +1,15 @@
 //! A chunk covers up to four minutes.
 //!
-//! Compression runs after the chunk closes. Its lead-in holds its time.
-//! A chunk holds up to 16
-//! slices of 15 seconds; each slice is a keyframe, then the moves of its
-//! 240 beats. A two-byte map says which keyframes are full. A keyframe that
-//! is not full is the difference from the most recent full one before it,
-//! which may be in an earlier chunk: a terminal that changes a few cells
-//! now and then does not pay for a whole screen in every chunk. Such a
-//! chunk names, in its lead-in, the chunk and slice it leans on, and keeps
-//! that chunk's code page.
+//! Each chunk begins with one checkpoint, either a full screen or a
+//! difference from an earlier full screen. All subsequent states, including
+//! displaced rows, are derived from the same ordered operations.
 //!
 //! While nothing changes, nothing is written: no slice, no chunk.
 
 pub(super) mod overwrites;
 mod widths;
-use super::bitmap::OP_BITMAP_GS;
 use super::frame::Frame;
-use super::moves::{Glyphs, FIRST_DEFINED, OP_BEAT, OP_BEATS, OP_BELL, OP_BLANK, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOUSE, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SLICE};
+use super::moves::{Glyphs, FIRST_DEFINED, OP_BEAT, OP_BEATS, OP_BELL, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOUSE, OP_XOR, OP_MOVE, OP_NEXT_ROW, OP_ONE, OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SLICE};
 use super::play::{moves_in_beat, Note, Player};
 #[cfg(not(target_arch = "wasm32"))]
 use super::scroll_index::{ScrollIndex, ScrollRef};
@@ -39,25 +32,26 @@ const NO_BASE: u8 = 0xff;
 const STORED: u8 = 0;
 const ZSTD: u8 = 1;
 /// The largest chunk a reader accepts, uncompressed.
-const MAX_RAW: usize = 1 << 30;
+pub(super) const MAX_RAW: usize = 64 << 20;
 
 /// Makes the record of a finished Format 6 (`THK6`) chunk: the lead-in,
-/// then the body and its trailer (glyphs, slice offsets, and scroll index),
+/// then the body and its trailer (glyphs and checkpoint offset),
 /// not compressed.
 pub(crate) fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offsets: &[u32], map: u16, glyphs: &Glyphs) -> Result<Vec<u8>> {
+    if body.len() > MAX_RAW { return Err(Error::BudgetExceeded); }
     #[cfg(not(target_arch = "wasm32"))]
-    let (scroll_bytes, mut raw, flag) = {
+    let (mut raw, flag) = {
         let mut runs = overwrites::Overwrites::default();
-        let index = scan_chunk_scrolls(start_ns, &body, offsets, Some(&mut runs)).encode();
-        let (raw, flag) = runs.finish(body);
-        (index, raw, flag)
+        scan_chunk_scrolls(start_ns, &body, offsets, Some(&mut runs));
+        runs.finish(body)
     };
     #[cfg(target_arch = "wasm32")]
-    let (scroll_bytes, mut raw, flag) = (vec![0u8], body, 0);
+    let (mut raw, flag) = (body, 0);
     let body_len = raw.len();
     put_var(&mut raw, u64::from(glyphs.len() - FIRST_DEFINED));
     for id in FIRST_DEFINED..glyphs.len() {
         let t = glyphs.text(id).expect("defined");
+        if t.len() > MAX_RAW.saturating_sub(raw.len()) { return Err(Error::BudgetExceeded); }
         put_var(&mut raw, t.len() as u64);
         raw.extend_from_slice(t);
     }
@@ -65,9 +59,8 @@ pub(crate) fn seal(start_ns: u64, base: Option<(u64, u8)>, body: Vec<u8>, offset
     for off in offsets {
         raw.extend_from_slice(&off.to_le_bytes());
     }
-    raw.extend_from_slice(&u32::try_from(scroll_bytes.len()).map_err(|_| Error::BudgetExceeded)?.to_le_bytes());
-    raw.extend_from_slice(&scroll_bytes);
     raw.extend_from_slice(&u32::try_from(raw.len() - body_len).map_err(|_| Error::BudgetExceeded)?.to_le_bytes());
+    if raw.len() > MAX_RAW { return Err(Error::BudgetExceeded); }
     let raw_len = u32::try_from(raw.len()).map_err(|_| Error::BudgetExceeded)?;
     let mut rec = Vec::with_capacity(LEAD_IN + raw.len());
     rec.extend_from_slice(MAGIC_V6);
@@ -146,7 +139,11 @@ impl LeadIn {
         let codec = rd.byte()?;
         let data_len = u32::from_le_bytes(rd.take(4)?.try_into().expect("4 bytes")) as usize;
         // The first keyframe is full, or the chunk leans on another.
-        if raw_len > MAX_RAW || (map & 1 == 1) != base.is_none() {
+        if raw_len > MAX_RAW || data_len > MAX_RAW {
+            return Err(Error::BudgetExceeded);
+        }
+        if raw_len < 10 || data_len == 0 || data_len > raw_len || codec > super::seed::SEEDED
+            || codec == STORED && data_len != raw_len || map != u16::from(base.is_none()) {
             return Err(Error::Corrupt);
         }
         Ok(LeadIn { version, start_ns, base, map, raw_len, codec, data_len })
@@ -165,7 +162,7 @@ pub struct Chunk {
     map: u16,
     glyphs: Glyphs,
     #[cfg(not(target_arch = "wasm32"))]
-    scrolls: ScrollIndex,
+    scrolls: std::sync::OnceLock<ScrollIndex>,
 }
 
 impl Chunk {
@@ -182,7 +179,7 @@ impl Chunk {
     /// Spatially derived scroll index for this chunk.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn scrolls(&self) -> &[ScrollRef] {
-        &self.scrolls.entries
+        &self.scrolls.get_or_init(|| scan_chunk_scrolls(self.start_ns, self.body(), &self.offsets, None)).entries
     }
 
     /// Reads one chunk record from the front of `bytes`. Also gives the
@@ -222,12 +219,6 @@ impl Chunk {
             }
             offsets.push(off);
         }
-        let slen = u32::from_le_bytes(t.take(4)?.try_into().expect("4 bytes")) as usize;
-        let index = t.take(slen)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let scrolls = ScrollIndex::decode(index)?;
-        #[cfg(target_arch = "wasm32")]
-        let _ = index;
         if !t.end() || u32::from(map) >> n != 0 {
             return Err(Error::Corrupt);
         }
@@ -242,7 +233,7 @@ impl Chunk {
                 map,
                 glyphs,
                 #[cfg(not(target_arch = "wasm32"))]
-                scrolls,
+                scrolls: Default::default(),
             },
             lead.len(),
         ))
@@ -253,47 +244,35 @@ impl Chunk {
     /// A move or keyframe cut short at the end is dropped. `base`: the
     /// chunk it leans on, if `leans` names one.
     pub fn from_tail(start_ns: u64, leans: Option<(u64, u8)>, mut body: Vec<u8>, base: Option<&Chunk>) -> Result<Chunk> {
+        if body.len() > MAX_RAW { return Err(Error::BudgetExceeded); }
         let base = match leans {
             Some((ns, _)) => Some(base.filter(|b| b.start_ns == ns).ok_or(Error::NotFound)?),
             None => None,
         };
         let mut glyphs = base.map_or_else(Glyphs::default, |b| b.glyphs.clone());
-        let mut full = match (leans, base) {
-            (Some((_, slice)), Some(b)) => Some(b.full_at(usize::from(slice))?),
-            _ => None,
+        let full = match (leans, base) {
+            (Some((ns, 0)), Some(b)) if ns < start_ns => Some(b.full_at(0)?),
+            (None, None) => None,
+            _ => return Err(Error::Corrupt),
         };
-        let (mut offsets, mut map, mut cut) = (Vec::new(), 0u16, 0usize);
-        {
-            let mut rd = Rd::new(&body);
-            let mut scratch = Frame::new(1, 1);
-            let mut p = Player::default();
-            let defined = p.run_defining(&mut rd, &mut scratch, &mut glyphs, 0, None).unwrap_or(false);
-            if defined && rd.i > 0 && rd.b[rd.i - 1] == 243 {
-                cut = rd.i;
-                while !rd.end() && offsets.len() < CHUNK_SLICES {
-                    let at = rd.i;
-                    let Ok(mut f) = Frame::decode(&mut rd, full.as_ref()) else { break };
-                    if rd.b[at] & 1 == 1 {
-                        map |= 1 << offsets.len();
-                        full = Some(f.clone());
-                    }
-                    offsets.push(at as u32);
-                    let mut p = Player::default();
-                    let whole = p.run_defining(&mut rd, &mut f, &mut glyphs, u32::MAX, None).is_ok();
-                    cut = p.good;
-                    if !whole {
-                        break;
-                    }
-                }
-            }
-        }
-        if offsets.is_empty() {
+        let mut rd = Rd::new(&body);
+        let mut scratch = Frame::new(1, 1);
+        let defined = Player::default().run_defining(&mut rd, &mut scratch, &mut glyphs, 0, None)?;
+        if !defined || rd.i == 0 || body[rd.i - 1] != OP_SLICE {
             return Err(Error::Corrupt);
         }
+        let offsets = vec![rd.i as u32];
+        let map = u16::from(full.is_none());
+        if rd.b.get(rd.i).map(|byte| u16::from(byte & 1)) != Some(map) {
+            return Err(Error::Corrupt);
+        }
+        let mut frame = Frame::decode(&mut rd, full.as_ref())?;
+        let mut player = Player::default();
+        // A torn final move is excluded from the recoverable prefix.
+        let _ = player.run_defining(&mut rd, &mut frame, &mut glyphs, u32::MAX, None);
+        let cut = player.good;
         body.truncate(cut);
         let body_len = body.len();
-        #[cfg(not(target_arch = "wasm32"))]
-        let scrolls = scan_chunk_scrolls(start_ns, &body, &offsets, None);
         Ok(Chunk {
             version: 6,
             start_ns,
@@ -304,7 +283,7 @@ impl Chunk {
             map,
             glyphs,
             #[cfg(not(target_arch = "wasm32"))]
-            scrolls,
+            scrolls: Default::default(),
         })
     }
 
@@ -316,25 +295,12 @@ impl Chunk {
     /// How many beats this chunk covers: one past the last beat in which
     /// something changed.
     pub fn beats(&self) -> Result<u32> {
-        let last = self.slices() - 1;
-        let mut rd = Rd::new(&self.raw[..self.body_len]);
-        rd.i = self.offsets[last] as usize;
-        // Only the beat marks matter, so a blank screen of the right
-        // size stands in for the keyframe a difference was made from.
-        let mut head = Rd::new(&self.raw[..self.body_len]);
-        head.i = rd.i + 1;
-        let rows = u16::try_from(head.var()?).map_err(|_| Error::Corrupt)?;
-        let cols = u16::try_from(head.var()?).map_err(|_| Error::Corrupt)?;
-        if usize::from(rows) * usize::from(cols) > super::frame::MAX_CELLS {
-            return Err(Error::Corrupt);
-        }
-        let mut f = Frame::decode(&mut rd, Some(&Frame::new(rows, cols)))?;
-        let mut p = Player::default();
-        p.run(&mut rd, &mut f, &self.glyphs, u32::MAX, None)?;
-        Ok(last as u32 * SLICE_BEATS + p.beat + 1)
+        // A delta checkpoint can only be interpreted against its exact
+        // base. Reading timing information never needs to apply a write.
+        self.scan_timing(|_, _| {})
     }
 
-    /// The slices this chunk holds: 1 to 16.
+    /// Number of checkpoints in this chunk.
     pub fn slices(&self) -> usize {
         self.offsets.len()
     }
@@ -421,8 +387,7 @@ impl Chunk {
     }
 
     /// The screen at the end of a beat of this chunk (0..3840): one full
-    /// keyframe, at most one difference, and the moves of at most 15
-    /// seconds. With `notes`, also what those moves replaced, so the
+    /// checkpoint, at most one difference, and the moves of this chunk. With `notes`, also what those moves replaced, so the
     /// caller can step backward from there. `base`: the chunk `base()`
     /// names, if any.
     pub fn seek(&self, beat: u32, base: Option<&Chunk>, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
@@ -463,11 +428,9 @@ mod tests {
     use crate::rec::moves::{Glyphs, MoveWriter};
     use crate::rec::{Cell, L_GLYPH};
 
-    /// A chunk written before the recorder fix of 4d98304 could hold, in
-    /// its first write, a character number past its own code page. The
-    /// reader draws that cell empty and plays the rest of the chunk.
+    /// An invalid XOR result must never silently replace a cell.
     #[test]
-    fn a_number_past_the_code_page_plays_as_an_empty_cell() {
+    fn a_number_past_the_code_page_is_corrupt() {
         let glyphs = Glyphs::default();
         let (mut frame, mut w, mut body) = (Frame::new(1, 4), MoveWriter::default(), Vec::new());
         MoveWriter::slice_end(&mut body); // the definitions end
@@ -482,8 +445,6 @@ mod tests {
         w.write(&mut body, &mut frame, 0, 0, &[cell(glyphs.len() + 17), cell(a)]).unwrap();
         let bytes = seal(0, None, body, &offsets, 1, &glyphs).unwrap();
         let (c, _) = Chunk::parse(&bytes).unwrap();
-        let f = c.seek(0, None, None).expect("the chunk reads");
-        let row: Vec<u32> = (0..4).map(|col| f.screens[0].cell(f.index(0, col))[L_GLYPH]).collect();
-        assert_eq!(row, vec![0, a, 0, 0]);
+        assert_eq!(c.seek(0, None, None).unwrap_err(), Error::Corrupt);
     }
 }

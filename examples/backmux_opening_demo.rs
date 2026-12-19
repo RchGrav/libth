@@ -113,8 +113,8 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "/tmp/backmux_opening.html".to_string());
     let dir = std::env::temp_dir();
-    let p1 = dir.join(format!("backmux_demo_intro_{}.th5", std::process::id()));
-    let p2 = dir.join(format!("backmux_demo_weather_{}.th5", std::process::id()));
+    let p1 = dir.join(format!("backmux_demo_intro_{}.th6", std::process::id()));
+    let p2 = dir.join(format!("backmux_demo_weather_{}.th6", std::process::id()));
     let _ = std::fs::remove_file(&p1);
     let _ = std::fs::remove_file(&p2);
     let mut rec1 = build_intro(&p1);

@@ -1,6 +1,6 @@
 //! `th demo`: generates a showcase Format 6 multi-region recording featuring
 //! a fixed header, side-by-side independently scrolling panes, reverse scroll
-//! recovery, and an AI CLI harness fixed footer, outputting `.th5`, `.html`,
+//! recovery, and an AI CLI harness fixed footer, outputting `.th6`, `.html`,
 //! or a standalone runnable executable binary.
 
 use std::path::PathBuf;
@@ -14,14 +14,14 @@ use crate::export;
 
 const USAGE: &str = "usage: th demo [-o OUTPUT] [--profile CRT_PROFILE] [--aspect MODE] [--no-filter]
 
-Generates a multi-region Format 6 showcase recording (.th5, .html, or standalone binary).
-  -o, --output PATH   Destination (.th5, .html, or executable path; default: th-demo.th5)
+Generates a multi-region Format 6 showcase recording (.th6, .html, or standalone binary).
+  -o, --output PATH   Destination (.th6, .html, or executable path; default: th-demo.th6)
   --profile NAME      CRT profile when exporting .html (default: ibm-3278)
   --aspect MODE       Aspect ratio when exporting .html: 4:3 (default) or fit-browser
   --no-filter         Omit embedded log filter when exporting .html or binary";
 
 pub fn run(args: &[String]) -> Result<i32, String> {
-    let mut out = PathBuf::from("th-demo.th5");
+    let mut out = PathBuf::from("th-demo.th6");
     let mut profile = "classic".to_string();
     let mut aspect = "4:3".to_string();
     let mut filter = true;
@@ -42,21 +42,21 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     }
 
     let ext = out.extension().and_then(|s| s.to_str()).unwrap_or("");
-    let th5_path = if ext.eq_ignore_ascii_case("th5") {
+    let th6_path = if ext.eq_ignore_ascii_case("th6") {
         out.clone()
     } else {
-        std::env::temp_dir().join(format!("th_demo_{}.th5", std::process::id()))
+        std::env::temp_dir().join(format!("th_demo_{}.th6", std::process::id()))
     };
 
-    generate_demo_th5(&th5_path)?;
+    generate_demo_th6(&th6_path)?;
 
-    if ext.eq_ignore_ascii_case("th5") {
-        println!("Generated Format 6 multi-region demo recording at {}", th5_path.display());
+    if ext.eq_ignore_ascii_case("th6") {
+        println!("Generated Format 6 multi-region demo recording at {}", th6_path.display());
         return Ok(0);
     }
 
     let mut exp_args = vec![
-        th5_path.to_string_lossy().into_owned(),
+        th6_path.to_string_lossy().into_owned(),
         "-o".into(),
         out.to_string_lossy().into_owned(),
         "--profile".into(),
@@ -68,7 +68,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         exp_args.push("--no-filter".into());
     }
     let res = export::run(&exp_args);
-    let _ = std::fs::remove_file(&th5_path);
+    let _ = std::fs::remove_file(&th6_path);
     if res.is_ok() {
         println!("Exported Format 6 demo to {}", out.display());
     }
@@ -100,7 +100,7 @@ fn put_str(fr: &mut FileRecorder, t: u64, row: u16, col: u16, width: usize, s: &
     fr.recorder().write(t, row, col, &cells).unwrap();
 }
 
-pub fn generate_demo_th5(path: &std::path::Path) -> Result<(), String> {
+pub fn generate_demo_th6(path: &std::path::Path) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
     let origin = 1_000_000_000u64;
     let (rows, cols) = (20u16, 80u16);

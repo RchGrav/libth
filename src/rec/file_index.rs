@@ -92,7 +92,8 @@ pub(crate) fn scan(src: &mut Src) -> Result<Scan> {
     while pos + LEAD_IN as u64 <= len {
         src.read_at(pos, &mut lead)?;
         check_chunk(&lead)?;
-        let Ok(l) = LeadIn::parse(&lead) else { break };
+        if &lead[..4] != super::chunk::MAGIC_V6 { break; }
+        let l = LeadIn::parse(&lead)?;
         if pos + l.len() as u64 > len || entries.last().is_some_and(|e: &Entry| e.start_ns >= l.start_ns) {
             break;
         }
@@ -114,12 +115,16 @@ pub(crate) fn check_chunk(bytes: &[u8]) -> Result<()> {
 pub(crate) fn scan_for_append(src: &mut Src) -> Result<Scan> {
     let found = scan(src)?;
     if found.end_ns.is_some() {
+        let mut pos = HEADER;
         for entry in &found.entries {
-            let mut magic = [0; 4];
-            src.read_at(entry.offset, &mut magic)?;
-            check_chunk(&magic)?;
-            if &magic != super::chunk::MAGIC_V6 { return Err(Error::Corrupt); }
+            if entry.offset != pos { return Err(Error::Corrupt); }
+            let mut lead = [0; LEAD_IN];
+            src.read_at(entry.offset, &mut lead)?;
+            let parsed = LeadIn::parse(&lead)?;
+            if parsed.start_ns != entry.start_ns || parsed.map != entry.map { return Err(Error::Corrupt); }
+            pos = pos.checked_add(parsed.len() as u64).ok_or(Error::Corrupt)?;
         }
+        if pos != found.end { return Err(Error::Corrupt); }
     }
     Ok(found)
 }

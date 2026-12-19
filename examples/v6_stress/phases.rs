@@ -4,21 +4,19 @@
 //! 1. Fixed footer (AI CLI harness, including dynamic multiline footer resize).
 //! 2. Fixed header (with live-ticking counter) + fixed footer.
 //! 3. Left and right sidebars (distinct per-row items + moving highlight) + center scroll.
-//! 4. Dual independent scrolling regions (side-by-side AND stacked).
+//! 4. Fixed-screen redraws of side-by-side and stacked panels.
 //! 5. Bidirectional scroll reversal (reverse scroll back, pause, come forward, continue)
 //!    across every phase.
-//! 6. Wide CJK glyphs, dense `OP_BITMAP_GS` bursts, and mid-session `OP_RESIZE`.
+//! 6. Wide CJK glyphs, dense redraws, and mid-session `OP_RESIZE`.
 
 use std::io::Write;
 
 use super::grid::{pal, rgb, BeatExpectation, DriveMode, Rect, VirtualScreen};
 use th::rec::recorder::Recorder;
-use th::rec::regions::RegionChange;
 use th::{Result, BEAT_NS};
 
 /// Maintains an infinite deterministic document for one scrolling viewport,
-/// tracking `top_line` (0-based index in `doc`) and the exact evicted history
-/// stack matching Format 6's spatial history model (`Regions`).
+/// tracking the rows displaced by the simulated program.
 pub struct RegionDoc {
     pub prefix: &'static str,
     pub rect: Rect,
@@ -46,7 +44,7 @@ impl RegionDoc {
             0 => "scanning chunk lead-in and trailer",
             1 => "verifying 6-layer cell hash match",
             2 => "anchoring displaced viewport rows",
-            3 => "checking reverse-scroll truncation",
+            3 => "checking reverse-scroll playback",
             _ => "streaming lossless beat operations",
         };
         let raw = format!("{}-L{idx:03}{wide}: {msg}", self.prefix);
@@ -80,7 +78,7 @@ impl RegionDoc {
         } else if k < 0 {
             let back = (k.unsigned_abs() as usize).min(self.top_line);
             self.top_line -= back;
-            self.evicted.truncate(self.evicted.len().saturating_sub(back));
+            // Scrolling the application down cannot undo earlier terminal output.
         }
     }
 }
@@ -116,7 +114,7 @@ fn paint_footer(scr: &mut VirtualScreen, top_row: u16, prompt: &str, beat: u64) 
         let rel = r - (top_row + 1);
         let text = match rel {
             0 => format!("❯ {prompt}"),
-            1 => format!("  [model: gemini-v6] [tokens: {}] [region-scroll: active]", 1200 + beat * 17),
+            1 => format!("  [model: gemini-v6] [tokens: {}] [streaming]", 1200 + beat * 17),
             _ => format!("  extra input line #{rel} (expanded multiline prompt buffer)"),
         };
         let fg = if rel == 0 { pal(14) } else { pal(7) };
@@ -127,7 +125,7 @@ fn paint_footer(scr: &mut VirtualScreen, top_row: u16, prompt: &str, beat: u64) 
 
 fn paint_sidebars(scr: &mut VirtualScreen, top: u16, bottom: u16, active_idx: usize, beat: u64) {
     let left_items = [
-        " Explorer", "  src/rec/", "  recorder.rs", "  motion.rs", "  regions.rs",
+        " Explorer", "  src/rec/", "  recorder.rs", "  moves.rs", "  history.rs",
         "  scrollback.rs", "  chunk.rs", "  playhead.rs", "  html.rs", " Web Player",
         "  player.js", "  reader.js", "  history.js", "  crt.js", "  search.js",
         " Diagnostics", "  ScrollIndex", "  Transport",
@@ -152,6 +150,8 @@ fn paint_sidebars(scr: &mut VirtualScreen, top: u16, bottom: u16, active_idx: us
 
 pub struct WorkloadOutput {
     pub end_ns: u64,
+    pub movements: usize,
+    pub displacements: Vec<(u64,u16,u16,i32)>,
     pub expectations: Vec<BeatExpectation>,
 }
 
@@ -165,12 +165,20 @@ pub fn run_all_phases(
     let origin_ns = 1_000_000_000u64;
     let mut scr = VirtualScreen::new(24, 80);
     let mut beat = 0u64;
+    let mut movements = 0;
+    let mut displacements = Vec::new();
     let mut expectations = Vec::new();
 
     macro_rules! commit_beat {
         ($label:expr, $scrolls:expr, $docs:expr) => {{
             beat += 1;
             let now_ns = origin_ns + beat * BEAT_NS;
+            for &(rect, k) in ($scrolls as &[(Rect, i32)]) {
+                movements += 1;
+                if mode == DriveMode::ExplicitMoves && rect.left == 0 && rect.right+1 == scr.cols {
+                    displacements.push((now_ns, rect.top, rect.bottom, k));
+                }
+            }
             if let Some(r) = rec.as_deref_mut() {
                 match mode {
                     DriveMode::AtomicRedraw => {
@@ -204,11 +212,12 @@ pub fn run_all_phases(
             let histories: Vec<(Rect, Vec<String>)> = ($docs as &[&RegionDoc])
                 .iter()
                 .map(|d| {
-                    let mut viewport = d.rect;
-                    if !scr.mouse_mode && viewport.top == 0 && viewport.left == 0 && viewport.right + 1 == scr.cols {
-                        viewport.bottom = scr.rows - 1;
-                    }
-                    (viewport, d.evicted.clone())
+                    let displaced = if scr.hybrid && mode == DriveMode::ExplicitMoves {
+                        d.evicted.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    (d.rect, displaced)
                 })
                 .collect();
             expectations.push(BeatExpectation {
@@ -217,7 +226,8 @@ pub fn run_all_phases(
                 rows: scr.rows,
                 cols: scr.cols,
                 cells: scr.cells.clone(),
-                region_histories: histories,
+                terminal: scr.hybrid,
+                wheel_checks: histories,
             });
         }};
     }
@@ -227,20 +237,9 @@ pub fn run_all_phases(
             beat += 1;
             let now_ns = origin_ns + beat * BEAT_NS;
             scr.mouse_mode = $mouse;
+            scr.hybrid = false;
             scr.clear_rect(0, scr.rows - 1, 0, scr.cols - 1, 0);
             if let Some(r) = rec.as_deref_mut() {
-                r.region(
-                    now_ns,
-                    &RegionChange {
-                        id: 0,
-                        top: 0,
-                        bottom: 0,
-                        left: 0,
-                        right: 0,
-                        rows_up: 0,
-                        action: 2, // CLEAR_ALL history boundary between phases
-                    },
-                )?;
                 scr.flush_atomic(r, now_ns, "phase-reset")?;
             }
             expectations.push(BeatExpectation {
@@ -249,7 +248,8 @@ pub fn run_all_phases(
                 rows: scr.rows,
                 cols: scr.cols,
                 cells: scr.cells.clone(),
-                region_histories: Vec::new(),
+                terminal: false,
+                wheel_checks: Vec::new(),
             });
         }};
     }
@@ -257,10 +257,10 @@ pub fn run_all_phases(
     // =========================================================================
     // PHASE 1: Fixed Footer (AI CLI Harness) + Dynamic Footer Resize + Reverse/Forward
     // =========================================================================
-    // Same redraws, different input ownership. Only the mouse-aware
-    // application can keep its footer fixed during a viewer scroll.
+    // Identical layouts in a Gemini-style terminal and a fixed mouse-driven UI.
     for mouse in [false, true] {
         reset_phase!(mouse);
+        scr.hybrid = !mouse;
         let r1 = Rect { id: 0, top: 0, bottom: 19, left: 0, right: 79 };
         let mut d1 = RegionDoc::new("P1", r1, pal(7), 0);
         d1.paint(&mut scr);
@@ -274,7 +274,7 @@ pub fn run_all_phases(
             paint_footer(&mut scr, 20, "streaming response...", beat);
             commit_beat!("phase1-forward", &[(d1.rect, step)], &[&d1]);
         }
-        // Reverse scroll back (-1, -2, -2 = -5 rows: top_line goes 14 -> 9, evicted L000..L008)
+        // Reverse scroll back (-1, -2, -2 = -5 rows: top_line goes 14 -> 9, retaining L000..L013)
         for &step in &[-1, -2, -2] {
             d1.scroll_by(step);
             d1.paint(&mut scr);
@@ -430,7 +430,7 @@ pub fn run_all_phases(
     }
 
     // =========================================================================
-    // PHASE 5: Dense Truecolor Burst (OP_BITMAP_GS) + Live Terminal Resize
+    // PHASE 5: Dense redraw + Live Terminal Resize
     // =========================================================================
     for frame_i in 0..3u8 {
         for r in 2..20u16 {
@@ -466,11 +466,14 @@ pub fn run_all_phases(
         rows: scr.rows,
         cols: scr.cols,
         cells: scr.cells.clone(),
-        region_histories: Vec::new(),
+        terminal: false,
+        wheel_checks: Vec::new(),
     });
 
     Ok(WorkloadOutput {
         end_ns: origin_ns + (beat + 1) * BEAT_NS,
         expectations,
+        displacements,
+        movements,
     })
 }

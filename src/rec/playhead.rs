@@ -60,7 +60,7 @@ impl Playhead {
     /// Exclusive read position of the displayed frame. A partial repeat
     /// cannot contain a scroll. An atomic change advances in one step.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn position(&self) -> Result<(u64, u64, usize, usize)> {
+    pub(crate) fn position(&self) -> Result<(u64, u64, usize, usize)> {
         let s = self.state.as_ref().ok_or(Error::NotFound)?;
         let beat = s.slice as u64 * u64::from(SLICE_BEATS) + u64::from(s.player.beat);
         Ok((s.chunk_start, s.chunk_start + beat * BEAT_NS, s.player.ordinal, s.rd_pos))
@@ -141,7 +141,7 @@ impl Playhead {
 
     /// Positions before cursor jumps and atomic replacements in a beat.
     #[cfg(unix)]
-    pub(super) fn changes(&mut self, rec: &mut Recording, beat: u64) -> Result<Vec<usize>> {
+    pub(super) fn changes(&mut self, rec: &mut Recording, beat: u64) -> Result<Vec<(usize,bool)>> {
         use super::moves::*;
         self.seek_move(rec, beat, 0)?;
         let (start, time, _, pos) = self.position()?;
@@ -151,10 +151,10 @@ impl Playhead {
         let mut written = false;
         super::play::walk_beat(c.slice_bytes(self.state.as_ref().ok_or(Error::Corrupt)?.slice), pos, |op, ordinal| {
             if matches!(op, OP_MOVE | OP_NEXT_ROW | OP_SCREEN | OP_ONE | OP_RESIZE) {
-                if written {stops.push(ordinal);}
+                if written {stops.push((ordinal,op==OP_MOVE));}
                 written = false;
             }
-            written |= matches!(op, 0..=223 | OP_ONE | OP_REPEAT | OP_BLANK | OP_GLYPH);
+            written |= matches!(op, 0..=223 | OP_ONE | OP_REPEAT | OP_GLYPH);
         })?;
         Ok(stops)
     }

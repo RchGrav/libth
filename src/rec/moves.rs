@@ -1,15 +1,12 @@
 //! Terminal moves: what is recorded between keyframes.
 //!
-//! There is one cursor. A byte below 224 writes a character at the cursor,
-//! through the current page of the code page, and moves the cursor on.
-//! Colour and attributes are settings: each holds until it is set again.
-//! The settings, the page and the repeat character start fresh at every
-//! keyframe, so a slice can be played without the slices before it.
+//! A glyph applies XOR at the cursor and advances it. The pen carries
+//! layer deltas until changed. Each checkpoint resets the pen.
 
 use std::collections::HashMap;
 
 use super::frame::Frame;
-use super::{put_var, unzig, zig, Cell, Rd, LAYERS, L_BG, L_GLYPH};
+use super::{put_var, unzig, zig, Cell, Rd, LAYERS, L_GLYPH};
 use crate::{Error, Result};
 
 /// Characters in one page of the code page.
@@ -32,11 +29,10 @@ pub(super) const OP_SCREEN: u8 = 241; // + 0 primary, 1 alternate
 pub(super) const OP_EXTRA: u8 = 242; // + length, bytes: the state that is not cells
 pub(super) const OP_SLICE: u8 = 243; // the slice ends: a keyframe follows, or nothing
 pub(super) const OP_ONE: u8 = 244; // the moves up to the next 244 are one change
-pub(super) const OP_BLANK: u8 = 245; // normalized blank cell [0, 0, pen.bg, 0, 0, 0], preserving pen fg/attr
+pub(super) const OP_XOR: u8 = 249;
 pub(super) const OP_MOUSE: u8 = 248; // compact per-beat mouse block: varint(N), ctrl[N], X_nib[N], Y_nib[N], escapes[2E]
-pub(super) const BLANK_SENTINEL: u32 = u32::MAX;
 
-/// The longest text of one cell, as in the 33-byte cell it replaces.
+/// The longest text of one cell, including combining marks.
 pub const MAX_TEXT: usize = 4096;
 /// Number 0 is the empty cell; 1..=95 are ASCII 0x20..=0x7e.
 pub const FIRST_DEFINED: u32 = 96;
@@ -101,6 +97,7 @@ impl Glyphs {
 
 #[derive(Clone, Default)]
 pub(super) struct Pen {
+    pub(super) xor: bool,
     pub(super) set: [u32; LAYERS],
     pub(super) page: u32,
     pub(super) last: Option<u32>,
@@ -111,10 +108,6 @@ pub(super) struct Pen {
 pub struct MoveWriter {
     pen: Pen,
 }
-
-/// Unchanged cells between two changed ones are written again when they are
-/// fewer than this: a move costs three bytes.
-const JOIN: usize = 3;
 
 impl MoveWriter {
     /// At a keyframe.
@@ -143,7 +136,6 @@ impl MoveWriter {
     fn flush(&mut self, out: &mut Vec<u8>, rep: &mut u32) {
         match (*rep, self.pen.last) {
             (0, _) | (_, None) => {}
-            (1, Some(BLANK_SENTINEL)) => out.push(OP_BLANK),
             (1, Some(g)) if g / PAGE == self.pen.page => out.push((g % PAGE) as u8),
             (n, _) => {
                 out.push(OP_REPEAT);
@@ -156,84 +148,57 @@ impl MoveWriter {
     /// Writes `cells` at a place. Cells that are already so are left out.
     /// True when something changed.
     pub fn write(&mut self, out: &mut Vec<u8>, f: &mut Frame, row: u16, col: u16, cells: &[Cell]) -> Result<bool> {
+        self.write_cells(out, f, row, col, cells.iter().copied())
+    }
+
+    pub(super) fn write_cells(&mut self, out: &mut Vec<u8>, f: &mut Frame, row: u16, col: u16,
+                              cells: impl ExactSizeIterator<Item = Cell>) -> Result<bool> {
         if row >= f.rows || usize::from(col) + cells.len() > usize::from(f.cols) {
             return Err(Error::InvalidArg);
         }
         let s = usize::from(f.active);
         let base = f.index(row, col);
-        let differs = |f: &Frame, i: usize| f.screens[s].cell(base + i) != cells[i];
-        let (mut i, mut changed) = (0, false);
-        while i < cells.len() {
-            if !differs(f, i) {
-                i += 1;
-                continue;
+        let mut changed = false;
+        let mut rep = 0;
+        for (k, cell) in cells.enumerate() {
+            let old = f.screens[s].cell(base + k);
+            if cell == old { continue; }
+            if !self.pen.xor {
+                out.push(OP_XOR);
+                self.pen.xor = true;
             }
-            let (mut end, mut j, mut same) = (i + 1, i + 1, 0);
-            while j < cells.len() && same < JOIN {
-                if differs(f, j) {
-                    same = 0;
-                    end = j + 1;
-                } else {
-                    same += 1;
-                }
-                j += 1;
+            let dst = col + k as u16;
+            if f.cursor != (row, dst) {
+                self.flush(out, &mut rep);
+                self.go(out, f, row, dst);
             }
-            self.go(out, f, row, col + i as u16);
-            let mut rep = 0u32;
-            for k in i..end {
-                let c = &cells[k];
-                let norm_blank = c[L_GLYPH] == 0 && c[1] == 0 && c[3] == 0 && c[4] == 0 && c[5] == 0;
-                if norm_blank {
-                    if c[L_BG] != self.pen.set[L_BG] {
-                        self.flush(out, &mut rep);
-                        out.push(OP_SET + L_BG as u8 - 1);
-                        put_var(out, u64::from(c[L_BG]));
-                        self.pen.set[L_BG] = c[L_BG];
-                    }
-                    if self.pen.last == Some(BLANK_SENTINEL) {
-                        rep += 1;
-                    } else {
-                        self.flush(out, &mut rep);
-                        out.push(OP_BLANK);
-                        self.pen.last = Some(BLANK_SENTINEL);
-                    }
-                    f.screens[s].set(base + k, c);
-                    continue;
-                }
-                #[allow(clippy::needless_range_loop)] // l names the layer in three places
-                for l in 1..LAYERS {
-                    if c[l] != self.pen.set[l] {
-                        self.flush(out, &mut rep);
-                        out.push(OP_SET + l as u8 - 1);
-                        put_var(out, u64::from(c[l]));
-                        self.pen.set[l] = c[l];
-                    }
-                }
-                let g = c[L_GLYPH];
-                if self.pen.last == Some(g) {
-                    rep += 1;
-                } else {
+            for l in 1..LAYERS {
+                let delta = cell[l] ^ old[l];
+                if self.pen.set[l] != delta {
                     self.flush(out, &mut rep);
-                    if g / PAGE == self.pen.page {
-                        out.push((g % PAGE) as u8);
-                    } else if k + 1 < end && cells[k + 1][L_GLYPH] / PAGE == g / PAGE {
-                        out.push(OP_PAGE);
-                        put_var(out, u64::from(g / PAGE));
-                        self.pen.page = g / PAGE;
-                        out.push((g % PAGE) as u8);
-                    } else {
-                        out.push(OP_GLYPH);
-                        put_var(out, u64::from(g));
-                    }
-                    self.pen.last = Some(g);
+                    out.push(OP_SET + l as u8 - 1);
+                    put_var(out, u64::from(delta));
+                    self.pen.set[l] = delta;
                 }
-                f.screens[s].set(base + k, c);
             }
-            self.flush(out, &mut rep);
-            f.cursor = (row, col + end as u16);
+            let g = cell[L_GLYPH] ^ old[L_GLYPH];
+            if self.pen.last == Some(g) {
+                rep += 1;
+            } else {
+                self.flush(out, &mut rep);
+                if g < PAGE {
+                    out.push(g as u8);
+                } else {
+                    out.push(OP_GLYPH);
+                    put_var(out, u64::from(g));
+                }
+                self.pen.last = Some(g);
+            }
+            f.screens[s].set(base + k, &cell);
+            f.cursor = (row, dst + 1);
             changed = true;
-            i = end;
         }
+        self.flush(out, &mut rep);
         Ok(changed)
     }
 
@@ -326,25 +291,11 @@ pub(super) fn read_scroll(rd: &mut Rd, f: &Frame) -> Result<(u16, u16, i32)> {
 }
 
 /// Only a player recording undo information needs the cells that left.
-pub(super) fn scroll_apply(f: &mut Frame, top: u16, bottom: u16, k: i32, keep: bool) -> [Vec<u32>; LAYERS] {
+pub(super) fn scroll_apply(f: &mut Frame, top: u16, bottom: u16, k: i32, keep: bool) -> [super::plane::Layer; LAYERS] {
     let (a, b) = (f.index(top, 0), f.index(bottom, 0) + usize::from(f.cols));
     let n = k.unsigned_abs() as usize * usize::from(f.cols);
     let s = usize::from(f.active);
-    std::array::from_fn(|l| {
-        let region = &mut f.screens[s].layers[l][a..b];
-        let len = region.len();
-        if k > 0 {
-            let gone = if keep { region[..n].to_vec() } else { Vec::new() };
-            region.copy_within(n.., 0);
-            region[len - n..].fill(0);
-            gone
-        } else {
-            let gone = if keep { region[len - n..].to_vec() } else { Vec::new() };
-            region.copy_within(..len - n, n);
-            region[..n].fill(0);
-            gone
-        }
-    })
+    std::array::from_fn(|l| f.screens[s].layers[l].scroll(a..b, n, k > 0, keep))
 }
 
 #[cfg(test)]
@@ -377,7 +328,7 @@ mod scroll_tests {
             let dropped = scroll_apply(&mut forward, 1, 3, k, false);
             let kept = scroll_apply(&mut reversible, 1, 3, k, true);
             assert_eq!(forward, reversible);
-            assert!(dropped.iter().all(|layer| layer.capacity() == 0));
+            assert!(dropped.iter().all(|layer| layer.bytes() == 0));
             assert!(kept.iter().all(|layer| layer.len() == k.unsigned_abs() as usize * 6));
         }
     }

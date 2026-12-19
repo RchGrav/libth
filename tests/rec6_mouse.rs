@@ -181,10 +181,11 @@ fn acquisition_filter_and_zero_overhead_when_unused() {
     let chunks = rec.take_chunks();
     assert_eq!(chunks.len(), 1);
     let parsed = th::rec::chunk::Chunk::parse(&chunks[0]).unwrap().0;
-    assert_eq!(parsed.slices(), 2);
-    // Verify neither full nor diff slice keyframe sets bit 7 (0x80)
+    assert_eq!(parsed.slices(), 1);
+    assert_eq!(parsed.beats().unwrap(), 251);
+    // The earlier 15-second boundary must leave the mouse unused.
     let f = Recording::from_bytes( {
-        let p = temp_path("unused.th5");
+        let p = temp_path("unused.th6");
         let mut fr = FileRecorder::create(&p, 24, 80, 1_000, 0).unwrap();
         fr.recorder().write(1_000, 0, 0, &[CellIn { text: b"hello", ..Default::default() }]).unwrap();
         fr.recorder().write(1_000 + 250 * BEAT_NS, 1, 0, &[CellIn { text: b"slice1", ..Default::default() }]).unwrap();
@@ -201,7 +202,7 @@ fn acquisition_filter_and_zero_overhead_when_unused() {
 
 #[test]
 fn mouse_only_beats_stationary_drag_seek_resize_and_ffi() {
-    let path = temp_path("seek_drag.th5");
+    let path = temp_path("seek_drag.th6");
     let origin = 1_000_000u64;
     let mut fr = FileRecorder::create(&path, 24, 80, origin, 1).unwrap();
     // Slice 0, beat 2: mouse-only Left press at (40, 20) then drag to (42, 20), NO screen output!
@@ -211,22 +212,23 @@ fn mouse_only_beats_stationary_drag_seek_resize_and_ffi() {
     fr.recorder().resize(origin + 5 * BEAT_NS, 10, 20).unwrap();
     // Drag by (+1, +1) to (43, 21) at beat 6 (proving unclamped delta reference survived OP_RESIZE)
     fr.recorder().mouse(origin + 6 * BEAT_NS, 0x08, 43, 21).unwrap();
-    // Slice 1 (beats 240..479) has ONLY a text write at beat 250 and ZERO mouse events;
-    // Slice 2 (beat 500) releases Left at (43, 21) after a 29-second stationary drag!
-    fr.recorder().write(origin + 250 * BEAT_NS, 0, 0, &[CellIn { text: b"mid", ..Default::default() }]).unwrap();
-    fr.recorder().mouse(origin + 500 * BEAT_NS, 0x04, 43, 21).unwrap();
-    fr.finish(origin + 510 * BEAT_NS).unwrap();
+    // The second chunk has one text write and no mouse events.
+    // Release in a third chunk after holding still for eight minutes.
+    let span = th::rec::CHUNK_BEATS;
+    fr.recorder().write(origin + (span + 10) * BEAT_NS, 0, 0, &[CellIn { text: b"mid", ..Default::default() }]).unwrap();
+    fr.recorder().mouse(origin + (2 * span + 20) * BEAT_NS, 0x04, 43, 21).unwrap();
+    fr.finish(origin + (2 * span + 30) * BEAT_NS).unwrap();
 
-    // Cold-seek directly into Slice 1 (beat 300), which has 0 mouse events
+    // Cold-seek directly into the second chunk, which has 0 mouse events
     let mut rec = Recording::open(&path).unwrap();
     let mut ph = Playhead::default();
-    let mid = ph.mouse_at(&mut rec, origin + 300 * BEAT_NS).unwrap();
+    let mid = ph.mouse_at(&mut rec, origin + (span + 60) * BEAT_NS).unwrap();
     assert!(mid.valid);
     assert_eq!((mid.col, mid.row, mid.held), (43, 21, HELD_LEFT));
     assert!((mid.x - 43.5).abs() < 1e-12 && (mid.y - 21.5).abs() < 1e-12);
 
-    // Seek past release in Slice 2 (beat 505)
-    let after = ph.mouse_at(&mut rec, origin + 505 * BEAT_NS).unwrap();
+    // Seek past release in the third chunk
+    let after = ph.mouse_at(&mut rec, origin + (2 * span + 25) * BEAT_NS).unwrap();
     assert_eq!((after.col, after.row, after.held), (43, 21, 0));
 
     // Rewind back to beat 1 (before first press)
@@ -235,7 +237,7 @@ fn mouse_only_beats_stationary_drag_seek_resize_and_ffi() {
     let _ = fs::remove_file(&path);
 
     // C FFI `th_rec_mouse` & `th_play_mouse` round-trip
-    let ffi_path = temp_path("ffi_mouse.th5");
+    let ffi_path = temp_path("ffi_mouse.th6");
     let c_path = CString::new(ffi_path.to_str().unwrap()).unwrap();
     unsafe {
         let mut r = std::ptr::null_mut();
@@ -357,13 +359,13 @@ fn rust_and_js_spline_trajectory_parity() {
     }
     assert_eq!(ms.at(0.25).x, 11.5);
 
-    // Full multi-slice `.th5` -> `.html` export tested across 320 timestamps in Rust & Node
-    let th5 = temp_path("parity.th5");
+    // Full multi-slice `.th6` -> `.html` export tested across 320 timestamps in Rust & Node
+    let th6 = temp_path("parity.th6");
     let html = temp_path("parity.html");
     let want = temp_path("parity.json");
     let origin = 5_000_000u64;
 
-    let mut fr = FileRecorder::create(&th5, 24, 80, origin, 3).unwrap();
+    let mut fr = FileRecorder::create(&th6, 24, 80, origin, 3).unwrap();
     fr.recorder().write(origin, 0, 0, &[CellIn { text: b"Mouse Parity", ..Default::default() }]).unwrap();
     // Beat 1..4: smooth arc + L-turn
     fr.recorder().mouse(origin + BEAT_NS, 0x0B, 10, 5).unwrap();
@@ -373,15 +375,16 @@ fn rust_and_js_spline_trajectory_parity() {
     fr.recorder().mouse(origin + 4 * BEAT_NS, 0x00, 15, 7).unwrap(); // press anchors segment
     fr.recorder().mouse(origin + 5 * BEAT_NS, 0x08, 18, 10).unwrap();
     fr.recorder().mouse(origin + 6 * BEAT_NS, 0x08, 22, 12).unwrap();
-    // Resume after an idle hold. Drag continuously across the slice boundary.
-    fr.recorder().mouse(origin + 239 * BEAT_NS, 0x10, 20, 12).unwrap();
-    fr.recorder().mouse(origin + 240 * BEAT_NS, 0x08, 22, 13).unwrap();
-    fr.recorder().mouse(origin + 242 * BEAT_NS, 0x08, 24, 13).unwrap();
-    fr.recorder().mouse(origin + 243 * BEAT_NS, 0x90, 24, 13).unwrap();
-    fr.recorder().mouse(origin + 244 * BEAT_NS, 0x04, 24, 13).unwrap();
-    fr.finish(origin + 250 * BEAT_NS).unwrap();
+    // Resume after an idle hold. Drag continuously across the chunk boundary.
+    let seam = origin + th::rec::CHUNK_BEATS * BEAT_NS;
+    fr.recorder().mouse(seam - BEAT_NS, 0x10, 20, 12).unwrap();
+    fr.recorder().mouse(seam, 0x08, 22, 13).unwrap();
+    fr.recorder().mouse(seam + 2 * BEAT_NS, 0x08, 24, 13).unwrap();
+    fr.recorder().mouse(seam + 3 * BEAT_NS, 0x90, 24, 13).unwrap();
+    fr.recorder().mouse(seam + 4 * BEAT_NS, 0x04, 24, 13).unwrap();
+    fr.finish(seam + 10 * BEAT_NS).unwrap();
 
-    let mut rec = Recording::open(&th5).unwrap();
+    let mut rec = Recording::open(&th6).unwrap();
     let mut page = Vec::new();
     let export = Export {
         title: "parity",
@@ -397,16 +400,15 @@ fn rust_and_js_spline_trajectory_parity() {
     fs::write(&html, &page).unwrap();
 
     let mut ph = Playhead::default();
-    let seam = origin + 240 * BEAT_NS;
     let sample = ph.mouse_at(&mut rec, seam).unwrap();
     assert_eq!((sample.last_ctrl, sample.held, sample.since_discrete_sec), (0x10, HELD_LEFT, 0.0));
     let mut times_ns = vec![seam, seam - 1, seam + 1];
-    // Dense sub-millisecond (0.0001x) steps across beats 0..7 and slice boundary 239..246
+    // Dense sub-millisecond (0.0001x) steps across beats 0..7 and the next chunk boundary
     for step in 0..220u64 {
         times_ns.push(origin + step * 2_137_000);
     }
     for step in 0..100u64 {
-        times_ns.push(origin + 239 * BEAT_NS + step * 4_321_000);
+        times_ns.push(seam - BEAT_NS + step * 4_321_000);
     }
 
     let mut json = String::from("[\n");
@@ -438,14 +440,14 @@ fn rust_and_js_spline_trajectory_parity() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    for p in [th5, html, want] {
+    for p in [th6, html, want] {
         let _ = fs::remove_file(p);
     }
 }
 
 #[test]
 fn stopping_during_a_drag_preserves_the_release_and_wheel() {
-    let path = temp_path("fast-stop.th5");
+    let path = temp_path("fast-stop.th6");
     let origin = 1_000_000;
     let mut file = FileRecorder::create(&path, 8, 80, origin, 1).unwrap();
     let r = file.recorder();

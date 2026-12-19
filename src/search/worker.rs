@@ -15,7 +15,6 @@ pub(super) struct Worker {
     shared: Shared,
     scope: Scope,
     candidates: Candidates,
-    last_logical: Option<u64>,
     scans: u64,
     previous: Option<Scope>,
     visible: BTreeSet<Key>,
@@ -43,7 +42,6 @@ impl Worker {
             scope,
             candidates: Candidates::default(),
             scans: 0,
-            last_logical: None,
             previous: None,
             visible: BTreeSet::new(),
             examples: Vec::new(),
@@ -260,16 +258,11 @@ impl Worker {
                 scope.row < 0 && old.row < 0 && old.start == scope.start && old.end < scope.end
             });
             let append_from = old.map(|old| {
-                // A later edit can extend even a line the cache discarded.
-                let last = self.last_logical.unwrap_or(old.end);
-                scope.start = old
-                    .end
-                    .saturating_sub(crate::BEAT_NS)
-                    .min(last)
-                    .max(scope.start);
+                // A live beat can acquire more moves after an earlier scan.
+                let settled = old.end.saturating_sub(scope.start) / crate::BEAT_NS;
+                scope.start += settled.saturating_sub(1) * crate::BEAT_NS;
                 scope.start
             });
-            self.last_logical = None;
             self.candidates.start(append_from);
             self.rebuild();
             self.scans += 1;
@@ -281,6 +274,7 @@ impl Worker {
                 source,
                 scope,
                 &mut Filtered {
+                    resuming: scope.start > self.scope.start,
                     source,
                     worker: self,
                 },
@@ -311,10 +305,14 @@ impl Worker {
 }
 
 struct Filtered<'a> {
+    resuming: bool,
     source: &'a dyn Source,
     worker: &'a mut Worker,
 }
 impl Sink for Filtered<'_> {
+    fn resuming(&self) -> bool {
+        self.resuming
+    }
     fn bounds(&mut self, b: [u16; 4]) {
         self.worker.bounds(b)
     }
@@ -339,9 +337,6 @@ impl Sink for Worker {
     fn add(&mut self, hit: Hit, text: String) {
         if text.is_empty() {
             return;
-        }
-        if hit.logical {
-            self.last_logical = Some(self.last_logical.map_or(hit.at, |t| t.max(hit.at)));
         }
         if let Some(i) = self.candidates.add(hit, text) {
             if !excluded(&self.examples, &self.candidates.matches()[i].text) {

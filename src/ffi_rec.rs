@@ -190,11 +190,6 @@ pub unsafe extern "C" fn th_rec_extra(r: *mut th_rec, now_ns: u64, data: *const 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn th_rec_region(r: *mut th_rec, now: u64, change: *const crate::rec::regions::RegionChange) -> c_int {
-    code((|| unique(r)?.0.recorder().region(now, shared(change)?))())
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn th_rec_bell(r: *mut th_rec, now_ns: u64) -> c_int {
     code(unique(r).and_then(|r| r.0.recorder().bell(now_ns)))
 }
@@ -319,7 +314,6 @@ pub unsafe extern "C" fn th_play_select_run(
             p.as_mut().map(|v| v.recording.end_ns()).transpose()?
         } else { None };
         let (window, _) = r.r.run_window(run, last)?;
-        r.viewport.select(window);
         if let Some(player) = p.as_mut() {
             player.select_run(window);
         }
@@ -346,7 +340,7 @@ pub unsafe extern "C" fn th_play_refresh(p: *mut th_play) -> c_int {
         if p.recording.refresh_changed()? {
             p.playhead.reset();
             p.scrollback.reset();
-            p.regions.refresh();
+            p.history.refresh();
             p.filled = None;
         }
         Ok(())
@@ -398,6 +392,12 @@ pub unsafe extern "C" fn th_play_fill_state(p: *mut th_play, out: *mut th_state)
     code((|| unique(p)?.fill(&mut unique(out)?.state,Some(out as usize)))())
 }
 
+/// Project soft text to the viewer's width. Fixed screens retain their recorded geometry.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_fill_view(p:*mut th_play,out:*mut th_state,rows:u32,cols:u32) -> c_int {
+    code((|| unique(p)?.fill_view(&mut unique(out)?.state,out as usize,rows,cols))())
+}
+
 /// Select the last beat visible to scrollback. Zero selects the live tail.
 #[no_mangle]
 pub unsafe extern "C" fn th_play_scrollback_at(p: *mut th_play, at: u64) -> c_int {
@@ -415,6 +415,16 @@ pub unsafe extern "C" fn th_play_scrollback_count(p: *mut th_play, rows_out: *mu
         let p = unique(p)?;
         p.scrollback.ensure_built(&mut p.recording, &mut p.playhead)?;
         *unique(rows_out)? = p.scrollback.evicted_count();
+        Ok(())
+    })())
+}
+
+/// Number of visual rows after reflow at the supplied pane size.
+#[no_mangle]
+pub unsafe extern "C" fn th_play_scrollback_size(p:*mut th_play,rows:u32,cols:u32,count:*mut u64) -> c_int {
+    code((|| {
+        let p = unique(p)?;
+        *unique(count)? = p.scrollback.count_for_size(&mut p.recording,&mut p.playhead,rows,cols)?;
         Ok(())
     })())
 }
@@ -443,7 +453,7 @@ pub unsafe extern "C" fn th_play_scrollback_view(
 pub unsafe extern "C" fn th_play_wheel(p: *mut th_play, row: u16, col: u16, delta: i32, changed: *mut bool) -> c_int {
     code((|| {
         let p = unique(p)?;
-        *unique(changed)? = p.regions.wheel(&mut p.recording, &p.playhead, row, col, delta)?;
+        *unique(changed)? = p.history.wheel(&mut p.recording, &p.playhead, row, col, delta)?;
         Ok(())
     })())
 }
@@ -451,7 +461,7 @@ pub unsafe extern "C" fn th_play_wheel(p: *mut th_play, row: u16, col: u16, delt
 #[no_mangle]
 pub unsafe extern "C" fn th_play_scrollbar(p: *const th_play, count: *mut u64, up: *mut u64) -> c_int {
     code((|| {
-        let (n, offset) = shared(p)?.regions.scrollbar();
+        let (n, offset) = shared(p)?.history.scrollbar();
         *unique(count)? = n as u64;
         *unique(up)? = offset as u64;
         Ok(())

@@ -2,27 +2,47 @@ use super::*;
 use crate::ffi_search::*;
 use crate::rec::regions::search::scan_source as scan;
 use crate::{
+    calls::Calls,
     gop::TRANSPORT_PTY,
-    io::MemStorage,
-    style::Style,
-    text::Glyph,
-    writer::{Writer, WriterConfig},
+    io::FileStorage,
+    lifetimes::Runs,
+    rec::{recorder::CellIn, save::FileRecorder},
     BEAT_NS as B,
 };
 use std::{fs, time::Duration};
 
-fn archive(label: &str) -> (std::path::PathBuf, Writer<MemStorage>) {
-    let path = std::env::temp_dir().join(format!("th-{label}-{}.thst", std::process::id()));
-    let mut w = Writer::open(MemStorage::default(), WriterConfig::default()).unwrap();
-    w.begin_run(B, TRANSPORT_PTY, b"").unwrap();
-    (path, w)
+fn archive(label: &str, rows: u16, cols: u16, end: u64) -> (std::path::PathBuf, FileRecorder) {
+    let path = std::env::temp_dir().join(format!("th-{label}-{}.runs", std::process::id()));
+    let file = fs::File::options()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .read(true)
+        .open(&path)
+        .unwrap();
+    let mut runs = Runs::open(FileStorage::new(file)).unwrap();
+    runs.begin_run(B, TRANSPORT_PTY, b"").unwrap();
+    runs.end_run(end, 1, 0).unwrap();
+    runs.commit().unwrap();
+    let screen = FileRecorder::create(&path.with_extension("th6"), rows, cols, B, 3).unwrap();
+    (path, screen)
 }
 
-fn finish(w: &mut Writer<MemStorage>, path: &std::path::Path, end: u64) {
-    w.end_span(end).unwrap();
-    w.end_run(end, 1, 0).unwrap();
-    w.commit().unwrap();
-    fs::write(path, &w.storage().bytes).unwrap();
+fn row(file: &mut FileRecorder, at: u64, y: u16, text: &str) {
+    let cells = text
+        .as_bytes()
+        .chunks(1)
+        .map(|text| CellIn {
+            text,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    file.recorder().write(at, y, 0, &cells).unwrap();
+}
+
+fn cleanup(path: std::path::PathBuf) {
+    fs::remove_file(path.with_extension("th6")).unwrap();
+    fs::remove_file(path).unwrap();
 }
 
 fn worker(scope: Scope) -> Worker {
@@ -103,33 +123,19 @@ fn prefix_candidates_survive_retraction_and_interleaved_input() {
 
 #[test]
 fn full_pages_do_not_stop_either_direction() {
-    let (path, mut w) = archive("coverage");
-    w.begin_logical_span(B).unwrap();
-    let theme = w.register_theme(&[7; 777]).unwrap();
+    let (path, mut file) = archive("coverage", 1026, 24, 130 * B);
     let mut oracle = Vec::new();
     for n in 0..1025 {
         let at = B + (n / 8) * B;
-        let line = w.begin_line(at, 1).unwrap();
         let text = if [0, 1, 111, 511, 512, 513, 1000, 1023, 1024].contains(&n) {
             format!("event marker {n}")
         } else {
             "event identical".into()
         };
-        let glyphs = text
-            .bytes()
-            .map(|b| Glyph {
-                text: vec![b],
-                width: 1,
-                style: Style::default(),
-            })
-            .collect::<Vec<_>>();
-        let refs = glyphs.iter().map(Glyph::as_ref).collect::<Vec<_>>();
-        w.edit_line(at, line, 0, 0, &refs, theme, refs.len() as u64)
-            .unwrap();
-        w.end_line(at, line, 1).unwrap();
+        row(&mut file, at, (n + 1) as u16, &text);
         oracle.push(text);
     }
-    finish(&mut w, &path, 130 * B);
+    file.finish(130 * B).unwrap();
     for center in [B, 65 * B, 130 * B] {
         let scope = Scope {
             center,
@@ -198,20 +204,13 @@ fn full_pages_do_not_stop_either_direction() {
         }
         th_search_close(ptr);
     }
-    fs::remove_file(path).unwrap();
+    cleanup(path);
 }
 
 #[test]
 fn search_across_screen_chunks_and_subbeat_overwrites() {
-    use crate::rec::{recorder::CellIn, save::FileRecorder};
-    let (path, mut w) = archive("screen-search");
-    w.begin_spatial_span(B, crate::state::State::new(20, 4).unwrap())
-        .unwrap();
     let end = 3850 * B;
-    w.advance_time(end).unwrap();
-    finish(&mut w, &path, end);
-    let screen = path.with_extension("th5");
-    let mut f = FileRecorder::create(&screen, 4, 20, B, 12).unwrap();
+    let (path, mut f) = archive("screen-search", 4, 20, end);
     for (beat, y, s) in [
         (1, 0, "header"),
         (2, 1, "first"),
@@ -252,8 +251,7 @@ fn search_across_screen_chunks_and_subbeat_overwrites() {
             assert_frame(&path, *hit, expected, 20, 4);
         }
     }
-    fs::remove_file(path).unwrap();
-    fs::remove_file(screen).unwrap();
+    cleanup(path);
 }
 
 fn wait<'a>(search: &'a mut Search, query: &str, action: Action, generation: u64) -> &'a Page {
@@ -270,33 +268,22 @@ fn wait<'a>(search: &'a mut Search, query: &str, action: Action, generation: u64
     }
 }
 
+#[path = "tests/growth.rs"]
+mod growth;
+
 #[test]
 fn discarded_stages_rescan_with_exclusions_selection_and_latest_request() {
-    let (path, mut w) = archive("rescan");
-    w.begin_logical_span(B).unwrap();
-    let theme = w.register_theme(&[7; 777]).unwrap();
+    let (path, mut file) = archive("rescan", 1001, 23, 101 * B);
     for i in 0..1000 {
         let at = B * (1 + i / 10);
-        let id = w.begin_line(at, 1).unwrap();
         let text = match i % 10 {
             0 => "error network failure",
             1 => "error password denied",
             _ => "job complete",
         };
-        let glyphs = text
-            .bytes()
-            .map(|b| Glyph {
-                text: vec![b],
-                width: 1,
-                style: Style::default(),
-            })
-            .collect::<Vec<_>>();
-        let refs = glyphs.iter().map(Glyph::as_ref).collect::<Vec<_>>();
-        w.edit_line(at, id, 0, 0, &refs, theme, refs.len() as u64)
-            .unwrap();
-        w.end_line(at, id, 1).unwrap();
+        row(&mut file, at, (i + 1) as u16, text);
     }
-    finish(&mut w, &path, 101 * B);
+    file.finish(101 * B).unwrap();
     let scope = Scope {
         start: B,
         end: 101 * B,
@@ -350,7 +337,7 @@ fn discarded_stages_rescan_with_exclusions_selection_and_latest_request() {
     );
     assert_eq!(edited.rows[edited.info.selected].0.line, 1000);
     drop(search);
-    fs::remove_file(path).unwrap();
+    cleanup(path);
 }
 
 fn assert_frame(path: &std::path::Path, hit: Hit, expected: &str, cols: u32, rows: u32) {
@@ -372,29 +359,12 @@ fn assert_frame(path: &std::path::Path, hit: Hit, expected: &str, cols: u32, row
 }
 
 #[test]
-fn exact_logical_cuts_restore_each_overwrite_at_a_shared_time() {
-    let (path, mut w) = archive("logical-cuts");
-    w.begin_logical_span(B).unwrap();
-    let theme = w.register_theme(&[7; 777]).unwrap();
-    let id = w.begin_line(B, 1).unwrap();
-    let mut removed = 0;
+fn exact_screen_cuts_restore_each_overwrite_at_a_shared_time() {
+    let (path, mut file) = archive("screen-cuts", 7, 53, 2 * B);
     for text in ["first", "second", "third"] {
-        let glyphs = text
-            .bytes()
-            .map(|b| Glyph {
-                text: vec![b],
-                width: 1,
-                style: Style::default(),
-            })
-            .collect::<Vec<_>>();
-        let refs = glyphs.iter().map(Glyph::as_ref).collect::<Vec<_>>();
-        w.edit_line(B, id, 0, removed, &refs, theme, refs.len() as u64)
-            .unwrap();
-        removed = refs.len() as u64;
-        w.keep_line(id).unwrap();
+        row(&mut file, B, 0, &format!("{text:<6}"));
     }
-    w.end_line(B, id, 1).unwrap();
-    finish(&mut w, &path, 2 * B);
+    file.finish(2 * B).unwrap();
     let scope = Scope {
         start: B,
         end: 2 * B,
@@ -411,7 +381,7 @@ fn exact_logical_cuts_restore_each_overwrite_at_a_shared_time() {
         assert_eq!(hit.time, B);
         assert_frame(&path, *hit, expected, 53, 7);
     }
-    fs::remove_file(path).unwrap();
+    cleanup(path);
 }
 
 #[test]
@@ -470,4 +440,53 @@ fn examples_keep_their_references_and_reject_empty_and_excess_profiles() {
     w.edit(Request::Edit(String::new(), Action::Undo, 5, 11));
     assert_eq!(w.issue, None);
     assert_eq!(w.visible.len(), 3);
+}
+
+#[test]
+fn a_run_view_cannot_backfill_an_earlier_run() {
+    use crate::reader::Reader;
+    let (path, mut first) = archive("run-view", 4, 4, 2 * B);
+    row(&mut first, B, 0, "x");
+    first.finish(2 * B).unwrap();
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut runs = Runs::open(FileStorage::new(file)).unwrap();
+    runs.begin_run(2 * B, TRANSPORT_PTY, b"").unwrap();
+    runs.end_run(3 * B, 1, 0).unwrap();
+    runs.commit().unwrap();
+    let mut second = FileRecorder::append(&path.with_extension("th6"), 4, 4, 2 * B, 3).unwrap();
+    row(&mut second, 2 * B, 1, "y");
+    second.finish(3 * B).unwrap();
+
+    let scope = Scope {
+        start: B,
+        end: 3 * B,
+        center: B,
+        row: -1,
+        col: -1,
+    };
+    let mut search = worker(scope);
+    let (_tx, rx) = channel();
+    search.rx = rx;
+    scan(&path, scope, &mut search).unwrap();
+    let whole = search
+        .visible
+        .iter()
+        .map(|h| search.candidates.matches()[h.1].text.as_str())
+        .collect::<String>();
+    assert_eq!(whole, "xy");
+    let hit = search.visible.last().unwrap().0;
+    let only = hit.reconstruct_in(&path, 2, 4, 4).unwrap().state;
+    let letters = (0..4)
+        .flat_map(|row| only.cell(0, row, 0).unwrap().text)
+        .collect::<Vec<u8>>();
+    assert_eq!(letters, b"y");
+    let mut reader = Reader::open(FileStorage::new(fs::File::open(&path).unwrap())).unwrap();
+    assert!(hit.validate_run(&mut reader, 1).is_err());
+    assert_eq!(hit.validate_run(&mut reader, 2).unwrap(), 2 * B);
+    assert!(hit.reconstruct_in(&path, 1, 4, 4).is_err());
+    cleanup(path);
 }

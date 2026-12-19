@@ -1,5 +1,5 @@
 //! `th play` & standalone appended-binary runner: interactive native Rust TUI player
-//! with forward/reverse shuttle, per-region mouse-wheel scrollback, optional embedded
+//! with forward/reverse shuttle, terminal scrollback, optional embedded
 //! log filter (`f` / `/`), and non-interactive `--cat` / `--dump-at` output modes.
 
 use std::path::PathBuf;
@@ -11,15 +11,15 @@ use th::rec::native_player::{NativePlayer, PlayerAction, PlayerConfig, PlayerKey
 
 use crate::pty;
 
-const USAGE: &str = "usage: th play [options] <FILE.th5>
+const USAGE: &str = "usage: th play [options] <FILE.th6>
 
-Plays a Format 5/6 recording in your terminal (or dumps frames non-interactively).
+Plays a Format 6 recording in your terminal (or dumps frames non-interactively).
   -s, --speed RATE      Initial playback speed in [-64..64], negative plays in reverse (default: 1.0)
   -l, --loop            Loop playback continuously
   --pause               Start paused at the initial frame
   --no-hud              Hide the bottom playback status bar
   --filter / --no-filter Enable or disable the interactive log filter (`f` / `/`)
-  --thst FILE.thst      Optional logical archive to pair with FILE.th5 for hybrid log filtering
+  --runs FILE.runs      Optional process run index
   --cat                 Print final screen lines to stdout and exit (non-interactive)
   --dump-at SECONDS     Print screen lines at SECONDS from start and exit (non-interactive)";
 
@@ -41,7 +41,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     if parsed.cat || parsed.dump_at.is_some() {
         cfg.autoplay = false;
     }
-    let mut player = NativePlayer::open_files(path, parsed.thst.as_deref(), cfg)
+    let mut player = NativePlayer::open_files(path, parsed.runs.as_deref(), cfg)
         .map_err(|e| format!("cannot open {}: {e:?}", path.display()))?;
     drive_player(&mut player, &parsed)
 }
@@ -70,7 +70,7 @@ pub fn run_bundled(bundle: BundlePayload, args: &[String]) -> Result<i32, String
 struct PlayArgs {
     help: bool,
     file: Option<PathBuf>,
-    thst: Option<PathBuf>,
+    runs: Option<PathBuf>,
     speed: Option<f64>,
     loop_playback: Option<bool>,
     start_paused: bool,
@@ -96,7 +96,7 @@ fn parse_args(args: &[String], want_file: bool) -> Result<PlayArgs, String> {
             "--no-hud" => out.no_hud = true,
             "--filter" => out.filter = Some(true),
             "--no-filter" => out.filter = Some(false),
-            "--thst" => { i += 1; out.thst = Some(PathBuf::from(args.get(i).ok_or(USAGE)?)); }
+            "--runs" => { i += 1; out.runs = Some(PathBuf::from(args.get(i).ok_or(USAGE)?)); }
             "--cat" => out.cat = true,
             "--dump-at" => {
                 i += 1;

@@ -29,7 +29,7 @@ pub use watch::Watch;
 /// An application can supply already checked files. A traversal opens a fresh
 /// reader, so appending to a live recording does not invalidate earlier pages.
 pub trait Source: Send {
-    fn archive(&self) -> Result<File>;
+    fn archive(&self) -> Result<File> { Err(Error::NotFound) }
     fn screens(&self) -> Result<crate::rec::file::Recording>;
 
     /// Apply host redaction before a row enters the candidate cache or
@@ -43,7 +43,7 @@ impl Source for PathBuf {
         File::open(self).map_err(|_| Error::Io)
     }
     fn screens(&self) -> Result<crate::rec::file::Recording> {
-        crate::rec::file::Recording::open(&self.with_extension("th5"))
+        crate::rec::file::Recording::open(&self.with_extension("th6"))
     }
 }
 

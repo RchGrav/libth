@@ -1,7 +1,7 @@
 //! One playback interval on the archive's clock. The last run can have
-//! screen updates past the last line commit. Older runs stop before the
+//! screen updates past the last run entry. Older runs stop before the
 //! next process launch, including a launch inside the same beat.
-use crate::{gop::RunRecord, io::Storage, played::Cut, reader::Reader, Error, Result};
+use crate::{gop::RunRecord, io::Storage, reader::Reader, Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunWindow {
@@ -13,14 +13,6 @@ pub struct RunWindow {
 impl RunWindow {
     pub fn contains(self, at: u64) -> bool {
         (self.start_ns..=self.end_ns).contains(&at)
-    }
-
-    pub fn limit(self, cut: Cut) -> Cut {
-        if cut.time_ns > self.end_ns {
-            Cut::at(Some(self.end_ns))
-        } else {
-            cut
-        }
     }
 }
 
@@ -49,27 +41,5 @@ impl<S: Storage> Reader<S> {
             },
             record,
         ))
-    }
-
-    /// Skip every earlier run before building a scrollbar or export.
-    /// Line numbers increase across the recording. Runs can share a time.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn first_line_in(&mut self, run: RunWindow) -> Result<Option<u64>> {
-        let Some((first, last)) = self.line_range()? else {
-            return Ok(None);
-        };
-        if run.id == 1 {
-            return Ok(Some(first));
-        }
-        let (mut lo, mut hi) = (first, last);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.line_version(mid, None)?.run_id < run.id {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok((self.line_version(lo, None)?.run_id == run.id).then_some(lo))
     }
 }

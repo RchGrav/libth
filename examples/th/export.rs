@@ -1,4 +1,4 @@
-//! `th export`: exports Format 5/6 (`.th5` + optional `.thst`) recordings into
+//! `th export`: exports Format 6 (`.th6` + optional `.runs`) recordings into
 //! self-contained HTML players, standalone single-file executable binaries
 //! (`THBIN006`), or plain-text snapshots.
 
@@ -6,22 +6,20 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use th::io::FileStorage;
-use th::reader::Reader;
 use th::rec::bundle::{export_standalone_binary, BundleOptions};
 use th::rec::file::Recording;
 use th::rec::html::{Export, HtmlOptions, Theme, HTML_CTRL_ALL};
 use th::rec::native_player::{NativePlayer, PlayerConfig};
 use th::rec::presentation::{AspectRatio, CrtProfile};
 
-const USAGE: &str = "usage: th export <INPUT.th5> -o <OUTPUT> [options]
+const USAGE: &str = "usage: th export <INPUT.th6> -o <OUTPUT> [options]
 
-Exports a .th5 recording to self-contained HTML, a standalone executable binary, or text.
+Exports a .th6 recording to self-contained HTML, a standalone executable binary, or text.
   -o, --output PATH       Output path (.html, binary path, or .txt)
   -f, --format FMT        html | binary | text (auto-detected from -o / --binary if omitted)
   --binary                Export as a standalone runnable binary (appending THBIN006 trailer)
   --runner EXE            Runner executable to bundle (default: this `th` executable)
-  --thst FILE.thst        Optional logical archive to embed alongside .th5
+  --runs FILE.runs        Optional run index for standalone executable output
   -t, --title TITLE       Title embedded in HTML or standalone binary
   --crt / --no-crt        Enable or disable CRT emulation on HTML open (default: on)
   --profile NAME          CRT preset: modern, classic, ibm-3278, ibm-3279, green, amber,
@@ -44,7 +42,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut output: Option<PathBuf> = None;
     let mut format: Option<String> = None;
     let mut runner: Option<PathBuf> = None;
-    let mut thst: Option<PathBuf> = None;
+    let mut runs: Option<PathBuf> = None;
     let mut title: Option<String> = None;
     let mut crt = true;
     let mut profile: Option<CrtProfile> = None;
@@ -68,7 +66,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
             "-f" | "--format" => { i += 1; format = Some(args.get(i).ok_or(USAGE)?.to_ascii_lowercase()); }
             "--binary" => format = Some("binary".into()),
             "--runner" => { i += 1; runner = Some(PathBuf::from(args.get(i).ok_or(USAGE)?)); }
-            "--thst" => { i += 1; thst = Some(PathBuf::from(args.get(i).ok_or(USAGE)?)); }
+            "--runs" => { i += 1; runs = Some(PathBuf::from(args.get(i).ok_or(USAGE)?)); }
             "-t" | "--title" => { i += 1; title = Some(args.get(i).ok_or(USAGE)?.clone()); }
             "--crt" => crt = true,
             "--no-crt" => crt = false,
@@ -110,8 +108,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 
     let in_path = input.ok_or(USAGE)?;
     let out_path = output.ok_or("missing -o <OUTPUT>")?;
-    let inferred_thst = thst.or_else(|| {
-        let p = in_path.with_extension("thst");
+    let inferred_runs = runs.or_else(|| {
+        let p = in_path.with_extension("runs");
         p.exists().then_some(p)
     });
     let fmt = format.unwrap_or_else(|| detect_format(&out_path));
@@ -157,29 +155,17 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 ..HtmlOptions::default()
             };
             let count = clips.len() + 1;
-            for path in clips.iter().chain([&in_path]).chain(inferred_thst.iter()) {
+            for path in clips.iter().chain([&in_path]).chain(inferred_runs.iter()) {
                 if path == &out_path || out_path.canonicalize().is_ok_and(|dest| path.canonicalize().ok() == Some(dest)) {
                     return Err("output is also an input".into());
                 }
             }
             let mut writer = BufWriter::new(File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?);
-            if let Some(ref tp) = inferred_thst {
-                let tf = File::open(tp).map_err(|e| format!("open {}: {e}", tp.display()))?;
-                let mut reader = Reader::open(FileStorage::new(tf)).map_err(|e| format!("thst: {e:?}"))?;
-                rec.export_chapter(&what, &opts, Some(&mut reader), (0, count, &names[0]), &mut writer)
-                    .map_err(|e| format!("export html: {e:?}"))?;
-            } else {
-                rec.export_chapter::<FileStorage>(&what, &opts, None, (0, count, &names[0]), &mut writer)
-                    .map_err(|e| format!("export html: {e:?}"))?;
-            }
+            rec.export_chapter(&what, &opts, None, (0, count, &names[0]), &mut writer)
+                .map_err(|e| format!("export chapter: {e:?}"))?;
             for (i, path) in clips.iter().enumerate() {
                 let mut clip = Recording::open(path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
-                let mut archive = match File::open(path.with_extension("thst")) {
-                    Ok(f) => Some(Reader::open(FileStorage::new(f)).map_err(|e| format!("thst: {e:?}"))?),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e.to_string()),
-                };
-                clip.export_chapter(&what, &opts, archive.as_mut(), (i+1, count, &names[i+1]), &mut writer)
+                clip.export_chapter(&what, &opts, None, (i+1, count, &names[i+1]), &mut writer)
                     .map_err(|e| format!("export chapter: {e:?}"))?;
             }
             writer.flush().map_err(|e| e.to_string())?;
@@ -187,10 +173,10 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         "binary" | "bin" | "exe" => {
             let runner_exe = match runner {
                 Some(p) => p,
-                None => std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?,
+                None => th::rec::bundle::runner_path().map_err(|e| format!("current_exe: {e}"))?,
             };
-            let th5_bytes = std::fs::read(&in_path).map_err(|e| format!("read {}: {e}", in_path.display()))?;
-            let thst_bytes = inferred_thst
+            let th6_bytes = std::fs::read(&in_path).map_err(|e| format!("read {}: {e}", in_path.display()))?;
+            let runs_bytes = inferred_runs
                 .as_ref()
                 .and_then(|p| std::fs::read(p).ok());
             let bopts = BundleOptions {
@@ -199,7 +185,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 loop_playback,
                 filter_enabled: embed_filter,
             };
-            export_standalone_binary(&runner_exe, &th5_bytes, thst_bytes.as_deref(), &bopts, &out_path)
+            export_standalone_binary(&runner_exe, &th6_bytes, runs_bytes.as_deref(), &bopts, &out_path)
                 .map_err(|e| format!("export binary: {e:?}"))?;
         }
         "text" | "txt" => {

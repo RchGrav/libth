@@ -79,7 +79,7 @@ fn run() -> Result<i32, String> {
     }
     let origin_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos() as u64;
     let page = page.unwrap_or_else(|| PathBuf::from(format!("threc-{}.html", origin_ns / 1_000_000_000)));
-    let file = page.with_extension("th5");
+    let file = page.with_extension("th6");
     let fixed = size.is_some();
     let (rows, cols) = size.or_else(pty::size).unwrap_or((24, 80));
     if rows == 0 || cols == 0 {

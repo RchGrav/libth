@@ -33,7 +33,7 @@ fn bundle(name: &str, sources: &[&str]) {
 }
 
 fn main() {
-    bundle("reader", &["mouse", "chunk", "reader", "history", "lines"]);
+    bundle("reader", &["mouse", "chunk", "reader", "history"]);
     bundle("filter", &["search_worker", "search"]);
     bundle(
         "core",

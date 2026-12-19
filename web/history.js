@@ -1,304 +1,218 @@
-// Read eviction references without rounding absolute nanosecond timestamps
-// to JavaScript numbers. Only the offset within a chunk needs a Number.
-function thScrollIndex(bytes, start) {
-    let i = 0, ns = 0n;
-    function read() {
-        let n = 0n;
-        for (let shift = 0n; shift < 70n && i < bytes.length; shift += 7n) {
-            const b = bytes[i++];
-            n |= BigInt(b & 127) << shift;
-            if (b < 128) return n;
-        }
-        throw Error('Invalid scroll reference');
-    }
-    const refs = [];
-    for (let count = read(); count > 0n; count--) {
-        ns += read();
-        const move = Number(read()), flags = bytes[i++];
-        const top = Number(read()), bottom = Number(read()), z = Number(read());
-        const k = z % 2 ? -(z + 1) / 2 : z / 2;
-        if (flags & 4) read();
-        if (bottom > 65535 || top > bottom || Math.abs(k) > bottom - top + 1)
-            throw Error('Invalid scroll region');
-        refs.push({offset: Number(ns - start), move, screen: flags & 1, explicit: !!(flags & 2), top, bottom, k});
-    }
-    return refs;
+function thFrameFlags(f) {
+    const b=f.extra;
+    return b?.length>=6 && !b[0] && b[1]===66 && b[2]===77 && b[3]===54 && b[4]===84 ? b[5] : null;
+}
+function thIsTerminal(f, ownsMouse) {
+    const mode=thFrameFlags(f);
+    return !f.active && (!!(mode&64) || (!ownsMouse && (mode===null || (!(mode&2) && !!(mode&32)))));
+}
+function thWraps(f,y) {
+    const b=f.extra;
+    if(y<0 || !thIsTerminal(f,false) || !(thFrameFlags(f)&128) || b.length<8) return false;
+    const size=b[6]+256*b[7];
+    return 8+size<=b.length && (y>>3)<size && !!(b[8+(y>>3)]&(1<<(y&7)));
 }
 
-// The index points to metadata in the move stream, including rectangles
-// that share the same rows. Keep all coordinates in terminal cells.
-function thRegionEvent(c, index, ref, Rd) {
-    const e = {...ref, index, at: index + ref.offset, left: 0, right: 65535, id: 0, action: ref.k ? 0 : 2};
-    if (ref.k || ref.bottom !== 65534) return e;
-    const rd = new Rd(c.raw, ref.move - 0x80000000, c.bodyLength);
-    const op = rd.byte();
-    if (op === 238) return {...e, action: 4, bottom: rd.var(), right: rd.var()};
-    if (op !== 242 || rd.var() !== 20) throw Error('Invalid region reference');
-    const b = rd.take(20), words = new DataView(b.buffer, b.byteOffset, b.length);
-    if (words.getUint32(0) !== 0x00424d36 || b[4] !== 82 || b[5] > 3) throw Error('Invalid region marker');
-    const word = i => words.getUint16(i, true);
-    Object.assign(e, {action: b[5], id: word(6), top: word(8), bottom: word(10),
-        left: word(12), right: word(14), k: words.getInt32(16, true)});
-    if (e.top > e.bottom || e.left > e.right || Math.abs(e.k) > e.bottom - e.top + 1)
-        throw Error('Invalid region bounds');
-    return e;
-}
-
+// One terminal history. The anchor is a cut in the recording, so playback
+// can proceed while the reader holds the bottom portion of an older frame.
 function thHistory(rec) {
-    const reader = new rec.constructor(rec.starts, rec.fetch);
-    const anchors = new Map(), events = [];
-    let cached, pan, projection, extra = 0, first = 0;
-    let loaded = 0, revision, regions = [], mouse = false;
-    const rect = e => ({top: e.top, bottom: e.bottom, left: e.left, right: e.right});
-    const area = r => (r.bottom - r.top + 1) * (r.right - r.left + 1);
-    const contains = (r, y, x) => r.top <= y && y <= r.bottom && r.left <= x && x <= r.right;
+    const events = [], reader = new rec.constructor(rec.starts,rec.fetch,rec.endNs);
+    let loaded=0, revision, terminal=false, rows=[], resized=false, anchor;
+    let up=0, count=0, cache;
     function select(ownsMouse) {
-        const f = rec.f;
-        while (loaded < rec.starts.length && rec.starts[loaded] <= rec.index) {
-            const index = rec.starts[loaded], c = rec.chunk(index);
-            for (const ref of thScrollIndex(c.scrollBytes, c.start))
-                events.push(thRegionEvent(c, index, ref, rec.rd.constructor));
-            loaded++;
+        const f=rec.f;
+        terminal=thIsTerminal(f,ownsMouse);
+        if (!terminal) {revision=null; rows=[]; up=count=0; cache=null; return;}
+        while (loaded<rec.starts.length && rec.starts[loaded]<=rec.index) {
+            const index=rec.starts[loaded++];
+            for(const ref of rec.chunk(index).scrolls) events.push({...ref,index,at:index+ref.offset});
         }
-        const beat = rec.index + (rec.slice * 240 + rec.marks.at(-1).beat) * 62500000;
-        let lo = 0, hi = events.length;
-        while (lo < hi) {
-            const mid = Math.floor((lo + hi) / 2), e = events[mid];
-            const applied = e.move >= 0x80000000 ? e.move - 0x80000000 < rec.rd.i : e.move < rec.ordinal;
-            if (e.at < beat || (e.at === beat && applied)) lo = mid + 1;
-            else hi = mid;
+        const beat=rec.index+(rec.slice*3840+rec.marks.at(-1).beat)*62500000;
+        let lo=0, hi=events.length;
+        while(lo<hi) {
+            const mid=Math.floor((lo+hi)/2), e=events[mid];
+            const applied=e.move>=0x80000000 ? e.move-0x80000000<rec.rd.i : e.move<rec.ordinal;
+            if(e.at<beat || (e.at===beat && applied)) lo=mid+1;
+            else hi=mid;
         }
-        const key = [lo, f.rows, f.cols, f.active, ownsMouse].join('/');
-        if (key === revision) return;
-        cached = null;
-        revision = key;
-        mouse = ownsMouse;
-        regions = [];
-        let skip = 0, boundary = -1, terminalScroll = false;
-        let first = lo;
-        while (first && !(events[first - 1].action === 2 && events[first - 1].screen === f.active)) first--;
-        for (let i = Math.max(0, first - 1); i < lo; i++) {
-            const e = events[i];
-            if (e.action === 4) {
-                regions = regions.filter(r => r.top < e.bottom && r.left < e.right);
-                for (const r of regions) {
-                    r.bottom = !r.id && r.bottom === e.top ? e.bottom - 1 : Math.min(r.bottom, e.bottom - 1);
-                    if (r.right !== 65535) r.right = Math.min(r.right, e.right - 1);
-                }
-                continue;
+        if(revision===lo) return;
+        revision=lo; cache=null;
+        let start=lo, skip=0;
+        while(start) {
+            const e=events[start-1];
+            if(!e.screen && !e.k && e.bottom===65535) {skip=e.top;break;}
+            start--;
+        }
+        rows=[];resized=false;
+        let prefix;
+        for(let i=start;i<lo;i++) {
+            const e=events[i];
+            if(!e.screen && !e.k && e.bottom===65534) {
+                resized=true;
+                prefix ??= rows.length;
+                resize(e,prefix);
             }
-            if (e.screen !== f.active) continue;
-            if (e.action === 2) {
-                regions = [];
-                boundary = i;
-                skip = e.bottom === 65535 ? e.top : 0;
-                continue;
-            }
-            if (!mouse && !f.active && e.right === 65535) {
-                if (e.explicit && e.k > 0) terminalScroll = !e.top;
-                else if (terminalScroll && !e.explicit && e.top) continue;
-            }
-            const matches = r => e.id ? r.id === e.id :
-                r.top === e.top && r.bottom === e.bottom && r.left === e.left && r.right === e.right;
-            if (e.action === 1 || e.action === 3) {
-                regions = regions.filter(r => !matches(r));
-                if (e.action === 1) continue;
-            }
-            let r = regions.find(matches);
-            if (!r && !e.id && !e.action && e.k > 0) {
-                const cands = regions.filter(x => !x.id && x.left === e.left && x.right === e.right && x.top === e.top);
-                if (cands.length === 1 && !regions.some(o => o !== cands[0] && (o.id || o.rows.length) &&
-                    o.left <= e.right && e.left <= o.right && o.top <= e.bottom && e.top <= o.bottom)) {
-                    r = cands[0];
-                }
-            }
-            if (!r) {
-                if (!e.id && !e.action && e.k < 0) continue;
-                r = {key: i, id: e.id, rows: [], skip: Math.max(0, skip - e.top)};
-                regions.push(r);
-            }
-            Object.assign(r, rect(e));
-            if (e.k < 0) r.rows.length = Math.max(0, r.rows.length + e.k);
-            else {
-                if (!e.top && e.right === 65535) skip = Math.max(0, skip - e.k);
-                for (let n = 0; n < e.k; n++) {
-                    if (r.skip) r.skip--;
-                    else r.rows.push({e, i, n});
-                }
+            if(e.screen || e.top || e.k<=0) continue;
+            if(e.k>e.bottom+1) throw Error('Invalid terminal displacement');
+            for(let n=0;n<e.k;n++) {
+                if(skip>0) {skip--;continue;}
+                rows.push({e,n,wrap:n<64 && !!(e.wraps & (1n<<BigInt(n)))});
             }
         }
-        if (!mouse) {
-            const active = regions.filter(r => r.rows.length);
-            const single = active.length === 1 && !active[0].left && active[0].right >= f.cols - 1;
-            const top = single ? Math.min(active[0].top, f.rows - 1) : 0;
-            const bottom = single && top > 0 ? Math.min(active[0].bottom, f.rows - 1) : f.rows - 1;
-            const rows = regions.flatMap(r => r.rows).sort((a, b) => a.i - b.i);
-            const terminal = !f.active && active.some(r => !r.top && !r.left && r.right >= f.cols - 1);
-            regions = [{key: 'terminal/' + boundary, top, left: 0, bottom, right: f.cols - 1, rows, terminal}];
-        }
-        regions = regions.filter(r => r.top < f.rows && r.left < f.cols);
-        for (const r of regions) {
-            r.bottom = Math.min(r.bottom, f.rows - 1);
-            r.right = Math.min(r.right, f.cols - 1);
-            const a = anchors.get(r.key);
-            const pos = a ? r.rows.findIndex(row => row.i === a.i && row.n === a.n) : -1;
-            r.up = pos < 0 ? 0 : r.rows.length - pos;
-        }
-        regions.sort((a, b) => area(b) - area(a));
+        count=rows.length;
+        up=0;
     }
 
-    // The eviction references describe the upper part of a scrolled
-    // viewport. The remaining cells come from the frame at wheel time.
-    function bookmark(r) {
-        const mark = rec.marks.at(-1);
-        return {...rect(r), last: r.rows.at(-1), index: rec.index, slice: rec.slice, beat: mark.beat,
-            ordinal: rec.ordinal, done: rec.done, part: rec.partial ? (rec.done + 0.5) / mark.total : null};
+    function mark() {
+        const m=rec.marks.at(-1);
+        return {index:rec.index,slice:rec.slice,beat:m.beat,ordinal:rec.ordinal,done:rec.done,
+            part:rec.partial?(rec.done+0.5)/m.total:null};
     }
-
-    function split(r, up, a) {
-        if (!up || !a || a.top !== r.top || a.bottom !== r.bottom || a.left !== r.left || a.right !== r.right)
-            return 0;
-        const now = bookmark(r);
-        for (const key of ['index', 'slice', 'beat', 'ordinal', 'done']) {
-            if (a[key] > now[key]) return 0;
-            if (a[key] < now[key]) break;
+    function held(cols,height) {
+        if(!anchor || anchor.cols!==cols || anchor.height!==height || anchor.length>rows.length) return false;
+        const last=rows[anchor.length-1];
+        if(last?.e!==anchor.last?.e || last?.n!==anchor.last?.n) return false;
+        const now=mark();
+        for(const key of ['index','slice','beat','ordinal','done']) {
+            if(now[key]!==anchor[key]) return now[key]>anchor[key];
         }
-        const first = r.rows.length - up;
-        const last = r.rows.findIndex(row => row.i === a.last.i && row.n === a.last.n);
-        return last < first ? 0 : last - first + 1;
-    }
-
-    function findHit(y, x) {
-        const f = rec.f;
-        if (!f || y < 0 || x < 0 || y >= f.rows || x >= f.cols) return undefined;
-        return regions.findLast(r => contains(r, y, x)) || (!mouse ? regions[0] : undefined);
-    }
-
-    function wheel(y, x, delta) {
-        const r = findHit(y, x);
-        if (!r) return false;
-        if (extra && r.terminal) {
-            const next = Math.max(-r.rows.length, Math.min(extra, first - r.up - delta));
-            if (next === first - r.up) return false;
-            pan = next >= 0 && next < extra ? {key:r.key, index:r.rows.length + next} : null;
-            first = Math.max(0, next);
-            if (next >= 0 && !r.up) return true;
-            delta = -Math.min(0, next) - r.up;
-        }
-        return move(r, delta);
-    }
-
-    function move(r, delta) {
-        const up = Math.max(0, Math.min(r.rows.length, r.up + delta));
-        if (!up) anchors.delete(r.key);
-        if (up === r.up) return false;
-        if (up) {
-            const old = anchors.get(r.key), first = r.rows[r.rows.length - up];
-            const a = split(r, up, old) ? old : bookmark(r);
-            anchors.set(r.key, {...a, i: first.i, n: first.n});
-        }
-        cached = null;
-        r.up = up;
         return true;
     }
 
-    // Terminal history and the visible portion of the primary grid form
-    // one sequence of rows. A resize changes the window, never the grid.
-    function view(limit = Infinity) {
-        const r = regions[0], live = rec.f;
-        const windowRows = r?.terminal ? Math.min(live.rows, Math.max(1, limit)) : live.rows;
-        extra = live.rows - windowRows;
-        if (!extra) {
-            first = 0;
-            pan = projection = null;
-            return compose();
-        }
-        first = r.up ? 0 : extra;
-        if (pan?.key === r.key && !r.up) {
-            const start = pan.index - r.rows.length;
-            if (start < 0) {
-                move(r, -start);
-                first = 0;
-                pan = null;
-            } else {
-                first = Math.min(extra, start);
-                if (first === extra) pan = null;
-            }
-        }
-        const src = compose(), grid = src.f, row = grid.row - first;
-        const layers = grid.s[grid.active];
-        // Keep dirty-row tracking for ordinary playback at a stable offset.
-        if (projection?.layers !== layers || projection.first !== first || projection.f.rows !== windowRows) {
-            const f = {...grid, s:grid.s.slice(), rows:windowRows};
-            const begin = first * f.cols, end = begin + windowRows * f.cols;
-            f.s[f.active] = layers.map(layer => layer.subarray(begin, end));
-            projection = {f, layers, first, all:true, rows:src.rows.subarray(first, first + windowRows)};
-        }
-        projection.glyphs = src.glyphs;
-        projection.rowOffset = first - r.up;
-        projection.f.row = Math.max(0, row);
-        projection.f.col = grid.col;
-        projection.f.flags = row < 0 || row >= windowRows ? 0 : grid.flags;
-        if (src.all) {
-            projection.all = true;
-            src.all = false;
-        }
-        return projection;
+    function wheel(y,x,delta) {
+        if(!terminal) return false;
+        const next=Math.max(0,Math.min(count,up+delta));
+        if(next===up) return false;
+        const {cols=rec.f.cols,height=rec.f.rows}=cache || {};
+        if(!next) anchor=null;
+        else if(!held(cols,height) || next<rows.length-anchor.length)
+            anchor={...mark(),cols,height,length:rows.length,last:rows.at(-1),up:next};
+        else anchor.up+=next-up;
+        up=next;
+        if(cache) cache.result=null;
+        return true;
     }
 
-    function compose() {
-        if (!regions.some(r => r.up)) return rec;
-        // Reuse an unchanged composition during an idle interval.
-        const cut = [rec.index, rec.slice, rec.rd.i, rec.done].join('/');
-        if (cached?.cut === cut && cached.frame === rec.f) return cached.result;
-        const live = rec.f, f = {...live, s: live.s.slice()}, cols = f.cols;
-        const dst = f.s[f.active] = live.s[f.active].map(a => a.slice());
-        const glyphs = rec.glyphs.slice();
-        for (const r of regions) {
-            if (contains(r, live.row, live.col)) f.flags = r.up ? 0 : live.flags;
-            const a = anchors.get(r.key), tail = split(r, r.up, a);
-            for (let y = r.top; y <= r.bottom; y++) {
-                const pinned = tail && y - r.top >= tail;
-                const row = !pinned && r.rows[r.rows.length - r.up + y - r.top];
-                let src = live, from = y - r.up, x = r.left, right = r.right;
-                if (row) {
-                    const e = row.e, beat = e.offset / 62500000;
-                    const slice = Math.floor(beat / 240);
-                    if (reader.index !== e.index || reader.slice !== slice || (reader.inside && e.move < 0x80000000) ||
-                        (e.move >= 0x80000000 && reader.rd.i > e.move - 0x80000000)) reader.enter(e.index, slice);
-                    reader.to(beat % 240, 0, e.move);
-                    src = reader.f;
-                    from = e.top + row.n;
-                    if (mouse) { x = e.left; right = e.right; }
-                } else if (pinned) {
-                    if (y - r.top === tail) {
-                        reader.enter(a.index, a.slice);
-                        if (a.part === null) reader.to(a.beat, 0, a.ordinal);
-                        else reader.to(a.beat, a.part);
-                    }
-                    src = reader.f;
-                    from = y - tail;
-                }
-                const begin = from * src.cols + x, start = y * cols + r.left;
-                const count = Math.max(0, Math.min(r.right - r.left + 1, src.cols - x, right - x + 1));
-                for (let l = 0; l < dst.length; l++) {
-                    dst[l].fill(0, start, y * cols + r.right + 1);
-                    dst[l].set(src.s[f.active][l].subarray(begin, begin + count), start);
-                }
-                if (row || pinned) for (let i = start; i < start + count; i++) {
-                    if (dst[0][i] >= 96) dst[0][i] = glyphs.push(reader.glyphs[dst[0][i]]) - 1;
-                }
+    function project(history,length,tail,cols,reflow) {
+        const live=tail.f;
+        let previous=-1;
+        function source(i) {
+            if(i>=length) return [tail,i-length,thWraps(live,i-length)];
+            const {e,n,wrap}=history[i], beat=e.offset/62500000, slice=Math.floor(beat/3840);
+            if(previous<0 || i<previous || reader.index!==e.index || reader.slice!==slice ||
+                (reader.inside && e.move<0x80000000) ||
+                (e.move>=0x80000000 && reader.rd.i>e.move-0x80000000)) reader.enter(e.index,slice);
+            reader.to(beat%3840,0,e.move);
+            previous=i;
+            return [reader,n,wrap];
+        }
+        let row=length+live.row,col=live.col,end=length+live.rows;
+        const parts=[];
+        if(reflow) {
+            let y=0,x=0;
+            end=0;
+            for(let i=0;i<length+live.rows;i++) {
+                const [s,from,wrap]=source(i), src=s.f.s[0], b=from*s.f.cols;
+                const wide=j=>src[0][b+j] && (src[3][b+j]>>12&3)===2;
+                let len=history[i]?.end ?? s.f.cols;
+                if(!wrap) while(len && !src[0][b+len-1] && !src[2][b+len-1] && !(len>=2 && wide(len-2))) len--;
+                const cursor=i===length+live.row;
+                if(cursor && (live.flags&1)) len=Math.min(s.f.cols,Math.max(len,live.col+1));
+                let start=0;
+                do {
+                    if(x===cols || (cols>1 && x+1===cols && start<len && wide(start))) {y++;x=0;}
+                    let take=Math.min(len-start,cols-x);
+                    if(take>1 && start+take<len && wide(start+take-1)) take--;
+                    if(cursor && start<=live.col) {row=y;col=Math.min(cols-1,x+live.col-start);}
+                    parts.push({i,start,take,y,x,wrap});
+                    x+=take;start+=take;
+                } while(start<len);
+                if(i<length || len || cursor) end=y+1;
+                if(!wrap) {y++;x=0;}
             }
         }
-        const result = {f, glyphs, all: true, rows: new Uint8Array(f.rows)};
-        cached = {cut, frame: rec.f, result};
-        return result;
+        return {source,row,col,parts,end};
     }
-    function range(r) {
-        return {count:r.rows.length + extra, up:r.up + extra - first};
+
+    // Include only the prefix hidden by this resize. Rows restored when
+    // the pane grows are part of the new live frame and must appear once.
+    function resize(e,prefix) {
+        const prior=new rec.constructor(rec.starts,rec.fetch,rec.endNs);
+        prior.enter(e.index,0);
+        prior.to(e.offset/62500000,0,e.move);
+        if(!thIsTerminal(prior.f,false)) return;
+        const cols=Number(e.wraps);
+        if(!e.top || !cols) throw Error('Empty viewport');
+        const history=rows.slice(prefix);
+        const {parts,end,row}=project(history,history.length,prior,cols,true);
+        const hidden=Math.min(end-e.top,row);
+        rows.length=prefix;
+        for(let i=0;i<parts.length && parts[i].y<hidden;) {
+            const first=parts[i++];
+            let last=first;
+            while(i<parts.length && parts[i].y<hidden && parts[i].i===first.i) last=parts[i++];
+            const r={...(history[first.i] || {e,n:first.i-history.length,wrap:last.wrap})};
+            if(parts[i]?.i===last.i) {
+                r.wrap=true;
+                r.end=last.start+last.take;
+            }
+            rows.push(r);
+        }
     }
-    return {select, wheel, view, hit:findHit, bar:()=>mouse ? null : range(regions[0]),
-        regions:()=>regions.map(r=>({...rect(r), id:r.id, ...range(r), bottom:Math.min(r.bottom, rec.f.rows-extra-1)}))};
+
+    function view(limit=Infinity,cols=rec.f.cols) {
+        if(!terminal) return rec;
+        const height=Number.isFinite(limit)?Math.max(1,limit):rec.f.rows;
+        const cut=[rec.index,rec.slice,rec.rd.i,rec.done].join('/');
+        if(cache?.cut===cut && cache.frame===rec.f && cache.result &&
+           cache.cols===cols && cache.height===height) return cache.result;
+        const pinned=held(cols,height);
+        const length=pinned?anchor.length:rows.length;
+        let tail=rec;
+        if(pinned) {
+            tail=new rec.constructor(rec.starts,rec.fetch,rec.endNs);
+            tail.enter(anchor.index,anchor.slice);
+            if(anchor.part===null) tail.to(anchor.beat,0,anchor.ordinal);
+            else tail.to(anchor.beat,anchor.part);
+        }
+        const live=tail.f, reflow=cols!==live.cols || resized;
+        const h=reflow?height:Math.min(height,live.rows);
+        const {source,row,col,parts,end}=project(rows,length,tail,cols,reflow);
+        let bottom=end;
+        if(!reflow) {
+            const src=live.s[0];
+            while(bottom>length+h && bottom>row+1) {
+                const y=bottom-length-1,b=y*cols,e=b+cols;
+                if(thWraps(live,y) || src[0].subarray(b,e).some(Boolean) ||
+                    src[2].subarray(b,e).some(Boolean)) break;
+                bottom--;
+            }
+        }
+        const max=Math.max(reflow?0:length,Math.min(row,bottom-h));
+        const back=pinned?Math.min(anchor.up,max):0,top=max-back;
+        count=max+rows.length-length;
+        up=back+rows.length-length;
+        cache={cut,frame:rec.f,cols,height};
+        if(!reflow && !up && h===live.rows) return rec;
+        const f={...live,cols,rows:h,row:Math.max(0,row-top),col,s:live.s.slice()};
+        if(up || row<top || row>=top+h) f.flags=0;
+        const dst=f.s[0]=live.s[0].map(a=>new a.constructor(cols*h));
+        const glyphs=tail.glyphs.slice();
+        function draw({i,start,take,y,x}) {
+            const [src,from]=source(i), b=from*src.f.cols+start, d=(y-top)*cols+x;
+            for(let l=0;l<dst.length;l++) dst[l].set(src.f.s[0][l].subarray(b,b+take),d);
+            if(src!==tail) for(let j=d;j<d+take;j++)
+                if(dst[0][j]>=96) dst[0][j]=glyphs.push(src.glyphs[dst[0][j]])-1;
+        }
+        if(reflow) {
+            for(const p of parts) if(p.y>=top && p.y<top+h) draw(p);
+        } else {
+            for(let y=top;y<top+h;y++) draw({i:y,start:0,take:cols,y,x:0});
+        }
+        return cache.result={f,glyphs,all:true,rows:new Uint8Array(h),rowOffset:top-length};
+    }
+    return {select,view,wheel,terminal:()=>terminal,bar:()=>terminal?{count,up}:null,
+        hit:()=>({top:0,left:0,right:rec.f.cols-1,bottom:rec.f.rows-1,rows})};
 }
 
 function thScrollBar(root) {
@@ -307,11 +221,11 @@ function thScrollBar(root) {
 }
 
 // The page defaults apply to files without per-frame metadata.
-function thTerminalModes(root, meta, lines, originalAgent, originalMouse) {
+function thTerminalModes(root, meta, originalAgent, originalMouse) {
     const flags = meta && meta.length >= 6 && meta[0] === 0 && meta[1] === 66 &&
     meta[2] === 77 && meta[3] === 54 && meta[4] === 84 ? meta[5] : null;
-    root.dataset.agentHarness = lines ? 'no' : flags === null ? originalAgent : flags & 1 ? 'yes' : 'no';
-    root.dataset.mouseReporting = lines ? 'off' : flags === null ? originalMouse : flags & 2 ? 'on' : 'off';
+    root.dataset.agentHarness = flags === null ? originalAgent : flags & 1 ? 'yes' : 'no';
+    root.dataset.mouseReporting = flags === null ? originalMouse : flags & 2 ? 'on' : 'off';
 }
 
 // The visible grid is the single source of coordinates for the viewer,
@@ -324,41 +238,23 @@ function thSurface(stage, root, lens, current, render, fail) {
         render();
         return true;
     }
-    // A click gives the wheel to one history. Compare the region's
-    // lifetime key because updates rebuild the rectangles during playback.
-    let down,focus;
     const port=stage.parentElement;
-    root.addEventListener('pointerdown',e=>{
-        focus=down=null;
-        if(e.isPrimary&&!e.button&&stage.contains(e.target)&&!e.target.closest('[data-hw]'))
-            down=[e.clientX,e.clientY];
-    },true);
-    root.addEventListener('pointermove',e=>{
-        if(down&&Math.hypot(e.clientX-down[0],e.clientY-down[1])>=3) down=null;
-    },true);
-    stage.addEventListener('click',e=>{
-        const h=current()[1],p=down&&root._thCellAt(e.clientX,e.clientY);
-        down=null;
-        if(!p||!h) return;
-        const {row,col}=p,r=h.hit?.(row,col);
-        if(r?r.rows.length&&row>=r.top&&row<=r.bottom:h.bar()?.count)
-            focus={h,row,col,key:r?.key};
-    });
     port.addEventListener('wheel',e=>{
         if(!e.deltaY||e.ctrlKey||e.defaultPrevented||root.dataset.live||root.hasAttribute('data-search')) return;
         e.preventDefault();
         try {
             const h=current()[1];
-            if(focus&&focus.h===h&&focus.key===h.hit?.(focus.row,focus.col)?.key)
-                return scrollAt(focus.col,focus.row,-Math.sign(e.deltaY)*3);
-            focus=null;
+            if(h?.bar()?.count) return scrollAt(0,0,-Math.sign(e.deltaY)*3);
             const delta=e.deltaY*(e.deltaMode?0.06:.002);
             lens.set(lens.zoom-Math.max(-.5,Math.min(.5,delta)),0,e);
         }catch(error){fail(error);}
     },{passive:false});
     return {
         cellAt:(x,y)=>root._thCellAt(x,y),scrollAt,
-        getRegions:()=>current()[1]?.regions?.()||[],
+        getViewport() {
+            const [src,h]=current();
+            return {rows:src?.f.rows,cols:src?.f.cols,count:0,up:0,...h?.bar()};
+        },
         getRowText(row){
             const [src]=current(), f=src?.f;
             if(!f||!Number.isInteger(row)||row<0||row>=f.rows) return null;

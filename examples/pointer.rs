@@ -26,6 +26,7 @@ fn line(r: &mut FileRecorder, t: u64, row: u16, text: &str, fg: u32, bg: u32) {
 fn chapter(path: &Path, rows: u16) {
     let mut r = FileRecorder::create(path, rows, 64, ORIGIN, 1).unwrap();
     r.recorder().begin_change();
+    r.recorder().extra(ORIGIN, b"\0BM6T\x02").unwrap();
     r.recorder().cursor_flags(ORIGIN, 0).unwrap();
     let title = if rows == 18 { "LANDSCAPE" } else { "PORTRAIT" };
     line(
@@ -121,6 +122,6 @@ fn chapter(path: &Path, rows: u16) {
 
 fn main() {
     let dir = std::env::args_os().nth(1).expect("output directory");
-    chapter(&Path::new(&dir).join("landscape.th5"), 18);
-    chapter(&Path::new(&dir).join("portrait.th5"), 56);
+    chapter(&Path::new(&dir).join("landscape.th6"), 18);
+    chapter(&Path::new(&dir).join("portrait.th6"), 56);
 }

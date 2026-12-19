@@ -101,7 +101,7 @@
         };
     }
 
-    // A button action in beat 239 takes effect at the next slice.
+    // A button action in the final beat takes effect at the next checkpoint.
     // Only read the control bytes. A cold seek has no prior display state.
     function previous(rec,index,slice,RdClass,keyframe,skipOp) {
         const start = slice ? index : rec.starts[rec.starts.indexOf(index)-1];
@@ -110,7 +110,7 @@
         const c=rec.chunk(start), i=slice?slice-1:c.offsets.length-1;
         const rd=new RdClass(c.raw,c.offsets[i],c.offsets[i+1]??c.bodyLength);
         keyframe(rd,null,true);
-        const elapsed=(index-start)/1e9+(slice-i)*15;
+        const elapsed=(index-start)/1e9;
         let beat=0;
         while (rd.i<rd.end) {
             const op=rd.byte();

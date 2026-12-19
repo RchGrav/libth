@@ -27,6 +27,6 @@ pub use render::{parse_terminal_input, TerminalRenderer};
 pub use wire::{
     decode_packet, encode_packet, read_packet, write_packet, Bootstrap, ClientHello, InputEvent,
     KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseKind, ServerHello, StreamPacket,
-    CAP_COMPOSITOR, CAP_COMPOSITOR_NO_FX, CAP_INPUT_KEYS, CAP_INPUT_MOUSE, CAP_LOGICAL_THST,
+    CAP_COMPOSITOR, CAP_COMPOSITOR_NO_FX, CAP_INPUT_KEYS, CAP_INPUT_MOUSE,
     CAP_RESIZE, STREAM_MAGIC,
 };

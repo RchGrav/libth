@@ -2,7 +2,7 @@ use std::io::Read;
 
 use ruzstd::decoding::StreamingDecoder;
 
-use crate::component::WINDOW_LOG_MAX;
+use crate::WINDOW_LOG_MAX;
 use crate::{Error, Result};
 
 pub(crate) fn decompress(frame: &[u8], length: usize) -> Result<Vec<u8>> {

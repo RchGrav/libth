@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use crate::send::{Queue, Socket};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use th::rec::bundle::{export_standalone_binary, BundleOptions};
@@ -15,21 +15,21 @@ use th::rec::html::{Export, HtmlOptions, Theme};
 use th::rec::save::FileRecorder;
 use th::rec::stream::mouse_link::scan_sgr_mouse;
 use th::rec::stream::{
-    decode_packet, encode_packet, InputEvent, MouseLink, StreamHost, StreamPacket, Subscriber,
-    CAP_INPUT_KEYS, CAP_INPUT_MOUSE, CAP_RESIZE, STREAM_MAGIC,
+    decode_packet, InputEvent, MouseLink, StreamHost, StreamPacket, Subscriber,
+    CAP_INPUT_KEYS, CAP_INPUT_MOUSE, CAP_RESIZE,
 };
 
 use crate::{pty, term};
 
-const USAGE: &str = "usage: th rec [options] [FILE.th5] [-- COMMAND [ARG...]]
+const USAGE: &str = "usage: th rec [options] [FILE.th6] [-- COMMAND [ARG...]]
 
-Records a terminal session in Format 6 (.th5), like `asciinema rec`.
+Records a terminal session in Format 6 (.th6), like `asciinema rec`.
   -c, --command CMD       Command to record via $SHELL -c CMD (default: $SHELL)
   -t, --title TITLE       Recording title metadata
   -i, --idle-time-limit S Cap recorded idle pauses to S seconds
   --size COLSxROWS        Fixed initial PTY geometry (default: host terminal or 80x24)
-  --append                Append a new run onto an existing .th5 file
-  --overwrite             Overwrite FILE.th5 if it already exists
+  --append                Append a new run onto an existing .th6 file
+  --overwrite             Overwrite FILE.th6 if it already exists
   --level 1..19           Zstandard level for closed 4-minute chunks (default: 9)
   --stream ADDR           Live-stream over THSTRM06 (unix:/path or /path or HOST:PORT)
   --html OUT.html         Also export a self-contained HTML player on exit
@@ -47,34 +47,32 @@ enum PeerStream {
 }
 
 impl PeerStream {
-    fn fd(&self) -> i32 {
-        match self {
-            Self::Unix(s) => s.as_raw_fd(),
-            Self::Tcp(s) => s.as_raw_fd(),
-        }
-    }
     fn read_nb(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Unix(s) => s.read(buf),
             Self::Tcp(s) => s.read(buf),
         }
     }
-    fn set_blocking(&self) {
+}
+
+impl Socket for PeerStream {
+    fn fd(&self) -> i32 {
         match self {
-            Self::Unix(s) => { let _ = s.set_nonblocking(false); }
-            Self::Tcp(s) => { let _ = s.set_nonblocking(false); }
+            Self::Unix(s) => s.as_raw_fd(),
+            Self::Tcp(s) => s.as_raw_fd(),
         }
     }
-    fn write_all_nb(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Unix(s) => s.write_all(bytes),
-            Self::Tcp(s) => s.write_all(bytes),
+            Self::Unix(s) => s.write(bytes),
+            Self::Tcp(s) => s.write(bytes),
         }
     }
 }
 
 struct LiveClient {
     io: PeerStream,
+    tx: Queue,
     sub: Subscriber,
     mouse: MouseLink,
     rx: Vec<u8>,
@@ -176,7 +174,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     }
 
     let wall_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos() as u64;
-    let out_file = file.unwrap_or_else(|| PathBuf::from(format!("th-{}.th5", wall_ns / 1_000_000_000)));
+    let out_file = file.unwrap_or_else(|| PathBuf::from(format!("th-{}.th6", wall_ns / 1_000_000_000)));
     if out_file.exists() && !append && !overwrite {
         return Err(format!("{} already exists (pass --overwrite or --append)", out_file.display()));
     }
@@ -207,7 +205,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     };
     let origin_ns = recorder.run_start_ns();
     if !title.is_empty() {
-        let mut meta = Vec::from(&b"\0BM6T\x00"[..]);
+        let mut meta = Vec::from(&b"\0BM6T\x20"[..]);
         meta.extend_from_slice(title.as_bytes());
         let _ = recorder.recorder().extra(origin_ns, &meta);
     }
@@ -225,10 +223,12 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     }
 
     let mut terminal = term::Term::new(rows, cols);
+    terminal.title = title.as_bytes().to_vec();
     let mut parser = vte::Parser::new();
     let child = pty::Child::spawn(&command, rows, cols)
         .map_err(|e| format!("cannot spawn {}: {e}", command[0]))?;
 
+    let mut winch = crate::winch::Watch::open()?;
     let started = Instant::now();
     let mut last_wall = 0u64;
     let mut logical_elapsed = 0u64;
@@ -246,23 +246,28 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         let _raw = pty::Raw::enter();
         let mut buf = [0u8; 65536];
         loop {
-            let mut pfds = Vec::with_capacity(3 + peers.len());
+            let mut pfds = Vec::with_capacity(4 + peers.len());
             pfds.push(libc::pollfd { fd: child.master, events: libc::POLLIN, revents: 0 });
             pfds.push(libc::pollfd { fd: if stdin_open { 0 } else { -1 }, events: libc::POLLIN, revents: 0 });
             pfds.push(libc::pollfd { fd: listener.as_ref().map_or(-1, Listener::fd), events: libc::POLLIN, revents: 0 });
+            pfds.push(libc::pollfd { fd: winch.fd(), events: libc::POLLIN, revents: 0 });
             for p in &peers {
-                pfds.push(libc::pollfd { fd: p.io.fd(), events: libc::POLLIN, revents: 0 });
+                pfds.push(libc::pollfd { fd: p.io.fd(), events: p.tx.interest(), revents: 0 });
             }
-            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 250) };
-
-            if pty::RESIZED.swap(false, Ordering::Relaxed) && !fixed_size {
+            let timeout = recorder.recorder().mouse_deadline_ns().map_or(-1, |due| {
+                let now = sample_clock(idle_limit_ns);
+                due.saturating_sub(now).div_ceil(1_000_000).min(i32::MAX as u64) as i32
+            });
+            crate::winch::wait(&mut pfds, timeout)?;
+            if pfds[3].revents != 0 { winch.drain(); }
+            if pfds[3].revents != 0 && !fixed_size {
                 if let Some((r, c)) = pty::size() {
                     child.resize(r, c);
                     let t = sample_clock(idle_limit_ns);
                     term::Feed { term: &mut terminal, rec: recorder.recorder(), now_ns: t }.resize(r, c);
                 }
             }
-            if pfds[1].revents & libc::POLLIN != 0 {
+            if pfds[1].revents != 0 {
                 let n = pty::read(0, &mut buf);
                 if n > 0 {
                     let slice = &buf[..n as usize];
@@ -272,29 +277,31 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                         let t = sample_clock(idle_limit_ns);
                         let _ = recorder.recorder().mouse_batch(t, &steps);
                     }
-                } else if n == 0 {
+                } else if n == 0 || pfds[1].revents & libc::POLLHUP != 0 {
                     stdin_open = false;
                 }
             }
             if pfds[2].revents & libc::POLLIN != 0 {
                 if let Some(ref l) = listener {
                     while let Some(mut io) = l.accept() {
-                        let mut greet = Vec::from(STREAM_MAGIC);
-                        if let Ok(h) = encode_packet(&host.hello(recorder.recorder()), None) {
-                            greet.extend_from_slice(&h);
-                        }
-                        if io.write_all_nb(&greet).is_ok() {
-                            peers.push(LiveClient { io, sub: Subscriber::new(), mouse: MouseLink::new(), rx: Vec::new(), readonly: false, ready: false });
+                        let mut tx = Queue::default();
+                        if tx.greet(&mut io, &host.hello(recorder.recorder())).is_ok() {
+                            peers.push(LiveClient { io, tx, sub: Subscriber::new(), mouse: MouseLink::new(),
+                                rx: Vec::new(), readonly: true, ready: false });
                         }
                     }
                 }
             }
 
             // Upstream backchannel input from live subscribers polled in this iteration
-            let polled_peers = pfds.len().saturating_sub(3);
+            let polled_peers = pfds.len().saturating_sub(4);
             let mut drop_idx = Vec::new();
             for (idx, p) in peers.iter_mut().take(polled_peers).enumerate() {
-                if pfds[3 + idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                if pfds[4 + idx].revents & libc::POLLOUT != 0 && p.tx.flush(&mut p.io).is_err() {
+                    drop_idx.push(idx);
+                    continue;
+                }
+                if pfds[4 + idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
                     continue;
                 }
                 match p.io.read_nb(&mut buf) {
@@ -304,11 +311,6 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                     Err(_) => { drop_idx.push(idx); continue; }
                 }
                 loop {
-                    if p.rx.starts_with(STREAM_MAGIC) {
-                        p.rx.drain(..8);
-                    } else if !p.rx.is_empty() && STREAM_MAGIC.starts_with(&p.rx) {
-                        break;
-                    }
                     match decode_packet(&p.rx) {
                         Ok((pkt, used)) => {
                             p.rx.drain(..used);
@@ -318,8 +320,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                                     p.ready = true;
                                     if ch.want_bootstrap {
                                         let b = host.bootstrap(recorder.recorder(), &mut p.sub);
-                                        if let Ok(enc) = encode_packet(&b, Some(1)) {
-                                            if p.io.write_all_nb(&enc).is_err() { drop_idx.push(idx); break; }
+                                        if p.tx.send(&mut p.io, &b).is_err() {
+                                            drop_idx.push(idx); break;
                                         }
                                     }
                                 }
@@ -345,10 +347,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                                         }
                                     }
                                 }
-                                StreamPacket::Ping(ts) => {
-                                    if let Ok(enc) = encode_packet(&StreamPacket::Pong(ts), None) {
-                                        let _ = p.io.write_all_nb(&enc);
-                                    }
+                                StreamPacket::Ping(ts) if p.tx.send(&mut p.io, &StreamPacket::Pong(ts)).is_err() => {
+                                    drop_idx.push(idx); break;
                                 }
                                 _ => {}
                             }
@@ -382,69 +382,22 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 let _ = recorder.recorder().flush_mouse_settled(t);
             }
 
-            let mut sealed = Vec::new();
-            recorder
-                .flush_tap(|c| {
-                    sealed.push(c.to_vec());
-                    Ok(())
-                })
-                .map_err(|e| format!("flush failed: {e:?}"))?;
-            if !sealed.is_empty() {
-                let _ = host.record_sealed_chunks(&sealed);
-            }
-            if !peers.is_empty() {
-                let mut dead = Vec::new();
-                for (idx, p) in peers.iter_mut().enumerate() {
-                    if !p.ready { continue; }
-                    if let Ok(pkts) = host.poll_subscriber(recorder.recorder(), &mut p.sub) {
-                        for pkt in pkts {
-                            if let Ok(enc) = encode_packet(&pkt, None) {
-                                if p.io.write_all_nb(&enc).is_err() { dead.push(idx); break; }
-                            }
-                        }
-                    }
-                }
-                for idx in dead.into_iter().rev() { peers.swap_remove(idx); }
-            }
+            publish(&mut recorder, &mut host, &mut peers)?;
         }
     }
 
     let exit_code = child.wait();
-    let end_ns = sample_clock(idle_limit_ns);
-    recorder.finish(end_ns).map_err(|e| format!("finish failed: {e:?}"))?;
-    if !peers.is_empty() {
-        for p in &peers {
-            p.io.set_blocking();
-        }
-        if let Ok(mut finished_rec) = Recording::open(&out_file) {
-            let starts: Vec<u64> = finished_rec.chunks().iter().map(|c| c.start_ns).collect();
-            for s in starts {
-                if let Ok(record) = finished_rec.record(s) {
-                    let _ = host.record_sealed_chunks(&[record]);
-                }
-            }
-            for p in &mut peers {
-                if !p.ready {
-                    continue;
-                }
-                if let Ok(pkts) = host.poll_subscriber(
-                    &th::rec::recorder::Recorder::new(rows, cols, origin_ns),
-                    &mut p.sub,
-                ) {
-                    for pkt in pkts {
-                        if let Ok(enc) = encode_packet(&pkt, None) {
-                            let _ = p.io.write_all_nb(&enc);
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(end_pkt) = encode_packet(&StreamPacket::End { end_ns, exit_code }, None) {
-            for p in &mut peers {
-                let _ = p.io.write_all_nb(&end_pkt);
-            }
+    let end_ns = recorder.recorder().mouse_end_ns(sample_clock(idle_limit_ns));
+    recorder.recorder().finish().map_err(|e| format!("seal failed: {e:?}"))?;
+    publish(&mut recorder, &mut host, &mut peers)?;
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    for p in &mut peers {
+        let end = StreamPacket::End { end_ns, exit_code };
+        if let Err(e) = p.tx.send(&mut p.io, &end).and_then(|_| p.tx.finish(&mut p.io, deadline)) {
+            eprintln!("th rec: subscriber disconnected: {e}");
         }
     }
+    recorder.finish(end_ns).map_err(|e| format!("finish failed: {e:?}"))?;
 
     if let Some(ref hp) = html_out {
         let mut rec = Recording::open(&out_file).map_err(|e| format!("open {}: {e:?}", out_file.display()))?;
@@ -453,14 +406,30 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         rec.export_html_with_options(&what, &HtmlOptions::default(), &mut f).map_err(|e| format!("{e:?}"))?;
     }
     if let Some(ref bp) = bin_out {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let th5_bytes = std::fs::read(&out_file).map_err(|e| e.to_string())?;
+        let exe = th::rec::bundle::runner_path().map_err(|e| e.to_string())?;
+        let th6_bytes = std::fs::read(&out_file).map_err(|e| e.to_string())?;
         let bopts = BundleOptions { title: title.clone(), ..BundleOptions::default() };
-        export_standalone_binary(&exe, &th5_bytes, None, &bopts, bp).map_err(|e| format!("{e:?}"))?;
+        export_standalone_binary(&exe, &th6_bytes, None, &bopts, bp).map_err(|e| format!("{e:?}"))?;
     }
     if !quiet {
         let kb = std::fs::metadata(&out_file).map(|m| m.len().div_ceil(1024)).unwrap_or(0);
         eprintln!("th rec: saved {} ({:.2}s, {kb} KB)", out_file.display(), (end_ns - origin_ns) as f64 / 1e9);
     }
     Ok(exit_code)
+}
+
+fn publish(rec: &mut FileRecorder, host: &mut StreamHost, peers: &mut Vec<LiveClient>) -> Result<(), String> {
+    rec.flush_tap(|c| {
+        if !peers.is_empty() {
+            host.record_sealed_chunk(c)?;
+        }
+        Ok(())
+    }).map_err(|e| format!("flush failed: {e:?}"))?;
+    peers.retain_mut(|p| {
+        if !p.ready { return true; }
+        let Ok(packets) = host.poll_subscriber(rec.recorder(), &mut p.sub) else { return false };
+        packets.iter().all(|pkt| p.tx.send(&mut p.io, pkt).is_ok())
+    });
+    host.clear_sealed();
+    Ok(())
 }

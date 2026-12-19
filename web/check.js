@@ -1,4 +1,4 @@
-// Checks web/reader.js against the Rust reader. tests/rec5.rs runs it:
+// Checks web/reader.js against the Rust reader. tests/rec6.rs runs it:
 //     node web/check.js PAGE.html WANT
 // WANT has a line for each moment: seconds, the number the Rust reader's
 // screen makes, and 1 if a playing player shows the part of the beat the
@@ -10,6 +10,13 @@ const fs = require('fs');
 const path = require('path');
 const thRecording = require(path.join(__dirname, 'reader.js'));
 const fzstd = require(path.join(__dirname, 'fzstd.js'));
+
+const layer = require("./chunk.js")(fzstd.decompress, 6, 1 << 22).blank(2, 5).s[0][0];
+const assert = require("node:assert/strict");
+assert.equal(layer.subarray(5, 10).some(Boolean), false);
+layer[6] = 256;
+assert.equal(layer.subarray(5, 10).some(Boolean), true);
+assert.equal(layer.subarray(0, 5).some(Boolean), false);
 
 const page = fs.readFileSync(process.argv[2], 'utf8');
 const blocks = new Map();

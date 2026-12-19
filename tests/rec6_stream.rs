@@ -1,6 +1,6 @@
 //! End-to-end verification of Format 6 live streaming (`StreamHost` / `StreamClient`),
-//! late-joiner mid-slice and cross-chunk `Bootstrap`, local `.th5` stream archival,
-//! unified `.thst` logical frame interleaving, and bidirectional mouse/keyboard backchannel.
+//! late-joiner mid-slice and cross-chunk `Bootstrap`, local `.th6` stream archival,
+//! and bidirectional mouse, resize and keyboard input.
 
 use std::os::unix::net::UnixStream;
 use std::thread;
@@ -12,9 +12,9 @@ use th::rec::stream::{
     decode_packet, encode_packet, parse_terminal_input, read_packet, write_packet, ClientHello,
     InputEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseKind, StreamClient,
     StreamHost, StreamPacket, Subscriber, TerminalRenderer, CAP_INPUT_KEYS, CAP_INPUT_MOUSE,
-    CAP_LOGICAL_THST, CAP_RESIZE,
+    CAP_RESIZE, STREAM_MAGIC,
 };
-use th::rec::{CHUNK_BEATS, SLICE_BEATS};
+use th::rec::CHUNK_BEATS;
 use th::BEAT_NS;
 
 fn assert_frames_equal(
@@ -42,11 +42,11 @@ fn live_tail_streaming_late_bootstrap_slice_and_chunk_rotation_and_archival() {
     let origin = 5_000_000_000u64;
     let mut rec = Recorder::new(16, 60, origin);
     let mut host = StreamHost::new(
-        CAP_INPUT_KEYS | CAP_INPUT_MOUSE | CAP_RESIZE | CAP_LOGICAL_THST,
+        CAP_INPUT_KEYS | CAP_INPUT_MOUSE | CAP_RESIZE,
         "live-stream-session",
     );
 
-    let archive_path = std::env::temp_dir().join(format!("th-stream-client-{}.th5", std::process::id()));
+    let archive_path = std::env::temp_dir().join(format!("th-stream-client-{}.th6", std::process::id()));
     let _ = std::fs::remove_file(&archive_path);
 
     let mut sub_full = Subscriber::new();
@@ -63,10 +63,10 @@ fn live_tail_streaming_late_bootstrap_slice_and_chunk_rotation_and_archival() {
     // Exercise beats across:
     // - normal sub-slice incremental deltas (beats 1..30)
     // - late joiner attaching mid-slice at beat 18 (with non-ASCII CJK glyphs & active colours)
-    // - 15-second slice diff-keyframe boundary (beat SLICE_BEATS + 5 = 245)
+    // - output on either side of the former 15-second checkpoint
     // - 4-minute chunk seal & new chunk rotation (beat CHUNK_BEATS + 8 = 3848)
     let schedule: Vec<u64> = (1..=30)
-        .chain([u64::from(SLICE_BEATS) + 2, u64::from(SLICE_BEATS) + 5])
+        .chain([239, 240, 242, 245, CHUNK_BEATS - 1])
         .chain([CHUNK_BEATS + 1, CHUNK_BEATS + 4, CHUNK_BEATS + 8])
         .collect();
 
@@ -95,7 +95,7 @@ fn live_tail_streaming_late_bootstrap_slice_and_chunk_rotation_and_archival() {
                     &[CellIn {
                         text: bytes,
                         fg: 1 + ((b as u32 + u32::from(r)) % 15),
-                        bg: if r == 0 { 257 + 0x102030 } else { 0 },
+                        bg: if r == 0 { th::rec::color_rgb(0x10, 0x20, 0x30) } else { 0 },
                         attr,
                         ..Default::default()
                     }],
@@ -107,7 +107,7 @@ fn live_tail_streaming_late_bootstrap_slice_and_chunk_rotation_and_archival() {
                 col += *w;
             }
         }
-        rec.extra(now, b"\0BM6T\x06dual-stream").unwrap();
+        rec.extra(now, b"\0BM6T\x86\x02\0\x01\x02dual-stream").unwrap();
         rec.cursor(now, (b % 14) as u16, 4).unwrap();
         rec.try_end_change().unwrap();
 
@@ -152,7 +152,7 @@ fn live_tail_streaming_late_bootstrap_slice_and_chunk_rotation_and_archival() {
     renderer.render_frame(client_full.frame(), client_full.glyphs(), &mut ansi_noop);
     assert!(ansi_noop.len() < 40, "unchanged frame should emit no cell writes");
 
-    // Finish stream and verify client's archived .th5 opens and replays cleanly.
+    // Finish stream and verify client's archived .th6 opens and replays cleanly.
     let end_ns = origin + (CHUNK_BEATS + 9) * BEAT_NS;
     rec.finish().unwrap();
     host.harvest_recorder(&mut rec).unwrap();
@@ -173,7 +173,7 @@ fn live_tail_streaming_late_bootstrap_slice_and_chunk_rotation_and_archival() {
 }
 
 #[test]
-fn bidirectional_mouse_keyboard_backchannel_and_unified_thst_over_unix_socket() {
+fn bidirectional_mouse_keyboard_and_resize_over_unix_socket() {
     let (mut srv_sock, mut cli_sock) = UnixStream::pair().unwrap();
 
     let server = thread::spawn(move || {
@@ -189,13 +189,12 @@ fn bidirectional_mouse_keyboard_backchannel_and_unified_thst_over_unix_socket() 
         );
 
         let mut rec = Recorder::new(24, 80, 1_000_000_000);
-        let host = StreamHost::new(CAP_INPUT_KEYS | CAP_INPUT_MOUSE | CAP_RESIZE | CAP_LOGICAL_THST, "duplex");
+        let host = StreamHost::new(CAP_INPUT_KEYS | CAP_INPUT_MOUSE | CAP_RESIZE, "duplex");
         let mut sub = Subscriber::new();
         write_packet(&mut srv_sock, &host.hello(&rec), None).unwrap();
         write_packet(&mut srv_sock, &host.bootstrap(&rec, &mut sub), Some(1)).unwrap();
 
-        // Interleave a unified `.thst` logical frame.
-        write_packet(&mut srv_sock, &StreamPacket::LogicalThst(b"THST-CALL-FRAME-01".to_vec()), None).unwrap();
+        assert!(host.poll_subscriber(&rec, &mut sub).unwrap().is_empty());
 
         let mut received_vt = Vec::new();
         let mut resizes = Vec::new();
@@ -242,6 +241,7 @@ fn bidirectional_mouse_keyboard_backchannel_and_unified_thst_over_unix_socket() 
         (received_vt, resizes)
     });
 
+    std::io::Write::write_all(&mut cli_sock, STREAM_MAGIC).unwrap();
     write_packet(
         &mut cli_sock,
         &StreamPacket::ClientHello(ClientHello {
@@ -255,11 +255,11 @@ fn bidirectional_mouse_keyboard_backchannel_and_unified_thst_over_unix_socket() 
     .unwrap();
 
     let mut client = StreamClient::new(24, 80);
-    // Read ServerHello, Bootstrap, and LogicalThst
-    for _ in 0..3 {
+    // An idle stream contains only the greeting and bootstrap.
+    for _ in 0..2 {
         client.apply(read_packet(&mut cli_sock).unwrap()).unwrap();
     }
-    assert_eq!(client.take_logical_thst(), vec![b"THST-CALL-FRAME-01".to_vec()]);
+    assert_eq!(client.hello().unwrap().capabilities, CAP_INPUT_KEYS | CAP_INPUT_MOUSE | CAP_RESIZE);
 
     // Parse realistic raw terminal input (Ctrl-C, UTF-8 text, Up arrow, SGR mouse press+drag+release+wheel, bracketed paste)
     let raw_tty_bytes = b"\x03hi\x1b[A\x1b[<0;15;8M\x1b[<32;20;8M\x1b[<0;20;8m\x1b[<64;10;5M\x1b[200~pasted\x1b[201~";
@@ -359,7 +359,7 @@ fn sealed_mouse_and_overwrites_play_without_a_tail_packet() {
             let c = CellIn { text: std::slice::from_ref(glyph), ..Default::default() };
             rec.write(at, 0, 0, &[c]).unwrap();
         }
-        let next = at + u64::from(SLICE_BEATS) * BEAT_NS;
+        let next = at + 240 * BEAT_NS;
         rec.mouse(next, 0, 7, 3).unwrap();
         rec.mouse(next, 4, 7, 3).unwrap();
         rec.mouse(next, 11, 17, 5).unwrap();
@@ -373,4 +373,66 @@ fn sealed_mouse_and_overwrites_play_without_a_tail_packet() {
         assert!(rx.frame() == rec.frame());
         assert_eq!((rx.mouse_state().x, rx.mouse_state().y), (17, 5));
     }
+}
+
+#[test]
+fn fragmented_greeting_and_single_recording_format() {
+    let hello = StreamPacket::ClientHello(ClientHello {
+        want_bootstrap: true, readonly: true, rows: 24, cols: 80,
+    });
+    let bare = encode_packet(&hello, None).unwrap();
+    let mut wire = Vec::from(STREAM_MAGIC);
+    wire.extend_from_slice(&bare);
+    for n in 0..wire.len() {
+        assert!(matches!(decode_packet(&wire[..n]), Err(th::Error::Eof)), "prefix {n}");
+    }
+    assert_eq!(decode_packet(&wire).unwrap(), (hello.clone(), wire.len()));
+    assert_eq!(decode_packet(&bare).unwrap(), (hello, bare.len()));
+
+    // Tag 5 used to carry a second logical archive. Reject even a valid CRC.
+    let mut legacy = encode_packet(&StreamPacket::Pong(0), None).unwrap();
+    legacy[2] = 5;
+    let sum = th::crc::crc32c(&[&legacy[..8], &legacy[12..]].concat());
+    legacy[8..12].copy_from_slice(&sum.to_le_bytes());
+    assert!(matches!(decode_packet(&legacy), Err(th::Error::Unsupported)));
+}
+
+#[test]
+fn late_archive_is_playable_when_the_first_chunk_depends_on_an_earlier_frame() {
+    let mut rec = Recorder::new(8, 80, 0);
+    let row: Vec<_> = (0..80).map(|n| CellIn {
+        text: if n % 2 == 0 { "λ".as_bytes() } else { b"B" },
+        fg: n + 1,
+        ..Default::default()
+    }).collect();
+    for r in 0..8 {
+        rec.write(0, r, 0, &row).unwrap();
+    }
+    let width = CHUNK_BEATS * BEAT_NS;
+    rec.write(width, 1, 1, &[CellIn { text: b"C", ..Default::default() }]).unwrap();
+    rec.write(width * 2, 2, 2, &[CellIn { text: b"D", ..Default::default() }]).unwrap();
+    let _ = rec.take_chunks();
+    assert!(rec.tail().unwrap().base.is_some(), "late join must need a base");
+    let mut host = StreamHost::new(0, "late");
+    let mut sub = Subscriber::new();
+    let mut rx = StreamClient::default();
+    let path = std::env::temp_dir().join(format!("th-late-{}.th6", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    rx.enable_archive(&path, 0, 3).unwrap();
+    rx.apply(host.bootstrap(&rec, &mut sub)).unwrap();
+    rec.write(width * 3, 3, 3, &[CellIn { text: b"E", ..Default::default() }]).unwrap();
+    rec.finish().unwrap();
+    host.harvest_recorder(&mut rec).unwrap();
+    for packet in host.poll_subscriber(&rec, &mut sub).unwrap() {
+        rx.apply(packet).unwrap();
+    }
+    let end_ns = width * 3 + BEAT_NS;
+    rx.apply(StreamPacket::End { end_ns, exit_code: 0 }).unwrap();
+    assert_frames_equal(rx.frame(), rx.glyphs(), rec.frame(), rec.glyphs());
+    let mut archive = Recording::open(&path).unwrap();
+    assert_eq!(archive.chunks().len(), 2);
+    let mut ph = Playhead::default();
+    let f = ph.seek(&mut archive, end_ns, false).unwrap().clone();
+    assert_frames_equal(&f, archive.glyphs_at(end_ns - BEAT_NS).unwrap(), rec.frame(), rec.glyphs());
+    std::fs::remove_file(path).unwrap();
 }

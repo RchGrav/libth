@@ -1,5 +1,5 @@
-/* libth, recording format 5: terminal moves between keyframes.
- * SPEC.md, amendment A17, describes the format.
+/* libth, recording format 6: terminal moves between keyframes.
+ * SPEC.md describes the format.
  *
  * Every pointer is null or valid. A null pointer where one is needed
  * gives TH_ERR_INVALID_ARG. Times are nanoseconds on one clock and never
@@ -16,11 +16,11 @@
 extern "C" {
 #endif
 
-/* A color: 0 the default, 1 + n palette color n, 257 + 0xRRGGBB a direct
- * color. */
+/* Zero selects the default color and 1 + n selects palette color n.
+ * Use th_rec_palette to map RGB input to the nearest palette entry. */
 #define TH_REC_COLOR_DEFAULT 0u
 #define TH_REC_COLOR_INDEXED(n) (1u + (uint32_t)(n))
-#define TH_REC_COLOR_RGB(rgb) (257u + (uint32_t)(rgb))
+uint32_t th_rec_palette(uint8_t red, uint8_t green, uint8_t blue);
 
 /* attr: bits 0-7 bold, faint, italic, blink, reverse, conceal, strike,
  * overline; bits 8-10 the underline type (0 none); bits 12-13 the cell's
@@ -64,15 +64,6 @@ th_status th_rec_cursor_flags(th_rec *r, uint64_t now_ns, uint8_t flags);
  * rows that open are empty. */
 th_status th_rec_scroll_rows(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up, uint64_t wraps);
 th_status th_rec_scroll(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up);
-/* Annotate the following cell damage. Bounds are inclusive. With id zero,
- * bounds identify the region. A stable id follows a region across resizes. */
-enum { TH_REGION_MOVE, TH_REGION_REMOVE, TH_REGION_CLEAR_ALL, TH_REGION_CLEAR };
-typedef struct {
-    uint16_t id, top, bottom, left, right;
-    int32_t rows_up;
-    uint8_t action;
-} th_region_change;
-th_status th_rec_region(th_rec *r, uint64_t now_ns, const th_region_change *change);
 th_status th_rec_resize(th_rec *r, uint64_t now_ns, uint16_t rows, uint16_t cols);
 th_status th_rec_screen(th_rec *r, uint64_t now_ns, int alternate);
 /* State that is not cells, such as a title: the host's own bytes. */
@@ -181,15 +172,15 @@ typedef struct {
 } th_play_mouse_sample;
 th_status th_play_mouse(th_play *p, uint64_t time_ns, th_play_mouse_sample *out);
 /* One HTML page that plays the recording with no server. `archive`: the
- * version 5 archive of the same terminal, on the same clock, or null. The
- * page plays the archive's lines for the moments the archive holds as
- * lines of text, filling the player at a font size the viewer chooses,
- * and the recording's screens for the rest. `theme`: 774 bytes (default
- * foreground, default background, 256 palette colors; each red, green,
- * blue), or null. from_ns == to_ns == 0: all of it. level < 0: keep the
- * chunks as the file has them, and compress the lines at level 9.
+ * optional run index supplies the stop time. Playback and history come
+ * from the screen moves. The 774-byte theme holds foreground, background
+ * and 256 palette colors as RGB triples. Null selects the default theme.
+ * Pass zero for both range endpoints to include the whole recording.
+ * A negative level keeps existing compression for whole chunks.
  * `crt`: true to open the page with the CRT view turned on.
  * `cols`: terminal width in columns when no screen chunks exist, or 0. */
+/* Write a self-contained THBIN006 archive. The caller retains the open fd. */
+th_status th_play_archive_fd(th_play *p, const th_reader *reader, int fd);
 th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, const char *title,
                               const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level, bool crt,
                               uint16_t cols);
@@ -259,10 +250,10 @@ th_status th_play_export_html_opts_fd(th_play *p, th_reader *archive, int fd, co
  * th_state. Its title is the recording's extra bytes. A second call with
  * the same `out` writes only the cells that changed. */
 th_status th_play_fill_state(th_play *p, th_state *out);
+th_status th_play_fill_view(th_play *p, th_state *out, uint32_t rows, uint32_t cols);
 /* Reopens the file when it has grown, or calls io again. */
 th_status th_play_refresh(th_play *p);
-/* Scroll the region at a zero-based cell of the last seek. Positive rows
- * show older output. th_play_fill_state composes the selected viewports. */
+/* Positive rows show older terminal output. Fixed screens ignore wheel input. */
 th_status th_play_wheel(th_play *p, uint16_t row, uint16_t col, int32_t rows_up, bool *changed);
 /* Terminal history rows and distance from the selected frame. Both
  * values are zero while the application owns the mouse. */
@@ -270,6 +261,7 @@ th_status th_play_scrollbar(const th_play *p, uint64_t *count, uint64_t *up);
 /* Spatially derived scrollback over the active application's history. */
 th_status th_play_scrollback_at(th_play *p, uint64_t at_ns); /* zero selects the tail */
 th_status th_play_scrollback_count(th_play *p, uint64_t *rows_out);
+th_status th_play_scrollback_size(th_play *p, uint32_t rows, uint32_t cols, uint64_t *count);
 /* After count or view, true for primary terminal history starting at row zero
  * with mouse reporting off. False before the first successful selection. */
 bool th_play_scrollback_terminal(const th_play *p);

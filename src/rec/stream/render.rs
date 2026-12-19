@@ -5,9 +5,9 @@
 //! ANSI updates and parse raw terminal keyboard + SGR mouse bytes into
 //! transport-agnostic `InputEvent` values.
 
-use super::super::frame::Frame;
+use super::super::frame::{Frame, Screen};
 use super::super::moves::Glyphs;
-use super::super::{Cell, L_ATTR, L_BG, L_FG, L_GLYPH, L_UNDERLINE_COLOR};
+use super::super::{L_ATTR, L_BG, L_FG, L_GLYPH, L_UNDERLINE_COLOR};
 use super::wire::{InputEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseKind};
 
 /// Incremental terminal screen renderer emitting minimal synchronized ANSI diffs.
@@ -15,7 +15,7 @@ use super::wire::{InputEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent, Mo
 pub struct TerminalRenderer {
     rows: u16,
     cols: u16,
-    prev: Vec<Cell>,
+    prev: Option<Screen>,
     prev_cursor: (u16, u16),
     prev_cursor_flags: u8,
     initialized: bool,
@@ -33,12 +33,11 @@ impl TerminalRenderer {
     /// Appends a synchronized (`CSI ? 2026 h ... l`) ANSI diff updating the
     /// host terminal to match `frame` (or a sub-viewport / full redraw).
     pub fn render_frame(&mut self, frame: &Frame, glyphs: &Glyphs, out: &mut Vec<u8>) {
-        let total = frame.cells();
-        let resized = !self.initialized || self.rows != frame.rows || self.cols != frame.cols || self.prev.len() != total;
+        let resized = !self.initialized || self.rows != frame.rows || self.cols != frame.cols;
         if resized {
             self.rows = frame.rows;
             self.cols = frame.cols;
-            self.prev = vec![[u32::MAX; 6]; total];
+            self.prev = Some(frame.screens[usize::from(frame.active)].clone());
             self.initialized = true;
         }
 
@@ -48,6 +47,7 @@ impl TerminalRenderer {
         }
 
         let s = usize::from(frame.active);
+        let prev = self.prev.as_mut().expect("draw cache initialized");
         let mut cur_sgr: Option<(u32, u32, u32, u32)> = None;
         let mut term_pos: Option<(u16, u16)> = None;
 
@@ -57,11 +57,8 @@ impl TerminalRenderer {
                 let idx = frame.index(r, c);
                 let cell = frame.screens[s].cell(idx);
                 let wide = ((cell[L_ATTR] >> 12) & 3) == 2 && cell[L_GLYPH] != 0;
-                let unchanged = if wide && c + 1 < frame.cols {
-                    self.prev[idx] == cell && self.prev[idx + 1] == frame.screens[s].cell(idx + 1)
-                } else {
-                    self.prev[idx] == cell
-                };
+                let unchanged = !resized && prev.cell(idx) == cell
+                    && (!wide || c + 1 == frame.cols || prev.cell(idx + 1) == frame.screens[s].cell(idx + 1));
                 if unchanged {
                     c += if wide { 2 } else { 1 };
                     continue;
@@ -83,9 +80,9 @@ impl TerminalRenderer {
                 } else {
                     out.extend_from_slice(text);
                 }
-                self.prev[idx] = cell;
+                prev.set(idx, &cell);
                 if wide && c + 1 < frame.cols {
-                    self.prev[idx + 1] = frame.screens[s].cell(idx + 1);
+                    prev.set(idx + 1, &frame.screens[s].cell(idx + 1));
                     c += 2;
                 } else {
                     c += 1;
@@ -151,15 +148,8 @@ fn emit_sgr(out: &mut Vec<u8>, fg: u32, bg: u32, attr: u32, ul_color: u32) {
 }
 
 fn emit_color_param(out: &mut Vec<u8>, code: u8, val: u32) {
-    match val {
-        0 => {}
-        1..=256 => out.extend_from_slice(format!(";{code};5;{}", val - 1).as_bytes()),
-        x => {
-            let rgb = x - 257;
-            out.extend_from_slice(
-                format!(";{code};2;{};{};{}", (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255).as_bytes(),
-            );
-        }
+    if (1..=256).contains(&val) {
+        out.extend_from_slice(format!(";{code};5;{}", val - 1).as_bytes());
     }
 }
 

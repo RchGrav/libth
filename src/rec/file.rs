@@ -22,15 +22,15 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::SystemTime;
 
-use super::chunk::{Chunk, LeadIn, LEAD_IN};
+use super::chunk::{Chunk, LeadIn, LEAD_IN, MAX_RAW};
 use super::frame::Frame;
 use super::play::Note;
 use super::CHUNK_BEATS;
 use crate::{Error, Result, BEAT_NS};
 
-pub(crate) const FILE_MAGIC: &[u8; 8] = b"THREC005";
+pub(crate) const FILE_MAGIC: &[u8; 8] = b"THREC006";
 pub(crate) const HEADER: u64 = 16;
-pub(crate) const TAIL_MAGIC: &[u8; 4] = b"THT5";
+pub(crate) const TAIL_MAGIC: &[u8; 4] = b"THT6";
 pub(crate) const TAIL_HEADER: usize = 4 + 8 + 8 + 1;
 pub use super::file_index::Entry;
 pub(crate) use super::file_index::{index_bytes, scan, Scan};
@@ -69,11 +69,27 @@ impl Calls {
     }
 
     /// A whole file beside `NAME`, or None.
-    fn whole(&self, file: i32) -> Option<Vec<u8>> {
-        let mut bytes = vec![0; usize::try_from(self.len(file)?).ok()?];
-        self.read_at(file, 0, &mut bytes).ok()?;
-        Some(bytes)
+    fn whole(&self, file: i32) -> Result<Option<Vec<u8>>> {
+        let Some(len) = self.len(file) else { return Ok(None) };
+        if len > (MAX_RAW + LEAD_IN) as u64 { return Err(Error::BudgetExceeded); }
+        let mut bytes = vec![0; len as usize];
+        Ok(self.read_at(file, 0, &mut bytes).ok().map(|_| bytes))
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn sidecar(path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error::Io),
+    };
+    let mut data = Vec::new();
+    let limit = MAX_RAW + LEAD_IN;
+    if io(file.metadata())?.len() > limit as u64 { return Err(Error::BudgetExceeded); }
+    io(file.take(limit as u64 + 1).read_to_end(&mut data))?;
+    if data.len() > limit { return Err(Error::BudgetExceeded); }
+    Ok(Some(data))
 }
 
 /// Where a recording's bytes are: a file, calls, or memory.
@@ -149,6 +165,7 @@ pub(crate) fn load(src: &mut Src, e: &Entry) -> Result<Chunk> {
     let mut lead = [0u8; LEAD_IN];
     src.read_at(e.offset, &mut lead)?;
     let l = LeadIn::parse(&lead)?;
+    if src.len()?.saturating_sub(e.offset) < l.len() as u64 { return Err(Error::Corrupt); }
     let mut rec = vec![0u8; l.len()];
     src.read_at(e.offset, &mut rec)?;
     if l.codec == super::seed::SEEDED {
@@ -230,7 +247,7 @@ impl Recording {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Recording> {
         let stamps = stat_all(path);
-        let (closing, tail) = (fs::read(beside(path, ".closing")).ok(), fs::read(beside(path, ".tail")).ok());
+        let (closing, tail) = (sidecar(&beside(path, ".closing"))?, sidecar(&beside(path, ".tail"))?);
         let mut r = Recording::new(Src::File(io(File::open(path))?), closing.as_deref(), tail.as_deref())?;
         r.path = Some(path.to_owned());
         r.stamps = Some(stamps);
@@ -247,7 +264,7 @@ impl Recording {
     /// Opens a recording read through calls in place of its files.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_calls(calls: Calls) -> Result<Recording> {
-        let (closing, tail) = (calls.whole(1), calls.whole(2));
+        let (closing, tail) = (calls.whole(1)?, calls.whole(2)?);
         let mut r = Recording::new(Src::Calls(calls), closing.as_deref(), tail.as_deref())?;
         r.calls = Some(calls);
         Ok(r)
@@ -376,9 +393,11 @@ impl Recording {
         let e = *self.entries.iter().find(|e| e.start_ns == start_ns).ok_or(Error::NotFound)?;
         let mut lead = [0u8; LEAD_IN];
         self.src.read_at(e.offset, &mut lead)?;
-        let mut record = vec![0u8; LeadIn::parse(&lead)?.len()];
+        let l = LeadIn::parse(&lead)?;
+        if self.src.len()?.saturating_sub(e.offset) < l.len() as u64 { return Err(Error::Corrupt); }
+        let mut record = vec![0u8; l.len()];
         self.src.read_at(e.offset, &mut record)?;
-        if LeadIn::parse(&lead)?.codec == super::seed::SEEDED {
+        if l.codec == super::seed::SEEDED {
             return super::seed::expand(&record, &super::seed::first(&mut self.src)?);
         }
         Ok(record)
@@ -393,14 +412,6 @@ impl Recording {
         self.live.iter().chain(&self.cache).find(|c| c.start_ns == start_ns)
     }
 
-    pub(crate) fn chunk_for_time(&self, time_ns: u64) -> Option<&Chunk> {
-        self.live
-            .iter()
-            .chain(&self.cache)
-            .filter(|c| self.selected(c.start_ns) && c.start_ns <= time_ns)
-            .max_by_key(|c| c.start_ns)
-            .or_else(|| self.live.iter().chain(&self.cache).find(|c| self.selected(c.start_ns)))
-    }
 
     /// Returns the code page (`Glyphs`) for the chunk covering `time_ns`.
     pub fn glyphs_at(&mut self, time_ns: u64) -> Result<&super::moves::Glyphs> {
@@ -448,6 +459,11 @@ impl Recording {
     pub(super) fn beat_fraction(&self, start: u64, time: u64) -> f64 {
         let elapsed = (time - start) % BEAT_NS;
         let beat = time - elapsed;
+        let end = self.beat_end(start, beat);
+        if time >= end { 1.0 } else { elapsed as f64 / (end - beat) as f64 }
+    }
+
+    pub(crate) fn beat_end(&self, start: u64, beat: u64) -> u64 {
         let mut end = beat.saturating_add(BEAT_NS);
         if let Some(limit) = self.window.map(|w| w.end_ns).or(self.end_ns) {
             end = end.min(limit);
@@ -458,12 +474,12 @@ impl Recording {
         {
             end = end.min(t);
         }
-        if time >= end { 1.0 } else { elapsed as f64 / (end - beat) as f64 }
+        end
     }
 
     /// The screen a player shows at a time while it plays: `seek` with the
     /// moves of the time's beat spread across the beat in the order they
-    /// were made, as many as the time has reached (SPEC.md A19).
+    /// were made, as many as the time has reached.
     pub fn seek_spread(&mut self, time_ns: u64, notes: Option<&mut Vec<Note>>) -> Result<Frame> {
         self.seek_at(time_ns, true, notes)
     }

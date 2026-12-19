@@ -7,32 +7,12 @@
 //! complete terminal.
 
 use th::rec::recorder::{CellIn, Recorder};
-use th::rec::{color_indexed, color_rgb};
+#[path = "term_style.rs"]
+mod style;
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
-const WIDTH_SHIFT: u32 = 12;
-const UNDERLINE_SHIFT: u32 = 8;
-
-/// One cell: a character with its combining marks, and how it looks.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Cell {
-    len: u8,
-    text: [u8; 15],
-    fg: u32,
-    bg: u32,
-    attr: u32,
-    underline_color: u32,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Pen {
-    fg: u32,
-    bg: u32,
-    /// The eight style flags, and the underline type above them.
-    attr: u32,
-    underline_color: u32,
-}
+use style::{Cell, Pen};
 
 pub struct Term {
     rows: u16,
@@ -43,6 +23,7 @@ pub struct Term {
     col: u16,
     /// The last column was written: the next character starts a new row.
     wrap_next: bool,
+    wraps: Vec<bool>,
     pen: Pen,
     top: u16,
     bottom: u16,
@@ -68,7 +49,7 @@ impl Term {
         let cells = vec![Cell::default(); usize::from(rows) * usize::from(cols)];
         Term {
             rows, cols, grids: [cells.clone(), cells], alternate: false, row: 0, col: 0,
-            wrap_next: false, pen: Pen::default(), top: 0, bottom: rows - 1,
+            wrap_next: false, wraps: vec![false; rows.into()], pen: Pen::default(), top: 0, bottom: rows - 1,
             saved: [(0, 0, Pen::default()); 2], cursor_flags: 1, last: None,
             mouse_mask: 0, bracketed_paste: false, sync_update: false, title: Vec::new(),
         }
@@ -86,7 +67,7 @@ impl Feed<'_> {
 
     /// An erased cell keeps the background color in use.
     fn blank(&self) -> Cell {
-        Cell { bg: self.term.pen.bg, ..Cell::default() }
+        Cell::new(Pen { bg: self.term.pen.bg, ..Pen::default() }, 0, &[])
     }
 
     /// Reports columns `from..to` of a row. The recorder drops what did
@@ -94,12 +75,15 @@ impl Feed<'_> {
     fn report(&mut self, row: u16, from: u16, to: u16) {
         let (a, b) = (self.at(row, from), self.at(row, to));
         let grid = &self.term.grids[usize::from(self.term.alternate)];
-        let cells: Vec<CellIn> = grid[a..b].iter().map(|c| CellIn { text: &c.text[..usize::from(c.len)], fg: c.fg, bg: c.bg, attr: c.attr, underline_color: c.underline_color, link: 0 }).collect();
+        let cells: Vec<CellIn> = grid[a..b].iter().map(Cell::input).collect();
         self.rec.write(self.now_ns, row, from, &cells).expect("inside the screen");
     }
 
     fn erase(&mut self, row: u16, from: u16, to: u16) {
         let (a, b, blank) = (self.at(row, from), self.at(row, to), self.blank());
+        if !self.term.alternate && to == self.term.cols {
+            self.term.wraps[usize::from(row)] = false;
+        }
         self.grid()[a..b].fill(blank);
         self.report(row, from, to);
     }
@@ -111,7 +95,24 @@ impl Feed<'_> {
         if k == 0 {
             return;
         }
-        self.rec.scroll(self.now_ns, top, bottom, k).expect("inside the screen");
+        let mut moved = 0u64;
+        if !self.term.alternate {
+            let wraps = &mut self.term.wraps[usize::from(top)..=usize::from(bottom)];
+            let n = k.unsigned_abs() as usize;
+            let keep = wraps.len() - n;
+            if k > 0 {
+                for (i, &wrap) in wraps.iter().take(n.min(64)).enumerate() {
+                    moved |= u64::from(wrap) << i;
+                }
+                wraps.copy_within(n.., 0);
+                wraps[keep..].fill(false);
+            } else {
+                wraps.copy_within(..keep, n);
+                wraps[..n].fill(false);
+            }
+        }
+        self.rec.scroll_rows(self.now_ns, top, bottom, k, (moved != 0).then_some(moved))
+            .expect("inside the screen");
         let (a, b, blank) = (self.at(top, 0), self.at(bottom, 0) + usize::from(self.term.cols), self.blank());
         let n = k.unsigned_abs() as usize * usize::from(self.term.cols);
         let region = &mut self.grid()[a..b];
@@ -156,7 +157,7 @@ impl Feed<'_> {
     }
 
     fn put(&mut self, c: char) {
-        let width = c.width().unwrap_or(0) as u16;
+        let width = (c.width().unwrap_or(0) as u16).min(self.term.cols);
         let mut utf8 = [0u8; 4];
         let bytes = c.encode_utf8(&mut utf8).as_bytes();
         if width == 0 {
@@ -172,20 +173,22 @@ impl Feed<'_> {
             }
             return;
         }
-        if self.term.wrap_next || self.term.col + width > self.term.cols {
+        if self.term.wrap_next || self.term.col.saturating_add(width) > self.term.cols {
+            if !self.term.alternate {
+                self.term.wraps[usize::from(self.term.row)] = true;
+            }
             self.term.col = 0;
             self.term.wrap_next = false;
             self.index();
         }
         let pen = self.term.pen;
-        let mut cell = Cell { len: bytes.len() as u8, fg: pen.fg, bg: pen.bg, attr: pen.attr | u32::from(width) << WIDTH_SHIFT, underline_color: pen.underline_color, ..Cell::default() };
-        cell.text[..bytes.len()].copy_from_slice(bytes);
+        let cell = Cell::new(pen, width, bytes);
         let (row, col) = (self.term.row, self.term.col);
         let i = self.at(row, col);
         self.grid()[i] = cell;
         if width == 2 {
             // The second half of a wide character: no text, no width.
-            self.grid()[i + 1] = Cell { fg: pen.fg, bg: pen.bg, attr: pen.attr, underline_color: pen.underline_color, ..Cell::default() };
+            self.grid()[i + 1] = Cell::new(pen, 0, &[]);
         }
         self.report(row, col, col + width);
         self.term.last = Some(c);
@@ -228,81 +231,42 @@ impl Feed<'_> {
             }
             *grid = next;
         }
+        t.wraps.resize(usize::from(rows), false);
         (t.rows, t.cols, t.top, t.bottom, t.wrap_next) = (rows, cols, 0, rows - 1, false);
         (t.row, t.col) = (t.row.min(rows - 1), t.col.min(cols - 1));
         self.rec.resize(self.now_ns, rows, cols).expect("a size");
+        self.settle();
     }
 
     /// Call after each run of bytes: tells the recorder where the cursor
     /// rests and how it looks.
     pub fn settle(&mut self) {
+        self.emit_meta();
         self.rec.cursor(self.now_ns, self.term.row, self.term.col).expect("inside the screen");
         self.rec.cursor_flags(self.now_ns, self.term.cursor_flags).expect("flags");
-    }
-
-    fn style(&mut self, params: &Params) {
-        let groups: Vec<&[u16]> = params.iter().collect();
-        let pen = &mut self.term.pen;
-        let mut i = 0;
-        // A color after 38, 48 or 58: `5;n` or `2;r;g;b`, with ; or : between.
-        let color = |i: &mut usize| -> Option<u32> {
-            let own = groups[*i];
-            let rest: Vec<u16> = if own.len() > 1 {
-                own[1..].to_vec()
-            } else {
-                let rest: Vec<u16> = groups[*i + 1..].iter().take(4).map(|g| g[0]).collect();
-                *i += match rest.first() {
-                    Some(5) => 2,
-                    Some(2) => 4,
-                    _ => 0,
-                };
-                rest
-            };
-            match rest.as_slice() {
-                [5, n, ..] => Some(color_indexed(*n as u8)),
-                [2, rgb @ ..] if rgb.len() >= 3 => {
-                    let rgb = &rgb[rgb.len() - 3..];
-                    Some(color_rgb(rgb[0] as u8, rgb[1] as u8, rgb[2] as u8))
-                }
-                _ => None,
-            }
-        };
-        while i < groups.len() {
-            let code = groups[i][0];
-            let flag = |n: u16| 1u32 << [1, 2, 3, 5, 7, 8, 9].iter().position(|&c| c == n).expect("a flag code");
-            match code {
-                0 => *pen = Pen::default(),
-                1 | 2 | 3 | 5 | 7 | 8 | 9 => pen.attr |= flag(code),
-                4 => {
-                    let kind = u32::from(groups[i].get(1).copied().unwrap_or(1).min(5));
-                    pen.attr = pen.attr & !(7 << UNDERLINE_SHIFT) | kind << UNDERLINE_SHIFT;
-                }
-                21 => pen.attr = pen.attr & !(7 << UNDERLINE_SHIFT) | 2 << UNDERLINE_SHIFT,
-                22 => pen.attr &= !3,
-                23 | 25 | 27 | 28 | 29 => pen.attr &= !flag(code - 20),
-                24 => pen.attr &= !(7 << UNDERLINE_SHIFT),
-                53 => pen.attr |= 128,
-                55 => pen.attr &= !128,
-                30..=37 => pen.fg = color_indexed((code - 30) as u8),
-                40..=47 => pen.bg = color_indexed((code - 40) as u8),
-                90..=97 => pen.fg = color_indexed((code - 90 + 8) as u8),
-                100..=107 => pen.bg = color_indexed((code - 100 + 8) as u8),
-                38 => pen.fg = color(&mut i).unwrap_or(pen.fg),
-                48 => pen.bg = color(&mut i).unwrap_or(pen.bg),
-                58 => pen.underline_color = color(&mut i).unwrap_or(pen.underline_color),
-                39 => pen.fg = 0,
-                49 => pen.bg = 0,
-                59 => pen.underline_color = 0,
-                _ => {}
-            }
-            i += 1;
-        }
     }
 
     fn emit_meta(&mut self) {
         let mut extra = Vec::with_capacity(6 + self.term.title.len());
         extra.extend_from_slice(b"\0BM6T");
-        extra.push(if self.term.mouse_mask != 0 { 2 } else { 0 });
+        let t = &self.term;
+        let mode = if t.alternate || t.mouse_mask != 0 { 0 }
+            else if t.top == 0 && t.bottom + 1 < t.rows { 64 }
+            else { 32 };
+        let mouse = match t.mouse_mask {
+            0 => 0,
+            n if n & 4 != 0 => 2 | (2 << 3),
+            n if n & 2 != 0 => 2 | (1 << 3),
+            _ => 2,
+        };
+        extra.push(mode | mouse);
+        if mode != 0 && t.wraps.iter().any(|&bit| bit) {
+            extra[5] |= 128;
+            extra.extend_from_slice(&t.rows.div_ceil(8).to_le_bytes());
+            for bits in t.wraps.chunks(8) {
+                extra.push(bits.iter().enumerate().fold(0, |mask,(i,&bit)| mask | u8::from(bit)<<i));
+            }
+        }
         extra.extend_from_slice(&self.term.title);
         let _ = self.rec.extra(self.now_ns, &extra);
     }

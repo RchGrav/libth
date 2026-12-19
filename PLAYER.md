@@ -1,10 +1,10 @@
-# Backmux HTML player specification
+# Backmux HTML player guide
 
 **Scope** • Format 6 recordings, the standalone libth HTML exporter, Backmux Record Manager, offline playback, embedding and the optional live client.
 
 The exported HTML is the product. Every included view and its built-in controls must work when someone downloads the file, disconnects the network and opens it in a browser. No host script is required for ordinary use. A host may direct the same player through its public interface.
 
-This document describes the shipped interface. **Acceptance** means a behavior to test. **Limit** identifies a boundary or an incomplete behavior. [SPEC.md](SPEC.md) governs the bytes on disk and on the wire, especially A37–A39. This document does not change that format.
+This document describes the shipped interface. **Acceptance** means a behavior to test. **Limit** identifies a boundary or an incomplete behavior. [SPEC.md](SPEC.md) governs the bytes on disk and on the wire. This document does not change that format.
 
 ## 1. Units and ownership
 
@@ -12,7 +12,7 @@ This document describes the shipped interface. **Acceptance** means a behavior t
 | --- | --- |
 | Time in JavaScript | Seconds. Recording time is independent of presentation time. |
 | Native recording clock | Integer nanoseconds relative to the recording origin for time calculations. C export ranges use the native recording timestamps. |
-| Beat | 16 per second, 62.5 ms each. A slice contains 240 beats or 15 seconds. A full chunk covers 16 slices or 240 seconds. |
+| Beat | 16 per second, 62.5 ms each. A chunk starts with one checkpoint and spans at most 3,840 beats. Idle beats take no space. |
 | Cell | Column first, row second. Indices start at zero. Cell centers add 0.5 to each coordinate. |
 | Chapter | Zero-based API index. A blank label displays a one-based chapter number. |
 | Geometry | Degrees for all angles, inches for panel diagonals, millimeters for radius and stand height. |
@@ -48,7 +48,7 @@ With the default prefix, Ctrl-Space R cycles mux capture through screen only, sc
 backmux manager export NAME html small.html --views terminal --no-filter --no-pointer
 backmux manager export NAME html all.html --views all --no-crt --loop
 backmux manager export NAME html cuts.html --views all \
-  --clip RECORD_ID 1 0 12 "First run" --screen mux.th5 "Console" \
+  --clip RECORD_ID 1 0 12 "First run" --screen mux.th6 "Console" \
   --clip OTHER_ID 2 "" "" "Second run"
 ```
 
@@ -57,11 +57,11 @@ NAME is a valid manager target. Once chapter arguments are present, they supply 
 ### libth
 
 ```sh
-th export first.th5 --chapter "Opening" --clip second.th5 --chapter "Details" \
+th export first.th6 --chapter "Opening" --clip second.th6 --chapter "Details" \
   --views terminal,studio,lcd --no-crt --autoplay --loop -o player.html
 ```
 
-Each `--chapter` names the most recent input. Each `--clip PATH` appends another screen recording. Sibling `.thst` archives supply reflowable text when available. `--thst` overrides the first archive. `--fragment` emits an embeddable section. `--presentation FILE` embeds a JSON cue sheet. HTML and a runnable native binary are separate export targets.
+Each `--chapter` names the most recent input. Each `--clip PATH` appends another screen recording. The screen chunks carry the text and wrap metadata needed for reflow. `--fragment` emits an embeddable section. `--presentation FILE` embeds a JSON cue sheet. HTML and a runnable native binary are separate export targets.
 
 Rust callers use `Recording::export_chapter` with `(index, count, name)`. C callers use `th_play_export_chapter_fd` from [include/th_rec.h](include/th_rec.h). Write in increasing order to the same output, using identical theme and player options. Each call borrows its source handles for that call. Discard partial output on failure. The first call writes the shell and the last adds scripts. The one-clip entry points remain valid.
 
@@ -94,7 +94,7 @@ Backmux accepts `--controls all`, `none`, a value from 0 to 127, or comma-separa
 * Search defaults on. `--no-filter` removes the browser search worker and UI implementation.
 * Recorded pointer defaults on. `--no-pointer` removes spline reconstruction and the overlay. The reader still consumes mouse records.
 * Live input defaults off. `--stream` includes the encoder and live client. C controls flags 128 and 256 select live input and omit the pointer respectively.
-* The recording stores one set of playback options, theme and scripts. Each clip retains its origin, range, widths, mode metadata, chunks and optional logical archive. The HTML carries data as JSON and base64. Names must round-trip as text, including quotes, markup and closing script tags.
+* The recording stores one set of playback options, theme and scripts. Each clip retains its origin, range, widths, mode metadata, and screen chunks. An excerpt has its own starting checkpoint. Text already visible at that point stays visible. Earlier and later operations are omitted. The HTML carries data as JSON and base64. Names must round-trip as text, including quotes, markup and closing script tags.
 * The build packs independent modules once. Export concatenates selected frames. The same browser decoder reads the modules and recording. Excluding a module from an HTML export does not remove its packed bytes from an exporter executable that can offer it.
 
 ## 3. Timeline and transport
@@ -131,30 +131,28 @@ The inverse mapping places 1× at ±0.5 and minimum speed at ±0.03. Each normal
 
 ### Screen state
 
-Preserve alternate buffers, glyphs, colors, attributes, links, cursor state, erasures, scroll rectangles, resizes and recorded ordering. Spatial cells stay in their recorded grid. Fit the columns to the terminal or monitor width when primary history includes a full-width scroll from row zero and mouse reporting is off. Show the bottom rows first. Click the grid and scroll up to read the upper rows and earlier history. Search keeps the full grid visible. Logical text can reflow within the selected font or Fit width. Camera zoom must not silently rewrite a spatial recording. Logical font settings only apply to logical data.
+The recording preserves alternate buffers, glyphs, 256-color palette indices, attributes, cursor state, erasures, resizes and the order of updates. A normal terminal reflows soft-wrapped rows at the selected font or Fit width. A frozen screen keeps its recorded grid. An attached prompt occupies the bottom rows at the live edge and moves out of view when you scroll back.
 
 Ungrouped observable moves can appear progressively within a beat. A synchronized redraw uses `begin_change` and `try_end_change` in the recorder. Its `OP_ONE` group must appear together, including in reverse. Do not simulate row selection by typing replacement text. Change the style of the selected cells in one redraw. Pointer events remain outside that group.
 
 ### Mouse
 
-The program's request for mouse reporting and the presence of recorded motion are independent signals. Read the per-frame BM6T flags first and use clip defaults for older recordings. An idle pointer does not imply the program surrendered mouse ownership.
+The program's request for mouse reporting and the presence of recorded motion are independent signals. Read the per-frame BM6T flags first and use clip defaults when they are absent. An idle pointer does not imply the program surrendered mouse ownership.
 
-* A38 encodes one event list per active beat. Suppress only redundant consecutive motion with unchanged position, held state and modifiers. Preserve every discrete action, wheel tick, changed modifier and intermediate path cell. Empty beats emit no mouse moves.
+* The recorder encodes one event list per active beat. Suppress only redundant consecutive motion with unchanged position, held state and modifiers. Preserve every discrete action, wheel tick, changed modifier and intermediate path cell. Empty beats emit no mouse moves.
 * The payload before compression costs `varint_bytes(N) + 2N + 2E` bytes, excluding the opcode. N is 1–4096 events and E is the number of escaped axes. The control column precedes packed X then Y ZigZag nibbles. Code 15 escapes to a little-endian absolute 16-bit coordinate. Keyframes restore validity, cell, held mask and modifiers.
 * For event i of N, use `beatStart + i × 0.0625 / N` seconds. The timing tradeoff is deliberate. Cell coordinates and ordering are retained. An exact physical timestamp within the beat cannot be recovered. Several actions can occupy one beat.
-* The reference reader and native API use A38 cell centers and monotone cubic Hermite interpolation. The HTML pointer uses Catmull–Rom interpolation in recording time. It estimates a position inside each motion cell to smooth out the steps on a diagonal. Every recorded cell remains on the path at its assigned time.
+* The reference reader and native API use cell centers and monotone cubic Hermite interpolation. The HTML pointer uses Catmull–Rom interpolation in recording time. It estimates a position inside each motion cell to smooth out the steps on a diagonal. Every recorded cell remains on the path at its assigned time.
 * A press, release or wheel tick pins the pointer to the center of its cell with zero velocity. Gaps longer than 125 ms hold the previous position. A press changes the held mask until release, including across idle beats. The ring lasts 0.24 seconds of recording time. Reverse playback and seeks evaluate the same curve.
 * The player draws the pointer separately. A pointer move alone does not redraw the curved LCD texture. The path estimates motion between recorded samples. It cannot recover the exact path or timing of a physical mouse.
-* The recorded pointer is optional and distinct from the viewer's cursor. Hide it during search, logical text presentation, live attachment, out-of-bounds samples and power-off. The Settings checkbox becomes available after valid recorded mouse data. Disabling the overlay does not erase events.
-* Projection uses content padding, content rotation, surface curvature and the screen transform. Inverse projection returns the cell for regional search, wheel and live input. Never treat a housing click as a terminal cell.
+* The recorded pointer is optional and distinct from the viewer's cursor. Hide it during search, live attachment, out-of-bounds samples and power-off. The Settings checkbox becomes available after valid recorded mouse data. Disabling the overlay does not erase events.
+* Projection uses content padding, content rotation, surface curvature and the screen transform. Inverse projection returns the cell for search, wheel and live input. Never treat a housing click as a terminal cell.
 
 ### Scrollback and search
 
-Reconstruct history only through the current playback cut. Respect active screen, resize and region identity, including adjacent rectangles with overlapping row numbers. Click inside a region with available history to give it the wheel. Each wheel event moves three rows. Clicking another region changes the target. Clicking outside a region restores zoom. A drag on the case does not select a region. Preserve an anchor while its referenced row remains available. Do not draw a history track outside a CRT.
+History contains rows displaced through the current playback position. The wheel scrolls the terminal whenever history is available. The reader preserves the anchor while the referenced row remains available. Frozen screens have no independent scrollback. Rewind the recording to inspect their earlier contents.
 
-With mouse reporting, target the smallest matching active region and keep neighboring panels, headers and prompts stationary. Without it, order available rows as terminal history. A full-width scroll starting at row zero moves the entire terminal, including a prompt below the scrolling area. A single full-width region starting below row zero retains its vertical bounds. History cannot recover discarded or unmatched rows.
-
-Search works in the active chapter. Use f in playback, Ctrl-Space F in a live Backmux pane with the default prefix, or right-click a recorded region to restrict the search. An occurrence carries a recording location. Enter seeks to the matching change and pauses. Press f to revisit results.
+Search works in the active chapter. Use f in playback, Ctrl-Space F in a live Backmux pane with the default prefix, or right-click the terminal to search its history. An occurrence carries a recording location. Enter seeks to the matching change and pauses. Press f to revisit results.
 
 | Input | Search action |
 | --- | --- |
@@ -257,7 +255,7 @@ The nearest edge in the outer 10% of the panel owns an edge drag. Invert the per
 | Drag across a visible top or bottom edge | Pitch only. |
 | Drag the middle or stand vertically | Adjust the height alone. |
 | Two-finger pinch on the LCD | Adjust zoom. Doubling the finger separation doubles magnification around the initial midpoint. |
-| Wheel | Zoom around the pointer. A click in available history assigns the wheel to that region until another click or the end of that region. |
+| Wheel | Scroll terminal history. When no history is available, zoom around the pointer. |
 | Zoom slider | Magnify around the center of the viewport. Reset view restores 1× and zeroes pitch and swivel. |
 | Drag a dial | Right or up increases its setting. Arrow keys adjust it by 0.05. |
 
@@ -283,7 +281,7 @@ With multiple chapters, navigation requests the adjacent chapter. An invalid ind
 The standalone file works locally. A host may include an HTML fragment during parsing or use an iframe. An iframe needs `allowfullscreen` for fullscreen. Access to its JavaScript follows the browser's same-origin rules. There is no implicit cross-origin command channel. A restrictive content security policy must permit the inline player scripts and styles, dynamic module loading and blob workers for search.
 
 ```html
-<iframe src="regions.html" title="Terminal session" width="960" height="720" allowfullscreen></iframe>
+<iframe src="session.html" title="Terminal session" width="960" height="720" allowfullscreen></iframe>
 ```
 
 Within a player document, use `THPlayer.first()`, `THPlayer.players` or the `thPlayer` property of a `[data-th-recording]` section. `THPlayer.onReady(fn)` supplies the first controller. Each section emits a bubbling `th:ready` with its controller as detail when registered. Use the section reference for multiple instances. Register listeners before startup cues when their timing matters.
@@ -302,7 +300,7 @@ Within a player document, use `THPlayer.first()`, `THPlayer.players` or the `thP
 | `setSpeed(rate)`, `setJog(rate)` | Set the rate or drive the transport, including reverse and pause. |
 | `cellAt(clientX,clientY)` | Map browser client coordinates to `{col,row}`. Return null outside the image grid. |
 | `getRowText(row)` | Return the visible playback row after history composition, with trailing whitespace removed. Out-of-range rows return null. Search UI text is excluded. |
-| `getRegions()` | Spatial history rectangles with inclusive `top,bottom,left,right`, region `id`, available row `count` and current `up` offset. Returns an empty list when unavailable. |
+| `getViewport()` | Current `rows` and `cols`, available history `count`, and rows scrolled back `up`. |
 | `scrollAt(col,row,rows)` | Move through history at this cell. Positive integer rows go back. Negative rows move toward the recorded position. Returns whether the view moved. |
 | `getPointer()` | Last displayed sample or null. Includes validity, interpolated x and y, integer col and row, held mask, modifiers and last discrete event age when available. |
 | `showPointer(bool)` | Toggle recorded pointer rendering when packed. |
@@ -382,7 +380,7 @@ Time-zero cues run immediately. Set `autoplay:false` when a cue should decide wh
 | `crt-power-on`, `crt-power-off` | Animate tube power. Default durations are 2 and 0.8 seconds. |
 | `glitch` or `sync-distortion` | Temporary jitter, drift, aberration and noise. Default 0.45 seconds. |
 | `static` or `signal-loss` | Temporary noise, jitter and brightness change. Default 0.6 seconds. |
-| `search-open`, `search-type` | Optional `row` and `col` for region scope, then `text` for a phrase. Requires search. |
+| `search-open`, `search-type` | Optional `row` and `col` for terminal history, then `text` for a phrase. Requires search. |
 | `search-key`, `search-select`, `search-close` | Send a `key`, select a result by `line` or close. A literal space as a legacy key cue means Insert. Use `search-type` for spaces in phrases. |
 | `segment` | Select a legacy presentation segment by `index` or `id` when `segments` exists. |
 | `handoff` | Complete the presentation and give control to the viewer. |
@@ -408,20 +406,10 @@ A host supplies transport, authentication and authorization. The player opens no
 
 Use the same recording, build options and theme for comparisons. Count bytes before compression for format and source changes. Report packed frames separately to explain the executable contribution. Count the complete offline file separately for delivery. Compression varies with screen activity. A short example cannot establish an hourly size guarantee.
 
-| Same nyan.th5 input | Search | Pointer | Complete HTML bytes |
-| --- | --- | --- | ---: |
-| Terminal | Off | Off | 71,513 |
-| Terminal | Off | On | 76,229 |
-| Terminal | On | On | 87,499 |
-| Terminal and Classic | On | On | 110,127 |
-| All five views | On | On | 122,772 |
-
-These figures use default transport options. The published demos also carry presentation or loop settings. Per-module source and frame sizes are in [A39](SPEC.md#a39-chaptered-html-display-controls-and-optional-input-modules).
-
 | Acceptance | Evidence to reproduce |
 | --- | --- |
 | Recorded motion and exact redraw | `examples/pointer.rs` and the Backmux `tests/check_html_chapters.cjs` test cover both synthetic chapters. Check sub-beat samples, the curved path, clicks and the projected tip at ±0.0001×. |
-| Playback surface | `examples/panes.rs` records two independently updating regions and a terminal. `tests/check_html_surface.cjs` checks wheel zoom, click selection, grid text, scoped search, exclusion undo, seek and prompt displacement. |
+| Playback surface | `examples/panes.rs` records a fixed screen with two panels and a terminal. `tests/check_html_surface.cjs` checks wheel zoom, click selection, grid text, scoped search, exclusion undo, seek and prompt displacement. |
 | CRT contact | `tests/check_crt_ground.cjs` compares projected SVG and CSS contact points in 90 positions. |
 | Panel movement | `tests/check_html_chapters.cjs` drags each visible edge in both orientations and checks the post in the socket and the fixed foot through height, curve and manual pivot changes. |
 | Controls | `tests/check_player_controls.cjs` operates hardware, dials, settings, script bindings and handoff. |

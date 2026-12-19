@@ -3,7 +3,7 @@
 use super::{
     Bootstrap, ClientHello, InputEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseKind,
     ServerHello, StreamPacket, TAG_BOOTSTRAP, TAG_CHUNK_SEALED, TAG_CLIENT_HELLO, TAG_END,
-    TAG_INPUT, TAG_LOGICAL_THST, TAG_PING, TAG_PONG, TAG_SERVER_HELLO, TAG_TAIL_DELTA,
+    TAG_INPUT, TAG_PING, TAG_PONG, TAG_SERVER_HELLO, TAG_TAIL_DELTA,
 };
 use crate::rec::{put_var, Rd, LAYERS};
 use crate::{Error, Result};
@@ -52,6 +52,7 @@ pub(super) fn serialize_payload(pkt: &StreamPacket) -> Result<(u8, Vec<u8>)> {
             let mut flags = u8::from(b.inside_change);
             if b.pen_last.is_some() { flags |= 2; }
             if b.full_keyframe.is_some() { flags |= 4; }
+            if b.pen_xor { flags |= 8; }
             out.push(flags);
             for &v in &b.pen_set {
                 put_u32(&mut out, v);
@@ -87,10 +88,6 @@ pub(super) fn serialize_payload(pkt: &StreamPacket) -> Result<(u8, Vec<u8>)> {
         StreamPacket::ChunkSealed(rec) => {
             out.extend_from_slice(rec);
             TAG_CHUNK_SEALED
-        }
-        StreamPacket::LogicalThst(rec) => {
-            out.extend_from_slice(rec);
-            TAG_LOGICAL_THST
         }
         StreamPacket::Input(ev) => {
             encode_input(&mut out, ev);
@@ -165,6 +162,7 @@ pub(super) fn deserialize_payload(tag: u8, payload: &[u8]) -> Result<StreamPacke
                 tail_offset,
                 base_glyphs,
                 inside_change: flags & 1 != 0,
+                pen_xor: flags & 8 != 0,
                 pen_set,
                 pen_page,
                 pen_last,
@@ -188,10 +186,6 @@ pub(super) fn deserialize_payload(tag: u8, payload: &[u8]) -> Result<StreamPacke
         TAG_CHUNK_SEALED => {
             let rest = rd.take(payload.len())?.to_vec();
             StreamPacket::ChunkSealed(rest)
-        }
-        TAG_LOGICAL_THST => {
-            let rest = rd.take(payload.len())?.to_vec();
-            StreamPacket::LogicalThst(rest)
         }
         TAG_INPUT => StreamPacket::Input(decode_input(&mut rd)?),
         TAG_PING => StreamPacket::Ping(get_u64(&mut rd)?),

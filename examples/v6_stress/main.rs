@@ -4,13 +4,13 @@
 //! - Fixed footer (AI CLI harness, plus multiline footer growth)
 //! - Fixed header (live ticking counter) + fixed footer
 //! - Left and right sidebars + center scrolling column
-//! - Two independent scrolling regions (side-by-side AND stacked)
+//! - Fixed-screen applications redrawing side-by-side and stacked panels
 //! - Bidirectional scroll reversal (reverse scroll back, pause, come forward, continue)
-//! - Wide CJK glyphs, dense `OP_BITMAP_GS` bursts, and mid-session `OP_RESIZE`
+//! - Wide CJK glyphs, dense redraws, and mid-session `OP_RESIZE`
 //!
 //! Modes:
 //!   cargo run --release --example v6_stress
-//!   cargo run --release --example v6_stress -- --output /tmp/stress.th5 --html /tmp/stress.html
+//!   cargo run --release --example v6_stress -- --output /tmp/stress.th6 --html /tmp/stress.html
 //!   cargo run --release --example v6_stress -- --emit-ansi --delay-ms 30
 
 mod grid;
@@ -28,10 +28,10 @@ use th::rec::html::{Export, HtmlOptions, Theme};
 use th::rec::save::FileRecorder;
 use verify::verify_recording;
 
-const USAGE: &str = "usage: v6_stress [--output FILE.th5] [--html PAGE.html] [--emit-ansi] [--no-sync] [--delay-ms N] [--strict]
+const USAGE: &str = "usage: v6_stress [--output FILE.th6] [--html PAGE.html] [--emit-ansi] [--no-sync] [--delay-ms N] [--strict]
 
-Exercises Format 6 recording, inferred motion compensation, explicit region moves,
-bidirectional scroll reversal, dual scrolling panes, sidebars, and spatial history.";
+Exercises Format 6 recording, synchronized changes, explicit row moves,
+forward and reverse playback, fixed screens, and terminal scrollback.";
 
 fn main() {
     if let Err(msg) = run() {
@@ -41,7 +41,7 @@ fn main() {
 }
 
 fn run() -> std::result::Result<(), String> {
-    let mut out_th5: Option<PathBuf> = None;
+    let mut out_th6: Option<PathBuf> = None;
     let mut out_html: Option<PathBuf> = None;
     let mut emit_ansi = false;
     let mut sync_bracket = true;
@@ -51,7 +51,7 @@ fn run() -> std::result::Result<(), String> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--output" | "-o" => out_th5 = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--output" | "-o" => out_th6 = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--html" => out_html = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--emit-ansi" => emit_ansi = true,
             "--no-sync" => sync_bracket = false,
@@ -67,29 +67,36 @@ fn run() -> std::result::Result<(), String> {
 
     if emit_ansi {
         let mut stdout = std::io::stdout().lock();
-        run_all_phases(DriveMode::AtomicRedraw, None, Some((&mut stdout, delay_ms, sync_bracket)))
-            .map_err(|e| format!("emit-ansi failed: {e:?}"))?;
+        run_all_phases(
+            DriveMode::AtomicRedraw,
+            None,
+            Some((&mut stdout, delay_ms, sync_bracket)),
+        )
+        .map_err(|e| format!("emit-ansi failed: {e:?}"))?;
         return Ok(());
     }
 
     let tmp_dir = std::env::temp_dir();
     let pid = std::process::id();
-    let explicit_path = tmp_dir.join(format!("v6_stress_explicit_{pid}.th5"));
-    let atomic_path = out_th5
+    let explicit_path = tmp_dir.join(format!("v6_stress_explicit_{pid}.th6"));
+    let atomic_path = out_th6
         .clone()
-        .unwrap_or_else(|| tmp_dir.join(format!("v6_stress_atomic_{pid}.th5")));
+        .unwrap_or_else(|| tmp_dir.join(format!("v6_stress_atomic_{pid}.th6")));
 
     let mut any_failed = false;
 
     for (name, mode, path) in [
-        ("ExplicitMoves (OP_SCROLL + BM6R)", DriveMode::ExplicitMoves, &explicit_path),
-        ("AtomicRedraw  (MotionStage inferred)", DriveMode::AtomicRedraw, &atomic_path),
+        (
+            "ExplicitMoves (OP_SCROLL)",
+            DriveMode::ExplicitMoves,
+            &explicit_path,
+        ),
+        ("AtomicRedraw", DriveMode::AtomicRedraw, &atomic_path),
     ] {
         let mut fr = FileRecorder::create(path, 24, 80, 1_000_000_000, 12)
             .map_err(|e| format!("create {}: {e:?}", path.display()))?;
         let workload = run_all_phases(mode, Some(fr.recorder()), None)
             .map_err(|e| format!("run phases ({name}): {e:?}"))?;
-        let mstats = fr.recorder().motion_stats();
         fr.finish(workload.end_ns)
             .map_err(|e| format!("finish {}: {e:?}", path.display()))?;
 
@@ -100,31 +107,28 @@ fn run() -> std::result::Result<(), String> {
         println!("MODE: {name}");
         println!(
             "  File: {} bytes | Chunks: {} | Beats: {} | ScrollIndex refs: {}",
-            rep.file_bytes, rep.chunks_count, rep.total_beats, rep.scroll_refs_total
-        );
-        println!(
-            "  MotionStats: seen={} searched={} found={} emitted={} rejected_bytes={} displaced_rows={}",
-            mstats.changes_seen,
-            mstats.changes_searched,
-            mstats.candidates_found,
-            mstats.scrolls_emitted,
-            mstats.scrolls_rejected_bytes,
-            mstats.displaced_rows
+            rep.file_bytes,
+            rep.chunks_count,
+            rep.total_beats,
+            rep.displacements.len()
         );
         println!(
             "  Frame Fidelity: forward_mismatches={} reverse_mismatches={} spread_tears={}",
             rep.forward_mismatches, rep.reverse_mismatches, rep.spread_tears
         );
         println!(
-            "  Region History: checks={} mismatches={} isolation_mismatches={}",
-            rep.region_checks,
-            rep.region_history_mismatches.len(),
-            rep.region_isolation_mismatches
+            "  Wheel history: checks={} mismatches={} isolation_mismatches={}",
+            rep.wheel_checks,
+            rep.wheel_mismatches.len(),
+            rep.overlay_mismatches
         );
-        for m in &rep.region_history_mismatches {
+        for m in &rep.wheel_mismatches {
             println!("    [MISMATCH] {m}");
         }
-        if !rep.all_clean() {
+        if !rep.all_clean()
+            || rep.displacements != workload.displacements
+            || workload.movements < 90
+        {
             any_failed = true;
         }
     }
@@ -156,7 +160,7 @@ fn run() -> std::result::Result<(), String> {
     }
 
     let _ = std::fs::remove_file(&explicit_path);
-    if out_th5.is_none() {
+    if out_th6.is_none() {
         let _ = std::fs::remove_file(&atomic_path);
     }
 

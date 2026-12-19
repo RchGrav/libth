@@ -13,7 +13,7 @@ const T: u64 = 1_000_000_000;
 const SPIN: &[u8] = b"|/-\\|/-\\|/-\\";
 
 fn spinner(duration: u64) {
-    let path = std::env::temp_dir().join(format!("th-spin-{}-{duration}.th5", std::process::id()));
+    let path = std::env::temp_dir().join(format!("th-spin-{}-{duration}.th6", std::process::id()));
     let mut file = FileRecorder::create(&path, 3, 20, T, 12).unwrap();
     for g in SPIN {
         file.recorder()
@@ -151,7 +151,7 @@ fn every_mutation_matches_direct_writes_including_repeats_and_false_damage() {
 }
 
 #[test]
-fn redraw_split_across_calls_retains_one_region_and_all_intermediate_writes() {
+fn redraw_split_across_calls_retains_all_intermediate_writes_without_inferred_scrolling() {
     let mut rec = Recorder::new(16, 32, 0);
     let mut seed = 7u32;
     let data: Vec<_> = (0..17 * 32)
@@ -178,19 +178,6 @@ fn redraw_split_across_calls_retains_one_region_and_all_intermediate_writes() {
         rec.try_end_change().unwrap();
         screens.push(rec.frame().clone());
     }
-    let [region] = rec.motion_inferred_scrolls() else {
-        panic!("{:?}", rec.motion_inferred_scrolls())
-    };
-    assert_eq!(
-        (
-            region.top,
-            region.bottom,
-            region.left,
-            region.right,
-            region.k
-        ),
-        (0, 15, 0, 31, 1)
-    );
     let chunk = seal(rec);
     assert_eq!(chunk.seek(1, None, None).unwrap(), screens[1]);
     assert_eq!(chunk.seek(0, None, None).unwrap(), screens[0]);
@@ -205,7 +192,7 @@ fn redraw_split_across_calls_retains_one_region_and_all_intermediate_writes() {
 #[test]
 fn incompatible_chunks_cannot_be_played_or_truncated_on_append() {
     use std::fs;
-    let path = std::env::temp_dir().join(format!("th-unsupported-{}.th5", std::process::id()));
+    let path = std::env::temp_dir().join(format!("th-unsupported-{}.th6", std::process::id()));
     let mut file = FileRecorder::create(&path, 3, 20, T, 1).unwrap();
     file.recorder()
         .write(

@@ -1,16 +1,16 @@
 //! Exhaustive Format 6 recording verifier for `v6_stress`.
 //!
 //! Checks forward seeks, reverse `Note`-undo seeks, sub-beat spread atomicity,
-//! `ScrollIndex` coverage, per-region `Regions::wheel` + `Regions::overlay`
-//! spatial history reconstruction, and sibling/chrome isolation.
+//! `ScrollIndex` coverage, terminal `History::wheel` + `History::overlay`
+//! history reconstruction, and fixed-screen replay.
 
 use std::path::Path;
 
-use super::grid::{BeatExpectation, Rect, VCell};
+use super::grid::{BeatExpectation, VCell};
 use th::rec::file::Recording;
 use th::rec::frame::Frame;
 use th::rec::playhead::Playhead;
-use th::rec::regions::Regions;
+use th::rec::regions::History;
 use th::state::State;
 use th::{Result, BEAT_NS};
 
@@ -19,13 +19,13 @@ pub struct StressReport {
     pub total_beats: usize,
     pub file_bytes: u64,
     pub chunks_count: usize,
-    pub scroll_refs_total: usize,
+    pub displacements: Vec<(u64, u16, u16, i32)>,
     pub forward_mismatches: usize,
     pub reverse_mismatches: usize,
     pub spread_tears: usize,
-    pub region_checks: usize,
-    pub region_history_mismatches: Vec<String>,
-    pub region_isolation_mismatches: usize,
+    pub wheel_checks: usize,
+    pub wheel_mismatches: Vec<String>,
+    pub overlay_mismatches: usize,
 }
 
 impl StressReport {
@@ -33,8 +33,8 @@ impl StressReport {
         self.forward_mismatches == 0
             && self.reverse_mismatches == 0
             && self.spread_tears == 0
-            && self.region_history_mismatches.is_empty()
-            && self.region_isolation_mismatches == 0
+            && self.wheel_mismatches.is_empty()
+            && self.overlay_mismatches == 0
     }
 }
 
@@ -42,26 +42,24 @@ pub fn verify_recording(path: &Path, expectations: &[BeatExpectation]) -> Result
     let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut rec = Recording::open(path)?;
     let chunks_count = rec.chunks().len();
-    let mut scroll_refs_total = 0usize;
-    for entry in rec.chunks().to_vec() {
-        let _ = rec.record(entry.start_ns)?;
-        // Load chunk to count scroll refs
-        let mut ph_tmp = Playhead::default();
-        let _ = ph_tmp.seek(&mut rec, entry.start_ns, false);
-    }
-    // Count scroll refs across all chunks
+    let mut displacements = Vec::new();
     let starts: Vec<u64> = rec.chunks().iter().map(|e| e.start_ns).collect();
     for s in starts {
         let raw = rec.record(s)?;
         let (c, _) = th::rec::chunk::Chunk::parse(&raw)?;
-        scroll_refs_total += c.scrolls().len();
+        displacements.extend(
+            c.scrolls()
+                .iter()
+                .filter(|e| e.k != 0)
+                .map(|e| (e.time_ns, e.top, e.bottom, e.k)),
+        );
     }
 
     let mut rep = StressReport {
         total_beats: expectations.len(),
         file_bytes,
         chunks_count,
-        scroll_refs_total,
+        displacements,
         ..Default::default()
     };
 
@@ -101,77 +99,64 @@ pub fn verify_recording(path: &Path, expectations: &[BeatExpectation]) -> Result
         }
     }
 
-    // 4. Per-beat spatial region scrollback & chrome/sibling isolation
+    // Every part of a fixed application must remain in the same frame.
     for (bi, exp) in expectations.iter().enumerate() {
-        if exp.region_histories.is_empty() {
+        if exp.wheel_checks.is_empty() {
             continue;
         }
         ph.seek(&mut rec, exp.time_ns, false)?;
         let base_state = frame_to_state(&mut rec, &ph, exp.time_ns, exp.rows, exp.cols)?;
 
-        for (rect, want_evicted) in &exp.region_histories {
-            rep.region_checks += 1;
-            let mut regions = Regions::default();
-            regions.select(&mut rec, &ph)?;
+        for (rect, want_evicted) in &exp.wheel_checks {
+            rep.wheel_checks += 1;
+            let mut history = History::default();
+            history.select(&mut rec, &ph)?;
 
             let mid_r = (rect.top + rect.bottom) / 2;
             let mid_c = (rect.left + rect.right) / 2;
 
-            if want_evicted.is_empty() {
-                let moved = regions.wheel(&mut rec, &ph, mid_r, mid_c, 1)?;
-                if moved {
-                    rep.region_history_mismatches.push(format!(
-                        "beat#{bi} ({}) rect({}..={},{}..={}): expected 0 evicted rows, but wheel scrolled!",
-                        exp.label, rect.top, rect.bottom, rect.left, rect.right
+            let count = want_evicted.len();
+            let mut up = 0usize;
+            for delta in [1, -1, count as i32 + 50] {
+                let next = up.saturating_add_signed(delta as isize).min(count);
+                let moved = history.wheel(&mut rec, &ph, mid_r, mid_c, delta)?;
+                if history.terminal() != exp.terminal
+                    || moved != (next != up)
+                    || history.scrollbar() != (count, next)
+                {
+                    rep.wheel_mismatches.push(format!(
+                        "beat#{bi} ({}) wheel at row {mid_r} col {mid_c} expected {next}/{count}, got {:?}",
+                        exp.label,history.scrollbar()
                     ));
                 }
-                continue;
-            }
-
-            // Scroll all the way to the top of this region's history!
-            let moved = regions.wheel(&mut rec, &ph, mid_r, mid_c, want_evicted.len() as i32 + 50)?;
-            if !moved {
-                if rep.region_history_mismatches.len() < 24 {
-                    rep.region_history_mismatches.push(format!(
-                        "beat#{bi} ({}) rect({}..={},{}..={}): expected {} evicted rows, got 0 (wheel returned false)",
-                        exp.label, rect.top, rect.bottom, rect.left, rect.right, want_evicted.len()
-                    ));
-                }
-                continue;
-            }
-
-            let mut composed = base_state.clone();
-            regions.overlay(&mut rec, &ph, &mut composed)?;
-
-            // Check that the top rows of `rect` show `want_evicted[0..visible_check]`!
-            let check_rows = rect.height().min(want_evicted.len());
-            for (i, want_raw) in want_evicted.iter().enumerate().take(check_rows) {
-                let got_line = extract_state_rect_row(&composed, *rect, rect.top + i as u16);
-                let want_line = want_raw.trim_end();
-                if got_line != want_line {
-                    if rep.region_history_mismatches.len() < 24 {
-                        rep.region_history_mismatches.push(format!(
-                            "beat#{bi} ({}) rect({}..={},{}..={}) hist_row[{i}]: got {:?}, want {:?}",
-                            exp.label, rect.top, rect.bottom, rect.left, rect.right, got_line, want_line
-                        ));
-                    }
-                    break;
-                }
-            }
-
-            // Check strict isolation: EVERY cell outside `rect` (headers, footers, sidebars,
-            // dividers, and sibling scrolling panes!) MUST equal `base_state`!
-            for r in 0..u32::from(exp.rows) {
-                for c in 0..u32::from(exp.cols) {
-                    let inside = (u32::from(rect.top)..=u32::from(rect.bottom)).contains(&r)
-                        && (u32::from(rect.left)..=u32::from(rect.right)).contains(&c);
-                    // Below the evictions the original rows shift as a unit.
-                    let source_row = if inside {
-                        if r < u32::from(rect.top) + check_rows as u32 { continue; }
-                        r - check_rows as u32
-                    } else { r };
-                    if composed.cell(0, r, c)? != base_state.cell(0, source_row, c)? {
-                        rep.region_isolation_mismatches += 1;
+                up = next;
+                let mut composed = base_state.clone();
+                history.overlay(&mut rec, &ph, &mut composed)?;
+                for r in 0..u32::from(exp.rows) {
+                    if (r as usize) < up {
+                        let expected = &want_evicted[count - up + r as usize];
+                        let mut text = Vec::new();
+                        for c in 0..u32::from(exp.cols) {
+                            let cell = composed.cell(0, r, c)?;
+                            if cell.role == th::cell::ROLE_EMPTY {
+                                text.push(b' ');
+                            } else {
+                                text.extend_from_slice(&cell.text);
+                            }
+                        }
+                        if String::from_utf8_lossy(&text).trim_end() != expected.trim_end() {
+                            rep.wheel_mismatches.push(format!(
+                                "beat#{bi} ({}) row {r} expected {expected}, got {}",
+                                exp.label,
+                                String::from_utf8_lossy(&text)
+                            ));
+                        }
+                    } else {
+                        for c in 0..u32::from(exp.cols) {
+                            if composed.cell(0, r, c)? != base_state.cell(0, r - up as u32, c)? {
+                                rep.overlay_mismatches += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -181,7 +166,13 @@ pub fn verify_recording(path: &Path, expectations: &[BeatExpectation]) -> Result
     Ok(rep)
 }
 
-fn frame_to_state(rec: &mut Recording, ph: &Playhead, time_ns: u64, rows: u16, cols: u16) -> Result<State> {
+fn frame_to_state(
+    rec: &mut Recording,
+    ph: &Playhead,
+    time_ns: u64,
+    rows: u16,
+    cols: u16,
+) -> Result<State> {
     let f = ph.frame().ok_or(th::Error::NotFound)?.clone();
     let _ = rec.glyphs_at(time_ns)?;
     let mut st = State::new(u32::from(cols), u32::from(rows))?;
@@ -225,7 +216,11 @@ fn color_from_raw(v: u32) -> th::style::Color {
         1..=256 => th::style::Color::indexed((v - 1) as u8),
         x => {
             let rgb = x - 257;
-            th::style::Color::rgb(((rgb >> 16) & 255) as u8, ((rgb >> 8) & 255) as u8, (rgb & 255) as u8)
+            th::style::Color::rgb(
+                ((rgb >> 16) & 255) as u8,
+                ((rgb >> 8) & 255) as u8,
+                (rgb & 255) as u8,
+            )
         }
     }
 }
@@ -239,23 +234,6 @@ fn style_from_raw(c: &[u32; 6]) -> th::style::Style {
         underline_color: color_from_raw(c[4]),
         hyperlink_id: 0,
     }
-}
-
-fn extract_state_rect_row(st: &State, rect: Rect, row: u16) -> String {
-    let mut s = String::new();
-    for c in rect.left..=rect.right {
-        if let Ok(cell) = st.cell(0, u32::from(row), u32::from(c)) {
-            if cell.role == th::cell::ROLE_CONTINUATION {
-                continue;
-            }
-            if cell.text.is_empty() {
-                s.push(' ');
-            } else if let Ok(txt) = std::str::from_utf8(&cell.text) {
-                s.push_str(txt);
-            }
-        }
-    }
-    s.trim_end().to_string()
 }
 
 fn frame_matches_expectation(rec: &Recording, frame: &Frame, exp: &BeatExpectation) -> bool {

@@ -1,4 +1,4 @@
-//! Recording, format 5.
+//! Recording, format 6.
 //!
 //! The data is small before it is compressed. Between keyframes the record
 //! holds terminal moves in the order they happened: one cursor, settings that
@@ -6,30 +6,23 @@
 //! nothing is not recorded. Nothing about what a write replaced is stored: a
 //! player notes that as it plays, and keyframes bound the work.
 //!
-//! Time: a beat is 62.5 ms. A slice is 240 beats (15 seconds) and starts with
-//! a keyframe. A chunk is 16 slices (4 minutes), stands alone, and is
-//! compressed once, as one piece, when it closes.
+//! A beat lasts 62.5 ms. Each chunk has one initial screen and up to
+//! four minutes of changes. Dense output closes a chunk earlier.
 
 // The web build only reads: the recorder is not in it.
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 
 mod seed;
-mod bitmap;
 pub mod chunk;
 mod file_index;
 pub mod file;
 pub mod frame;
+pub mod plane;
 pub mod mouse;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod html;
 #[cfg(not(target_arch = "wasm32"))]
 mod player;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod motion;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod motion_rect;
-#[cfg(not(target_arch = "wasm32"))]
-mod motion_stage;
 pub mod moves;
 pub mod play;
 pub mod playhead;
@@ -37,8 +30,6 @@ pub mod playhead;
 pub mod viewport;
 #[cfg(unix)]
 pub mod native_player;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod page_lines;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod presentation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,24 +45,6 @@ pub mod scrollback;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod regions;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod v6_dict;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod v6_fx;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod v6_hybrid;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod v6_hybrid_play;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod v6_residuals;
-#[cfg(not(target_arch = "wasm32"))]
-mod v6_space_pen;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod v6_system;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod v6_track_ab;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod v6_track_cde;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod bundle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod receive;
@@ -80,10 +53,10 @@ pub mod stream;
 
 use crate::{Error, Result};
 
-/// Beats in a slice: 15 seconds.
-pub const SLICE_BEATS: u32 = 240;
-/// Slices in a chunk: 4 minutes.
-pub const CHUNK_SLICES: usize = 16;
+/// At 16 Hz, one checkpoint covers at most four minutes.
+pub const SLICE_BEATS: u32 = 3840;
+/// Only the initial state needs to be stored.
+pub const CHUNK_SLICES: usize = 1;
 pub const CHUNK_BEATS: u64 = SLICE_BEATS as u64 * CHUNK_SLICES as u64;
 
 /// A screen is layers. A change touches only its own layer.
@@ -101,13 +74,23 @@ pub const L_LINK: usize = 5;
 /// One cell: its value in each layer.
 pub type Cell = [u32; LAYERS];
 
-/// A colour as one number: 0 the default, 1..=256 a palette colour, and
-/// 257 + 0xRRGGBB an exact colour.
+/// Zero denotes the default colour. Values 1..=256 select palette entries.
+/// An RGB input is mapped to the closest cube or grey palette entry.
 pub fn color_indexed(i: u8) -> u32 {
     1 + u32::from(i)
 }
 pub fn color_rgb(r: u8, g: u8, b: u8) -> u32 {
-    257 + (u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
+    const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
+    let rgb = [r, g, b].map(i32::from);
+    let cube = rgb.map(|v| if v < 48 { 0 } else { ((v - 35) / 40).clamp(1, 5) as usize });
+    let gray = ((rgb.iter().sum::<i32>() - 9) / 30).clamp(0, 23);
+    let error = |palette: [i32; 3]| rgb.iter().zip(palette).map(|(a,b)| (a-b).pow(2)).sum::<i32>();
+    let index = if error([8 + 10 * gray; 3]) < error(cube.map(|idx| LEVELS[idx])) {
+        232 + gray as u8
+    } else {
+        16 + (36 * cube[0] + 6 * cube[1] + cube[2]) as u8
+    };
+    color_indexed(index)
 }
 
 pub(crate) fn put_var(out: &mut Vec<u8>, mut n: u64) {

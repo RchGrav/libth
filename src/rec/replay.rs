@@ -1,6 +1,6 @@
 //! Replay extractor and equivalence verifier for Format 6 recordings.
 //!
-//! Decodes `.th5` files or exported `.html` pages into an exact stream of
+//! Decodes `.th6` files or exported `.html` pages into an exact stream of
 //! `Recorder` events preserving timestamps, beats, `OP_ONE` change boundaries,
 //! and explicit `OP_SCROLL` / `OP_RESIZE` / `OP_SCREEN` operations.
 
@@ -59,7 +59,7 @@ pub struct LoadedRecording {
     pub beat_timestamps: Vec<u64>,
 }
 
-/// Loads raw THK6 chunk records from a `.th5` file or exported `.html` file.
+/// Loads raw THK6 chunk records from a `.th6` file or exported `.html` file.
 pub fn load_chunk_records(path: &Path) -> Result<(u64, Vec<Vec<u8>>)> {
     let data = std::fs::read(path).map_err(|_| Error::Io)?;
     if data.len() >= HEADER as usize && &data[..8] == FILE_MAGIC {
@@ -146,7 +146,7 @@ fn owned_cell(c: &Cell, glyphs: &Glyphs) -> OwnedCell {
     }
 }
 
-/// Extracts the exact replay event stream from a `.th5` or `.html` recording.
+/// Extracts the exact replay event stream from a `.th6` or `.html` recording.
 pub fn extract_replay(path: &Path) -> Result<LoadedRecording> {
     let (mut origin_ns, recs) = load_chunk_records(path)?;
     let mut chunks = Vec::with_capacity(recs.len());
@@ -233,18 +233,7 @@ pub fn extract_replay(path: &Path) -> Result<LoadedRecording> {
                             events.push(ReplayEvent::EndChange);
                         }
                     }
-                    super::bitmap::OP_BITMAP_GS => {
-                        flush_pending(&mut events, &mut pending_write);
-                        p.apply(op, &mut rd, &mut f, glyphs, None)?;
-                        for row in 0..f.rows {
-                            let cells = (0..f.cols).map(|col| {
-                                owned_cell(&f.screens[usize::from(f.active)].cell(f.index(row, col)), glyphs)
-                            }).collect();
-                            events.push(ReplayEvent::Write { now_ns, row, col: 0, cells });
-                        }
-                        events.push(ReplayEvent::Cursor { now_ns, row: f.cursor.0, col: f.cursor.1 });
-                    }
-                    0..=223 | OP_REPEAT | OP_GLYPH | super::moves::OP_BLANK => {
+                    0..=223 | OP_REPEAT | OP_GLYPH => {
                         let start_row = f.cursor.0;
                         let start_col = f.cursor.1;
                         p.apply(op, &mut rd, &mut f, glyphs, None)?;
@@ -317,7 +306,7 @@ pub fn extract_replay(path: &Path) -> Result<LoadedRecording> {
                         p.apply(op, &mut rd, &mut f, glyphs, None)?;
                         events.push(ReplayEvent::Bell { now_ns });
                     }
-                    OP_DEFINE | 228..=232 | OP_PAGE | OP_MOUSE => {
+                    OP_DEFINE | 228..=232 | OP_PAGE | OP_MOUSE | super::moves::OP_XOR => {
                         p.apply(op, &mut rd, &mut f, glyphs, None)?;
                     }
                     _ => return Err(Error::Corrupt),
@@ -385,7 +374,7 @@ fn emit_frame_sync(events: &mut Vec<ReplayEvent>, f: &Frame, glyphs: &Glyphs, no
     let mut any = f.active != 0 || f.cursor != (0, 0) || f.cursor_flags != 1 || !f.extra.is_empty();
     let s = usize::from(f.active);
     if !any {
-        any = f.screens[s].layers.iter().any(|l| l.iter().any(|&v| v != 0));
+        any = f.screens[s].layers.iter().any(|l| l.iter().any(|v| v != 0));
     }
     if !any {
         return;
@@ -473,7 +462,7 @@ pub fn frames_equivalent(a: &Frame, ga: &Glyphs, b: &Frame, gb: &Glyphs) -> bool
         let la = &a.screens[s].layers[L_GLYPH];
         let lb = &b.screens[s].layers[L_GLYPH];
         for i in 0..cells {
-            if la[i] != lb[i] && ga.text(la[i]) != gb.text(lb[i]) {
+            if la.get(i) != lb.get(i) && ga.text(la.get(i)) != gb.text(lb.get(i)) {
                 return false;
             }
         }

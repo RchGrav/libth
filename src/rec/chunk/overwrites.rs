@@ -37,22 +37,30 @@ impl Overwrites {
         if count < 4 {
             return;
         }
+        // The first overwrite can cross from a preexisting cell into
+        // a periodic animation. Leave that transition literal if needed.
+        let xor = |i: usize| body[at + i * 4] ^ body[at + (i + 1) * 4];
+        let (prefix, period) = (0..=usize::from(count > 4))
+            .find_map(|start| {
+                (1..=32.min((count - start) / 2))
+                    .find(|&p| (start + p..count).all(|i| xor(i) == xor(i - p)))
+                    .map(|period| (start, period))
+            })
+            .unwrap_or((0, count));
+        let count = count - prefix;
         let out = &mut self.bytes;
         if out.is_empty() {
             super::put_var(out, body.len() as u64);
         }
-        super::put_var(out, (at + 1 - self.through) as u64);
-        out.extend_from_slice(&body[self.through..=at]);
-        self.through = at + 1 + count * 4;
+        let first = at + prefix * 4;
+        super::put_var(out, (first + 1 - self.through) as u64);
+        out.extend_from_slice(&body[self.through..=first]);
+        self.through = first + 1 + count * 4;
         super::put_var(out, count as u64);
-        let xor = |i: usize| body[at + i * 4] ^ body[at + (i + 1) * 4];
-        // Limit the work on nonperiodic runs. Every length remains representable.
-        let period = (1..=32.min(count / 2))
-            .find(|&p| (p..count).all(|i| xor(i) == xor(i - p)))
-            .unwrap_or(count);
+        // Stay within the decoder's bounded expansion even for long runs.
         let period = period * count.div_ceil(32).div_ceil(period);
         super::put_var(out, period as u64);
-        out.extend((0..period).map(xor));
+        out.extend((prefix..prefix + period).map(xor));
     }
 
     pub(super) fn finish(mut self, body: Vec<u8>) -> (Vec<u8>, u8) {

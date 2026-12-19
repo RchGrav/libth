@@ -119,9 +119,6 @@ impl Recorder {
         if !self.mouse_stage.pending_before(beat) {
             return Ok(false);
         }
-        if self.motion.has_staged() {
-            self.flush_motion(true)?;
-        }
         self.mouse_before(beat)?;
         Ok(true)
     }

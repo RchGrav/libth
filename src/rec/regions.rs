@@ -1,480 +1,353 @@
-//! Playback viewports. The spatial playhead owns the selected frame.
-//! A separate playhead follows historical references without changing it.
-use super::{file::Recording, playhead::Playhead, scroll_index::ScrollRef, Rd};
-use crate::{
-    cell::{Cell, RowMeta, ROW_SOFT_WRAP},
-    state::State,
-    Error, Result,
+//! One history for the terminal. A fixed screen has no wheel history.
+//! Keep references to displaced rows. Resolve cell data only for the view.
+use super::{
+    file::Recording,
+    frame::Frame,
+    playhead::{Bookmark, Playhead},
+    scroll_index::ScrollRef,
 };
-use std::collections::HashMap;
-use super::playhead::Bookmark;
+use crate::{state::State, Error, Result};
+
+mod layout;
+mod marker;
+mod page;
+#[cfg(unix)]
+pub(crate) mod search;
 
 const BYTE: u32 = 1 << 31;
-type Origin = (u64, u32);
 type Cut = (u64, u64, usize, usize);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Rect {
-    top: u16,
-    bottom: u16,
-    left: u16,
-    right: u16,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Row {
+    time: u64,
+    op: u32,
+    y: u16,
+    wrapped: bool,
+    end: Option<u16>,
 }
 
-impl Rect {
-    fn contains(self, row: u16, col: u16) -> bool {
-        (self.top..=self.bottom).contains(&row) && (self.left..=self.right).contains(&col)
+impl Row {
+    fn seek<'a>(self, reader: &'a mut Playhead, rec: &mut Recording) -> Result<&'a Frame> {
+        reader.seek_move(rec, self.time, self.op as usize)
     }
+}
 
-    fn area(self) -> u64 {
-        (1 + u64::from(self.bottom - self.top)) * (1 + u64::from(self.right - self.left))
+fn visible(e: &ScrollRef, (_, beat, ordinal, byte): Cut) -> bool {
+    if e.time_ns != beat {
+        return e.time_ns < beat;
     }
+    if e.move_index & BYTE != 0 {
+        ((e.move_index & !BYTE) as usize) < byte
+    } else {
+        (e.move_index as usize) < ordinal
+    }
+}
+
+pub(crate) fn metadata(frame: &Frame) -> (bool, &[u8], &[u8]) {
+    let Some((&flags, mut title)) = frame
+        .extra
+        .strip_prefix(b"\0BM6T")
+        .and_then(|b| b.split_first())
+    else {
+        return (frame.active == 0, &[], &frame.extra);
+    };
+    let terminal = frame.active == 0 && (flags & 64 != 0 || (!frame.mouse_reporting() && flags & 32 != 0));
+    let mut wraps = &[][..];
+    if flags & 0x80 != 0 {
+        let Some((&[a, b], rest)) = title.split_first_chunk() else {
+            return (terminal, &[], &[]);
+        };
+        let Some((bits, text)) = rest.split_at_checked(usize::from(u16::from_le_bytes([a, b])))
+        else {
+            return (terminal, &[], &[]);
+        };
+        wraps = bits;
+        title = text;
+    }
+    (terminal, wraps, title)
+}
+
+pub(crate) fn wrapped(bits: &[u8], row: u16) -> bool {
+    bits.get(usize::from(row / 8))
+        .is_some_and(|v| v & (1 << (row % 8)) != 0)
 }
 
 #[derive(Clone, Copy)]
-struct Event {
-    reference: ScrollRef,
-    rect: Rect,
-    id: u16,
-    action: u8,
-}
-
-impl Event {
-    fn decode(mut e: ScrollRef, body: &[u8]) -> Result<Self> {
-        let mut rect = Rect {
-            top: e.top,
-            bottom: e.bottom,
-            left: 0,
-            right: u16::MAX,
-        };
-        let (mut id, mut action) = (0, 0);
-        if e.k == 0 && e.bottom == 65534 {
-            // Metadata references point directly to the operation in the body.
-            let mut rd = Rd {
-                b: body,
-                i: (e.move_index & !BYTE) as usize,
-            };
-            match rd.byte()? {
-                super::moves::OP_RESIZE => {
-                    action = 4;
-                    rect.top = 0;
-                    rect.bottom = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
-                    rect.right = u16::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
-                }
-                super::moves::OP_EXTRA => {
-                    if rd.var()? != 20 || rd.take(5)? != b"\0BM6R" {
-                        return Err(Error::Corrupt);
-                    }
-                    action = rd.byte()?;
-                    if action > 3 {
-                        return Err(Error::Corrupt);
-                    }
-                    let mut word = || Ok::<_, Error>(u16::from_le_bytes([rd.byte()?, rd.byte()?]));
-                    id = word()?;
-                    rect = Rect {
-                        top: word()?,
-                        bottom: word()?,
-                        left: word()?,
-                        right: word()?,
-                    };
-                    e.k = i32::from_le_bytes(rd.take(4)?.try_into().unwrap());
-                }
-                _ => return Err(Error::Corrupt),
-            }
-        } else if e.k == 0 {
-            action = 2;
-        }
-        if rect.top > rect.bottom
-            || rect.left > rect.right
-            || e.k.unsigned_abs() > 1 + u32::from(rect.bottom - rect.top)
-        {
-            return Err(Error::Corrupt);
-        }
-        Ok(Self {
-            reference: e,
-            rect,
-            id,
-            action,
-        })
-    }
-
-    fn visible(&self, (start, beat, ordinal, byte): Cut) -> bool {
-        let e = self.reference;
-        if e.time_ns != beat {
-            return e.time_ns < beat;
-        }
-        if e.move_index & BYTE != 0 {
-            e.time_ns >= start && ((e.move_index & !BYTE) as usize) < byte
-        } else {
-            (e.move_index as usize) < ordinal
-        }
-    }
-}
-
-struct Row {
-    sequence: usize,
-    at: Origin,
-    y: u16,
-    left: u16,
-    right: u16,
-    wrapped: bool,
-}
-
-struct Region {
-    origin: Origin,
-    rect: Rect,
-    id: u16,
-    rows: Vec<Row>,
-    inherited: u16,
-    order: usize,
-}
-
-// The last eviction and the exact frame at the wheel event describe
-// the visible rows that had not yet scrolled into history.
 struct Anchor {
-    first: (Origin, u16),
-    last: (Origin, u16),
+    first: Row,
+    last: Row,
     frame: Bookmark,
-    rect: Rect,
-}
-
-impl Anchor {
-    fn split(&self, r: &Region, up: usize, now: Bookmark) -> Option<usize> {
-        if up == 0 || self.frame > now || self.rect != r.rect { return None; }
-        r.rows[r.rows.len() - up..].iter().position(|row| (row.at, row.y) == self.last).map(|n| n + 1)
-    }
+    size: (u16, u16),
 }
 
 #[derive(Default)]
-pub struct Regions {
-    // An anchor names an occurrence, including equal rows from one scroll.
-    anchors: HashMap<(bool, Origin), Anchor>,
-    mouse: bool,
-    revision: Option<(usize, u16, u16, u8, bool)>,
-    events: Vec<Event>,
+pub struct History {
+    rows: Vec<Row>,
+    events: Vec<ScrollRef>,
     loaded: usize,
-    cut: Option<Cut>,
-    regions: Vec<Region>,
+    count: Option<usize>,
+    anchor: Option<Anchor>,
+    terminal: bool,
+    resized: bool,
+    prefix: Option<usize>,
+    skip: u16,
+    layout: layout::Layout,
+    layout_key: Option<(Cut, u32, u32)>,
+    projected: Option<(usize, usize)>,
 }
 
-impl Regions {
+impl History {
     pub fn refresh(&mut self) {
-        self.events.clear();
         self.loaded = 0;
-        self.cut = None;
-        self.revision = None;
-    }
-
-    pub fn active(&self) -> bool {
-        self.regions.iter().any(|r| self.offset(r) != 0)
-    }
-
-    pub fn scrollbar(&self) -> (usize, usize) {
-        if self.mouse {
-            return (0, 0);
-        }
-        self.regions.first().map_or((0, 0), |r| (r.rows.len(), self.offset(r)))
+        self.events.clear();
+        self.count = None;
+        self.layout_key = None;
+        self.layout = Default::default();
     }
 
     pub fn select(&mut self, rec: &mut Recording, ph: &Playhead) -> Result<()> {
         let cut = ph.position()?;
-        if self.cut == Some(cut) {
+        let f = ph.frame().ok_or(Error::NotFound)?;
+        self.terminal = metadata(f).0;
+        if !self.terminal {
+            self.projected = None;
+            self.rows.clear();
+            self.count = None;
+            self.layout_key = None;
+            self.layout = Default::default();
             return Ok(());
         }
-        let f = ph.frame().ok_or(Error::NotFound)?;
         let starts = rec.starts();
-        for &start in &starts[self.loaded..] {
-            if start > cut.0 {
-                break;
-            }
+        for &start in starts.iter().skip(self.loaded).take_while(|&&s| s <= cut.0) {
             rec.prepare_chunk(start)?;
-            let c = rec.chunk(start).ok_or(Error::Corrupt)?;
-            let body = c.slice_bytes(c.slices() - 1);
-            for &e in c.scrolls() {
-                self.events.push(Event::decode(e, body)?);
-            }
+            self.events
+                .extend_from_slice(rec.chunk(start).ok_or(Error::Corrupt)?.scrolls());
             self.loaded += 1;
         }
         if rec.shown() != Some(cut.0) {
             rec.prepare_chunk(cut.0)?;
         }
-        let mouse = f.mouse_reporting();
-        let count = self.events.partition_point(|event| event.visible(cut));
-        let revision = (count, f.rows, f.cols, f.active, mouse);
-        if self.revision == Some(revision) {
-            self.cut = Some(cut);
+        let count = self.events.partition_point(|e| visible(e, cut));
+        if self.count == Some(count) {
             return Ok(());
         }
-        self.mouse = mouse;
-        self.revision = Some(revision);
-        self.regions.clear();
-        let mut boundary = (0, 0);
-        let mut inherited = 0;
-        let mut serial = 0;
-        let mut terminal = false;
         let events = &self.events[..count];
-        let first = events.iter().rposition(|e| e.action == 2 && e.reference.screen == f.active).unwrap_or(0);
-        for (sequence, event) in events.iter().enumerate().skip(first) {
-            let e = event.reference;
-            let rect = event.rect;
-            if event.action == 4 {
-                self.regions.retain_mut(|r| {
-                    if r.rect.top >= rect.bottom || r.rect.left >= rect.right {
-                        return false;
-                    }
-                    r.rect.bottom = if r.rect.bottom == e.top && r.id == 0 {
-                        rect.bottom - 1
-                    } else {
-                        r.rect.bottom.min(rect.bottom - 1)
-                    };
-                    if r.rect.right != u16::MAX {
-                        r.rect.right = r.rect.right.min(rect.right - 1);
-                    }
-                    true
-                });
+        let mut first = self.count.filter(|&n| n < count).unwrap_or_default();
+        if first == 0 {
+            self.rows.clear();
+            self.prefix = None;
+            self.resized = false;
+            self.skip = 0;
+        }
+        if let Some(i) = events[first..]
+            .iter()
+            .rposition(|e| e.screen == 0 && e.k == 0 && e.bottom == u16::MAX)
+        {
+            first += i + 1;
+            self.rows.clear();
+            self.prefix = None;
+            self.resized = false;
+            self.skip = events[first - 1].top;
+        }
+        self.layout_key = None;
+        self.layout = Default::default();
+        for e in &events[first..] {
+            if e.k == 0 && e.bottom == 65534 && e.screen == 0 {
+                self.resized = true;
+                let start = *self.prefix.get_or_insert(self.rows.len());
+                let mut prior = Playhead::default();
+                let f = prior.seek_move(rec, e.time_ns, e.move_index as usize)?;
+                if metadata(f).0 {
+                    let mut layout = layout::Layout::default();
+                    layout.build(
+                        &self.rows[start..],
+                        rec,
+                        &prior,
+                        u32::from(e.top),
+                        e.wrap_bits as u32,
+                        true,
+                    )?;
+                    let clipped = layout.clipped(&self.rows[start..], e);
+                    self.rows.truncate(start);
+                    self.rows.extend_from_slice(&clipped);
+                }
+            }
+            // Only rows leaving the top edge join terminal history. A change
+            // within the grid is visible in playback but creates no history.
+            if e.screen != 0 || e.top != 0 || e.k <= 0 {
                 continue;
             }
-            if e.screen != f.active {
-                continue;
+            if e.k as u32 > u32::from(e.bottom) + 1 {
+                return Err(Error::Corrupt);
             }
-            if event.action == 2 {
-                self.regions.clear();
-                boundary = (e.time_ns, e.move_index);
-                inherited = if e.bottom == u16::MAX { e.top } else { 0 };
-                continue;
-            }
-            // Keep inferred interior motion in the frame without appending
-            // it to terminal history. Explicit region metadata still applies.
-            if !mouse && f.active == 0 && rect.right == u16::MAX {
-                if e.explicit && e.k > 0 {
-                    terminal = rect.top == 0;
-                } else if terminal && !e.explicit && rect.top != 0 {
+            for y in 0..e.k as u16 {
+                if self.skip > 0 {
+                    self.skip -= 1;
                     continue;
                 }
-            }
-            let at = (e.time_ns, e.move_index);
-            let matches = |r: &Region| {
-                if event.id != 0 {
-                    r.id == event.id
-                } else {
-                    r.rect == rect
-                }
-            };
-            if event.action == 1 || event.action == 3 {
-                self.regions.retain(|r| !matches(r));
-                if event.action == 1 {
-                    continue;
-                }
-            }
-            let i = self
-                .regions
-                .iter()
-                .position(matches)
-                .or_else(|| self.find_resizable_zero_id(event, rect))
-                .unwrap_or(self.regions.len());
-            if i == self.regions.len() {
-                if event.id == 0 && event.action == 0 && e.k < 0 {
-                    continue;
-                }
-                serial += 1;
-                self.regions.push(Region {
-                    origin: at,
-                    id: event.id,
-                    rect,
-                    rows: Vec::new(),
-                    inherited: inherited.saturating_sub(rect.top),
-                    order: serial,
-                });
-            }
-            let r = &mut self.regions[i];
-            r.rect = rect;
-            if e.k < 0 {
-                r.rows
-                    .truncate(r.rows.len().saturating_sub(e.k.unsigned_abs() as usize));
-                continue;
-            }
-            if rect.top == 0 && rect.right == u16::MAX {
-                inherited = inherited.saturating_sub(e.k as u16);
-            }
-            for n in 0..e.k as u16 {
-                if r.inherited > 0 {
-                    r.inherited -= 1;
-                    continue;
-                }
-                r.rows.push(Row {
-                    sequence,
-                    at,
-                    y: rect.top + n,
-                    left: rect.left,
-                    right: rect.right,
-                    wrapped: n < 64 && e.wrap_bits & (1 << n) != 0,
+                self.rows.push(Row {
+                    time: e.time_ns,
+                    op: e.move_index,
+                    y,
+                    end: None,
+                    wrapped: y < 64 && e.wrap_bits & (1 << y) != 0,
                 });
             }
         }
-        if !mouse {
-            let mut active_iter = self.regions.iter().filter(|r| !r.rows.is_empty());
-            let (top, bottom) = match (active_iter.next(), active_iter.next()) {
-                (Some(r), None) if r.rect.top > 0 && r.rect.left == 0 && r.rect.right >= f.cols - 1 => {
-                    (r.rect.top.min(f.rows - 1), r.rect.bottom.min(f.rows - 1))
-                }
-                _ => (0, f.rows - 1),
-            };
-            let mut rows: Vec<_> = self.regions.drain(..).flat_map(|r| r.rows).collect();
-            rows.sort_by_key(|r| r.sequence);
-            for row in &mut rows {
-                row.left = 0;
-                row.right = u16::MAX;
-            }
-            let rect = Rect {
-                top,
-                bottom,
-                left: 0,
-                right: f.cols - 1,
-            };
-            self.regions.push(Region {
-                origin: boundary,
-                rect,
-                id: 0,
-                rows,
-                inherited: 0,
-                order: 0,
-            });
+        if rec.shown() != Some(cut.0) {
+            rec.prepare_chunk(cut.0)?;
         }
-        self.regions.retain(|r| r.rect.top < f.rows && r.rect.left < f.cols);
-        for r in &mut self.regions {
-            r.rect.right = r.rect.right.min(f.cols - 1);
-            r.rect.bottom = r.rect.bottom.min(f.rows - 1);
-        }
-        // Paint larger regions first. Hit testing walks this order backwards.
-        self.regions
-            .sort_by_key(|r| (std::cmp::Reverse(r.rect.area()), r.order));
-        self.cut = Some(cut);
+        self.count = Some(count);
         Ok(())
     }
 
-    pub fn wheel(&mut self, rec: &mut Recording, ph: &Playhead, row: u16, col: u16, delta: i32) -> Result<bool> {
+    pub fn terminal(&self) -> bool {
+        self.terminal
+    }
+
+    fn offset(&self) -> usize {
+        self.anchor
+            .and_then(|a| self.rows.iter().rev().position(|r| *r == a.first))
+            .map_or(0, |i| i + 1)
+    }
+
+    pub fn active(&self) -> bool {
+        self.offset() > 0
+    }
+
+    pub fn scrollbar(&self) -> (usize, usize) {
+        self.projected
+            .unwrap_or_else(|| (self.rows.len(), self.offset()))
+    }
+
+    pub fn wheel(
+        &mut self,
+        rec: &mut Recording,
+        ph: &Playhead,
+        _row: u16,
+        _col: u16,
+        delta: i32,
+    ) -> Result<bool> {
         self.select(rec, ph)?;
-        let f = ph.frame().ok_or(Error::NotFound)?;
-        if row >= f.rows || col >= f.cols {
+        if let Some((limit, up)) = self.projected.as_mut() {
+            let prev = *up;
+            *up = up.saturating_add_signed(delta as isize).min(*limit);
+            return Ok(*up != prev);
+        }
+        let prev = self.offset();
+        let next = prev
+            .saturating_add_signed(delta as isize)
+            .min(self.rows.len());
+        if prev == next {
             return Ok(false);
         }
-        let Some(r) = self
-            .regions
-            .iter()
-            .rev()
-            .find(|r| r.rect.contains(row, col))
-            .or_else(|| (!self.mouse).then(|| self.regions.first()).flatten())
-        else {
-            return Ok(false);
-        };
-        let prev = self.offset(r);
-        let next = prev.saturating_add_signed(delta as isize).min(r.rows.len());
-        let key = (self.mouse, r.origin);
         if next == 0 {
-            return Ok(self.anchors.remove(&key).is_some());
+            self.anchor = None;
+            return Ok(true);
         }
-        if next == prev {
-            return Ok(false);
-        }
-        let anchor = &r.rows[r.rows.len() - next];
-        let first = (anchor.at, anchor.y);
+        let f = ph.frame().ok_or(Error::NotFound)?;
+        let first = self.rows[self.rows.len() - next];
         let frame = ph.bookmark()?;
-        if let Some(old) = self.anchors.get_mut(&key) {
-            if old.split(r, next, frame).is_some() {
+        let size = (f.rows, f.cols);
+        if let Some(old) = &mut self.anchor {
+            if frame >= old.frame
+                && size == old.size
+                && self.rows[self.rows.len() - next..].contains(&old.last)
+            {
                 old.first = first;
                 return Ok(true);
             }
         }
-        let last = r.rows.last().ok_or(Error::Corrupt)?;
-        self.anchors.insert(key, Anchor { first, last: (last.at, last.y), frame, rect: r.rect });
+        self.anchor = Some(Anchor {
+            first,
+            last: *self.rows.last().ok_or(Error::Corrupt)?,
+            frame,
+            size,
+        });
         Ok(true)
-    }
-
-    fn offset(&self, r: &Region) -> usize {
-        let Some(anchor) = self.anchors.get(&(self.mouse, r.origin)) else {
-            return 0;
-        };
-        // When reversing past the anchor, follow the frame until the
-        // occurrence becomes available again. Never read a future row.
-        r.rows
-            .iter()
-            .rev()
-            .position(|row| (row.at, row.y) == anchor.first)
-            .map_or(0, |i| i + 1)
     }
 
     pub fn overlay(&mut self, rec: &mut Recording, ph: &Playhead, out: &mut State) -> Result<()> {
         self.select(rec, ph)?;
-        if !self.regions.iter().any(|r| self.offset(r) > 0) {
+        if !self.active() {
             return Ok(());
         }
-        let base = out.clone();
-        let screen = base.active_buffer();
-        let mut reader = Playhead::default();
-        let now = ph.bookmark()?;
-        let mut cursor = base.cursor(screen)?;
-        for region in &self.regions {
-            let bounds = region.rect;
-            let up = self.offset(region);
-            if bounds.contains(cursor.row as u16, cursor.column as u16) {
-                cursor.visible = up == 0 && base.cursor(screen)?.visible;
-            }
-            let pin = self.anchors.get(&(self.mouse, region.origin))
-                .and_then(|a| a.split(region, up, now).map(|n| (a.frame, n)));
-            let tail = pin.map_or(up, |(_, n)| n);
-            for y in bounds.top..=bounds.bottom {
-                let rel = usize::from(y - bounds.top);
-                let row = (rel < tail).then(|| &region.rows[region.rows.len() - up + rel]);
-                let src = if let Some(row) = row {
-                    Some((reader.seek_move(rec, row.at.0, row.at.1 as usize)?, row.y, row.left, row.right))
-                } else if let Some((frame, _)) = pin {
-                    if rel == tail { reader.restore(rec, frame)?; }
-                    Some((reader.frame().ok_or(Error::NotFound)?, y - tail as u16, bounds.left, bounds.right))
-                } else { None };
-                for x in bounds.left..=bounds.right {
-                    let col = u32::from(x);
-                    let cell = if let Some((frame, sy, left, right)) = src {
-                        let sx = left.saturating_add(x - bounds.left);
-                        if sx > right || sx >= frame.cols || sy >= frame.rows {
-                            Cell::empty()
-                        } else {
-                            let s = &frame.screens[screen as usize];
-                            let i = frame.index(sy, sx);
-                            let prev = (sx > left).then(|| s.cell(i - 1));
-                            super::scrollback::state_cell(rec, &s.cell(i), prev.as_ref())?
-                        }
-                    } else {
-                        base.cell(screen, u32::from(y) - up as u32, col)?
-                    };
-                    out.set_cell(screen, u32::from(y), col, &cell)?;
-                }
-                if bounds.left == 0 && u32::from(bounds.right) + 1 == out.dims().0 {
-                    let meta = if row.is_some_and(|r| r.wrapped) {
-                        RowMeta {
-                            ending: ROW_SOFT_WRAP,
-                            used_columns: out.dims().0,
-                            ..RowMeta::default()
-                        }
-                    } else if row.is_some() {
-                        RowMeta {
-                            ending: crate::cell::ROW_SPATIAL,
-                            ..RowMeta::default()
-                        }
-                    } else {
-                        base.row_meta(screen, u32::from(y) - tail as u32)?
-                    };
-                    out.set_row_meta(screen, u32::from(y), &meta)?;
+        let f = ph.frame().ok_or(Error::NotFound)?;
+        let (cols, rows) = out.dims();
+        let mut held = Playhead::default();
+        let mut up = self.offset();
+        let mut len = self.rows.len();
+        let mut source = ph;
+        if let Some(a) = self.anchor {
+            if a.frame <= ph.bookmark()? && a.size == (f.rows, f.cols) {
+                if let Some(i) = self.rows[len - up..].iter().position(|r| *r == a.last) {
+                    held.restore(rec, a.frame)?;
+                    source = &held;
+                    len = len - up + i + 1;
+                    up = i + 1;
                 }
             }
         }
-        out.set_cursor(screen, &cursor)?;
+        let mut view = layout::Layout::default();
+        view.build(&self.rows[..len], rec, source, rows, cols, self.resized)?;
+        view.render(&self.rows[..len], rec, source, view.offset(up), out)?;
         rec.prepare_chunk(ph.position()?.0)?;
         Ok(())
     }
 }
 
-mod marker;
-pub use marker::RegionChange;
+impl History {
+    pub(crate) fn size(
+        &mut self,
+        rec: &mut Recording,
+        ph: &Playhead,
+        rows: u32,
+        cols: u32,
+    ) -> Result<u64> {
+        let key = (ph.position()?, rows, cols);
+        if self.layout_key != Some(key) {
+            self.layout_key = None;
+            self.layout
+                .build(&self.rows, rec, ph, rows, cols, self.resized)?;
+            self.layout_key = Some(key);
+        }
+        Ok(self.layout.limit as u64)
+    }
 
-#[cfg(unix)]
-pub(crate) mod search;
+    pub(crate) fn reset_view(&mut self) {
+        self.projected = None;
+    }
+
+    pub(crate) fn project(
+        &mut self,
+        rec: &mut Recording,
+        ph: &Playhead,
+        rows: u32,
+        cols: u32,
+        out: &mut State,
+    ) -> Result<()> {
+        self.select(rec, ph)?;
+        let max = self.size(rec, ph, rows, cols)? as usize;
+        let up = match self.projected {
+            Some((_, 0)) => 0,
+            Some((old, up)) => max.saturating_sub(old.saturating_sub(up)),
+            None => self.layout.offset(self.offset()),
+        };
+        self.projected = Some((max, up));
+        self.anchor = None;
+        self.layout.render(&self.rows, rec, ph, up, out)
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        rec: &mut Recording,
+        ph: &Playhead,
+        rows: u32,
+        cols: u32,
+        up: u64,
+        out: &mut State,
+    ) -> Result<()> {
+        self.size(rec, ph, rows, cols)?;
+        self.layout.render(&self.rows, rec, ph, up as usize, out)
+    }
+}

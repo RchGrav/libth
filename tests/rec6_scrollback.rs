@@ -56,7 +56,7 @@ fn row_text(state: &State, row: u32) -> String {
     let (cols, _) = state.dims();
     let mut out = String::new();
     for c in 0..cols {
-        let cell = state.cell(0, row, c).unwrap();
+        let cell = state.cell(state.active_buffer(), row, c).unwrap();
         if cell.text.is_empty() {
             out.push(' ');
         } else if let Ok(s) = std::str::from_utf8(&cell.text) {
@@ -68,7 +68,7 @@ fn row_text(state: &State, row: u32) -> String {
 
 #[test]
 fn alternate_screen_with_mouse_reporting_preserves_footer_and_launch_boundary() {
-    let path = temp("alternate.th5");
+    let path = temp("alternate.th6");
     let origin = 1_000_000_000u64;
     let rows = 12u16;
     let cols = 40u16;
@@ -135,26 +135,23 @@ fn alternate_screen_with_mouse_reporting_preserves_footer_and_launch_boundary() 
     let mut sb = SpatialScrollback::default();
     sb.ensure_built(&mut rec, &mut ph).unwrap();
 
-    // 16 lines in an 8-row viewport => 8 evicted rows from the application.
+    // Alternate screen content stays fixed even if the application scrolls.
     assert!(!sb.terminal());
-    assert_eq!(sb.evicted_count(), 8, "expected exactly 8 evicted rows within the launch boundary");
-    assert_eq!(sb.region(), (0, 7), "expected scrolling region 0..=7 preserving 4-row fixed footer");
-
-    // 3. Scroll up to the very beginning of the application's history (scroll_up = 8, and clamped at 99).
+    assert_eq!(sb.evicted_count(), 0);
     let mut view = State::new(u32::from(cols), u32::from(rows)).unwrap();
     sb.fill_viewport(&mut rec, &mut ph, 99, u32::from(rows), u32::from(cols), &mut view).unwrap();
 
-    // Top of viewport shows samples[0] (launch boundary), NEVER "user@host:~$ app"!
-    assert_eq!(row_text(&view, 0), samples[0]);
-    assert_eq!(row_text(&view, 7), samples[7]);
+    assert_eq!(view.active_buffer(), 1);
+    assert_eq!(row_text(&view, 0), samples[8]);
+    assert_eq!(row_text(&view, 7), samples[15]);
     // Fixed input footer (rows 8..11) remains intact while scrolled!
     assert_eq!(row_text(&view, 9), "> Enter a question");
     assert_eq!(row_text(&view, 11), "status: ready");
 
-    // 4. Scroll up by 3 rows: shows samples[5..12] with fixed footer intact.
+    // Wheel deltas leave the entire screen unchanged.
     sb.fill_viewport(&mut rec, &mut ph, 3, u32::from(rows), u32::from(cols), &mut view).unwrap();
-    assert_eq!(row_text(&view, 0), samples[5]);
-    assert_eq!(row_text(&view, 7), samples[12]);
+    assert_eq!(row_text(&view, 0), samples[8]);
+    assert_eq!(row_text(&view, 7), samples[15]);
     assert_eq!(row_text(&view, 9), "> Enter a question");
 
     let _ = fs::remove_file(&path);
@@ -162,7 +159,7 @@ fn alternate_screen_with_mouse_reporting_preserves_footer_and_launch_boundary() 
 
 #[test]
 fn primary_screen_app_scrollback_without_alt_buffer() {
-    let path = temp("primary_app.th5");
+    let path = temp("primary_app.th6");
     let origin = 2_000_000_000u64;
     let rows = 10u16;
     let cols = 40u16;
@@ -206,13 +203,13 @@ fn primary_screen_app_scrollback_without_alt_buffer() {
     sb.ensure_built(&mut rec, &mut ph).unwrap();
 
     // 12 lines in an 8-row primary-screen viewport => 4 evicted rows.
-    assert_eq!(sb.evicted_count(), 4);
-    assert_eq!(sb.region(), (0, 7));
+    assert_eq!(sb.evicted_count(), 0);
+    assert!(!sb.terminal());
 
     let mut view = State::new(u32::from(cols), u32::from(rows)).unwrap();
     sb.fill_viewport(&mut rec, &mut ph, 100, u32::from(rows), u32::from(cols), &mut view).unwrap();
-    assert_eq!(row_text(&view, 0), lines[0]);
-    assert_eq!(row_text(&view, 7), lines[7]);
+    assert_eq!(row_text(&view, 0), lines[4]);
+    assert_eq!(row_text(&view, 7), lines[11]);
     assert_eq!(row_text(&view, 9), "> primary-screen input bar");
 
     let _ = fs::remove_file(&path);
@@ -220,7 +217,7 @@ fn primary_screen_app_scrollback_without_alt_buffer() {
 
 #[test]
 fn zero_history_app_leaves_display_unchanged() {
-    let path = temp("zero_history.th5");
+    let path = temp("zero_history.th6");
     let origin = 3_000_000_000u64;
     let rows = 8u16;
     let cols = 40u16;
@@ -250,13 +247,13 @@ fn zero_history_app_leaves_display_unchanged() {
 
 #[test]
 fn multiple_evictions_in_one_primary_update_survive_seek_and_reopen() {
-    let path = temp("held.th5");
+    let path = temp("held.th6");
     let t = 1_000_000_000;
     let mut file = FileRecorder::create(&path, 5, 16, t, 12).unwrap();
     write_row(&mut file, t, 0, 16, "shell", 1);
     file.recorder().scroll(t, 0, 4, 1).unwrap();
     file.recorder().extra(t, b"\0BM6A\x01\0").unwrap();
-    file.recorder().extra(t, b"\0BM6T\x02").unwrap();
+    file.recorder().extra(t, b"\0BM6T\x40").unwrap();
     let at = t + 250 * BEAT_NS;
     file.recorder().begin_change();
     for label in ["parent", "first", "twice", "twice", "fourth"] {
@@ -276,9 +273,11 @@ fn multiple_evictions_in_one_primary_update_survive_seek_and_reopen() {
             sb.fill_viewport(&mut rec, &mut ph, 99, 5, 16, &mut view).unwrap();
             assert_eq!(sb.evicted_count(), count);
             if count == 4 {
-                for (row, label) in ["first", "twice", "twice", "fourth", "fixed"].iter().enumerate() {
+                for (row, label) in ["first", "twice", "twice", "fourth", ""].iter().enumerate() {
                     assert_eq!(row_text(&view, row as u32), *label);
                 }
+                sb.fill_viewport(&mut rec,&mut ph,0,5,16,&mut view).unwrap();
+                assert_eq!(row_text(&view,4),"fixed");
             }
         }
     };
@@ -290,7 +289,7 @@ fn multiple_evictions_in_one_primary_update_survive_seek_and_reopen() {
 
 #[test]
 fn repeat_uses_cell_time_and_keeps_move_addresses() {
-    let path = temp("weight.th5");
+    let path = temp("weight.th6");
     let t = 1_000_000_000;
     let mut file = FileRecorder::create(&path, 3, 16, t, 12).unwrap();
     write_row(&mut file, t, 0, 12, "aaaaaaaaaaaa", 42);
@@ -311,10 +310,12 @@ fn dense_changes_split_before_the_time_limit_and_reopen() {
     let path = temp("dense");
     let t = 1_000_000_000;
     let mut file = FileRecorder::create(&path, 40, 100, t, 12).unwrap();
+    // Vary the palette too. Repainting only the glyph now fits easily
+    // in one chunk and is covered in rec6_compact.
     for beat in 0..40 {
         let row: Vec<_> = (0..100).map(|x| CellIn {
             text: if beat % 2 == 0 { b"A" } else { b"B" },
-            fg: 10 + x % 17,
+            fg: 10 + (x / 2 + beat as u32) % 17,
             ..Default::default()
         }).collect();
         let r = file.recorder();
@@ -325,7 +326,7 @@ fn dense_changes_split_before_the_time_limit_and_reopen() {
         r.end_change();
         if beat == 0 {
             let body = r.tail().unwrap().body;
-            assert!(body.contains(&246) && body.len() < 9000);
+            assert!(body.contains(&249) && body.len() < 9000);
         }
     }
     file.finish(t + 40 * BEAT_NS).unwrap();
@@ -335,7 +336,7 @@ fn dense_changes_split_before_the_time_limit_and_reopen() {
     for beat in [39, 0, 37, 2] {
         let f = ph.seek(&mut rec, t + beat * BEAT_NS, false).unwrap();
         let cell = f.screens[0].cell(3999);
-        assert_eq!(cell[1], 10 + 99 % 17);
+        assert_eq!(cell[1], 10 + (99 / 2 + beat as u32) % 17);
         assert_eq!(cell[0], if beat % 2 == 0 { 34 } else { 35 });
     }
     fs::remove_file(path).unwrap();
@@ -369,12 +370,12 @@ fn seeded_chunks_are_independent_on_export() {
 
 #[test]
 fn terminal_scrollback_moves_the_prompt_out_of_view() {
-    let path = temp("terminal-prompt.th5");
+    let path = temp("terminal-prompt.th6");
     let t = 1_000_000_000;
     let mut file = FileRecorder::create(&path, 6, 24, t, 12).unwrap();
     // The application redraws the conversation above the prompt. The
     // terminal still owns scrollback, even for a recognized agent.
-    file.recorder().extra(t, b"\0BM6T\x05").unwrap();
+    file.recorder().extra(t, b"\0BM6T\x45").unwrap();
     for (row, line) in ["A", "B", "C", "D", "E", "> prompt"].into_iter().enumerate() {
         write_row(&mut file, t, row as u16, 24, line, 1);
     }
@@ -384,7 +385,7 @@ fn terminal_scrollback_moves_the_prompt_out_of_view() {
     let mouse = scroll + BEAT_NS;
     file.recorder().extra(mouse, b"\0BM6T\x07").unwrap();
     let terminal = mouse + BEAT_NS;
-    file.recorder().extra(terminal, b"\0BM6T\x05").unwrap();
+    file.recorder().extra(terminal, b"\0BM6T\x45").unwrap();
     file.finish(terminal + BEAT_NS).unwrap();
 
     let mut rec = Recording::open(&path).unwrap();
@@ -394,10 +395,10 @@ fn terminal_scrollback_moves_the_prompt_out_of_view() {
     for at in [scroll, mouse, terminal, mouse, scroll] {
         sb.select(Some(at));
         sb.fill_viewport(&mut rec, &mut ph, 1, 6, 24, &mut view).unwrap();
-        assert_eq!(sb.evicted_count(), 1);
+        assert_eq!(sb.evicted_count(), u64::from(at != mouse));
         assert_eq!(sb.terminal(), at != mouse);
-        let last = if at == mouse { "> prompt" } else { "F" };
-        for (row, text) in ["A", "B", "C", "D", "E", last].into_iter().enumerate() {
+        let expected = if at == mouse { ["B","C","D","E","F","> prompt"] } else { ["A","B","C","D","E","F"] };
+        for (row, text) in expected.into_iter().enumerate() {
             assert_eq!(row_text(&view, row as u32), text, "time {at}, row {row}");
         }
         sb.fill_viewport(&mut rec, &mut ph, 0, 6, 24, &mut view).unwrap();
@@ -409,10 +410,10 @@ fn terminal_scrollback_moves_the_prompt_out_of_view() {
 
 #[test]
 fn interior_redraw_does_not_replace_primary_history() {
-    let path = temp("interior.th5");
+    let path = temp("interior.th6");
     let t = 1_000_000_000;
     let mut file = FileRecorder::create(&path, 12, 32, t, 12).unwrap();
-    file.recorder().extra(t, b"\0BM6T\x05").unwrap();
+    file.recorder().extra(t, b"\0BM6T\x45").unwrap();
     let line = |n| format!("line {n:02} scrolling output");
     for y in 0..12 {
         write_row(&mut file, t, y, 32, &line(y), 1);
@@ -431,7 +432,7 @@ fn interior_redraw_does_not_replace_primary_history() {
     let mouse = redraw + BEAT_NS;
     file.recorder().extra(mouse, b"\0BM6T\x07").unwrap();
     let resume = mouse + BEAT_NS;
-    file.recorder().extra(resume, b"\0BM6T\x05").unwrap();
+    file.recorder().extra(resume, b"\0BM6T\x45").unwrap();
     file.recorder().scroll(resume, 0, 11, 1).unwrap();
     file.finish(resume + BEAT_NS).unwrap();
 
@@ -439,18 +440,17 @@ fn interior_redraw_does_not_replace_primary_history() {
     let mut ph = Playhead::default();
     let mut sb = SpatialScrollback::default();
     let mut view = State::new(32, 12).unwrap();
-    let mut history = th::rec::regions::Regions::default();
+    let mut history = th::rec::regions::History::default();
     for at in [scroll, mouse, redraw, resume, redraw, scroll] {
         sb.select(Some(at));
         sb.fill_viewport(&mut rec, &mut ph, 99, 12, 32, &mut view).unwrap();
         if at == mouse {
-            // The same redraw supplies a separate region when the app owns the wheel.
-            assert_eq!(sb.region(), (4, 11));
-            assert_eq!(sb.evicted_count(), 1);
-            assert_eq!(row_text(&view, 4), line(8));
+            assert!(!sb.terminal());
+            assert_eq!(sb.evicted_count(), 0);
+            assert_eq!(row_text(&view, 4), line(9));
             continue;
         }
-        assert!(sb.terminal(), "time {at}, region {:?}", sb.region());
+        assert!(sb.terminal(), "time {at}");
         assert_eq!(sb.evicted_count(), if at == resume { 5 } else { 4 });
         ph.seek(&mut rec, at, false).unwrap();
         history.select(&mut rec, &ph).unwrap();

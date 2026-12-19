@@ -2,7 +2,6 @@
 //! Each completed beat contributes one endpoint and one button state.
 
 use super::{ctrl_is_motion, decode_beat, MouseState, MouseStep};
-use crate::rec::bitmap::OP_BITMAP_GS;
 use crate::rec::moves::{
     OP_BEAT, OP_BEATS, OP_CURSOR, OP_DEFINE, OP_EXTRA, OP_GLYPH, OP_MOUSE, OP_MOVE, OP_ONE,
     OP_PAGE, OP_REPEAT, OP_RESIZE, OP_SCREEN, OP_SCROLL, OP_SCROLL_ROWS, OP_SLICE,
@@ -60,7 +59,7 @@ struct Knot {
     discrete_tau: f64,
 }
 
-/// Precomputed 15-second slice mouse timeline for `O(log K)` random-access evaluation.
+/// Precomputed mouse timeline for a chunk for `O(log K)` random-access evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct MouseSlice {
     init: MouseState,
@@ -162,7 +161,7 @@ impl MouseSlice {
                 }
                 OP_MOUSE => visit(beat, &mut rd)?,
                 OP_ONE => {}
-                OP_DEFINE | OP_EXTRA | OP_BITMAP_GS => {
+                OP_DEFINE | OP_EXTRA => {
                     let n = usize::try_from(rd.var()?).map_err(|_| Error::Corrupt)?;
                     let _ = rd.take(n)?;
                 }

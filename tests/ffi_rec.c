@@ -1,4 +1,4 @@
-/* The C interface of format 5, called from C: record, crash, recover,
+/* The C interface of format 6, called from C: record, crash, recover,
  * play, export, spool mode, and play through calls. tests/ffi_rec.rs
  * compiles and runs this file. */
 #include <stdio.h>

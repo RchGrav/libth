@@ -1,7 +1,7 @@
 //! Optional embedded interactive log filter for `NativePlayer` (`th::search::Search`).
 //!
 //! When compiled with `feature = "log-filter"` (on by default), embeds incremental
-//! outward substring search, per-region spatial history filtering, and `Insert`
+//! outward substring search, terminal history filtering, and `Insert`
 //! FNV-1a Sørensen–Dice word-profile exclusions (`Ctrl-Z` undo, `Enter` sub-beat jump).
 //! When built with `--no-default-features`, compiles to a zero-overhead no-op stub.
 
@@ -37,22 +37,22 @@ mod imp {
     use crate::{Error, Result};
 
     struct PlayerSearchSource {
-        th5_path: Option<PathBuf>,
-        thst_path: Option<PathBuf>,
-        th5_mem: Option<Arc<Vec<u8>>>,
+        th6_path: Option<PathBuf>,
+        runs_path: Option<PathBuf>,
+        th6_mem: Option<Arc<Vec<u8>>>,
     }
 
     impl Source for PlayerSearchSource {
         fn archive(&self) -> Result<File> {
-            match &self.thst_path {
+            match &self.runs_path {
                 Some(p) => File::open(p).map_err(|_| Error::NotFound),
                 None => Err(Error::NotFound),
             }
         }
         fn screens(&self) -> Result<Recording> {
-            if let Some(ref p) = self.th5_path {
+            if let Some(ref p) = self.th6_path {
                 Recording::open(p)
-            } else if let Some(ref bytes) = self.th5_mem {
+            } else if let Some(ref bytes) = self.th6_mem {
                 Recording::from_bytes((**bytes).clone())
             } else {
                 Err(Error::NotFound)
@@ -109,15 +109,15 @@ mod imp {
             _cols: usize,
         ) -> Result<bool> {
             let src = match backing {
-                BackingSource::Files { th5, thst } => PlayerSearchSource {
-                    th5_path: Some(th5.clone()),
-                    thst_path: thst.clone(),
-                    th5_mem: None,
+                BackingSource::Files { th6, runs } => PlayerSearchSource {
+                    th6_path: Some(th6.clone()),
+                    runs_path: runs.clone(),
+                    th6_mem: None,
                 },
-                BackingSource::Memory { th5 } => PlayerSearchSource {
-                    th5_path: None,
-                    thst_path: None,
-                    th5_mem: Some(Arc::clone(th5)),
+                BackingSource::Memory { th6 } => PlayerSearchSource {
+                    th6_path: None,
+                    runs_path: None,
+                    th6_mem: Some(Arc::clone(th6)),
                 },
             };
             let scope = Scope {
@@ -160,6 +160,10 @@ mod imp {
                 }
                 PlayerKey::Enter => {
                     let page = s.page();
+                    // An edit can still be in flight. Never jump using the previous query.
+                    if page.info.generation != self.generation {
+                        return Ok(Some(FilterOutcome::Redraw));
+                    }
                     if let Some((hit, _)) = page.rows.get(page.info.selected) {
                         let target = *hit;
                         self.search = None;
@@ -251,7 +255,7 @@ mod imp {
                 write_overlay_row(state, buf, y, (left, right), "", Color::indexed(253), Color::indexed(235))?;
             }
 
-            let status = if !page.info.done {
+            let status = if !page.info.done || page.info.generation != self.generation {
                 "Searching..."
             } else if page.info.count == 0 {
                 "No matches"

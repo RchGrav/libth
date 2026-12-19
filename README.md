@@ -1,13 +1,13 @@
 # libth
 
-libth is a terminal history library. It records a terminal's screen into an
-archive that plays forward and backward from any moment. It also records a
-shell's text as lines, which reflow to any width. [Backmux](https://github.com/RchGrav/backmux)
-records every terminal with it.
+[Backmux](https://github.com/RchGrav/backmux) uses libth to record and
+replay terminals, stream their screens, and send keyboard, mouse and
+resize events back to a running program. One sequence of terminal moves
+drives forward playback, rewind, search and scrollback.
 
-[SPEC.md](SPEC.md) is the contract: the archive format, the screen state,
-and the C interface. Its amendments, at the end, record each change since
-the specification was written, with the reason and the measurements.
+[SPEC.md](SPEC.md) defines the format, state and interfaces. See
+[PLAYER.md](PLAYER.md) for the HTML player and [STREAMING.md](STREAMING.md)
+for live control.
 
 ## Build
 
@@ -22,25 +22,28 @@ cargo test
 
 `cargo build --release` writes `target/release/libth.a`. The native build
 compiles the Zstandard C library into it, so it needs a C compiler. The
-tests are the conformance suite of SPEC.md, section 19.1.
+tests use Node.js to check browser and native playback against each
+other. The read-only WebAssembly build targets `wasm32-unknown-unknown`.
 
-A WebAssembly build (`--target wasm32-unknown-unknown`) reads archives but
-does not write them. It decodes Zstandard with ruzstd, a Rust decoder, and
-leaves out the writer.
+## Recording and playback
 
-## Archive version
+A `.th6` file starts with `THREC006`. Its `THK6` chunks contain screen
+checkpoints and changes at 16 beats per second. Each chunk spans at most
+four minutes. An idle terminal adds no beats or checkpoints to the file.
+A live recording can have a `.tail` file while its chunk is open and a
+`.closing` file while that chunk is being compressed. The optional
+`.runs` index holds process lifetimes. It contains no terminal content.
 
-The THST archive format is version 5. Readers reject every other version.
-libth does not convert older archives. Screen playback requires THK6 chunks.
-
-## Example
-
-`examples/thst_text.rs` prints the screen of an archive at a moment as
-text, or finds the first moment that shows a given text:
+The terminal view reflows soft-wrapped rows. Full-screen applications
+retain their recorded geometry. An attached prompt moves out of
+view when you scroll back. Color inputs are
+mapped to the 256-color palette.
 
 ```sh
-cargo run --release --example thst_text -- FILE.thst 12.5
-cargo run --release --example thst_text -- FILE.thst --when "build finished"
+cargo run --release --example th -- rec session.th6 -- /bin/sh
+cargo run --release --example th -- play session.th6
+cargo run --release --example th6_text -- session.th6 12.5
+cargo run --release --example th6_text -- session.th6 --when "build finished"
 ```
 
 ## Record a terminal
@@ -58,15 +61,15 @@ format 6. See [SPEC.md](SPEC.md) for the chunk format and mouse layer.
 
 ## Export an offline HTML player
 
-See the [player specification](PLAYER.md) for controls, chapter assembly,
+See the [player guide](PLAYER.md) for controls, chapter assembly,
 interactive history, display geometry, scripting and test coverage.
 
 Run the exporter directly from this checkout. The result plays offline
 and needs no Backmux installation.
 
 ```sh
-cargo run --locked --release --example th -- export session.th5 -o player.html --views all
-cargo run --locked --release --example th -- export session.th5 -o small.html --views terminal --no-filter --no-pointer
+cargo run --locked --release --example th -- export session.th6 -o player.html --views all
+cargo run --locked --release --example th -- export session.th6 -o small.html --views terminal --no-filter --no-pointer
 ```
 
 The default includes Terminal and Classic (4:3). Use `--aspect 16:9`
@@ -96,16 +99,16 @@ followed by a handoff to the viewer.
 Rust callers can set `rec::html::HtmlOptions.views` to
 `VIEW_TERMINAL | VIEW_WIDE`. C callers can pass the equivalent
 `TH_VIEW_TERMINAL | TH_VIEW_WIDE` to `th_play_export_html_views_fd`.
-See [SPEC.md](SPEC.md) A37 and A39 for masks and camera ranges.
+See [PLAYER.md](PLAYER.md) for masks and camera ranges.
 
 ## Chapters and programmable controls
 
 ```sh
-th export intro.th5 --chapter "Introduction" --clip demo.th5 --chapter "Walkthrough" \
+th export intro.th6 --chapter "Introduction" --clip demo.th6 --chapter "Walkthrough" \
   --views terminal,lcd,studio --no-crt -o tour.html
 ```
 
-Each input can have its own sibling `.thst` for reflow and search.
+Each chapter uses its own screen beats for reflow and search.
 The player loads one copy of its code and uses a single clock for all
 chapters. Search operates on the active chapter. The recording carries
 the original Format 6 events. Omit the pointer renderer with

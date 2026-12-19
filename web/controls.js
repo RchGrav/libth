@@ -163,7 +163,7 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
 function thNoSearch() {
     return {
         reset() {},
-        show(s, l, r, a, sm) {
+        show(s, a, sm) {
             s.show(a, sm);
             return s;
         },

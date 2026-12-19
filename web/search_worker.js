@@ -15,7 +15,7 @@ function thFold(text, offsets) {
 function thSearchWorker() {
     const beat = 62500000, decode = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
     const channel = new MessageChannel();
-    let rec, lines, scope, scan, done, bounds, generation = 0, query = '', edge = 0;
+    let rec, scope, scan, done, bounds, generation = 0, query = '', edge = 0;
     let stages = [[]], matches = [], target, examples = [], height = 20;
     let floor=0, scanned=0, scans=0, issue='', requestedLine;
     function profile(text) {
@@ -102,15 +102,23 @@ function thSearchWorker() {
             count: matches.length, examples: examples.length, center: scope.center,
             retained: retained(), scans, prefixChars: Array.from(query.slice(0,floor)).length});
     }
-    function row(y, left = 0, right = Infinity) {
+    function physical(y, end = Infinity) {
         const f = rec.f, cells = f.s[f.active];
         let text = '', wide = false;
         if (y >= f.rows) return '';
-        for (let x = left; x <= right && x < f.cols; x++) {
+        for (let x = 0; x < end && x < f.cols; x++) {
             const i = y*f.cols + x;
-            text += rec.glyphs[cells[0][i]] || (wide ? '' : ' ');
-            wide = (cells[3][i] >> 12 & 3) === 2;
+            const glyph = rec.glyphs[cells[0][i]];
+            text += (cells[3][i]&32 ? '' : glyph) || (wide ? '' : ' ');
+            wide = !!glyph && (cells[3][i] >> 12 & 3) === 2;
         }
+        return text;
+    }
+    function row(y) {
+        if (thWraps(rec.f,y-1)) return '';
+        let text = '';
+        do text += physical(y);
+        while (thWraps(rec.f,y++) && y < rec.f.rows);
         return text.replace(/ +$/, '');
     }
     function* outward(n, pivot) {
@@ -119,32 +127,11 @@ function thSearchWorker() {
             if (pivot + d < n) yield pivot + d;
         }
     }
-    function* logical() {
-        if (!lines) return;
-        const limit = scope.region ? lines.count(scope.place, scope.smooth) : lines.count(scope.end / 1e9, false);
-        let pivot = 0, hi = lines.begun.length;
-        while (pivot < hi) {
-            const mid = (pivot + hi) >>> 1;
-            if (lines.at[lines.begun[mid]] <= scope.center) pivot = mid + 1;
-            else hi = mid;
-        }
-        for (const line of outward(lines.lineEdits.length, pivot)) {
-            let prior;
-            for (const i of lines.lineEdits[line]) {
-                if (i >= limit || lines.at[i] > scope.end) break;
-                if (lines.at[i] < scope.start) continue;
-                const text = lines.content(line, i+1).glyphs.map(g => lines.glyphs[g]).join('');
-                if (!scope.region && prior && !text.startsWith(prior.text)) yield prior;
-                prior = {text, at: lines.at[i], op: i+1, line: line+1, logical: true};
-            }
-            yield prior;
-        }
-    }
     function move(e) {
-        const b = e.offset / beat, slice = Math.floor(b / 240);
+        const b = e.offset / beat, slice = Math.floor(b / 3840);
         if (rec.index !== e.index || rec.slice !== slice || (rec.inside && e.move < 0x80000000) ||
             (e.move >= 0x80000000 && rec.rd.i > e.move - 0x80000000)) rec.enter(e.index, slice);
-        rec.to(b % 240, 0, e.move);
+        rec.to(b % 3840, 0, e.move);
     }
     function* region() {
         rec.show(scope.place, scope.smooth);
@@ -153,30 +140,29 @@ function thSearchWorker() {
         const r = history.hit(scope.region.y, scope.region.x);
         if (!r) return;
         bounds = [r.top,r.left,r.bottom,r.right];
-        for (let line = r.top; line <= r.bottom; line++)
-            yield {at:scope.center, op:Number.MAX_SAFE_INTEGER, line:r.rows.length+line-r.top+1, text:row(line,r.left,r.right), live:true};
-        for (let i = r.rows.length - 1; i >= 0; i--) {
-            const {e,n} = r.rows[i];
-            move(e);
-            const line = e.top+n;
-            yield {at:Math.max(scope.start,e.at),op:e.move,line:i+1,index:e.index,offset:e.offset,
-                text:scope.mouse ? row(line,e.left,e.right) : row(line)};
+        const count=r.rows.length+rec.f.rows;
+        let start=0, text='';
+        for (let i=0;i<count;i++) {
+            const entry=r.rows[i];
+            let wrap;
+            if (entry) {
+                move(entry.e);
+                text+=physical(entry.n,entry.end);
+                wrap=entry.wrap;
+            } else {
+                if (i===r.rows.length) rec.show(scope.place,scope.smooth);
+                const y=i-r.rows.length;
+                text+=physical(y);
+                wrap=thWraps(rec.f,y);
+            }
+            if (wrap && i+1<count) continue;
+            const e=r.rows[start]?.e;
+            const cut=e ? {at:Math.max(scope.start,e.at),op:e.move,index:e.index,offset:e.offset}
+                        : {at:scope.center,op:Number.MAX_SAFE_INTEGER,live:true};
+            yield {...cut,line:start+1,text:text.replace(/ +$/, '')};
+            text='';
+            start=i+1;
         }
-    }
-    function spatial(at) {
-        return rec && (!lines || !lines.place(at/1e9,rec.starts).lines);
-    }
-    // A marker, its title restoration and the matching scroll can
-    // describe one displacement. Equal text alone never merges two rows.
-    function implementsMarker(c,a,b) {
-        if (!a || a.right===65535 || b.right!==65535 || a.move<0x80000000 || b.move<0x80000000 ||
-            ['at','screen','k','top','bottom'].some(k=>a[k]!==b[k])) return false;
-        const rd=new rec.rd.constructor(c.raw,a.move-0x80000000,c.bodyLength);
-        for (let i=0;i<2;i++) {
-            if (rd.byte()!==242) return false;
-            rd.take(rd.var());
-        }
-        return rd.i===b.move-0x80000000 && [233,247].includes(rd.byte());
     }
     function* screens() {
         if (!rec) return;
@@ -189,39 +175,41 @@ function thSearchWorker() {
         let pivot=0;
         while (pivot<windows.length && windows[pivot].t<=scope.center) pivot++;
         for (const i of outward(windows.length,pivot)) {
-            const {start,t,end}=windows[i], c=rec.chunk(start);
-            if (t>=start+c.offsets.length*240*beat) continue;
+            const {start,t:windowStart,end}=windows[i], c=rec.chunk(start);
+            const t=windowStart+Math.floor(Math.max(0,scope.start-windowStart)/beat)*beat;
+            if (t>=end || t>=start+c.offsets.length*3840*beat) continue;
             let before=[];
-            if (t>scope.start && spatial(t-1) && t>rec.starts[0]) {
+            if (t>scope.start && t>rec.starts[0]) {
                 rec.show((t-1)/1e9,false);
                 before=Array.from({length:rec.f.rows},(_,y)=>row(y));
             }
             rec.show(t/1e9,false);
-            c.events ??= thScrollIndex(c.scrollBytes,c.start)
-                .map(ref=>thRegionEvent(c,start,ref,rec.rd.constructor))
-                .filter((e,i,list)=>!implementsMarker(c,list[i-1],e));
+            c.events ??= c.scrolls.map(ref=>({...ref,index:start,at:start+ref.offset}));
             let j=0;
             while (j<c.events.length && c.events[j].at<t) j++;
             for (let time=t;time<end;time+=beat) {
                 const at=Math.max(scope.start,time), last=Math.min(scope.end,time+beat-1);
-                const active=spatial(at)||spatial(last);
-                if (active && !(c.events[j]?.at<=time)) {
+                if (!(c.events[j]?.at<=time)) {
                     rec.show(time/1e9,false);
                     const mark=rec.marks.at(-1), stops=[];
-                    if (rec.index+(rec.slice*240+mark.beat)*beat===time) {
+                    if (rec.index+(rec.slice*3840+mark.beat)*beat===time) {
                         let written=false;
-                        rec.count(mark.pos,(op,n)=>{
+                        rec.count(mark.pos,(op,n,horizontal)=>{
+                            if (horizontal) return;
                             if ([226,227,241,244,238].includes(op)) {
                                 if (written) stops.push(n);
                                 written=false;
                             }
-                            written ||= op<224 || [244,234,245,236].includes(op);
+                            written ||= op<224 || [244,234,236].includes(op);
                         });
                     }
+                    const finalFrame={active:rec.f.active,extra:rec.f.extra};
                     for (const op of stops) {
                         const e={index:start,offset:time-start,move:op};
                         move(e);
-                        const line=rec.f.row, text=row(line);
+                        const line=rec.f.row;
+                        if(thWraps(finalFrame,line-1) || thWraps(finalFrame,line)) continue;
+                        const text=row(line);
                         if (before[line]!==text) {
                             before[line]=text;
                             yield {text,at,op,line,index:start,offset:e.offset};
@@ -230,18 +218,17 @@ function thSearchWorker() {
                 }
                 while (j<c.events.length && c.events[j].at<=time) {
                     const e=c.events[j++];
-                    if (!active || !e.k || e.action) continue;
+                    if (!e.k) continue;
                     move(e);
                     const first=e.k>0?e.top:e.bottom+1+e.k;
                     for (let y=first;y<first+Math.abs(e.k);y++) {
-                        const text=row(y,e.left,e.right);
+                        const text=row(y);
                         if (before[y]!==text) yield {text,at,op:e.move,line:y,index:start,offset:e.offset};
                     }
                     const old=before.slice();
                     for (let y=e.top;y<=e.bottom;y++)
                         before[y]=y+e.k>=e.top && y+e.k<=e.bottom ? old[y+e.k] : '';
                 }
-                if (!active) {before=[];yield null;continue;}
                 rec.show(time/1e9,false);
                 before.length=rec.f.rows;
                 for (let line=0;line<rec.f.rows;line++) {
@@ -256,9 +243,8 @@ function thSearchWorker() {
         }
     }
     function* discover() {
-        if (scope.region) yield* (scope.lines ? logical() : region());
-        else if (spatial(scope.center)) {yield* screens();yield* logical();}
-        else {yield* logical();yield* screens();}
+        if (scope.region) yield* region();
+        else yield* screens();
     }
     let scheduled=false;
     function batch() {
@@ -297,15 +283,15 @@ function thSearchWorker() {
             requestedLine=undefined;
         }
         if (d.source) {
-            const {chunks,block,compressed}=d.source;
+            const {chunks}=d.source;
             if (chunks.length) {
                 const map=new Map(chunks);
                 rec=new (thRecording(fzstd.decompress))([...map.keys()].sort((a,b)=>a-b),k=>decode(map.get(k)));
             }
-            if (block) lines=new (thLines())(compressed?fzstd.decompress(decode(block)):decode(block));
         }
         if (d.scope) {
             scope=d.scope;
+            if (rec) rec.endNs=scope.end;
             if (d.source && !scope.region && scope.center===scope.end) edge=1;
             query=d.query;
             restart();

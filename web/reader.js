@@ -1,21 +1,21 @@
 // Reads Format 6 recordings and plays them forward and backward.
 //
 // This is the same reader as src/rec, for a browser. It has no access to a
-// page: web/player.js draws what it reads. tests/rec5.rs checks it against
+// page: web/player.js draws what it reads. tests/rec6.rs checks it against
 // the Rust reader.
 //
 // thRecording(inflate) gives a class. `inflate` turns one Zstandard frame
 // into its bytes.
 const thRecording = inflate => {
     'use strict';
-    const SLICE = 240, LAYERS = 6, PAGE = 224;
+    const SLICE = 3840, LAYERS = 6, PAGE = 224;
     const BEAT_NS = 62500000, MAX_CELLS = 1 << 22;
     const decode = typeof thChunk === 'undefined' ? require('./chunk.js') : thChunk;
     const mouse = typeof thMouse === 'undefined' ? require('./mouse.js') : thMouse;
     const {Rd, bad, blank, clone, keyframe, skipOp, parseChunk, observable} = decode(inflate, LAYERS, MAX_CELLS);
 
     // Tags of the notes: what a move replaced, kept to step backward. A
-    // note is words on a stack with its tag last. Tags 0 and 1 are a cell
+    // note is a stack of reverse varints with its tag last. Tags 0 and 1 are a cell
     // of that screen.
     const N_CURSOR = 2, N_FLAGS = 3, N_SCREEN = 4, N_BIG = 5;
 
@@ -23,7 +23,8 @@ const thRecording = inflate => {
     // recording's first moment. `fetch(start)` gives the record of the
     // chunk that starts then.
     return class Recording {
-        constructor(starts, fetch) {
+        constructor(starts, fetch, endNs = Infinity) {
+            this.endNs = endNs;
             this.starts = starts;
             this.fetch = fetch;
             this.chunks = new Map();
@@ -110,9 +111,10 @@ const thRecording = inflate => {
                 this.rd = new Rd(c.raw, c.offsets[slice], end);
                 this.f = keyframe(this.rd, full.frame);
             }
-            Object.assign(this, {c, index, slice, glyphs: c.glyphs, pen: [0, 0, 0, 0, 0, 0], page: 0, last: -1});
+            Object.assign(this, {c, index, slice, glyphs: c.glyphs, pen: [0, 0, 0, 0, 0, 0], page: 0, last: -1, xor: false});
             this.mouseSlice = mouse.fromSliceMoves?.(this.f.mouse, Rd, skipOp, c.raw, this.rd.i, end, this, keyframe);
-            this.notes = new Uint32Array(1024);
+            this.notes = new Uint8Array(1024);
+            this.steps = [];
             this.n = 0;
             this.big = [];
             this.done = this.ordinal = 0;
@@ -124,7 +126,7 @@ const thRecording = inflate => {
 
         // Where a beat begins: enough to come back to it.
         mark(beat) {
-            return {beat, pos: this.rd.i, n: this.n, big: this.big.length, pen: this.pen.slice(), page: this.page, last: this.last, total: -1};
+            return {beat, pos: this.rd.i, n: this.n, big: this.big.length, pen: this.pen.slice(), page: this.page, last: this.last, xor: this.xor, total: -1};
         }
 
         damage() {
@@ -133,40 +135,36 @@ const thRecording = inflate => {
         }
 
         note(...words) {
-            if (this.n + words.length > this.notes.length) {
-                const next = new Uint32Array(this.notes.length * 2);
+            if (this.n + words.length * 5 > this.notes.length) {
+                const next = new Uint8Array(this.notes.length * 2);
                 next.set(this.notes);
                 this.notes = next;
             }
-            for (const w of words) this.notes[this.n++] = w;
+            for (let w of words) {
+                this.notes[this.n++] = w & 127;
+                while (w >>>= 7) this.notes[this.n++] = 128 | (w & 127);
+            }
         }
 
-        putBlank() {
-            const f = this.f;
-            if (f.row >= f.rows || f.col >= f.cols) throw bad('write');
-            const i = f.row * f.cols + f.col, layers = f.s[f.active], pen = this.pen;
-            this.note(i, layers[0][i], layers[1][i], layers[2][i], layers[3][i], layers[4][i], layers[5][i], f.active);
-            layers[0][i] = 0;
-            layers[1][i] = 0;
-            layers[2][i] = pen[2];
-            layers[3][i] = 0;
-            layers[4][i] = 0;
-            layers[5][i] = 0;
-            f.col++;
-            this.last = -2;
-            this.rows[f.row] = 1;
+        pop() {
+            let value = 0, b;
+            do {
+                b = this.notes[--this.n];
+                value = 128 * value + (b & 127);
+            } while (b & 128);
+            return value;
         }
 
         put(g) {
             const f = this.f;
             if (f.row >= f.rows || f.col >= f.cols) throw bad('write');
-            // As in src/rec/play.rs: a number past this chunk's code page,
-            // left by the recorder before 4d98304, is drawn as an empty cell.
-            if (g >= this.glyphs.length) g = 0;
             const i = f.row * f.cols + f.col, layers = f.s[f.active], pen = this.pen;
-            this.note(i, layers[0][i], layers[1][i], layers[2][i], layers[3][i], layers[4][i], layers[5][i], f.active);
-            layers[0][i] = g;
-            for (let l = 1; l < LAYERS; l++) layers[l][i] = pen[l];
+            if (!this.xor) throw bad('missing XOR marker');
+            const id = (g ^ layers[0][i]) >>> 0;
+            if (id >= this.glyphs.length) throw bad('glyph');
+            this.note(i, g, pen[1], pen[2], pen[3], pen[4], pen[5], f.active);
+            layers[0][i] = id;
+            for (let l = 1; l < LAYERS; l++) layers[l][i] = (layers[l][i] ^ pen[l]) >>> 0;
             f.col++;
             this.last = g;
             this.rows[f.row] = 1;
@@ -231,8 +229,7 @@ const thRecording = inflate => {
                     this.done += count;
                 }
                 for (let n = count; n > 0; n--) {
-                    if (this.last === -2) this.putBlank();
-                    else this.put(this.last);
+                    this.put(this.last);
                 }
                 break;
             case 235:
@@ -282,33 +279,8 @@ const thRecording = inflate => {
             case 244: // one change begins or ends
                 this.inside = !this.inside;
                 break;
-            case 246: {
-                const bytes = rd.take(rd.var()), data = new Rd(bytes, 0, bytes.length);
-                const stride = Math.ceil(f.cols / 8), mask = data.take(stride * f.rows);
-                const styles = [], cells = [], n = data.var();
-                if (n > f.cols * f.rows) throw bad('bitmap');
-                for (let i = 0; i < n; i++) styles.push(Array.from({length: 5}, () => data.var()));
-                this.big.push({frame: clone(f)});
-                this.note(0, N_BIG);
-                const layers = f.s[f.active];
-                for (let i = 0; i < mask.length; i++) for (let b = 0; b < 8; b++) {
-                    if (!(mask[i] & (1 << b))) continue;
-                    const x = (i % stride) * 8 + b, y = Math.floor(i / stride);
-                    if (x >= f.cols) throw bad('bitmap');
-                    cells.push(y * f.cols + x);
-                }
-                for (const i of cells) layers[0][i] = data.var();
-                for (const i of cells) {
-                    const style = styles[data.var()];
-                    if (!style || layers[0][i] >= this.glyphs.length) throw bad('bitmap');
-                    for (let l = 1; l < 6; l++) layers[l][i] = style[l - 1];
-                }
-                if (data.i !== data.end) throw bad('bitmap');
-                this.all = true;
-                break;
-            }
-            case 245: // Format 6 normalized blank cell preserving pen fg/attr
-                this.putBlank();
+            case 249:
+                this.xor = true;
                 break;
             case 248:
                 this.big.push({mouse: mouse.cloneState(f.mouse)});
@@ -328,7 +300,7 @@ const thRecording = inflate => {
             while (rd.i < rd.end) {
                 const op = rd.byte();
                 if (op === 224 || op === 225 || op === 243) break;
-                if (!inside && visit) visit(op, ordinal++);
+                if (!inside && visit) visit(op, ordinal++, op === 226 && rd.b[rd.i] === 0);
                 if (op === 244) {
                     inside = !inside;
                     if (inside) n++;
@@ -347,17 +319,18 @@ const thRecording = inflate => {
             while (this.n > mark.n) {
                 const f = this.f, tag = notes[--this.n];
                 if (tag < 2) {
-                    const i = notes[this.n - 7], layers = f.s[tag];
-                    for (let l = 0; l < LAYERS; l++) layers[l][i] = notes[this.n - 6 + l];
-                    this.n -= 7;
+                    const layers = f.s[tag], cell = this.saved ??= [];
+                    for (let l = LAYERS; l-- > 0;) cell[l] = this.pop();
+                    const i = this.pop();
+                    for (let l = 0; l < LAYERS; l++) layers[l][i] = (layers[l][i] ^ cell[l]) >>> 0;
                     // The write began where the cell is, and moved the cursor on.
                     f.row = Math.floor(i / f.cols);
                     f.col = i % f.cols;
                     this.rows[f.row] = 1;
                     if (tag !== f.active) this.all = true;
                 } else if (tag === N_CURSOR) {
-                    f.col = notes[--this.n];
-                    f.row = notes[--this.n];
+                    f.col = this.pop();
+                    f.row = this.pop();
                 } else if (tag === N_FLAGS) f.flags = notes[--this.n];
                 else if (tag === N_SCREEN) {
                     f.active = notes[--this.n];
@@ -376,8 +349,10 @@ const thRecording = inflate => {
                     else f.extra = was.extra;
                 }
             }
+            if (!mark.ordinal) this.steps.length = 0;
             this.rd.i = mark.pos;
-            Object.assign(this, {pen: mark.pen.slice(), page: mark.page, last: mark.last, done: 0, ordinal: 0, partial: false, inside: false});
+            Object.assign(this, {pen: mark.pen.slice(), page: mark.page, last: mark.last, xor: mark.xor,
+                done: mark.done || 0, ordinal: mark.ordinal || 0, partial: false, inside: false});
         }
 
         // Brings the slice to a beat: every move of the beats before it,
@@ -387,7 +362,7 @@ const thRecording = inflate => {
         to(beat, part, exact) {
             const marks = this.marks;
             const byte = exact >= 0x80000000 ? exact - 0x80000000 : -1;
-            if (this.partial) this.rewind(marks[marks.length - 1]);
+            if (this.partial || (byte < 0 ? this.inside : this.rd.i > byte)) this.rewind(marks.at(-1));
             if (marks[marks.length - 1].beat > beat) {
                 while (marks.length > 1 && marks[marks.length - 1].beat > beat) marks.pop();
                 this.rewind(marks[marks.length - 1]);
@@ -403,7 +378,11 @@ const thRecording = inflate => {
                     const want = exact ?? Math.floor(part * top.total);
                     if (exact === undefined) this.limit = want;
                     const done = () => exact === undefined ? this.done : this.ordinal;
-                    if (done() > want) this.rewind(top);
+                    if (done() > want) {
+                        const key = exact === undefined ? 'done' : 'ordinal';
+                        while (this.steps.length && this.steps.at(-1)[key] > want) this.steps.pop();
+                        this.rewind(this.steps.at(-1) || top);
+                    }
                     if (done() >= want) return;
                 }
                 if (rd.i >= rd.end) return;
@@ -414,6 +393,7 @@ const thRecording = inflate => {
                         rd.i = at;
                         return;
                     }
+                    this.steps.length = 0;
                     marks.push(this.mark(next));
                     this.done = this.ordinal = 0;
                     this.inside = false;
@@ -426,6 +406,9 @@ const thRecording = inflate => {
                         if (observable(op) && op !== 234) this.done++;
                     }
                     this.apply(op);
+                    // Bound replay work when scrubbing dense output within one beat.
+                    if (!(this.ordinal % 64) && !this.inside && !this.partial && this.steps.length < 1024)
+                        this.steps.push({...this.mark(top.beat), done: this.done, ordinal: this.ordinal});
                 }
             }
         }
@@ -434,9 +417,13 @@ const thRecording = inflate => {
         // `this.f`. `smooth`: inside a beat, show the part of the beat's
         // moves that the time has reached; without it, the whole beat.
         show(seconds, smooth) {
-            const now = Math.max(0, seconds) * 1e9;
+            const now = Math.round(Math.max(0, seconds) * 1e9);
             let index = this.starts[0], slice = 0, beat = -1, part = 1;
-            for (const start of this.starts) if (start <= now) index = start;
+            let end = this.endNs;
+            for (const start of this.starts) {
+                if (start > now) { end = Math.min(end, start); break; }
+                index = start;
+            }
             if (index <= now) {
                 const beats = (now - index) / BEAT_NS, whole = Math.floor(beats);
                 const slices = this.chunk(index).offsets.length;
@@ -447,7 +434,9 @@ const thRecording = inflate => {
                     beat = SLICE;
                 } else {
                     beat = whole % SLICE;
-                    part = smooth ? beats - whole : 1;
+                    // A run or chunk can finish before its last beat ends.
+                    const begin = index + whole * BEAT_NS;
+                    if (smooth && now < end) part = (now - begin) / Math.min(BEAT_NS, end - begin);
                 }
             }
             if (index !== this.index || slice !== this.slice) this.enter(index, slice);
@@ -464,7 +453,7 @@ const thRecording = inflate => {
             for (const start of this.starts) if (start <= now) index = start;
             if (now < index) return mouse.emptySample();
             const slices = this.chunk(index).offsets.length;
-            const beat = Math.min(Math.floor((now - index) / BEAT_NS), 16 * SLICE - 1);
+            const beat = Math.min(Math.floor((now - index) / BEAT_NS), SLICE - 1);
             const slice = Math.min(Math.floor(beat / SLICE), slices - 1);
             if (index !== this.index || slice !== this.slice) this.enter(index, slice);
             return this.mouseSlice.atTime(sec, index + slice * SLICE * BEAT_NS);

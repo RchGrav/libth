@@ -1,5 +1,5 @@
 pub type Profile = Vec<u32>;
-/// Distinct terms from a recorded row, hashed as in SPEC A29.
+/// Distinct terms from a recorded row.
 pub fn profile(s: &str) -> Profile {
     let mut p = Vec::new();
     for t in s

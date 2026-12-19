@@ -16,8 +16,12 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install Clippy and the Rust WebAssembly target
         run: rustup component add clippy && rustup target add wasm32-unknown-unknown
-      - name: Conformance tests (SPEC.md, section 19.1)
+      - name: Native and browser replay tests
         run: cargo test --locked
+      - name: Two-way recording with real terminals
+        run: |
+          cargo build --locked --example th
+          python3 tests/stream_pty.py target/debug/examples/th
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: WebAssembly build (reading only)

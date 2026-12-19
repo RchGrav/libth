@@ -1,11 +1,11 @@
-//! §5.1: every integer little-endian, no padding, a blob is a u32 length and
-//! its bytes. §18.1: integers go through `to_le_bytes` and `from_le_bytes`,
+//! every integer little-endian, no padding, a blob is a u32 length and
+//! its bytes. integers go through `to_le_bytes` and `from_le_bytes`,
 //! never through a cast of a struct, so the bytes are the same on every
 //! machine.
 
 use crate::{Error, Result};
 
-/// Reads archive bytes. They are untrusted (§16): running out of bytes is
+/// Reads archive bytes. They are untrusted: running out of bytes is
 /// `Corrupt`, never a panic.
 pub struct Reader<'a> {
     buf: &'a [u8],
@@ -118,7 +118,7 @@ pub fn put_i32(out: &mut Vec<u8>, v: i32) {
 }
 
 /// Values are bounded far below 4 GiB by the checks on what goes into a
-/// state (§16.3), so the length always fits.
+/// state, so the length always fits.
 pub fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) {
     put_u32(out, bytes.len() as u32);
     out.extend_from_slice(bytes);

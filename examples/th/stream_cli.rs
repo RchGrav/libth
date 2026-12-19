@@ -8,12 +8,12 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use crate::send::{Queue, Socket};
 
 use th::rec::mouse::MouseStep;
 use th::rec::stream::{
-    decode_packet, encode_packet, ClientHello, InputEvent, MouseLink, StreamClient, StreamPacket,
-    TerminalRenderer, STREAM_MAGIC,
+    decode_packet, ClientHello, InputEvent, MouseLink, StreamClient, StreamPacket,
+    TerminalRenderer,
 };
 
 use crate::pty;
@@ -22,7 +22,7 @@ const USAGE: &str = "usage: th attach [options] <UNIX_PATH | HOST:PORT>
 
 Attaches your terminal to a live Format 6 (THSTRM06) stream with input backchannel.
   --readonly          Observe stream without sending keyboard/mouse/resize control
-  --save FILE.th5     Archive sealed Format 6 chunks locally while watching
+  --save FILE.th6     Archive sealed Format 6 chunks locally while watching
   --cat               Print final screen lines to stdout when the stream ends";
 
 enum Conn {
@@ -44,22 +44,25 @@ impl Conn {
             Ok(Self::Tcp(s))
         }
     }
-    fn fd(&self) -> i32 {
-        match self {
-            Self::Unix(s) => s.as_raw_fd(),
-            Self::Tcp(s) => s.as_raw_fd(),
-        }
-    }
     fn read_nb(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Unix(s) => s.read(buf),
             Self::Tcp(s) => s.read(buf),
         }
     }
-    fn write_all_nb(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+}
+
+impl Socket for Conn {
+    fn fd(&self) -> i32 {
         match self {
-            Self::Unix(s) => s.write_all(bytes),
-            Self::Tcp(s) => s.write_all(bytes),
+            Self::Unix(s) => s.as_raw_fd(),
+            Self::Tcp(s) => s.as_raw_fd(),
+        }
+    }
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(bytes),
+            Self::Tcp(s) => s.write(bytes),
         }
     }
 }
@@ -85,17 +88,10 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     }
     let addr = addr.ok_or(USAGE)?;
     let mut conn = Conn::connect(&addr)?;
+    let mut winch = crate::winch::Watch::open()?;
     let (rows, cols) = pty::size().unwrap_or((24, 80));
-
-    let mut hello = Vec::from(STREAM_MAGIC);
-    hello.extend_from_slice(
-        &encode_packet(
-            &StreamPacket::ClientHello(ClientHello { want_bootstrap: true, readonly, rows, cols }),
-            None,
-        )
-        .map_err(|e| format!("{e:?}"))?,
-    );
-    conn.write_all_nb(&hello).map_err(|e| format!("handshake failed: {e}"))?;
+    let mut tx = Queue::default();
+    tx.greet(&mut conn, &StreamPacket::ClientHello(ClientHello { want_bootstrap: true, readonly, rows, cols }))?;
 
     let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
     let _raw = pty::Raw::enter();
@@ -118,24 +114,26 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut renderer = TerminalRenderer::new();
     let mut rx = Vec::with_capacity(65536);
     let mut buf = [0u8; 32768];
-    let mut exit_code = 0;
 
     loop {
         let mut pfds = [
-            libc::pollfd { fd: conn.fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: if is_tty && !readonly { 0 } else { -1 }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: conn.fd(), events: tx.interest(), revents: 0 },
+            libc::pollfd { fd: if is_tty { 0 } else { -1 }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: winch.fd(), events: libc::POLLIN, revents: 0 },
         ];
-        unsafe { libc::poll(pfds.as_mut_ptr(), 2, 250) };
-
-        if !readonly && pty::RESIZED.swap(false, Ordering::Relaxed) {
-            if let Some((r, c)) = pty::size() {
-                if let Ok(p) = encode_packet(&StreamPacket::Input(InputEvent::Resize { rows: r, cols: c }), None) {
-                    let _ = conn.write_all_nb(&p);
+        crate::winch::wait(&mut pfds, -1)?;
+        if pfds[0].revents & libc::POLLOUT != 0 { tx.flush(&mut conn)?; }
+        if pfds[2].revents != 0 {
+            winch.drain();
+            if let Some((rows, cols)) = pty::size() {
+                if !readonly {
+                    tx.send(&mut conn, &StreamPacket::Input(InputEvent::Resize { rows, cols }))?;
                 }
                 renderer = TerminalRenderer::new();
             }
         }
 
+        if pfds[1].revents & (libc::POLLHUP | libc::POLLERR) != 0 { break; }
         if pfds[1].revents & libc::POLLIN != 0 {
             let n = pty::read(0, &mut buf);
             if n > 0 {
@@ -144,11 +142,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 if slice.contains(&0x1d) {
                     break;
                 }
-                for ev in parse_backchannel_events(slice, &mut mouse_link) {
-                    if let Ok(p) = encode_packet(&StreamPacket::Input(ev), None) {
-                        if conn.write_all_nb(&p).is_err() {
-                            return Ok(exit_code);
-                        }
+                if !readonly {
+                    for ev in parse_backchannel_events(slice, &mut mouse_link) {
+                        tx.send(&mut conn, &StreamPacket::Input(ev))?;
                     }
                 }
             }
@@ -156,28 +152,21 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 
         if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match conn.read_nb(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => return Err("disconnected before the end of the stream".into()),
                 Ok(n) => rx.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
+                Err(e) => return Err(e.to_string()),
             }
             let mut updated = false;
             loop {
-                if rx.starts_with(STREAM_MAGIC) {
-                    rx.drain(..8);
-                } else if !rx.is_empty() && STREAM_MAGIC.starts_with(&rx) {
-                    break;
-                }
                 match decode_packet(&rx) {
                     Ok((pkt, used)) => {
                         rx.drain(..used);
-                        if let StreamPacket::End { exit_code: code, .. } = pkt {
-                            exit_code = code;
-                            let _ = client.apply(pkt);
-                            if cat_end {
-                                dump_client_plain(&client);
-                            }
-                            return Ok(exit_code);
+                        // Glyph IDs are local to the checkpoint chain. A new table can
+                        // assign the same numeric ID to completely different text.
+                        if matches!(pkt, StreamPacket::Bootstrap(_)
+                            | StreamPacket::TailDelta { offset: 0, .. }) {
+                            renderer.invalidate();
                         }
                         client.apply(pkt).map_err(|e| format!("stream decode error: {e:?}"))?;
                         if !archive_armed {
@@ -188,6 +177,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                                 archive_armed = true;
                             }
                         }
+                        if client.ended().is_some() { break; }
                         updated = true;
                     }
                     Err(th::Error::Eof) => break,
@@ -199,12 +189,16 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 renderer.render_frame(client.frame(), client.glyphs(), &mut out);
                 pty::write_all(1, &out);
             }
+            // A final tail delta, seal and End can arrive in the same read.
+            if client.ended().is_some() { break; }
         }
     }
+    drop(_guard);
+    drop(_raw);
     if cat_end {
         dump_client_plain(&client);
     }
-    Ok(exit_code)
+    Ok(client.ended().map_or(0, |(_, code)| code))
 }
 
 fn dump_client_plain(client: &StreamClient) {

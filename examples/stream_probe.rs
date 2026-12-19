@@ -5,6 +5,7 @@
 //! keyboard, mouse, and resize events over the backchannel, waits for a substring on the
 //! remote screen, and prints the reconstructed live screen.
 
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use th::rec::stream::{
 };
 
 const USAGE: &str = "usage: stream_probe <SOCKET> [--send TEXT] [--click COL,ROW] [--wheel-up COL,ROW]
-                    [--resize COLS,ROWS] [--wait SUBSTR] [--timeout-ms MS] [--save FILE.th5]";
+                    [--resize COLS,ROWS] [--wait SUBSTR] [--timeout-ms MS] [--save FILE.th6]";
 
 fn main() {
     if let Err(e) = run() {
@@ -121,9 +122,10 @@ fn run() -> Result<(), String> {
     let mut stream = UnixStream::connect(&sock_path)
         .map_err(|e| format!("connect {sock_path}: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
+        .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1))))
         .map_err(|e| e.to_string())?;
 
+    stream.write_all(th::rec::stream::STREAM_MAGIC).map_err(|e| e.to_string())?;
     write_packet(
         &mut stream,
         &StreamPacket::ClientHello(ClientHello {
@@ -166,6 +168,9 @@ fn run() -> Result<(), String> {
             }
             break;
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .map_err(|e| e.to_string())?;
         match read_packet(&mut stream) {
             Ok(pkt) => {
                 client.apply(pkt).map_err(|e| format!("apply: {e:?}"))?;
@@ -173,16 +178,16 @@ fn run() -> Result<(), String> {
                     break;
                 }
             }
-            Err(th::Error::Io) => {
-                if wait_substr.is_none() {
-                    break;
-                }
-            }
-            Err(th::Error::Eof) => break,
+            Err(th::Error::Io | th::Error::Eof) => break,
             Err(e) => return Err(format!("read packet: {e:?}")),
         }
     }
 
+    if let Some(want) = wait_substr {
+        if !screen_text(&client).contains(&want) {
+            return Err(format!("stream ended or timed out waiting for `{want}`\n{}", screen_text(&client)));
+        }
+    }
     let f = client.frame();
     let caps = client.hello().map_or(0, |h| h.capabilities);
     println!("# {}x{} caps=0x{:x}", f.cols, f.rows, caps);

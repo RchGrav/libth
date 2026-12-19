@@ -10,11 +10,12 @@ pub(super) fn dictionary(record: &[u8]) -> Result<Vec<u8>> {
     let head = LeadIn::parse(record)?;
     let data = record.get(LEAD_IN..head.len()).ok_or(Error::Corrupt)?;
     let mut seed = match head.codec {
-        0 if data.len() == head.raw_len => data.to_vec(),
+        0 if data.len() == head.raw_len => data[..data.len().min(32768)].to_vec(),
         1 => super::chunk::decompress(data, head.raw_len)?,
         _ => return Err(Error::Corrupt),
     };
     seed.truncate(32768);
+    seed.shrink_to_fit();
     Ok(seed)
 }
 
@@ -44,10 +45,10 @@ pub(super) fn pack(record: &[u8], level: i32, seed: &mut Vec<u8>) -> Result<Vec<
         *seed = dictionary(record)?;
     } else if head.codec == 0 {
         let raw = record.get(LEAD_IN..head.len()).ok_or(Error::Corrupt)?;
-        let mut data = Vec::with_capacity(zstd_safe::compress_bound(raw.len()));
-        zstd_safe::CCtx::create().compress_using_dict(&mut data, raw, seed, level).map_err(|_| Error::Io)?;
-        if data.len() + LEAD_IN < independent.len() {
-            return Ok(replace(record, SEEDED, &data));
+        if let Some(data) = crate::zstd_native::compress_with_seed(raw, level, seed)? {
+            if data.len() + LEAD_IN < independent.len() {
+                return Ok(replace(record, SEEDED, &data));
+            }
         }
     }
     Ok(independent)
@@ -64,9 +65,14 @@ pub(super) fn expand(record: &[u8], seed: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn decode(data: &[u8], seed: &[u8], len: usize) -> Result<Vec<u8>> {
+    if zstd_safe::find_frame_compressed_size(data).map_err(|_| Error::Corrupt)? != data.len()
+        || zstd_safe::get_frame_content_size(data).map_err(|_| Error::Corrupt)? != Some(len as u64)
+    {
+        return Err(Error::Corrupt);
+    }
     let mut out = Vec::with_capacity(len);
     let mut ctx = zstd_safe::DCtx::create();
-    ctx.set_parameter(zstd_safe::DParameter::WindowLogMax(crate::component::WINDOW_LOG_MAX)).map_err(|_| Error::Corrupt)?;
+    ctx.set_parameter(zstd_safe::DParameter::WindowLogMax(crate::WINDOW_LOG_MAX)).map_err(|_| Error::Corrupt)?;
     ctx.decompress_using_dict(&mut out, data, seed).map_err(|_| Error::Corrupt)?;
     Ok(out)
 }
@@ -75,7 +81,7 @@ fn decode(data: &[u8], seed: &[u8], len: usize) -> Result<Vec<u8>> {
 fn decode(data: &[u8], seed: &[u8], len: usize) -> Result<Vec<u8>> {
     use ruzstd::decoding::{Dictionary, StreamingDecoder};
     use std::io::Read;
-    let mut reader = StreamingDecoder::new_with_max_window_size(data, 1 << crate::component::WINDOW_LOG_MAX)
+    let mut reader = StreamingDecoder::new_with_max_window_size(data, 1 << crate::WINDOW_LOG_MAX)
         .map_err(|_| Error::Corrupt)?;
     let dict = Dictionary {
         id: 1, fse: Default::default(), huf: Default::default(),

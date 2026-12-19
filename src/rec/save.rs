@@ -49,9 +49,9 @@ pub struct FileRecorder {
 
 impl FileRecorder {
     /// Starts a new recording. `level`: the Zstandard level for a closed
-    /// chunk. A chunk closes once in four minutes and is compressed on
-    /// its own thread, so a high level costs the recording nothing.
+    /// chunk. A worker compresses each closed chunk.
     pub fn create(path: &Path, rows: u16, cols: u16, origin_ns: u64, level: i32) -> Result<FileRecorder> {
+        if !super::frame::valid_size(rows, cols) { return Err(Error::InvalidArg); }
         let mut main = io(private().write(true).create(true).truncate(true).open(path))?;
         io(main.write_all(FILE_MAGIC))?;
         io(main.write_all(&origin_ns.to_le_bytes()))?;
@@ -67,6 +67,7 @@ impl FileRecorder {
     /// The new part starts at `now_ns`, or where the old part ends if that
     /// is later, and its chunks sit on a four-minute grid from there.
     pub fn append(path: &Path, rows: u16, cols: u16, now_ns: u64, level: i32) -> Result<FileRecorder> {
+        if !super::frame::valid_size(rows, cols) { return Err(Error::InvalidArg); }
         if !path.exists() {
             return FileRecorder::create(path, rows, cols, now_ns, level);
         }
@@ -116,6 +117,7 @@ impl FileRecorder {
     /// host deletes it when the other machine has it. `finish` adds the
     /// last chunk and `NAME.end`, the end time (8 bytes, little endian).
     pub fn spool(path: &Path, rows: u16, cols: u16, origin_ns: u64) -> Result<FileRecorder> {
+        if !super::frame::valid_size(rows, cols) { return Err(Error::InvalidArg); }
         let mut main = io(private().write(true).create(true).truncate(true).open(path))?;
         io(main.write_all(FILE_MAGIC))?;
         io(main.write_all(&origin_ns.to_le_bytes()))?;
@@ -203,6 +205,7 @@ impl FileRecorder {
             self.busy = true;
         }
         if let Some(t) = self.rec.tail() {
+            if t.body.len() > super::chunk::MAX_RAW { return Err(Error::BudgetExceeded); }
             if self.tail.as_ref().map(|x| x.0) != Some(t.start_ns) {
                 let mut f = io(private().write(true).create(true).truncate(true).open(beside(&self.path, ".tail")))?;
                 let mut head = Vec::with_capacity(TAIL_HEADER);
@@ -262,13 +265,16 @@ fn put_whole(path: &Path, bytes: &[u8]) -> Result<()> {
 /// short at the very end is dropped. True when there was something to do.
 pub fn recover(path: &Path, level: i32) -> Result<bool> {
     let (closing_path, tail_path) = (beside(path, ".closing"), beside(path, ".tail"));
-    let (closing, tail) = (fs::read(&closing_path).ok(), fs::read(&tail_path).ok());
+    let (closing, tail) = (super::file::sidecar(&closing_path)?, super::file::sidecar(&tail_path)?);
     if closing.is_none() && tail.is_none() {
         return Ok(false);
     }
     let mut src = Src::File(io(OpenOptions::new().read(true).write(true).open(path))?);
     let Scan { mut entries, end, .. } = super::file_index::scan_for_append(&mut src)?;
-    if let Some(record) = &closing { super::file_index::check_chunk(record)?; }
+    if let Some(record) = &closing {
+        super::file_index::check_chunk(record)?;
+        if record.len() >= super::chunk::LEAD_IN { LeadIn::parse(record)?; }
+    }
     let chunks = live(&mut src, &entries, closing.as_deref(), tail.as_deref());
     let mut seed = if entries.is_empty() {
         Vec::new()

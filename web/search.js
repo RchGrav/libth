@@ -23,9 +23,9 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         delete root.dataset.searchIssue;
     }
     function scope() {
-        const {at,start,end,place,smooth}=state();
+        const {at,start,end,smooth}=state();
         return {center:Math.round(at*1e9),start:Math.round(start*1e9),end:Math.round(end*1e9),
-            region,place:place.at,lines:place.lines,smooth,mouse:root.dataset.mouseReporting==='on'};
+            region,place:at,smooth,mouse:root.dataset.mouseReporting==='on'};
     }
     function send(data) {
         worker.postMessage({...data,height,generation:++generation,query:thFold(query)});
@@ -49,9 +49,8 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             };
             const selector=root.querySelector('[data-th-seg]')?'[data-th-seg="'+segment+'"]':'';
             const chunks=Array.from(root.querySelectorAll('[data-th-chunk]'+selector),b=>[Number(b.dataset.thChunk),b.textContent]);
-            const lb=root.querySelector('[data-th-lines]'+selector);
             height=Math.max(1,state().f.rows-1);
-            send({scope:scope(),source:{chunks,block:lb?.textContent,compressed:lb?.dataset.thLines==='zstd'}});
+            send({scope:scope(),source:{chunks}});
         }
         open=true;
         button.lastChild.data='Close search';
@@ -115,22 +114,13 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         jump(playTime(r));
     }
     function playTime(r) {
-        const {lines,rec}=state(), length=62500000;
-        let beat, fraction;
-        if (r.logical) {
-            beat=lines.beat(r.at);
-            const start=lines.count(beat/1e9,true), end=lines.count(beat/1e9,false);
-            fraction=(r.op-start)/Math.max(1,end-start);
-        } else if (r.index!==undefined) {
-            const b=r.offset/length;
-            beat=r.index+r.offset;
-            rec.enter(r.index,Math.floor(b/240));
-            rec.to(b%240,0,r.op);
-            fraction=rec.done/Math.max(1,rec.count(rec.marks.at(-1).pos));
-        } else return r.at/1e9;
-        const span=lines?.spans.findLast(s=>s[0]<=r.at);
-        const a=Math.max(beat,span?.[0]??0),b=Math.min(beat+length,span?.[1]??Infinity);
-        return (a<b?Math.min(b-1,a+Math.ceil((b-a)*fraction)):r.at)/1e9;
+        if (r.index===undefined) return r.at/1e9;
+        const {rec}=state(), length=62500000;
+        const b=r.offset/length, beat=r.index+r.offset;
+        rec.enter(r.index,Math.floor(b/3840));
+        rec.to(b%3840,0,r.op);
+        const fraction=rec.done/Math.max(1,rec.count(rec.marks.at(-1).pos));
+        return (beat+Math.min(length-1,Math.ceil(length*fraction)))/1e9;
     }
     function action(c) {
         if (c.action==='search-open') begin(c.row===undefined?null:{y:c.row,x:c.col||0});
@@ -171,20 +161,22 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             e.preventDefault();e.stopImmediatePropagation();
         }
     },true);
-    function show(src,lines,rec,at,smooth) {
-        if (!exact) {src.show(at,smooth);return src;}
-        if (exact.logical) {
-            const anchor=lines.anchor;
-            lines.anchor=null;
-            lines.f=lines.layout(exact.op);
-            lines.anchor=anchor;
-            lines.shown=-1;lines.all=true;
-            return lines;
-        }
+    function show(rec,at,smooth) {
+        if (!exact) {rec.show(at,smooth);return rec;}
         if (exact.index!==undefined) {
             const b=exact.offset/62500000;
-            rec.enter(exact.index,Math.floor(b/240));
-            rec.to(b%240,0,exact.op);
+            rec.enter(exact.index,Math.floor(b/3840));
+            rec.to(b%3840,0,exact.op);
+            // A pre-scroll cut shows the match on the first row. Include
+            // preceding output without changing the viewer's wheel offset.
+            const scroll=rec.chunk(exact.index).scrolls.find(e=>e.offset===exact.offset &&
+                e.move===exact.op && !e.screen && !e.top && e.k>0);
+            if(scroll) {
+                const up=Math.min(Math.floor(rec.f.rows/2),rec.f.rows-scroll.k);
+                const context=thHistory(rec);
+                context.select(false);
+                if(up>0 && context.wheel(0,0,up)) return context.view();
+            }
         } else if (exact.live) rec.show(at,smooth);
         else rec.show(exact.time/1e9,false);
         return rec;
@@ -194,7 +186,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         const now=scope();
         if (region && !exact && page?.done && page.generation===generation && page.center!==now.center)
             send({scope:now});
-        const absent=region && !now.lines && !page?.bounds;
+        const absent=region && !page?.bounds;
         const f={...src.f,s:src.f.s.slice(),flags:0}, glyphs=src.glyphs.slice();
         const cells=f.s[f.active]=f.s[f.active].map(a=>a.slice());
         const [top,left,bottom,right]=box=page?.bounds||[absent?f.rows-1:0,0,f.rows-1,f.cols-1];
@@ -242,7 +234,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
                 if (!zone) d.setMinutes(d.getMinutes()-d.getTimezoneOffset());
                 label+=(zone===2?t.toFixed(3)+'s':d.toISOString().slice(stamp===1?11:0,19).replace('T',' '))+' ';
             }
-            if (source) label+=r.logical?'Line ':'Screen ';
+            if (source) label+='Screen ';
             mapping[y]=r;
             fill(y,selected);
             y=write(y,label+r.text,r,selected)+1;
@@ -266,7 +258,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         root.dataset.retained=String(page?.retained||0);
         root.dataset.scans=String(page?.scans||0);
         root.dataset.prefixChars=String(page?.prefixChars||0);
-        return {f,glyphs,logical:src===state().lines,all:true,rows:new Uint8Array(f.rows)};
+        return {f,glyphs,all:true,rows:new Uint8Array(f.rows)};
     }
     return {reset,show,paint,action,exact:()=>exact,resume:()=>{exact=null;}};
 }

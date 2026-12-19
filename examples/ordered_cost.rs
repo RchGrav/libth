@@ -48,7 +48,7 @@ fn measure(case: &str, ordered: bool) -> (usize, usize, usize, usize, usize, u64
     let mut host = StreamHost::new(0, "test");
     let mut sub = Subscriber::new();
     let mut link = Link::default();
-    let path = std::env::temp_dir().join(format!("th-cost-{}-{case}.th5", std::process::id()));
+    let path = std::env::temp_dir().join(format!("th-cost-{}-{case}.th6", std::process::id()));
     assert!(!path.exists());
     link.rx.enable_archive(&path, 0, 12).unwrap();
     link.send(host.hello(&rec));

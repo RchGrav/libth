@@ -3,11 +3,10 @@
 use super::Hit;
 use crate::{
     io::{FileStorage, Storage},
-    played::Cut,
     reader::Reader,
-    rec::viewport::Viewport,
+    rec::{regions::History, viewport::Viewport},
     state::State,
-    Error, Result, BEAT_NS,
+    Error, Result,
 };
 use std::path::Path;
 
@@ -17,8 +16,7 @@ pub struct Landing {
 }
 
 impl Hit {
-    /// Reconstruct this occurrence from its source archive. Logical text
-    /// reflows at the requested size. Screens keep their recorded geometry.
+    /// Reconstruct the exact recorded screen at this occurrence.
     pub fn reconstruct(self, path: &Path, cols: u32, rows: u32) -> Result<Landing> {
         self.reconstruct_from(&path.to_owned(), cols, rows)
     }
@@ -43,27 +41,13 @@ impl Hit {
         self.land(source, cols, rows, Some(run))
     }
 
-    /// Validate the stored run, line and edit order before using a saved reference.
+    /// Validate the hit against the selected process lifetime.
     pub fn validate_run<S: Storage>(self, reader: &mut Reader<S>, id: u64) -> Result<u64> {
-        let record = reader.run(id)?;
-        let range = record.start_ns..=record.end_ns;
-        if !range.contains(&self.time) || !range.contains(&self.at) {
+        let (window, _) = reader.run_window(id, None)?;
+        if !window.contains(self.time) || !window.contains(self.at) {
             return Err(Error::NotFound);
         }
-        if self.logical {
-            let cut = Cut {
-                time_ns: self.time,
-                ordinal: self.op,
-            };
-            let version = reader.line_version_by(self.line, cut)?;
-            if version.run_id != id
-                || version.observed_ns != self.time
-                || version.ordinal != self.op
-            {
-                return Err(Error::NotFound);
-            }
-        }
-        Ok(record.start_ns)
+        Ok(window.start_ns)
     }
 
     fn land(
@@ -73,65 +57,56 @@ impl Hit {
         rows: u32,
         run: Option<u64>,
     ) -> Result<Landing> {
-        let file = source.archive()?;
-        let mut reader = Reader::open(FileStorage::new(file))?;
-        let first = run
-            .map(|id| self.validate_run(&mut reader, id))
-            .transpose()?
-            .unwrap_or(0);
-        let mut player = if self.logical {
-            None
-        } else {
-            Some(Viewport::new(source.screens()?))
-        };
-        if let (Some(view), Some(id)) = (player.as_mut(), run) {
-            let end = view.recording.end_ns()?;
+        let mut player = Viewport::new(source.screens()?);
+        if let Some(id) = run {
+            let reader = Reader::open(FileStorage::new(source.archive()?))?;
+            let end = player.recording.end_ns()?;
             let (window, _) = reader.run_window(id, Some(end))?;
-            if !window.contains(self.at) || !window.contains(self.time) {
+            if !window.contains(self.time) || !window.contains(self.at) {
                 return Err(Error::NotFound);
             }
-            view.select_run(window);
+            player.select_run(window);
         }
-        let playback_ns = position(&mut reader, player.as_mut(), self)?;
-        let state = if let Some(player) = player.as_mut() {
-            let mut state = State::new(1, 1)?;
-            spatial_frame(self, player, &mut state)?;
-            if player.recording.shown().ok_or(Error::NotFound)? < first {
-                return Err(Error::NotFound);
-            }
-            state
-        } else if let Some(id) = run {
-            let cut = Cut {
-                time_ns: self.time,
-                ordinal: self.op,
-            };
-            reader.layout_run_by(id, cols, rows, cut)?
+        let playback_ns = position(&mut player, self)?;
+        let mut state = State::new(1, 1)?;
+        seek(self, &mut player)?;
+        if run.is_some() {
+            player.fill_view(&mut state, 0, rows, cols)?;
         } else {
-            logical_frame(self, &mut reader, cols, rows)?
-        };
+            player.fill(&mut state, None)?;
+        }
         Ok(Landing { state, playback_ns })
     }
 }
 
-pub(crate) fn logical_frame<S: Storage>(
-    hit: Hit,
-    r: &mut Reader<S>,
-    cols: u32,
-    rows: u32,
-) -> Result<State> {
-    r.layout_by(
-        0,
-        0,
-        cols,
-        rows,
-        Cut {
-            time_ns: hit.time,
-            ordinal: hit.op,
-        },
-    )
+pub(crate) fn spatial_frame(h: Hit, p: &mut Viewport, state: &mut State) -> Result<()> {
+    seek(h, p)?;
+    p.fill(state, None)?;
+    // A terminal hit found at eviction would otherwise be pinned to row 0.
+    // Show preceding rows without moving the playhead, modifying the user's
+    // wheel position, or clipping any of the rows in this displacement.
+    if h.op >= u64::MAX - 1 {
+        return Ok(());
+    }
+    let start = p.playhead.position()?.0;
+    let events = p.recording.chunk(start).ok_or(Error::NotFound)?.scrolls();
+    let first = events.partition_point(|e| e.time_ns < h.time);
+    let event = events[first..]
+        .iter()
+        .take_while(|e| e.time_ns == h.time)
+        .find(|e| u64::from(e.move_index) == h.op && e.screen == 0 && e.k > 0 && e.top == 0);
+    if let Some(e) = event {
+        let rows = state.dims().1;
+        let up = (rows / 2).min(rows.saturating_sub(e.k as u32));
+        let mut context = History::default();
+        if up > 0 && context.wheel(&mut p.recording, &p.playhead, 0, 0, up as i32)? {
+            context.overlay(&mut p.recording, &p.playhead, state)?;
+        }
+    }
+    Ok(())
 }
 
-pub(crate) fn spatial_frame(h: Hit, p: &mut Viewport, state: &mut State) -> Result<()> {
+fn seek(h: Hit, p: &mut Viewport) -> Result<()> {
     if h.op >= u64::MAX - 1 {
         p.playhead
             .seek_beat(&mut p.recording, h.time, h.op == u64::MAX)?;
@@ -142,94 +117,79 @@ pub(crate) fn spatial_frame(h: Hit, p: &mut Viewport, state: &mut State) -> Resu
             usize::try_from(h.op).map_err(|_| Error::InvalidArg)?,
         )?;
     }
-    p.fill(state, None)
+    Ok(())
 }
 
-pub(crate) fn position<S: Storage>(
-    reader: &mut Reader<S>,
-    player: Option<&mut Viewport>,
-    h: Hit,
-) -> Result<u64> {
-    let beat = reader.beat_start(h.time)?;
-    let fraction = if h.logical {
-        reader.search_fraction(Cut {
-            time_ns: h.time,
-            ordinal: h.op,
-        })?
-    } else if h.op >= u64::MAX - 1 {
-        return Ok(h.at);
-    } else {
-        let p = player.ok_or(Error::InvalidArg)?;
-        p.playhead.seek_move(
-            &mut p.recording,
-            h.time,
-            usize::try_from(h.op).map_err(|_| Error::InvalidArg)?,
-        )?;
-        p.playhead.search_fraction(&p.recording)?
-    };
-    let span = reader.span_at_or_before(h.at)?;
-    let from = span.start_ns.max(beat);
-    let to = span.end_ns.min(beat.saturating_add(BEAT_NS));
-    if from >= to {
+pub(crate) fn position(p: &mut Viewport, h: Hit) -> Result<u64> {
+    if h.op >= u64::MAX - 1 {
         return Ok(h.at);
     }
-    Ok((from + ((to - from) as f64 * fraction).ceil() as u64).min(to - 1))
+    p.playhead.seek_move(
+        &mut p.recording,
+        h.time,
+        usize::try_from(h.op).map_err(|_| Error::InvalidArg)?,
+    )?;
+    let fraction = p.playhead.search_fraction(&p.recording)?;
+    let (start, beat, _, _) = p.playhead.position()?;
+    let end = p.recording.beat_end(start, beat);
+    if beat >= end {
+        return Ok(h.at);
+    }
+    Ok((beat + ((end - beat) as f64 * fraction).ceil() as u64).min(end - 1))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        gop::TRANSPORT_PTY,
-        io::MemStorage,
-        style::Style,
-        text::Glyph,
-        writer::{Writer, WriterConfig},
+#[test]
+fn player_jump_shows_context_for_evicted_terminal_hits_only() {
+    use crate::rec::{
+        file::Recording,
+        recorder::{CellIn, Recorder},
     };
-
-    #[test]
-    fn a_run_view_cannot_backfill_an_earlier_run() {
-        let mut writer = Writer::open(MemStorage::default(), WriterConfig::default()).unwrap();
-        for (at, text) in [(0, "x"), (BEAT_NS, "y")] {
-            writer.begin_run(at, TRANSPORT_PTY, b"").unwrap();
-            writer.begin_logical_span(at).unwrap();
-            let theme = writer.register_theme(&[7; 777]).unwrap();
-            let line = writer.begin_line(at, 1).unwrap();
-            let glyph = Glyph {
-                text: text.as_bytes().to_vec(),
-                width: 1,
-                style: Style::default(),
-            };
-            writer
-                .edit_line(at, line, 0, 0, &[glyph.as_ref()], theme, 1)
-                .unwrap();
-            writer.end_line(at, line, 1).unwrap();
-            writer.end_span(at + BEAT_NS).unwrap();
-            writer.end_run(at + BEAT_NS, 1, 0).unwrap();
-            writer.commit().unwrap();
+    for (flag, expected) in [(0x40, b"abcd"), (0, b"bcde")] {
+        let mut rec = Recorder::new(4, 1, 0);
+        rec.extra(0, &[0, b'B', b'M', b'6', b'T', flag]).unwrap();
+        for (y, text) in b"abcd".chunks(1).enumerate() {
+            rec.write(
+                0,
+                y as u16,
+                0,
+                &[CellIn {
+                    text,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
         }
-        let mut reader = Reader::open(MemStorage {
-            bytes: writer.storage().bytes.clone(),
-        })
+        rec.scroll_rows(0, 0, 3, 1, None).unwrap();
+        rec.write(
+            0,
+            3,
+            0,
+            &[CellIn {
+                text: b"e",
+                ..Default::default()
+            }],
+        )
         .unwrap();
-        let whole = reader.layout_by(0, 0, 4, 4, Cut::ALL).unwrap();
-        let only = reader.layout_run_by(2, 4, 4, Cut::ALL).unwrap();
-        let letters = |screen: &State| {
-            (0..4)
-                .flat_map(|r| screen.cell(0, r, 0).unwrap().text)
-                .collect::<Vec<u8>>()
-        };
-        assert_eq!(letters(&whole), b"xy");
-        assert_eq!(letters(&only), b"y");
-        let last = reader.line_version(2, None).unwrap();
+        rec.scroll_rows(0, 0, 3, 1, None).unwrap();
+        rec.finish().unwrap();
+        let chunks = rec.take_chunks();
+        let mut bytes = crate::rec::file::FILE_MAGIC.to_vec();
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&chunks[0]);
+        let mut p = Viewport::new(Recording::from_bytes(bytes).unwrap());
+        p.recording.prepare_chunk(0).unwrap();
+        let op = p.recording.chunk(0).unwrap().scrolls()[1].move_index;
         let hit = Hit {
-            logical: true,
-            time: last.observed_ns,
-            at: last.observed_ns,
-            line: 2,
-            op: last.ordinal,
+            op: op.into(),
+            ..Hit::default()
         };
-        assert!(hit.validate_run(&mut reader, 1).is_err());
-        assert_eq!(hit.validate_run(&mut reader, 2).unwrap(), BEAT_NS);
+        let mut state = State::new(1, 1).unwrap();
+        spatial_frame(hit, &mut p, &mut state).unwrap();
+        let actual = (0..4)
+            .flat_map(|row| state.cell(0, row, 0).unwrap().text)
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert!(!p.history.active());
     }
 }

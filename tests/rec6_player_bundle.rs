@@ -1,6 +1,6 @@
-//! Integration tests for `rec::bundle` (`THBIN006` + raw `.th5` append),
-//! `rec::native_player` (forward/reverse, per-region wheel scrollback, and
-//! embedded log filter on `.th5`-only & in-memory bundles), and the `th` CLI
+//! Integration tests for `rec::bundle` (`THBIN006` + raw `.th6` append),
+//! `rec::native_player` (forward/reverse, terminal scrollback, and
+//! embedded log filter on `.th6`-only & in-memory bundles), and the `th` CLI
 //! standalone recorder, inspector, and runnable binary exporter.
 
 #![cfg(unix)]
@@ -50,7 +50,7 @@ fn put_row(fr: &mut FileRecorder, t: u64, row: u16, col: u16, width: usize, text
     fr.recorder().write(t, row, col, &cells).unwrap();
 }
 
-fn build_multipane_th5(path: &std::path::Path) -> Vec<u8> {
+fn build_multipane_th6(path: &std::path::Path) -> Vec<u8> {
     let origin = 5_000_000_000u64;
     let mut fr = FileRecorder::create(path, 8, 40, origin, 3).unwrap();
     fr.recorder().extra(origin, b"\0BM6T\x02SplitPane").unwrap();
@@ -81,11 +81,11 @@ fn build_multipane_th5(path: &std::path::Path) -> Vec<u8> {
 
 #[test]
 fn bundle_trailer_crc_tamper_raw_append_and_rebundle() {
-    let th5_path = temp_path("sample.th5");
-    let th5 = build_multipane_th5(&th5_path);
+    let th6_path = temp_path("sample.th6");
+    let th6 = build_multipane_th6(&th6_path);
 
-    let fake_elf = b"\x7fELF\x02\x01\x01\0fake-runner-with-rodata-THREC005-inside-sections\0\0\0\0";
-    assert!(unpack_from_bytes(fake_elf).unwrap().is_none(), "plain ELF with THREC005 in rodata must not false-trigger");
+    let fake_elf = b"\x7fELF\x02\x01\x01\0fake-runner-with-rodata-THREC006-inside-sections\0\0\0\0";
+    assert!(unpack_from_bytes(fake_elf).unwrap().is_none(), "plain ELF with THREC006 in rodata must not false-trigger");
 
     // 1. Structured THBIN006 bundle + CRC tamper check + re-bundle stripping
     let runner_path = temp_path("fake_runner");
@@ -99,12 +99,12 @@ fn bundle_trailer_crc_tamper_raw_append_and_rebundle() {
         loop_playback: true,
         filter_enabled: false,
     };
-    export_standalone_binary(&runner_path, &th5, Some(b"THST-DUMMY"), &opts, &bundled_1).unwrap();
+    export_standalone_binary(&runner_path, &th6, Some(b"RUNS-DUMMY"), &opts, &bundled_1).unwrap();
     let b1_bytes = fs::read(&bundled_1).unwrap();
     let parsed = unpack_from_bytes(&b1_bytes).unwrap().expect("expected THBIN006 bundle");
     assert!(!parsed.raw_appended);
-    assert_eq!(parsed.th5, th5);
-    assert_eq!(parsed.thst.as_deref(), Some(&b"THST-DUMMY"[..]));
+    assert_eq!(parsed.th6, th6);
+    assert_eq!(parsed.runs.as_deref(), Some(&b"RUNS-DUMMY"[..]));
     assert_eq!(parsed.options, opts);
 
     // Flipping one byte inside payload must fail CRC32C
@@ -114,28 +114,28 @@ fn bundle_trailer_crc_tamper_raw_append_and_rebundle() {
 
     // Re-exporting using an already-bundled executable as `--runner` strips the old bundle!
     let opts2 = BundleOptions { title: "Second".into(), filter_enabled: true, ..BundleOptions::default() };
-    export_standalone_binary(&bundled_1, &th5, None, &opts2, &bundled_2).unwrap();
+    export_standalone_binary(&bundled_1, &th6, None, &opts2, &bundled_2).unwrap();
     let b2_bytes = fs::read(&bundled_2).unwrap();
     assert_eq!(
         b2_bytes.len(),
-        fake_elf.len() + pack_bundle_trailer(&th5, None, &opts2).unwrap().len()
+        fake_elf.len() + pack_bundle_trailer(&th6, None, &opts2).unwrap().len()
     );
 
-    // 2. Raw concatenation (`cat runner sample.th5 > raw_demo`)
+    // 2. Raw concatenation (`cat runner sample.th6 > raw_demo`)
     let mut raw_concat = fake_elf.to_vec();
-    raw_concat.extend_from_slice(&th5);
-    let raw_parsed = unpack_from_bytes(&raw_concat).unwrap().expect("expected raw appended .th5");
+    raw_concat.extend_from_slice(&th6);
+    let raw_parsed = unpack_from_bytes(&raw_concat).unwrap().expect("expected raw appended .th6");
     assert!(raw_parsed.raw_appended);
-    assert_eq!(raw_parsed.th5, th5);
+    assert_eq!(raw_parsed.th6, th6);
 }
 
 #[test]
-fn native_player_shuttle_regional_wheel_and_in_memory_log_filter() {
-    let th5_path = temp_path("player.th5");
-    let th5 = build_multipane_th5(&th5_path);
+fn native_player_shuttle_fixed_screen_and_in_memory_log_filter() {
+    let th6_path = temp_path("player.th6");
+    let th6 = build_multipane_th6(&th6_path);
     let fake_runner = b"\x7fELF-mock-runner";
     let mut raw_bundle = fake_runner.to_vec();
-    raw_bundle.extend_from_slice(&th5);
+    raw_bundle.extend_from_slice(&th6);
     let payload = unpack_from_bytes(&raw_bundle).unwrap().unwrap();
 
     // Verify `--no-filter` bundle disables filter at runtime
@@ -158,11 +158,13 @@ fn native_player_shuttle_regional_wheel_and_in_memory_log_filter() {
     assert!(end_lines[1].contains("L-13"));
     assert!(end_lines[1].contains("R-26"));
 
-    // Scroll wheel UP on LEFT pane only -> right pane stays at R-26 while left pane shows earlier history!
-    assert!(player.handle_wheel(3, 4, 4).unwrap());
-    let scrolled_left = player.plain_lines();
-    assert!(scrolled_left[1].contains("R-26"), "right pane must stay live when wheeling left pane: {:?}", scrolled_left);
-    assert!(!scrolled_left[1].contains("L-13"), "left pane must scroll back into history: {:?}", scrolled_left);
+    // No pointer location creates a separate timeline inside a fixed screen.
+    for (row,col) in [(3,4),(3,28),(7,0)] {
+        assert!(!player.handle_wheel(row,col,4).unwrap());
+        assert_eq!(player.plain_lines(),end_lines);
+        assert!(!player.handle_wheel(row,col,-4).unwrap());
+        assert_eq!(player.plain_lines(),end_lines);
+    }
 
     // Reverse shuttle playback (`r` + `Space` + `tick`) rewinds toward origin
     player.handle_key(PlayerKey::Char('r')).unwrap();
@@ -172,7 +174,7 @@ fn native_player_shuttle_regional_wheel_and_in_memory_log_filter() {
     assert!(player.position_ns() < player.end_ns());
     player.handle_key(PlayerKey::Char(' ')).unwrap(); // pause
 
-    // Embedded log filter over in-memory .th5 (when compiled with default `log-filter` feature)
+    // Embedded log filter over in-memory .th6 (when compiled with default `log-filter` feature)
     if cfg!(feature = "log-filter") {
         assert!(player.is_filter_available());
         assert_eq!(player.handle_key(PlayerKey::Char('f')).unwrap(), PlayerAction::Redraw);
@@ -180,25 +182,33 @@ fn native_player_shuttle_regional_wheel_and_in_memory_log_filter() {
         for ch in "fatal".chars() {
             player.handle_key(PlayerKey::Char(ch)).unwrap();
         }
-        // Wait briefly for background `th-search` worker to finish scanning
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            let _ = player.poll_filter();
-            std::thread::sleep(Duration::from_millis(15));
-            // Exclude noisy "worker retry noise" line via Insert, then check Enter jump!
-            let mut r = th::rec::native_player::StateAnsiRenderer::default();
-            let ansi = String::from_utf8_lossy(&player.render_ansi(20, 80, &mut r).unwrap()).into_owned();
-            if ansi.contains("[Ready]") {
-                break;
+        fn wait_ready(player: &mut NativePlayer) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut pfd = libc::pollfd {
+                fd: player.filter_fd().unwrap(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                let mut r = th::rec::native_player::StateAnsiRenderer::default();
+                let bytes = player.render_ansi(20, 80, &mut r).unwrap();
+                let ansi = String::from_utf8_lossy(&bytes);
+                if ansi.contains("[Ready]") {
+                    return;
+                }
+                let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+                // SAFETY: pfd remains valid and uniquely borrowed for this call.
+                let signaled = unsafe { libc::poll(&mut pfd, 1, left as i32) };
+                assert!(signaled > 0, "filter timed out: {ansi}");
+                player.poll_filter();
             }
         }
-        // Exclude first "worker retry noise" match via Insert (Sørensen-Dice word profile!), then jump via Enter
+        wait_ready(&mut player);
+        // Exclude the first "worker retry noise" match, then jump to the remaining hit.
         player.handle_key(PlayerKey::Home).unwrap();
-        std::thread::sleep(Duration::from_millis(30));
-        let _ = player.poll_filter();
+        wait_ready(&mut player);
         player.handle_key(PlayerKey::Insert).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        let _ = player.poll_filter();
+        wait_ready(&mut player);
         player.handle_key(PlayerKey::Enter).unwrap();
         assert!(!player.is_filter_open());
         let landed = player.plain_lines().join("\n");
@@ -228,7 +238,7 @@ fn cli_rec_inspect_and_standalone_executable_binaries_run_end_to_end() {
     .find(|p| p.exists())
     .expect("compiled examples/th binary");
 
-    let rec_file = temp_path("cli_rec.th5");
+    let rec_file = temp_path("cli_rec.th6");
     let bin_trailer = temp_path("standalone_trailer_demo");
     let bin_raw = temp_path("standalone_raw_cat_demo");
 
@@ -269,7 +279,7 @@ fn cli_rec_inspect_and_standalone_executable_binaries_run_end_to_end() {
         String::from_utf8_lossy(&run_trailer.stdout)
     );
 
-    // 4. Literally append `.th5` bytes onto the `th` binary (`cat th rec.th5 > bin_raw`) and execute it!
+    // 4. Literally append `.th6` bytes onto the `th` binary (`cat th rec.th6 > bin_raw`) and execute it!
     let mut raw_bytes = fs::read(&th_bin).unwrap();
     raw_bytes.extend_from_slice(&fs::read(&rec_file).unwrap());
     fs::write(&bin_raw, &raw_bytes).unwrap();
@@ -283,26 +293,50 @@ fn cli_rec_inspect_and_standalone_executable_binaries_run_end_to_end() {
         String::from_utf8_lossy(&run_raw.stdout)
     );
 
+    #[cfg(target_os = "linux")]
+    {
+        // Replace just the private copy, simulating a rebuild during recording.
+        // Export must still embed the executable that started this session.
+        let copy = temp_path("th");
+        let output = temp_path("replaced.th6");
+        let demo = temp_path("demo");
+        fs::copy(&th_bin, &copy).unwrap();
+        let rec = Command::new(&copy)
+            .stdin(std::process::Stdio::null())
+            .args(["rec", "-q", "--binary"]).arg(&demo).arg(&output)
+            .args(["--", "/bin/sh", "-c", r#"rm -- "$1" && printf REPLACED-OK"#, "sh"])
+            .arg(&copy)
+            .output().unwrap();
+        assert!(rec.status.success(), "{}", String::from_utf8_lossy(&rec.stderr));
+        assert!(!copy.exists());
+        let replay = Command::new(&demo).arg("--cat").output().unwrap();
+        assert!(replay.status.success());
+        assert!(String::from_utf8_lossy(&replay.stdout).contains("REPLACED-OK"));
+        fs::remove_file(output).unwrap();
+        fs::remove_file(demo).unwrap();
+    }
+
     // 5. Live `th rec --stream` + `th attach --readonly --cat --save` end-to-end!
     let sock = temp_path("cli_live.sock");
-    let stream_rec = temp_path("cli_stream_host.th5");
-    let stream_saved = temp_path("cli_stream_client_saved.th5");
-    let host_proc = Command::new(&th_bin)
+    let stream_rec = temp_path("cli_stream_host.th6");
+    let stream_saved = temp_path("cli_stream_client_saved.th6");
+    let mut host_proc = Command::new(&th_bin)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .args([
-            "rec", "-q", "--overwrite", "--size", "60x10", "--stream",
+            "rec", "--overwrite", "--size", "60x10", "--stream",
         ])
         .arg(&sock)
         .args(["-c", "sleep 0.3; printf 'LIVE-CLI-ATTACH-SAVED-OK\\n'; sleep 0.7"])
         .arg(&stream_rec)
         .spawn()
         .unwrap();
-    let wait_deadline = Instant::now() + Duration::from_secs(3);
-    while !sock.exists() && Instant::now() < wait_deadline {
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    let mut heading = String::new();
+    let mut log = std::io::BufReader::new(host_proc.stderr.take().unwrap());
+    std::io::BufRead::read_line(&mut log, &mut heading).unwrap();
+    assert!(heading.contains("streaming live on"), "unexpected host banner {heading}");
+    host_proc.stderr = Some(log.into_inner());
     assert!(sock.exists(), "th rec --stream did not create Unix socket");
 
     let attach_out = Command::new(&th_bin)
@@ -325,16 +359,16 @@ fn cli_rec_inspect_and_standalone_executable_binaries_run_end_to_end() {
         "th attach --cat missed live output: {}",
         String::from_utf8_lossy(&attach_out.stdout)
     );
-    // Verify the client-side `--save` .th5 recording plays back the session independently!
+    // Verify the client-side `--save` .th6 recording plays back the session independently!
     let replay_saved = Command::new(&th_bin)
         .args(["play", "--cat"])
         .arg(&stream_saved)
         .output()
         .unwrap();
-    assert!(replay_saved.status.success(), "saved client .th5 failed playback: {}", String::from_utf8_lossy(&replay_saved.stderr));
+    assert!(replay_saved.status.success(), "saved client .th6 failed playback: {}", String::from_utf8_lossy(&replay_saved.stderr));
     assert!(
         String::from_utf8_lossy(&replay_saved.stdout).contains("LIVE-CLI-ATTACH-SAVED-OK"),
-        "saved client .th5 missing expected text: {}",
+        "saved client .th6 missing expected text: {}",
         String::from_utf8_lossy(&replay_saved.stdout)
     );
 

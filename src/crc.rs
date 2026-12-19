@@ -1,7 +1,4 @@
-//! §12.2: CRC-32C (Castagnoli), the checksum on every record header and
-//! payload. Why this one: it is the checksum hardware computes (SSE 4.2,
-//! ARMv8), so a faster implementation can replace this table later without
-//! changing a byte of any archive.
+//! CRC-32C (Castagnoli).
 
 const POLY: u32 = 0x82f6_3b78; // reflected
 
@@ -22,7 +19,11 @@ const TABLE: [u32; 256] = {
 };
 
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
+    extend(0, bytes)
+}
+
+pub(crate) fn extend(previous: u32, bytes: &[u8]) -> u32 {
+    let mut crc = !previous;
     for b in bytes {
         crc = TABLE[((crc ^ *b as u32) & 0xff) as usize] ^ (crc >> 8);
     }
@@ -33,7 +34,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 mod tests {
     #[test]
     fn the_standard_vector() {
-        assert_eq!(super::crc32c(b"123456789"), 0xe306_9283); // §12.2
+        assert_eq!(super::crc32c(b"123456789"), 0xe306_9283);
         assert_eq!(super::crc32c(b""), 0);
     }
 }

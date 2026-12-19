@@ -45,11 +45,7 @@ function thSegments(root,bytes) {
             const rec = blocks.size
                 ? new Recording([...blocks.keys()].sort((a, b) => a - b), (s) => bytes(blocks.get(s).textContent))
                 : null;
-            const lineSel = idx === 0 && !root.querySelector('[data-th-seg]')
-                ? '[data-th-lines]' : `[data-th-lines][data-th-seg="${idx}"]`;
-            const lb = root.querySelector(lineSel);
-            const ln = lb ? new (thLines())(lb.dataset.thLines === 'zstd' ? fzstd.decompress(bytes(lb.textContent)) : bytes(lb.textContent)) : null;
-            cache.set(idx,{rec,ln});
+            cache.set(idx,{rec});
             if (cache.size>2) cache.delete(cache.keys().next().value);
         }
         return cache.get(idx);
@@ -59,19 +55,8 @@ function thSegments(root,bytes) {
     const thFonts = '"Iosevka Term", "DejaVu Sans Mono", "Cascadia Mono", Consolas, Menlo, ' +
         '"Liberation Mono", "Noto Sans Mono", "Symbols Nerd Font Mono", "Noto Sans Symbols 2", ' +
         '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", monospace';
-function thColors(palette,cssColor){
-    const colors = new Map();
-    return function color(value, def) {
-        if (value === 0) return def;
-        if (value <= 256) return palette()[value - 1];
-        let css = colors.get(value);
-        if (!css) {
-            if (colors.size > 4096) colors.clear();
-            colors.set(value, css = cssColor(value - 257));
-        }
-        return css;
-    }
-
+function thColors(palette) {
+    return (value, def) => value > 0 && value <= 256 ? palette()[value - 1] : def;
 }
 // Four zero-size markers sample the actual CSS perspective transform. Invert
 // the two linear equations of its homography for drags, wheel and searches.

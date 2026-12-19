@@ -2,15 +2,13 @@
 //!
 //! Drives identical layout workloads through three paths:
 //! 1. `AtomicRedraw`: full/dirty cell writes inside `begin_change..end_change`
-//!    (exercises inferred motion compensation in `MotionStage`).
-//! 2. `ExplicitMoves`: explicit `scroll` / `scroll_rows` / `region` (`BM6R`) +
-//!    exposed-row writes.
+//!    without a terminal scroll command.
+//! 2. `ExplicitMoves`: full-width scrolls and changed cell writes.
 //! 3. `AnsiBytes`: real VT/ANSI escape stream for live PTY or parser testing.
 
 use std::io::Write;
 
 use th::rec::recorder::{CellIn, Recorder};
-use th::rec::regions::RegionChange;
 use th::rec::{color_indexed, color_rgb};
 use th::Result;
 
@@ -65,7 +63,7 @@ impl Rect {
 }
 
 /// Expected snapshot at the end of one recorded beat, including expected
-/// evicted history lines for each active scrolling region.
+/// terminal history under each wheel target.
 #[derive(Clone)]
 pub struct BeatExpectation {
     pub label: &'static str,
@@ -73,8 +71,9 @@ pub struct BeatExpectation {
     pub rows: u16,
     pub cols: u16,
     pub cells: Vec<VCell>,
-    /// `(region_rect, expected_evicted_lines_oldest_to_newest)`
-    pub region_histories: Vec<(Rect, Vec<String>)>,
+    pub terminal: bool,
+    /// Wheel target and expected displaced rows, in order.
+    pub wheel_checks: Vec<(Rect, Vec<String>)>,
 }
 
 pub struct VirtualScreen {
@@ -83,6 +82,7 @@ pub struct VirtualScreen {
     pub cells: Vec<VCell>,
     pub prev_sent: Vec<VCell>,
     pub cursor: (u16, u16),
+    pub hybrid: bool,
     pub mouse_mode: bool,
     pub agent_mode: bool,
 }
@@ -96,6 +96,7 @@ impl VirtualScreen {
             cells: vec![VCell::default(); n],
             prev_sent: vec![VCell::default(); n],
             cursor: (0, 0),
+            hybrid: false,
             mouse_mode: false,
             agent_mode: true,
         }
@@ -118,14 +119,26 @@ impl VirtualScreen {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn put_text(&mut self, row: u16, left: u16, right: u16, text: &str, fg: u32, bg: u32, attr: u32) {
+    pub fn put_text(
+        &mut self,
+        row: u16,
+        left: u16,
+        right: u16,
+        text: &str,
+        fg: u32,
+        bg: u32,
+        attr: u32,
+    ) {
         if row >= self.rows || left >= self.cols {
             return;
         }
         let max_col = right.min(self.cols - 1);
         for c in left..=max_col {
             let i = self.idx(row, c);
-            self.cells[i] = VCell { bg, ..VCell::default() };
+            self.cells[i] = VCell {
+                bg,
+                ..VCell::default()
+            };
         }
         let mut col = left;
         for ch in text.chars() {
@@ -135,7 +148,10 @@ impl VirtualScreen {
             }
             let i = self.idx(row, col);
             if ch == ' ' {
-                self.cells[i] = VCell { bg, ..VCell::default() };
+                self.cells[i] = VCell {
+                    bg,
+                    ..VCell::default()
+                };
             } else {
                 let mut cell_attr = attr;
                 if w == 2 {
@@ -182,7 +198,10 @@ impl VirtualScreen {
     }
 
     pub fn emit_metadata(&self, rec: &mut Recorder, now_ns: u64, title: &str) -> Result<()> {
-        let flags = u8::from(self.agent_mode) | (u8::from(self.mouse_mode) << 1) | 4;
+        let flags = (u8::from(self.hybrid) << 6)
+            | u8::from(self.agent_mode)
+            | (u8::from(self.mouse_mode) << 1)
+            | 4;
         let mut extra = vec![0, b'B', b'M', b'6', b'T', flags];
         extra.extend_from_slice(title.as_bytes());
         rec.extra(now_ns, &extra)
@@ -206,7 +225,7 @@ impl VirtualScreen {
     }
 
     /// Scrolls `rect` by `k` rows (`k > 0` up, `k < 0` down) in explicit mode,
-    /// emitting `OP_SCROLL_ROWS` for full-width or `th_rec_region` (`BM6R`) for sub-rectangles.
+    /// Use scroll rows only for full width. Other changes use cell writes.
     pub fn apply_explicit_scroll(
         &mut self,
         rec: &mut Recorder,
@@ -250,19 +269,6 @@ impl VirtualScreen {
                     }
                 }
             }
-        } else {
-            rec.region(
-                now_ns,
-                &RegionChange {
-                    id: rect.id,
-                    top: rect.top,
-                    bottom: rect.bottom,
-                    left: rect.left,
-                    right: rect.right,
-                    rows_up: k,
-                    action: 0,
-                },
-            )?;
         }
         Ok(())
     }
@@ -287,7 +293,12 @@ impl VirtualScreen {
                 }
             }
         }
-        write!(out, "\x1b[0m\x1b[{};{}H", self.cursor.0 + 1, self.cursor.1 + 1)?;
+        write!(
+            out,
+            "\x1b[0m\x1b[{};{}H",
+            self.cursor.0 + 1,
+            self.cursor.1 + 1
+        )?;
         if sync_update {
             out.write_all(b"\x1b[?2026l")?;
         }
@@ -295,7 +306,13 @@ impl VirtualScreen {
     }
 }
 
-pub fn write_vcell_row(rec: &mut Recorder, now_ns: u64, row: u16, col: u16, slice: &[VCell]) -> Result<()> {
+pub fn write_vcell_row(
+    rec: &mut Recorder,
+    now_ns: u64,
+    row: u16,
+    col: u16,
+    slice: &[VCell],
+) -> Result<()> {
     let inputs: Vec<CellIn<'_>> = slice
         .iter()
         .map(|vc| CellIn {
@@ -334,13 +351,25 @@ fn write_ansi_sgr(out: &mut dyn Write, c: &VCell) -> std::io::Result<()> {
     }
     if c.fg >= 257 {
         let rgb = c.fg - 257;
-        write!(out, ";38;2;{};{};{}", (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)?;
+        write!(
+            out,
+            ";38;2;{};{};{}",
+            (rgb >> 16) & 255,
+            (rgb >> 8) & 255,
+            rgb & 255
+        )?;
     } else if c.fg >= 1 {
         write!(out, ";38;5;{}", c.fg - 1)?;
     }
     if c.bg >= 257 {
         let rgb = c.bg - 257;
-        write!(out, ";48;2;{};{};{}", (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)?;
+        write!(
+            out,
+            ";48;2;{};{};{}",
+            (rgb >> 16) & 255,
+            (rgb >> 8) & 255,
+            rgb & 255
+        )?;
     } else if c.bg >= 1 {
         write!(out, ";48;5;{}", c.bg - 1)?;
     }

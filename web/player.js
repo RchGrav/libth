@@ -1,5 +1,4 @@
 const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
-// Embedded by src/rec/html.rs.
 (() => {
     'use strict';
     const root = document.currentScript.parentElement;
@@ -37,8 +36,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     let loopPlayback = Boolean(head.loop);
     const autoplay = Boolean(head.autoplay);
 
-    let recording, lines, source, liveSource = null, shown, elapsed = 0, playing = false;
-    let rafId = 0, lastFrameTime = null, scrub = 0, lastFitCols = 0;
+    let recording, source, liveSource = null, shown, elapsed = 0, playing = false;
+    let rafId = 0, lastFrameTime = null, scrub = 0, lastFitCols = 0, textCols = 0, textRows = 0;
     let lastCursorBox = null, lastCursorShown = false;
     let padBounds = [0, 0, 1, 1], lastLayoutKey = '';
     let orchestrator = null;
@@ -74,7 +73,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         size.value = key;
     }
 
-    const color=thColors(()=>palette,cssColor);
+    const color=thColors(()=>palette);
     const fonts=thFonts;
     ctx.font = '100px ' + fonts;
     const cellRatio = ctx.measureText('M').width / 120;
@@ -100,7 +99,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const {cols, rows} = f, layers = f.s[f.active], glyphs = source.glyphs;
         const aspect = crtCtl ? crtCtl.getAspect() : '4:3', crtOn = Boolean(crt && crt.on);
         const ratio = window.devicePixelRatio || 1;
-        const maxCellH = source === lines || source.logical ? cellHeight() : Infinity;
+        const maxCellH = recording?.history?.terminal() ? cellHeight() : Infinity;
         const box = thBox(bounds(), cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio);
         if (!box) return;
         const {boxW, boxH, pw: pixelsWide, ph: pixelsHigh, padX, padY, contentW, contentH} = box;
@@ -206,8 +205,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         return true;
     }
     const search = typeof thSearch === 'undefined' ? thNoSearch() : thSearch(root, stage, frame, () => ({
-        f: source.f, lines, rec: recording, at: segFrom + (elapsed - timeline.offset), start: segFrom, end: segTo,
-        place: lines ? lines.place(segFrom + (elapsed - timeline.offset), recording?.starts || []) : {at: segFrom + (elapsed - timeline.offset), lines: false},
+        f: source.f, rec: recording, at: segFrom + (elapsed - timeline.offset), start: segFrom, end: segTo,
         smooth: elapsed < duration || clipped,
     }), () => update(0), (at) => {
         stop();
@@ -216,14 +214,14 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     }, fail);
     let originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
     const surface=thSurface(stage,root,lens,()=>[source,liveSource||root.hasAttribute('data-search')?null:
-        source===lines?lines:recording?.history],()=>{search.resume();update(0);},fail);
+        recording?.history],()=>{search.resume();update(0);},fail);
 
     function update(dtSec) {
         if (liveSource) {
             pointer?.paint(null);
             source = liveSource;
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
-            thTerminalModes(root, source.f.extra, false, originalAgent, originalMouse);
+            thTerminalModes(root, source.f.extra, originalAgent, originalMouse);
             thScrollBar(root);
             drawCursor(dtSec || 0, draw());
             time.value = 'LIVE';
@@ -232,27 +230,28 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const next=timeline.single?timeline.index:timeline.locate(elapsed), changed=next!==timeline.index;
         if (changed&&!loadSegmentData(next,null,true)) throw Error('Missing chapter');
         const at = segFrom + (elapsed - timeline.offset);
-        const place = lines ? lines.place(at, recording ? recording.starts : []) : {lines: false, at};
-        source = place.lines ? lines : recording;
-        size.disabled = source !== lines;
-        if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', source !== lines);
-        if (source === lines && size.value === 'fit' && fitCols() !== lastFitCols) resize();
-        source = search.show(source, lines, recording, place.at, elapsed < duration || (source === recording && clipped));
-        thTerminalModes(root, source === recording && recording.f.extra, place.lines, originalAgent, originalMouse);
-        if (!place.lines) controls?.geometry(source.f.cols * cellRatio / source.f.rows);
-        if (source === recording) {
-            recording.history ??= thHistory(recording);
-            recording.history.select(root.dataset.mouseReporting === 'on');
-            const [width, height] = stageViewport();
-            const rows = Math.floor(height * source.f.cols * cellRatio / Math.max(1, width));
-            if (!search.exact()) source = recording.history.view(root.hasAttribute('data-search') ? Infinity : rows);
+        source = search.show(recording, at, elapsed < duration || clipped);
+        size.disabled = true;
+        if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
+        thTerminalModes(root, recording.f.extra, originalAgent, originalMouse);
+        controls?.geometry(source.f.cols * cellRatio / source.f.rows);
+        recording.history ??= thHistory(recording);
+        recording.history.select(root.dataset.mouseReporting === 'on');
+        const [width, height] = stageViewport();
+        const rows = Math.floor(height * source.f.cols * cellRatio / Math.max(1, width));
+        if (recording.history.terminal()) {
+            size.disabled = false;
+            if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', false);
+            if (!textCols || (size.value === 'fit' && fitCols() !== lastFitCols)) resize();
         }
+        if (!search.exact()) source = root.hasAttribute('data-search')
+            ? recording.history.view() : recording.history.view(textRows || rows, textCols || source.f.cols);
         thScrollBar(root);
         const original = source;
         source = search.paint(source);
         drawCursor(dtSec || 0, draw());
         source = original;
-        const mouse=recording&&!root.hasAttribute('data-search')&&!place.lines
+        const mouse=recording&&!root.hasAttribute('data-search')
             ? pointer?.read(recording,at,clipped?Infinity:segTo) : null;
         pointer?.paint(mouse,source.f,padBounds,crt,lcd?.active?lcd:null,source.rowOffset);
         if (changed) timeline.notify();
@@ -300,7 +299,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             setLiveSource: (src) => {
                 liveSource = src; root.dataset.live = src ? 'yes' : '';
                 if (src) { stop(); status.hidden = true; source = src; update(0); ensureLoop(); }
-                else if (recording || lines) update(0);
+                else if (recording) update(0);
             },
             renderLive: (src) => { source = src; update(0); ensureLoop(); },
             getPlaybackState: () => ({
@@ -322,7 +321,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         return playing || crtCtl.hasActiveTween() || (orchestrator && orchestrator.isActive()) || (crt && crt.needsContinuousRender());
     }
     function ensureLoop() {
-        if (!rafId && shouldLoop()) { lastFrameTime = null; rafId = requestAnimationFrame(tick); }
+        if (!rafId && shouldLoop()) { lastFrameTime = performance.now(); rafId = requestAnimationFrame(tick); }
     }
     function start() {
         if (liveSource) return;
@@ -347,9 +346,11 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         console.error(error);
     }
 
+    // Slow rendering must not stretch the timeline. Exclude hidden time.
+    document.addEventListener("visibilitychange", () => { lastFrameTime = null; });
     function tick(now) {
         try {
-            const dt = lastFrameTime === null ? 0 : Math.max(0, Math.min(0.25, (now - lastFrameTime) / 1000));
+            const dt = document.hidden || lastFrameTime === null ? 0 : Math.max(0, (now - lastFrameTime) / 1000);
             lastFrameTime = now;
             const tweened = crtCtl.tickTween(dt);
             if (orchestrator && orchestrator.isActive()) orchestrator.tick(dt);
@@ -400,7 +401,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             for (const [t, cols] of segWidths) if (t <= at) w = cols;
         }
         if (w <= 0) w = recording ? recording.width(at) : 0;
-        if (w <= 0) w = lines ? lines.maxWidth() : 80;
+        if (w <= 0) w = 80;
         const fixedTube = crt?.on && crtCtl.getAspect() !== 'fit-browser';
         return fixedTube ? Math.max(80, w) : w;
     }
@@ -412,7 +413,6 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         return Math.max(8 * 1.2, Math.min(128 * 1.2, fit, vh || fit));
     }
     function resize() {
-        if (!lines) return;
         const [vw, vh] = stageViewport();
         const fixedTube = crt?.on && crtCtl.getAspect() !== 'fit-browser';
         const fit = size.value === 'fit' ? fitCols() : 0;
@@ -422,7 +422,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             ? Math.max(1, Math.min(fit, Math.floor(vw / width + 1e-6)))
             : Math.max(1, Math.floor(vw / width + 1e-6));
         const rows = Math.max(1, Math.floor(vh / height));
-        if (lines.cols !== cols || lines.height !== rows) lines.resize(cols, rows);
+        textCols = cols;
+        textRows = rows;
     }
     size.onchange = () => { resize(); try { update(0); } catch (e) { fail(e); } };
     new ResizeObserver(() => {
@@ -447,11 +448,12 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     function loadSegmentData(idx, segMeta, drawing=false) {
         const meta=timeline.list[idx];
         if (!meta) return false;
-        const {rec,ln}=segment(idx);
-        if (!rec && !ln) return false;
+        const {rec}=segment(idx);
+        if (!rec) return false;
         search.reset(idx);
         timeline.enter(idx,!!segMeta);
-        recording=rec; lines=ln;
+        recording=rec;
+        recording.endNs=Math.round(meta.to*1e9);
         originalAgent=meta.agent===undefined?originalAgent:meta.agent?'yes':'no';
         originalMouse=meta.reporting===undefined?originalMouse:meta.reporting?'on':'off';
         if (meta.theme) applyTheme(meta.theme);
@@ -462,7 +464,6 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         duration = segMeta?Math.max(0,segTo-segFrom):timeline.total;
         if (!drawing) elapsed=timeline.offset;
         shown = null;
-        if (lines) resize();
         seek.max = duration;
         seek.disabled = speed.disabled = button.disabled = duration === 0;
         jog.setDisabled(duration === 0);

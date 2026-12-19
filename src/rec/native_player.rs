@@ -1,15 +1,14 @@
 //! Native Rust terminal player engine for Format 6 recordings (`THK6`).
 //!
 //! Drives forward and reverse playback, shuttle speeds (`-64x .. +64x`), single-beat
-//! stepping, per-region spatial mouse-wheel scrollback (`Regions`), and optional
+//! stepping, terminal scrollback, and optional
 //! embedded interactive log filtering (`th::search`, gated by Cargo feature
 //! `log-filter` and runtime `BundleOptions::filter_enabled`).
 
 mod ansi;
 mod filter;
-mod lines;
 
-use lines::{Archive, Frame, Lines};
+use crate::reader::Reader;
 use crate::io::{FileStorage, MemStorage};
 
 use std::os::fd::RawFd;
@@ -91,15 +90,14 @@ impl From<&BundleOptions> for PlayerConfig {
 
 #[cfg_attr(not(feature = "log-filter"), allow(dead_code))]
 pub(super) enum BackingSource {
-    Files { th5: PathBuf, thst: Option<PathBuf> },
-    Memory { th5: Arc<Vec<u8>> },
+    Files { th6: PathBuf, runs: Option<PathBuf> },
+    Memory { th6: Arc<Vec<u8>> },
 }
 
 /// Stateful native Rust Format 6 player engine.
 pub struct NativePlayer {
     viewport: Viewport,
-    lines: Option<Box<dyn Archive>>,
-    line_size: (u32, u32),
+    view_size: (u32, u32),
     state: State,
     backing: BackingSource,
     origin_ns: u64,
@@ -116,41 +114,43 @@ pub struct NativePlayer {
 }
 
 impl NativePlayer {
-    /// Opens a recording from disk (`.th5`, plus optional `.thst` logical archive).
-    pub fn open_files(th5: &Path, thst: Option<&Path>, cfg: PlayerConfig) -> Result<Self> {
-        let rec = Recording::open(th5)?;
-        let inferred_thst = match thst {
+    /// Opens a recording from disk (`.th6`, plus optional `.runs` run index).
+    pub fn open_files(th6: &Path, runs: Option<&Path>, cfg: PlayerConfig) -> Result<Self> {
+        let rec = Recording::open(th6)?;
+        let inferred_runs = match runs {
             Some(p) if p.exists() => Some(p.to_path_buf()),
             _ => {
-                let cand = th5.with_extension("thst");
+                let cand = th6.with_extension("runs");
                 cand.exists().then_some(cand)
             }
         };
-        let lines = inferred_thst.as_ref().map(|path| {
+        let run_end = inferred_runs.as_ref().map(|path| {
             let file = std::fs::File::open(path).map_err(|_| Error::Io)?;
-            Lines::open(FileStorage::new(file))
+            Reader::open(FileStorage::new(file)).map(|r| r.committed_through_ns())
         }).transpose()?;
         let backing = BackingSource::Files {
-            th5: th5.to_path_buf(),
-            thst: inferred_thst,
+            th6: th6.to_path_buf(),
+            runs: inferred_runs,
         };
-        Self::new_inner(rec, backing, lines, cfg)
+        Self::new_inner(rec, backing, run_end, cfg)
     }
 
     /// Opens a recording directly from an appended standalone executable `BundlePayload`.
     pub fn from_bundle(bundle: BundlePayload, override_cfg: Option<PlayerConfig>) -> Result<Self> {
         let cfg = override_cfg.unwrap_or_else(|| PlayerConfig::from(&bundle.options));
-        let rec = Recording::from_bytes(bundle.th5.clone())?;
-        let lines = bundle.thst.map(|bytes| Lines::open(MemStorage { bytes })).transpose()?;
+        let rec = Recording::from_bytes(bundle.th6.clone())?;
+        let run_end = bundle.runs.map(|bytes| {
+            Reader::open(MemStorage { bytes }).map(|r| r.committed_through_ns())
+        }).transpose()?;
         let backing = BackingSource::Memory {
-            th5: Arc::new(bundle.th5),
+            th6: Arc::new(bundle.th6),
         };
-        Self::new_inner(rec, backing, lines, cfg)
+        Self::new_inner(rec, backing, run_end, cfg)
     }
 
-    fn new_inner(mut rec: Recording, backing: BackingSource, lines: Option<Box<dyn Archive>>, cfg: PlayerConfig) -> Result<Self> {
+    fn new_inner(mut rec: Recording, backing: BackingSource, run_end: Option<u64>, cfg: PlayerConfig) -> Result<Self> {
         let origin_ns = rec.origin_ns();
-        let end_ns = rec.end_ns()?.max(origin_ns).max(lines.as_ref().map_or(0, |l| l.end()));
+        let end_ns = rec.end_ns()?.max(origin_ns).max(run_end.unwrap_or(0));
         let speed = if cfg.initial_speed.is_finite() && cfg.initial_speed != 0.0 {
             cfg.initial_speed.clamp(-64.0, 64.0)
         } else {
@@ -162,8 +162,7 @@ impl NativePlayer {
         let filter_allowed = cfg.filter_enabled && filter::COMPILED_IN;
         let mut player = Self {
             viewport,
-            lines,
-            line_size: state.dims(),
+            view_size: (0, 0),
             state,
             backing,
             origin_ns,
@@ -254,39 +253,35 @@ impl NativePlayer {
             return Ok(());
         }
         let spread = self.pos_ns < self.end_ns;
-        let frame = match &mut self.lines {
-            Some(lines) => lines.frame(self.pos_ns, spread, self.line_size)?,
-            None => Frame::Unmapped,
-        };
+        self.show(self.pos_ns, spread)
+    }
+
+    /// Reflow ordinary text at the requested size. Frozen screens keep
+    /// their original grid. A snapshot always includes the complete beat.
+    pub fn snapshot(&mut self, at: u64, cols: u32, rows: u32) -> Result<()> {
+        self.view_size = (cols, rows);
+        self.pos_ns = at.clamp(self.origin_ns, self.end_ns);
+        self.exact_frame_locked = false;
+        self.show(self.pos_ns, false)
+    }
+
+    fn show(&mut self, at: u64, spread: bool) -> Result<()> {
         let v = &mut self.viewport;
-        let seek = match frame {
-            Frame::Lines(state) => {
-                v.filled = None;
-                self.state = state;
-                return Ok(());
-            }
-            Frame::Screen(at) => v.playhead.seek_beat(&mut v.recording, at, spread),
-            Frame::Unmapped => v.playhead.seek(&mut v.recording, self.pos_ns, spread),
-        };
-        match seek {
-            Ok(_) => self.viewport.fill(&mut self.state, Some(1)),
+        match v.playhead.seek(&mut v.recording, at, spread) {
+            Ok(_) => v.fill_view(&mut self.state, 1, self.view_size.1, self.view_size.0),
             Err(Error::NotFound) => Ok(()),
             Err(e) => Err(e),
         }
     }
 
-    /// Scrolls the logical lines or the spatial region containing `(row, col)`.
+    /// Scrolls terminal history at `(row, col)` when available.
     pub fn handle_wheel(&mut self, row: u16, col: u16, rows_up: i32) -> Result<bool> {
         if self.filter.is_open() {
             return Ok(self.filter.handle_wheel(rows_up));
         }
-        let changed = if let Some(changed) = self.lines.as_mut().and_then(|l| l.wheel(rows_up)) {
-            changed
-        } else {
-            self.viewport.regions.wheel(
-                &mut self.viewport.recording, &self.viewport.playhead, row, col, rows_up,
-            )?
-        };
+        let changed = self.viewport.history.wheel(
+            &mut self.viewport.recording, &self.viewport.playhead, row, col, rows_up,
+        )?;
         if changed {
             self.exact_frame_locked = false;
             self.refresh_state()?;
@@ -301,7 +296,7 @@ impl NativePlayer {
             return Ok(false);
         }
         self.playing = false;
-        let (cols, rows) = self.state.dims();
+        let (cols, rows) = self.view_size;
         let height = (rows as usize).saturating_sub(3).max(4);
         self.filter.open(
             &self.backing,
@@ -327,15 +322,7 @@ impl NativePlayer {
                     filter::FilterOutcome::Jump(hit) => {
                         self.playing = false;
                         self.pos_ns = hit.at.clamp(self.origin_ns, self.end_ns);
-                        if hit.logical {
-                            let lines = self.lines.as_mut().ok_or(Error::NotFound)?;
-                            let (at, state) = lines.jump(hit, self.line_size)?;
-                            self.pos_ns = at.clamp(self.origin_ns, self.end_ns);
-                            self.viewport.filled = None;
-                            self.state = state;
-                        } else {
-                            crate::search::landing::spatial_frame(hit, &mut self.viewport, &mut self.state)?;
-                        }
+                        crate::search::landing::spatial_frame(hit, &mut self.viewport, &mut self.state)?;
                         self.exact_frame_locked = true;
                         return Ok(PlayerAction::Redraw);
                     }
@@ -421,10 +408,13 @@ impl NativePlayer {
         renderer: &mut StateAnsiRenderer,
     ) -> Result<Vec<u8>> {
         let rows = term_rows.saturating_sub(u16::from(self.show_hud)).max(1);
-        self.line_size = (u32::from(term_cols.max(1)), u32::from(rows));
+        self.view_size = (u32::from(term_cols.max(1)), u32::from(rows));
         self.refresh_state()?;
         let mut composed = self.state.clone();
         if self.filter.is_open() {
+            // A frozen frame keeps its recorded grid. The search UI belongs
+            // to the viewing terminal, including its status line.
+            composed.resize(self.view_size.0, self.view_size.1)?;
             self.filter.paint_overlay(&mut composed)?;
         }
         let hud = self.show_hud.then(|| self.format_hud(term_cols as usize));

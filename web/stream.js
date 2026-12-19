@@ -18,8 +18,8 @@
         return t;
     })();
 
-    function crc32c(bytes) {
-        let crc = 0xffffffff;
+    function crc32c(bytes, previous = 0) {
+        let crc = previous ^ 0xffffffff;
         for (let i = 0; i < bytes.length; i++) {
             crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
         }
@@ -48,18 +48,11 @@
 
     function wrapPacket(tag, payload) {
         const body = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
-        const head = new Uint8Array(8 + body.length);
-        head[0] = 0x54; // 'T'
-        head[1] = 0x36; // '6'
-        head[2] = tag;
-        head[3] = 0;
-        const dv = new DataView(head.buffer);
-        dv.setUint32(4, body.length, true);
-        head.set(body, 8);
-        const sum = crc32c(head);
         const frame = new Uint8Array(12 + body.length);
-        frame.set(head.subarray(0, 8), 0);
-        new DataView(frame.buffer).setUint32(8, sum, true);
+        frame.set([0x54, 0x36, tag, 0]);
+        const dv = new DataView(frame.buffer);
+        dv.setUint32(4, body.length, true);
+        dv.setUint32(8, crc32c(body, crc32c(frame.subarray(0, 8))), true);
         frame.set(body, 12);
         return frame;
     }
@@ -170,9 +163,10 @@
         rec.f = blank(24, 80);
         rec.glyphs = baseGlyphTable();
         rec.pen = [0, 0, 0, 0, 0, 0];
+        rec.xor = false;
         rec.page = 0;
         rec.last = -1;
-        rec.notes = new Uint32Array(64);
+        rec.notes = new Uint8Array(64);
         rec.n = 0;
         rec.big = [];
         rec.inside = false;
@@ -188,7 +182,6 @@
         let tailOffset = 0;
         let phase = 'defs'; // 'defs' | 'kf' | 'moves'
         let ended = null;
-        const logicalThst = [];
 
         function resetNotes() {
             rec.n = 0;
@@ -229,6 +222,7 @@
             rec.glyphs = glyphs;
             rec.f = curFrame;
             rec.pen = pen;
+            rec.xor = Boolean(flags & 8);
             rec.page = page;
             rec.last = penLast === null ? -1 : (penLast === 0xffffffff ? -2 : penLast);
             rec.inside = Boolean(flags & 1);
@@ -278,6 +272,7 @@
                     if (isFull) { lastFull = clone(next); chunkHasFull = true; }
                     rec.f = next;
                     rec.pen = [0, 0, 0, 0, 0, 0];
+                    rec.xor = false;
                     rec.page = 0;
                     rec.last = -1;
                     rec.inside = false;
@@ -297,11 +292,12 @@
 
         function applyChunkSealed(record) {
             const c = parseChunk(record);
+            chunkHasFull = c.map !== 0;
             if (chunkStartNs !== c.start) {
                 const base = lastFull;
                 if (c.map !== 0) {
                     let topFull = 0;
-                    for (let i = 0; i < 16; i++) if ((c.map >> i) & 1) topFull = i;
+                    for (let i = 0; i < c.offsets.length; i++) if ((c.map >> i) & 1) topFull = i;
                     lastFull = keyframe(new Rd(c.raw, c.offsets[topFull], c.bodyLength), base);
                 }
                 const lastSlice = c.offsets.length - 1;
@@ -310,6 +306,7 @@
                 rec.f = keyframe(srd, kfBase);
                 rec.glyphs = c.glyphs.slice();
                 rec.pen = [0, 0, 0, 0, 0, 0];
+                rec.xor = false;
                 rec.page = 0;
                 rec.last = -1;
                 rec.inside = false;
@@ -351,24 +348,24 @@
                 const tag = buf[2], flags = buf[3];
                 const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
                 const len = dv.getUint32(4, true);
+                if (flags & ~1 || len > 16 * 1024 * 1024) throw new Error('Stream: invalid header');
                 if (buf.length < 12 + len) break;
-                const expectedCrc = dv.getUint32(8, true);
-                const check = new Uint8Array(8 + len);
-                check.set(buf.subarray(0, 8), 0);
-                check.set(buf.subarray(12, 12 + len), 8);
-                if (crc32c(check) !== expectedCrc) throw new Error('Stream: CRC32C mismatch');
-
                 let payload = buf.subarray(12, 12 + len);
+                const sum = crc32c(payload, crc32c(buf.subarray(0, 8)));
+                if (sum !== dv.getUint32(8, true)) throw new Error('Stream: CRC32C mismatch');
                 buf = buf.subarray(12 + len);
                 if (flags & 1) {
                     const zrd = new Rd(payload, 0, payload.length);
-                    zrd.var(); // uncompressed length
+                    const rawLength = zrd.var();
+                    if (rawLength > 16 * 1024 * 1024) throw new Error('Stream: packet too large');
                     payload = inflate(payload.subarray(zrd.i));
+                    if (payload.length !== rawLength) throw new Error('Stream: wrong packet size');
                 }
                 const rd = new Rd(payload, 0, payload.length);
                 if (tag === 0x01) {
                     const originNs = getU64(rd), rows = getU16(rd), cols = getU16(rd), caps = getU32(rd);
                     const title = utf8.decode(rd.take(rd.var()));
+                    if (rows * cols > MAX_CELLS) throw new Error('Stream: screen too large');
                     hello = {originNs, rows, cols, capabilities: caps, title};
                     if (chunkStartNs === null) { rec.f = blank(Math.max(1, rows), Math.max(1, cols)); rec.damage(); }
                     events.push({type: 'hello', hello});
@@ -381,14 +378,13 @@
                 } else if (tag === 0x04) {
                     applyChunkSealed(payload);
                     events.push({type: 'chunk', record: payload});
-                } else if (tag === 0x05) {
-                    logicalThst.push(payload.slice());
-                    events.push({type: 'thst', record: payload});
                 } else if (tag === 0x06) {
                     events.push({type: 'pong', ts: getU64(rd)});
                 } else if (tag === 0x07) {
                     ended = {endNs: getU64(rd), exitCode: getI32(rd)};
                     events.push({type: 'end', ...ended});
+                } else {
+                    throw new Error('Stream: unsupported packet tag');
                 }
             }
             return events;
@@ -400,7 +396,6 @@
             getHello: () => hello,
             getEnded: () => ended,
             mouseState: () => mouse.cloneState(rec.f.mouse),
-            takeLogicalThst: () => logicalThst.splice(0, logicalThst.length),
             mouseReporting: () => {
                 const ex = rec.f.extra;
                 return ex && ex.length >= 6 && ex[0] === 0 && ex[1] === 66 && ex[2] === 77 &&

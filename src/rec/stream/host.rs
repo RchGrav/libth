@@ -86,6 +86,7 @@ impl StreamHost {
             tail_offset: tail_len as u32,
             base_glyphs,
             inside_change: inside,
+            pen_xor: pen.xor,
             pen_set: pen.set,
             pen_page: pen.page,
             pen_last: pen.last,
@@ -95,18 +96,26 @@ impl StreamHost {
         }))
     }
 
-    ///Ingests any newly sealed chunks from `rec.take_chunks()` (or caller-provided
-    /// closed records when paired with `FileRecorder`) so subscribers receive
-    /// `ChunkSealed` boundaries before the next chunk's `TailDelta`.
-    pub fn record_sealed_chunks(&mut self, chunks: &[Vec<u8>]) -> Result<()> {
-        for rec_bytes in chunks {
-            let lead = super::super::chunk::LeadIn::parse(rec_bytes)?;
-            self.sealed_backlog.push((lead.start_ns, rec_bytes.clone()));
-            if self.sealed_backlog.len() > self.max_sealed_backlog {
-                self.sealed_backlog.remove(0);
-            }
+    /// Admit a newly sealed chunk for subscribers before the next tail delta.
+    pub fn record_sealed_chunk(&mut self, record: &[u8]) -> Result<()> {
+        let lead = super::super::chunk::LeadIn::parse(record)?;
+        self.sealed_backlog.push((lead.start_ns, record.to_vec()));
+        if self.sealed_backlog.len() > self.max_sealed_backlog {
+            self.sealed_backlog.remove(0);
         }
         Ok(())
+    }
+
+    pub fn record_sealed_chunks(&mut self, chunks: &[Vec<u8>]) -> Result<()> {
+        for record in chunks {
+            self.record_sealed_chunk(record)?;
+        }
+        Ok(())
+    }
+
+    /// Drop the batch after all active subscribers have been polled.
+    pub fn clear_sealed(&mut self) {
+        self.sealed_backlog.clear();
     }
 
     /// Drains any closed chunks from `rec` directly into the host's sealed backlog,

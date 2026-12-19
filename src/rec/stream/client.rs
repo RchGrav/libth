@@ -1,4 +1,4 @@
-//! `StreamClient` — Live incremental Format 6 decoder, state mirror, and `.th5` archiver.
+//! `StreamClient` — Live incremental Format 6 decoder, state mirror, and `.th6` archiver.
 
 use std::path::Path;
 
@@ -22,7 +22,7 @@ enum ChunkPhase {
 
 /// Receives a live Format 6 stream, maintaining the exact 6-layer `Frame`
 /// incrementally as `TailDelta` packets arrive and optionally archiving a
-/// lossless `.th5` recording on the client.
+/// lossless `.th6` recording on the client.
 pub struct StreamClient {
     hello: Option<ServerHello>,
     frame: Frame,
@@ -35,7 +35,7 @@ pub struct StreamClient {
     phase: ChunkPhase,
     tail_offset: u32,
     archiver: Option<Receiver>,
-    logical_thst: Vec<Vec<u8>>,
+    archive_base: Option<u64>,
     ended: Option<(u64, i32)>,
 }
 
@@ -59,12 +59,12 @@ impl StreamClient {
             phase: ChunkPhase::Definitions,
             tail_offset: 0,
             archiver: None,
-            logical_thst: Vec::new(),
+            archive_base: None,
             ended: None,
         }
     }
 
-    /// Enables local `.th5` archival of sealed chunks received over the stream.
+    /// Enables local `.th6` archival of sealed chunks received over the stream.
     pub fn enable_archive(&mut self, path: &Path, origin_ns: u64, zstd_level: i32) -> Result<()> {
         if !path.exists() {
             let mut f = super::super::save::private()
@@ -78,6 +78,7 @@ impl StreamClient {
             f.write_all(&origin_ns.to_le_bytes()).map_err(|_| Error::Io)?;
         }
         self.archiver = Some(Receiver::open(path, zstd_level)?);
+        self.archive_base = None;
         Ok(())
     }
 
@@ -87,7 +88,6 @@ impl StreamClient {
     pub fn glyphs(&self) -> &Glyphs { &self.glyphs }
     pub fn bells(&self) -> u32 { self.player.bells }
     pub fn ended(&self) -> Option<(u64, i32)> { self.ended }
-    pub fn take_logical_thst(&mut self) -> Vec<Vec<u8>> { std::mem::take(&mut self.logical_thst) }
 
     /// Whether the active remote screen currently requests terminal mouse reporting (`BM6T` bit 1).
     pub fn mouse_reporting(&self) -> bool {
@@ -96,10 +96,9 @@ impl StreamClient {
 
     /// Remote window title extracted from `BM6T` extra metadata, if present.
     pub fn title(&self) -> Option<&str> {
-        if let Some(rest) = self.frame.extra.strip_prefix(b"\0BM6T") {
-            if !rest.is_empty() {
-                return std::str::from_utf8(&rest[1..]).ok();
-            }
+        if self.frame.extra.starts_with(b"\0BM6T") {
+            let (_, _, title) = super::super::regions::metadata(&self.frame);
+            return std::str::from_utf8(title).ok();
         }
         self.hello.as_ref().map(|h| h.title.as_str())
     }
@@ -108,6 +107,9 @@ impl StreamClient {
     pub fn apply(&mut self, pkt: StreamPacket) -> Result<()> {
         match pkt {
             StreamPacket::ServerHello(h) => {
+                if usize::from(h.rows) * usize::from(h.cols) > super::super::frame::MAX_CELLS {
+                    return Err(Error::BudgetExceeded);
+                }
                 if self.chunk_start_ns.is_none() {
                     self.frame = Frame::new(h.rows.max(1), h.cols.max(1));
                 }
@@ -121,6 +123,7 @@ impl StreamClient {
             StreamPacket::ChunkSealed(record) => {
                 let lead = LeadIn::parse(&record)?;
                 let c = super::super::chunk::Chunk::parse(&record)?.0;
+                self.chunk_has_full = lead.map != 0;
                 if self.chunk_start_ns == Some(lead.start_ns) {
                     // Closing can append writes after the last live publication.
                     // Consume only the suffix so bells and other events fire once.
@@ -149,12 +152,26 @@ impl StreamClient {
                     }
                 }
                 if let Some(ref mut rx) = self.archiver {
-                    rx.chunk(&record)?;
+                    if lead.base.is_some_and(|(start, _)| self.archive_base != Some(start)) {
+                        // A viewer can attach after the referenced keyframe.
+                        // Materialize only the missing starting screen. Retain
+                        // every original move, order, glyph and beat offset.
+                        let base = self.last_full.as_ref().ok_or(Error::Corrupt)?;
+                        let (start, pos) = c.diff_at_with_pos(0, base)?;
+                        let mut body = vec![OP_SLICE];
+                        start.encode_full(&mut body);
+                        body.extend_from_slice(&c.body()[pos..]);
+                        let standalone = super::super::chunk::seal(
+                            lead.start_ns, None, body, &[1], 1, c.glyphs(),
+                        )?;
+                        rx.chunk(&standalone)?;
+                    } else {
+                        rx.chunk(&record)?;
+                        if lead.base.is_none() {
+                            self.archive_base = Some(lead.start_ns);
+                        }
+                    }
                 }
-                Ok(())
-            }
-            StreamPacket::LogicalThst(bytes) => {
-                self.logical_thst.push(bytes);
                 Ok(())
             }
             StreamPacket::End { end_ns, exit_code } => {
@@ -200,6 +217,7 @@ impl StreamClient {
 
         self.player = Player {
             pen: Pen {
+                xor: b.pen_xor,
                 set: b.pen_set,
                 page: b.pen_page,
                 last: b.pen_last,
@@ -314,10 +332,7 @@ fn state_cell_from_glyphs(
         match v {
             0 => Color::default(),
             1..=256 => Color::indexed((v - 1) as u8),
-            x => {
-                let rgb = x - 257;
-                Color::rgb(((rgb >> 16) & 255) as u8, ((rgb >> 8) & 255) as u8, (rgb & 255) as u8)
-            }
+            _ => Color::default(),
         }
     };
     let style = |c: &super::super::Cell| -> Style {

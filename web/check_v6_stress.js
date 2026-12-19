@@ -7,8 +7,11 @@ const fs = require('node:fs');
 const Recording = require('./reader.js')(require('./fzstd.js').decompress);
 
 const chunkBytes = new Uint8Array(fs.readFileSync(process.argv[2]));
-const expected = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
-const rec = new Recording([0], () => chunkBytes);
+const {starts,sizes,frames:expected} = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+let offset=0;
+const chunks=sizes.map(n=>chunkBytes.subarray(offset,offset+=n));
+assert.equal(offset,chunkBytes.length);
+const rec = new Recording(starts, start=>chunks[starts.indexOf(start)]);
 
 function extractRectRow(view, rect, row) {
     const f = view.f, cols = f.cols, layers = f.s[f.active], glyphs = view.glyphs;
@@ -25,52 +28,41 @@ function extractRectRow(view, rect, row) {
     return out.replace(/ +$/, '');
 }
 
-// 1. Forward beat-by-beat check + per-region history check
-for (const item of expected) {
+function checkFrame(item) {
     rec.show(item.sec, false);
     assert.equal(rec.f.rows, item.rows);
     assert.equal(rec.f.cols, item.cols);
-    const ownsMouse = Boolean(rec.f.extra.length >= 6 && (rec.f.extra[5] & 2));
+    const full={left:0, right:item.cols-1};
+    for(let y=0; y<item.rows; y++)
+        assert.equal(extractRectRow(rec,full,y),item.lines[y],item.label+' row '+y);
+}
 
-    for (const rh of item.regions) {
+// At each wheel target, compare the entire composed viewport, including the
+// prompt, against the known output and the rows displaced by the terminal.
+for (const item of expected) {
+    checkFrame(item);
+    const ownsMouse = Boolean(rec.f.extra.length >= 6 && (rec.f.extra[5] & 2));
+    for (const rh of item.targets) {
         const h = require('./history.js')(rec);
         h.select(ownsMouse);
+        assert.equal(h.terminal(),item.terminal,item.label);
         const midR = Math.floor((rh.top + rh.bottom) / 2);
         const midC = Math.floor((rh.left + rh.right) / 2);
-        if (!rh.evicted.length) {
-            assert.equal(h.wheel(midR, midC, 1), false);
-            continue;
-        }
-        assert.equal(h.wheel(midR, midC, rh.evicted.length + 50), true,
-            `beat ${item.label} rect(${rh.top}..${rh.bottom},${rh.left}..${rh.right}) failed to scroll`);
-        const v = h.view();
-        const checkCount = Math.min(rh.bottom - rh.top + 1, rh.evicted.length);
-        for (let k = 0; k < checkCount; k++) {
-            const got = extractRectRow(v, rh, rh.top + k);
-            assert.equal(got, rh.evicted[k],
-                `beat ${item.label} hist_row[${k}] mismatch: got ${JSON.stringify(got)}, want ${JSON.stringify(rh.evicted[k])}`);
-        }
-        // Check chrome / sibling pane isolation outside rect
-        for (let r = 0; r < rec.f.rows; r++) {
-            for (let c = 0; c < rec.f.cols; c++) {
-                const inside = r >= rh.top && r <= rh.bottom && c >= rh.left && c <= rh.right;
-                if (inside && r < rh.top + checkCount) continue;
-                const idx = r * rec.f.cols + c;
-                const from = inside ? idx - checkCount * rec.f.cols : idx;
-                assert.equal(
-                    v.glyphs[v.f.s[v.f.active][0][idx]] || '',
-                    rec.glyphs[rec.f.s[rec.f.active][0][from]] || '',
-                    `isolation failure at (${r},${c}) on ${item.label}`
-                );
-            }
+        const count=rh.evicted.length;
+        let up=0;
+        for(const delta of [1,-1,count+50]) {
+            const next=Math.max(0,Math.min(count,up+delta));
+            assert.equal(h.wheel(midR,midC,delta),next!==up,item.label);
+            up=next;
+            assert.deepEqual(h.bar(),item.terminal?{count,up}:null,item.label);
+            const v=h.view();
+            if(!item.terminal) assert.equal(v,rec);
+            const lines=rh.evicted.slice(count-up).concat(item.lines);
+            for(let r=0;r<item.rows;r++)
+                assert.equal(extractRectRow(v,{left:0,right:item.cols-1},r),lines[r],
+                    item.label+' row '+r+' at '+up+'/'+count);
         }
     }
 }
 
-// 2. Reverse playback beat-by-beat
-for (let i = expected.length - 1; i >= 0; i--) {
-    const item = expected[i];
-    rec.show(item.sec, false);
-    assert.equal(rec.f.rows, item.rows);
-    assert.equal(rec.f.cols, item.cols);
-}
+for (let i=expected.length-1; i>=0; i--) checkFrame(expected[i]);

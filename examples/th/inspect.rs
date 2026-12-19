@@ -1,7 +1,7 @@
-//! `th inspect`: engineering debugger and structural inspector for Format 5/6
-//! (`.th5`) recordings. Reports chunk codecs (`Stored`, `Zstd`, `SeededDict`),
+//! `th inspect`: engineering debugger and structural inspector for Format 6
+//! (`.th6`) recordings. Reports chunk codecs (`Stored`, `Zstd`, `SeededDict`),
 //! compression ratios, keyframe bitmaps, code-page glyph counts, and `ScrollIndex`
-//! regional scroll statistics (`OP_SCROLL`, `\0BM6R` sub-rectangles, `\0BM6M` markers).
+//! statistics derived from the recorded moves.
 
 use std::path::PathBuf;
 
@@ -10,9 +10,9 @@ use th::rec::file::Recording;
 
 const FILE_HEADER_BYTES: usize = 16;
 
-const USAGE: &str = "usage: th inspect [--json] [--verbose] <FILE.th5>
+const USAGE: &str = "usage: th inspect [--json] [--verbose] <FILE.th6>
 
-Inspects a Format 5/6 (.th5) recording's chunks, codecs, keyframes, and regional scrolls.
+Inspects a Format 6 (.th6) recording's chunks, codecs, keyframes, and scrolls.
   --json      Emit machine-readable JSON diagnostics
   -v, --verbose  List every chunk and scroll event";
 
@@ -46,8 +46,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut total_slices = 0usize;
     let mut total_full_kf = 0usize;
     let mut total_scroll_refs = 0usize;
-    let mut bm6r_markers = 0usize;
-    let mut bm6m_markers = 0usize;
+    let mut resizes = 0usize;
     let mut op_scrolls = 0usize;
     let mut boundaries = 0usize;
     let mut chunk_rows = Vec::new();
@@ -76,22 +75,18 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 
         let scrolls = chunk.scrolls();
         total_scroll_refs += scrolls.len();
-        let mut c_bm6r = 0usize;
-        let mut c_bm6m = 0usize;
+        let mut c_resizes = 0usize;
         let mut c_op = 0usize;
         for sr in scrolls {
             if sr.k == 0 && sr.bottom == 65534 {
-                c_bm6r += 1;
+                c_resizes += 1;
             } else if sr.k == 0 {
                 boundaries += 1;
-            } else if !sr.explicit && sr.move_index >= 0x8000_0000 {
-                c_bm6m += 1;
             } else {
                 c_op += 1;
             }
         }
-        bm6r_markers += c_bm6r;
-        bm6m_markers += c_bm6m;
+        resizes += c_resizes;
         op_scrolls += c_op;
 
         chunk_rows.push((
@@ -105,7 +100,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
             lead.base,
             chunk.glyphs().len(),
             scrolls.len(),
-            c_bm6r,
+            c_resizes,
         ));
     }
 
@@ -117,7 +112,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
              \"chunks\":{},\"total_raw_bytes\":{total_raw},\"total_stored_bytes\":{total_stored},\"compression_ratio\":{ratio:.3},\
              \"codecs\":{{\"stored\":{},\"zstd\":{},\"seeded_dict\":{}}},\
              \"slices\":{total_slices},\"full_keyframes\":{total_full_kf},\"diff_keyframes\":{},\
-             \"scroll_index\":{{\"total\":{total_scroll_refs},\"op_scroll\":{op_scrolls},\"bm6r_subrect\":{bm6r_markers},\"bm6m_inplace\":{bm6m_markers},\"boundaries\":{boundaries}}}}}",
+             \"scroll_index\":{{\"total\":{total_scroll_refs},\"op_scroll\":{op_scrolls},\"resizes\":{resizes},\"boundaries\":{boundaries}}}}}",
             file_bytes.len(),
             entries.len(),
             codec_counts[0],
@@ -142,11 +137,11 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         total_slices.saturating_sub(total_full_kf)
     );
     println!(
-        "ScrollIndex:   {total_scroll_refs} entries ({op_scrolls} OP_SCROLL, {bm6r_markers} BM6R sub-rect/resize, {bm6m_markers} BM6M in-place, {boundaries} boundaries)"
+        "ScrollIndex:   {total_scroll_refs} entries ({op_scrolls} OP_SCROLL, {resizes} resizes, {boundaries} boundaries)"
     );
 
     if verbose && !chunk_rows.is_empty() {
-        println!("\n  #  Ver  Start(s)  Codec      Raw(B)   Stored(B)  Slices(Full)  Glyphs  Scrolls(BM6R)");
+        println!("\n  #  Ver  Start(s)  Codec      Raw(B)   Stored(B)  Slices(Full)  Glyphs  Scrolls(Resizes)");
         for (idx, c) in chunk_rows.iter().enumerate() {
             let cname = match c.2 { 0 => "Stored", 1 => "Zstd  ", 2 => "Seeded", _ => "Other " };
             let base_tag = if c.7.is_some() { "+base" } else { "     " };
