@@ -36,10 +36,32 @@ impl Child {
         let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
         let mut master: RawFd = -1;
-        let mut w = window(rows, cols);
         // SAFETY: forkpty gets valid pointers. The child calls only execvp
         // and _exit, which are safe after a fork.
-        let pid = unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null_mut(), &mut w) };
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        let pid = {
+            let mut w = window(rows, cols);
+            unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null_mut(), &mut w) }
+        };
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        let pid = {
+            let w = window(rows, cols);
+            unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null(), &w) }
+        };
         if pid < 0 {
             return Err(io::Error::last_os_error());
         }
