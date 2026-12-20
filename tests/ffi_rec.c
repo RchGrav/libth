@@ -134,7 +134,8 @@ int main(int argc, char **argv) {
     CHECK(th_rec_write(r, 1000 + 3 * BEAT, 2, 10, hello, 5) == TH_OK);
     CHECK(th_rec_write(r, 1000, 24, 0, hello, 5) == TH_ERR_INVALID_ARG);
     CHECK(th_rec_scroll(r, 1000 + 40 * BEAT, 0, 23, 1) == TH_OK);
-    th_rec_cell wide = cell("\xe4\xb8\x96", TH_REC_COLOR_RGB(0x3366ff));
+    th_rec_cell wide = cell("\xe4\xb8\x96", th_rec_palette(0x33, 0x66, 0xff));
+    const uint32_t blue = wide.fg;
     wide.attr = TH_REC_ATTR_WIDTH(2);
     CHECK(th_rec_write(r, 1000 + 300 * BEAT, 5, 0, &wide, 1) == TH_OK);
     CHECK(th_rec_cursor(r, 1000 + 300 * BEAT, 5, 2) == TH_OK);
@@ -167,7 +168,8 @@ int main(int argc, char **argv) {
     CHECK(th_state_create(&state, 1, 1) == TH_OK);
     CHECK(th_play_fill_state(p, state) == TH_OK);
     CHECK(th_state_get_cell(state, 0, 1, 10, &sc) == TH_OK && sc.utf8_len == 1 && sc.utf8[0] == 'h');
-    CHECK(th_state_get_cell(state, 0, 5, 0, &sc) == TH_OK && sc.width == 2 && sc.style.fg.value == 0x3366ff);
+    CHECK(th_state_get_cell(state, 0, 5, 0, &sc) == TH_OK && sc.width == 2 &&
+          sc.style.fg.kind == TH_COLOR_INDEXED && sc.style.fg.value == blue - 1);
     CHECK(th_state_get_cell(state, 0, 5, 1, &sc) == TH_OK && sc.role == TH_ROLE_CONTINUATION);
     CHECK(th_state_get_cursor(state, 0, &cur) == TH_OK && cur.row == 5 && cur.column == 2);
     CHECK(th_play_seek(p, 1000 + 10 * BEAT, false) == TH_OK && th_play_fill_state(p, state) == TH_OK);
