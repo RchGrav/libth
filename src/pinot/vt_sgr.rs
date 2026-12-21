@@ -119,6 +119,22 @@ fn parse_ext_color<'a>(sub: &[u16], iter: &mut impl Iterator<Item = &'a [u16]>) 
 }
 
 impl PinotVt {
+    pub fn sync_glyph_epoch(&mut self, glyphs: &mut super::glyphs::GlyphTable) {
+        if self.active == 0 {
+            if self.primary_epoch != glyphs.epoch {
+                glyphs.remap_screen_from_epoch(self.primary_epoch, &mut self.primary);
+                self.primary_epoch = glyphs.epoch;
+            }
+            if self.snap_epoch != glyphs.epoch {
+                glyphs.remap_screen_from_epoch(self.snap_epoch, &mut self.prev_primary_snap);
+                self.snap_epoch = glyphs.epoch;
+            }
+        } else if self.alt_epoch != glyphs.epoch {
+            glyphs.remap_screen_from_epoch(self.alt_epoch, &mut self.alt);
+            self.alt_epoch = glyphs.epoch;
+        }
+    }
+
     pub(super) fn apply_private_mode(
         &mut self,
         rec: &mut PinotRecorder,

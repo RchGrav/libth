@@ -16,6 +16,7 @@ fn half_block_banner_survives_glyph_compaction_and_alt_screen() {
 
     // Draw an 80x23 banner containing half-blocks and box characters in alt screen.
     vt.feed(&mut rec, b"\x1b[?1049h\x1b[2J\x1b[1;1H      \xe2\x96\x84\xe2\x96\x80\xe2\x96\x80\xe2\x96\x84        Antigravity CLI 1.6.1");
+    vt.release_clear_hold(&mut rec);
     rec.commit_beat(0);
 
     // Churn >40 distinct non-ASCII glyphs on row 10 across multiple beats to trigger
@@ -58,6 +59,7 @@ fn half_block_banner_survives_glyph_compaction_and_alt_screen() {
             seq.push(ch);
         }
         primary_vt.feed(&mut primary_rec, seq.as_bytes());
+        primary_vt.release_clear_hold(&mut primary_rec);
         primary_rec.commit_beat(beat);
     }
     primary_vt.feed(&mut primary_rec, b"\x1b[?1049l\x1b[1;1H");

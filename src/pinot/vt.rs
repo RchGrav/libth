@@ -9,7 +9,6 @@
 
 use super::color::attr;
 use super::compose::{detect_fnv_shift, rows_to_line_record};
-use super::glyphs::GlyphTable;
 use super::layers::{spatial_flags, CursorState, Screen};
 use super::logical::LineRecord;
 use super::recorder::PinotRecorder;
@@ -36,7 +35,7 @@ pub struct PinotVt {
     pub(super) spatial_top_row: Option<u16>,
     pub(super) pinned_bottom: bool,
     pub(super) max_touched_row: u16,
-    prev_primary_snap: Screen,
+    pub(super) prev_primary_snap: Screen,
     pub(super) primary_epoch: u32,
     pub(super) alt_epoch: u32,
     pub(super) snap_epoch: u32,
@@ -99,22 +98,6 @@ impl PinotVt {
         if self.active == 0 { &mut self.primary } else { &mut self.alt }
     }
 
-    pub fn sync_glyph_epoch(&mut self, glyphs: &mut GlyphTable) {
-        if self.active == 0 {
-            if self.primary_epoch != glyphs.epoch {
-                glyphs.remap_screen_from_epoch(self.primary_epoch, &mut self.primary);
-                self.primary_epoch = glyphs.epoch;
-            }
-            if self.snap_epoch != glyphs.epoch {
-                glyphs.remap_screen_from_epoch(self.snap_epoch, &mut self.prev_primary_snap);
-                self.snap_epoch = glyphs.epoch;
-            }
-        } else if self.alt_epoch != glyphs.epoch {
-            glyphs.remap_screen_from_epoch(self.alt_epoch, &mut self.alt);
-            self.alt_epoch = glyphs.epoch;
-        }
-    }
-
     pub fn feed(&mut self, rec: &mut PinotRecorder, bytes: &[u8]) {
         self.sync_glyph_epoch(&mut rec.glyphs);
         let mut parser = std::mem::take(&mut self.parser);
@@ -139,9 +122,7 @@ impl PinotVt {
         self.primary = Screen::new(rows, cols);
         self.alt = Screen::new(rows, cols);
         self.prev_primary_snap = Screen::new(rows, cols);
-        self.primary_epoch = rec.glyphs.epoch;
-        self.alt_epoch = rec.glyphs.epoch;
-        self.snap_epoch = rec.glyphs.epoch;
+        self.primary_epoch = rec.glyphs.epoch; self.alt_epoch = rec.glyphs.epoch; self.snap_epoch = rec.glyphs.epoch;
         self.scroll_top = 0;
         self.scroll_bot = rows.saturating_sub(1);
         self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
