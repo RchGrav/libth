@@ -243,7 +243,7 @@ impl GlyphTable {
     /// actually evict at least one off-screen glyph (preventing perpetual 1s
     /// Full-Keyframe cliffs when `>= 33` non-ASCII glyphs remain live).
     pub fn has_evictable_above_senior(&self, screens: &[Screen]) -> bool {
-        if self.next_id() < GLYPH_SENIOR_END {
+        if self.next_id() <= GLYPH_SENIOR_END {
             return false;
         }
         let count = self.entries.len();

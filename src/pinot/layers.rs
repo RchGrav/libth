@@ -417,6 +417,7 @@ impl Screen {
             }
         }
     }
+
 }
 
 /// Active Stream 2 (`SPATIAL_ARENA`) state sized strictly to `(term_cols, h_spatial)`.
@@ -432,6 +433,7 @@ pub struct SpatialState {
 }
 
 impl SpatialState {
+
     pub fn new(term_rows: u16, term_cols: u16) -> Self {
         Self {
             term_rows,

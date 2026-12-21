@@ -182,10 +182,7 @@ pub fn compose_viewport(
         if line.truncated {
             continue;
         }
-<<<<<<< HEAD
-=======
         // PNLG may already contain a future hard break and suffix.
->>>>>>> 7e48e46 (perf(pinot): batch archived appends and defer idle anchors)
         let clamp = if id + 1 == logical_head as usize {
             Some(tail_bytes as usize)
         } else {

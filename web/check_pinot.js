@@ -77,7 +77,7 @@ if (!path) {
 }
 const bytes = fs.readFileSync(path);
 assert.strictEqual(bytes[8], 3);
-for (const version of [2, 4]) {
+for (const version of [1, 4]) {
     const invalid = Buffer.from(bytes);
     invalid[8] = version;
     assert.throws(() => new (thPinotRecording(fzstd.decompress))(invalid), /unsupported PINOT002 version/);

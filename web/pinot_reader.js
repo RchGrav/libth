@@ -344,7 +344,7 @@ const thPinotRecording = inflate => {
 
     function parseArchive(bytes) {
         if (dec.decode(bytes.subarray(0, 8)) !== 'PINOT002') throw new Error('not PINOT002');
-        if (bytes[8] !== 3) throw new Error('unsupported PINOT002 version');
+        if (bytes[8] !== 2 && bytes[8] !== 3) throw new Error('unsupported PINOT002 version');
         const rows = u16(bytes, 10), cols = u16(bytes, 12), totalBeats = u64(bytes, 14);
         const lgOff = u64(bytes, bytes.length - 28), unOff = u64(bytes, bytes.length - 20), idxOff = u64(bytes, bytes.length - 12);
         const lgRaw = decomp(bytes.subarray(lgOff + 13, lgOff + 13 + u32(bytes, lgOff + 9)), bytes[lgOff + 4]);

@@ -19,10 +19,15 @@ pub fn encode_plane_xor(xor: &[u8], out: &mut Vec<u8>) {
     let mut i = 0usize;
     while i < n {
         let mut z = 0usize;
-        while i + z < n && xor[i + z] == 0 {
-            z += 1;
+        while i + 8 <= n && u64::from_ne_bytes(xor[i..i + 8].try_into().unwrap()) == 0 {
+            z += 8;
+            i += 8;
         }
-        if i + z == n {
+        while i < n && xor[i] == 0 {
+            z += 1;
+            i += 1;
+        }
+        if i == n {
             break;
         }
         if z > 0 {
@@ -32,7 +37,6 @@ pub fn encode_plane_xor(xor: &[u8], out: &mut Vec<u8>) {
                 out.push(0x7f);
                 put_varint(out, (z - 128) as u64);
             }
-            i += z;
         }
         let b = xor[i];
         let mut r = 1usize;

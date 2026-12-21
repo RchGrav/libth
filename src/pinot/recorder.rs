@@ -3,7 +3,6 @@
 //! - Stream 2: `SPATIAL_ARENA` (`0x10 SPATIAL_RESIZE`, `0x11 SPATIAL_XOR`, 90% promotion)
 //! - CoW `UNDO_ARENA` snapshots for `O(1)` reverse stepping.
 
-use super::archive::PinotArchive;
 use super::block::{flags, AnchorMeta, BeatOp, BeatRecord, KeyframeHeader, PinotBlock, SubBeatEntry};
 use super::glyphs::GlyphTable;
 use super::layers::{Screen, SpatialState};
@@ -38,14 +37,16 @@ pub struct PinotRecorder {
     pending_resize_barrier: bool,
     pending_alt_barrier: bool,
     last_mouse_mode: u8,
-    logical_gen: u64,
-    undo_gen: u64,
-    initial_rows: u16,
-    initial_cols: u16,
-    codec: Codec,
-    blocks: Vec<PinotBlock>,
-    cur_block: PinotBlock,
+    pub(super) logical_gen: u64,
+    pub(super) undo_gen: u64,
+    pub(super) initial_rows: u16,
+    pub(super) initial_cols: u16,
+    pub(super) codec: Codec,
+    pub(super) blocks: Vec<PinotBlock>,
+    pub(super) cur_block: PinotBlock,
     committed_any: bool,
+    subbeats_used: bool,
+    cum_anchor_diff_bytes: usize,
     anchor_due: bool,
 }
 
@@ -63,7 +64,7 @@ impl PinotRecorder {
             pending_spatial_resize: None, pending_subbeats: Vec::new(),
             pending_resize_barrier: false, pending_alt_barrier: false,
             last_mouse_mode: 0, logical_gen: 0, undo_gen: 0, initial_rows: rows, initial_cols: cols, codec,
-            blocks: Vec::new(), cur_block: PinotBlock::new(0, cols, 0, 0), committed_any: false,
+            blocks: Vec::new(), cur_block: PinotBlock::new(0, cols, 0, 0), committed_any: false, anchor_due: false, subbeats_used: false, cum_anchor_diff_bytes: 0,
         }
     }
 
@@ -160,6 +161,14 @@ impl PinotRecorder {
         self.mark_dirty_rows(0, h_spatial.saturating_sub(1));
     }
 
+    /// Sync dirty spatial rows `dst_r0 ..= dst_r1` from `screen[top_row + dst_r0 ..]`.
+    pub fn sync_spatial_rows(&mut self, screen: &Screen, top_row: u16, dst_r0: u16, dst_r1: u16) {
+        let count = dst_r1.saturating_sub(dst_r0).saturating_add(1);
+        if count == 0 || self.spatial_curr.h_spatial == 0 { return; }
+        self.spatial_curr.grid.copy_rows_window(screen, top_row.saturating_add(dst_r0), dst_r0, count);
+        self.mark_dirty_rows(dst_r0, dst_r1);
+    }
+
     pub fn push_mouse(&mut self, ev: MouseEvent) {
         self.mouse.push(ev);
     }
@@ -168,12 +177,16 @@ impl PinotRecorder {
         if self.spatial_curr.h_spatial == 0 {
             return None;
         }
+        if !self.subbeats_used {
+            self.spatial_sub_prev.copy_from(&self.spatial_prev);
+            self.subbeats_used = true;
+        }
         let range = self.dirty_row_min.zip(self.dirty_row_max);
         let payload = encode_spatial_xor(&self.spatial_sub_prev.grid, &self.spatial_curr.grid, range);
         if payload.is_empty() {
             return None;
         }
-        self.spatial_sub_prev = self.spatial_curr.clone();
+        self.spatial_sub_prev.copy_from(&self.spatial_curr);
         let entry = SubBeatEntry { subtick: subtick & 63, payload };
         self.pending_subbeats.push(entry.clone());
         Some(entry)
@@ -341,7 +354,8 @@ impl PinotRecorder {
             rec_flags |= flags::KEYFRAME;
             let snap = self.glyphs.compact_on_keyframe(std::slice::from_mut(&mut self.spatial_curr.grid));
             let kf_planes = encode_spatial_keyframe(&self.spatial_curr.grid);
-            self.spatial_kf = self.spatial_curr.clone();
+            self.spatial_kf.copy_from(&self.spatial_curr);
+            self.cum_anchor_diff_bytes = 0;
             keyframe = Some(KeyframeHeader {
                 logical_line_head: cur_len,
                 logical_tail_bytes: tail_bytes,
@@ -364,9 +378,13 @@ impl PinotRecorder {
                 encode_spatial_keyframe(&self.spatial_curr.grid)
             };
             let full_a = encode_spatial_keyframe(&self.spatial_curr.grid);
+            let amortized = full_a.len() >= 512
+                && diff_ka.len().saturating_mul(4) >= full_a.len()
+                && self.cum_anchor_diff_bytes.saturating_add(diff_ka.len()) >= full_a.len().saturating_mul(2);
             let promote = (!full_a.is_empty()
                 && diff_ka.len().saturating_mul(ANCHOR_PROMOTE_DEN)
                     >= full_a.len().saturating_mul(ANCHOR_PROMOTE_NUM))
+                || amortized
                 || self.spatial_curr.h_spatial != self.spatial_kf.h_spatial
                 || self.spatial_curr.flags != self.spatial_kf.flags
                 || self.glyphs.has_evictable_above_senior(std::slice::from_ref(&self.spatial_curr.grid));
@@ -374,7 +392,8 @@ impl PinotRecorder {
                 rec_flags |= flags::KEYFRAME;
                 let snap = self.glyphs.compact_on_keyframe(std::slice::from_mut(&mut self.spatial_curr.grid));
                 let kf_planes = encode_spatial_keyframe(&self.spatial_curr.grid);
-                self.spatial_kf = self.spatial_curr.clone();
+                self.spatial_kf.copy_from(&self.spatial_curr);
+            self.cum_anchor_diff_bytes = 0;
                 keyframe = Some(KeyframeHeader {
                     logical_line_head: cur_len,
                     logical_tail_bytes: tail_bytes,
@@ -389,6 +408,7 @@ impl PinotRecorder {
                 glyphs = Some(snap);
             } else {
                 rec_flags |= flags::ANCHOR;
+                self.cum_anchor_diff_bytes = self.cum_anchor_diff_bytes.saturating_add(diff_ka.len());
                 anchor = Some(AnchorMeta {
                     logical_line_head: cur_len,
                     logical_tail_bytes: tail_bytes,
@@ -445,8 +465,8 @@ impl PinotRecorder {
         }
         self.anchor_due = false;
         self.cur_block.push(rec.archived_copy());
-        self.spatial_prev = self.spatial_curr.clone();
-        self.spatial_sub_prev = self.spatial_curr.clone();
+        self.spatial_prev.copy_from(&self.spatial_curr);
+        if self.subbeats_used { self.spatial_sub_prev.copy_from(&self.spatial_curr); }
         self.committed_logical_len = cur_len;
         self.committed_tail_bytes = tail_bytes;
         self.committed_tail_hard_nl = self.logical.lines.last().is_none_or(|l| l.hard_newline);
@@ -460,43 +480,4 @@ impl PinotRecorder {
         Some(rec)
     }
 
-    fn rotate_block(&mut self, next_idx: u32) {
-        if !self.cur_block.records.is_empty() {
-            let done = std::mem::replace(
-                &mut self.cur_block,
-                PinotBlock::new(
-                    next_idx,
-                    self.spatial_curr.term_cols,
-                    self.spatial_curr.h_spatial,
-                    self.logical.lines.len() as u64,
-                ),
-            );
-            self.blocks.push(done);
-        } else {
-            self.cur_block.block_index = next_idx;
-            self.cur_block.initial_w = self.spatial_curr.term_cols;
-            self.cur_block.initial_h_spatial = self.spatial_curr.h_spatial;
-            self.cur_block.logical_head = self.logical.lines.len() as u64;
-        }
-    }
-
-    pub fn sealed_block_count(&self) -> usize { self.blocks.len() }
-    pub fn sealed_block(&self, idx: usize) -> Option<&PinotBlock> { self.blocks.get(idx) }
-    pub fn sealed_blocks(&self) -> &[PinotBlock] { &self.blocks }
-    pub fn current_block(&self) -> &PinotBlock { &self.cur_block }
-    pub const fn logical_generation(&self) -> u64 { self.logical_gen }
-    pub const fn undo_generation(&self) -> u64 { self.undo_gen }
-    pub const fn codec(&self) -> Codec { self.codec }
-
-    pub fn finish(&self) -> PinotArchive {
-        let mut archive = PinotArchive::new(self.initial_rows, self.initial_cols, self.codec);
-        archive.total_beats = self.beat.saturating_add(1);
-        archive.blocks = self.blocks.clone();
-        if !self.cur_block.records.is_empty() {
-            archive.blocks.push(self.cur_block.clone());
-        }
-        archive.logical = self.logical.clone();
-        archive.undo = self.undo.clone();
-        archive
-    }
 }
