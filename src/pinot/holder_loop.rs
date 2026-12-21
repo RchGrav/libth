@@ -57,8 +57,8 @@ fn apply_outcome<H: HolderHooks>(
     }
     let reap = res.tombstone_reap.is_some();
     if let Some(tick) = res.seek {
-        *detached = true;
         if let Ok(sf) = seek_recorder_tick(&core.rec, Tick(tick)) {
+            *detached = true;
             out_frames.push(WireFrame::Dict(sf.dict_bytes));
             out_frames.push(WireFrame::Frame(sf.frame_bytes));
         }

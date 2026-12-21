@@ -56,6 +56,8 @@ impl PinotRecorder {
     pub const fn logical_generation(&self) -> u64 { self.logical_gen }
     pub const fn undo_generation(&self) -> u64 { self.undo_gen }
     pub const fn codec(&self) -> Codec { self.codec }
+    pub const fn initial_rows(&self) -> u16 { self.initial_rows }
+    pub const fn initial_cols(&self) -> u16 { self.initial_cols }
 
     pub fn finish(&self) -> PinotArchive {
         let mut archive = PinotArchive::new(self.initial_rows, self.initial_cols, self.codec);

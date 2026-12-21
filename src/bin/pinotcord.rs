@@ -246,7 +246,7 @@ fn cmd_inspect(args: &[String]) -> Result<i32, String> {
     let arch = PinotArchive::decode(&bytes).map_err(|e| format!("decode error: {e:?}"))?;
     println!(
         "PINOT002 v{} codec={:?} size={}x{} blocks={} total_beats={} logical_lines={} h_spatial={} bytes={}",
-        th::pinot::archive::ARCHIVE_VERSION,
+        arch.version,
         arch.codec,
         arch.initial_cols,
         arch.initial_rows,

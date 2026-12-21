@@ -21,6 +21,7 @@ pub struct IndexEntry {
 /// Complete decoded or assembled `PINOT002` Quad-Stream archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinotArchive {
+    pub version: u8,
     pub codec: Codec,
     pub initial_rows: u16,
     pub initial_cols: u16,
@@ -34,6 +35,7 @@ pub struct PinotArchive {
 impl PinotArchive {
     pub fn new(rows: u16, cols: u16, codec: Codec) -> Self {
         Self {
+            version: ARCHIVE_VERSION,
             codec,
             initial_rows: rows,
             initial_cols: cols,
@@ -200,6 +202,7 @@ impl PinotArchive {
         }
 
         Ok(Self {
+            version: src[8],
             codec,
             initial_rows,
             initial_cols,

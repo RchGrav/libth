@@ -3,7 +3,7 @@
 
 use super::block::{flags, BeatOp, BeatRecord, KeyframeHeader, PinotBlock};
 use super::glyphs::GlyphTable;
-use super::layers::SpatialState;
+use super::layers::{Screen, SpatialState};
 use super::logical::{LineRecord, LogicalArena};
 use super::recorder::PinotRecorder;
 use super::rle::{apply_spatial_xor, encode_spatial_keyframe};
@@ -195,22 +195,6 @@ impl<'a> LiveCursor<'a> {
         Ok(())
     }
 
-    fn apply_subticks(&mut self, rec: &BeatRecord, sub: u8) -> Result<()> {
-        if sub == 0 {
-            return Ok(());
-        }
-        for op in &rec.ops {
-            if let BeatOp::SubBeat(sbs) = op {
-                for sb in sbs {
-                    if sb.subtick <= sub {
-                        apply_spatial_xor(&mut self.spatial.grid, &sb.payload)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn encode_keyframe(&self) -> LiveSeekFrame {
         let mut dict_bytes = Vec::new();
         self.glyphs.snapshot().encode(&mut dict_bytes);
@@ -252,39 +236,40 @@ impl<'a> LiveCursor<'a> {
     }
 }
 
-/// Reconstruct `(dict, keyframe)` at `tick` directly from borrowed recorder slices.
-/// Respects `tick.sub()` when `SubBeat` entries exist on the target beat.
-pub fn seek_recorder_tick(rec: &PinotRecorder, tick: Tick) -> Result<LiveSeekFrame> {
-    let sealed = rec.sealed_blocks();
-    let cur = rec.current_block();
-    let mut blocks: Vec<&PinotBlock> = sealed.iter().collect();
-    if !cur.records.is_empty() {
-        blocks.push(cur);
-    }
+fn find_block_record<'a>(blocks: &[&'a PinotBlock], beat: u64) -> Option<&'a BeatRecord> {
+    let blk_idx = (beat / u64::from(BLOCK_BEATS)) as u32;
+    let in_blk = (beat % u64::from(BLOCK_BEATS)) as u16;
+    blocks
+        .iter()
+        .find(|b| b.block_index == blk_idx)
+        .and_then(|b| b.get_beat(in_blk))
+}
 
+fn seek_whole_beat<'a>(
+    rec: &'a PinotRecorder,
+    blocks: &[&'a PinotBlock],
+    target_beat: u64,
+) -> Result<(LiveCursor<'a>, Option<&'a BeatRecord>)> {
     let mut cur_state = LiveCursor {
         logical: &rec.logical,
         undo: &rec.undo,
         overlay: HashMap::new(),
         logical_head: 0,
         logical_tail_bytes: 0,
-        spatial: SpatialState::new(rec.spatial_curr.term_rows, rec.spatial_curr.term_cols),
+        spatial: SpatialState::new(rec.initial_rows(), rec.initial_cols()),
         glyphs: GlyphTable::new(),
         mouse_mode: 0,
     };
     if blocks.is_empty() {
-        return Ok(cur_state.encode_keyframe());
+        return Ok((cur_state, None));
     }
-
-    let target_beat = tick.beat();
     let target_blk = (target_beat / u64::from(BLOCK_BEATS)) as u32;
     let target_in = (target_beat % u64::from(BLOCK_BEATS)) as u16;
-    let tpos = blocks
-        .iter()
-        .rposition(|b| b.block_index <= target_blk)
-        .ok_or(Error::Corrupt)?;
+    let Some(tpos) = blocks.iter().rposition(|b| b.block_index <= target_blk) else {
+        // Target precedes first recorded block (leading silence): return initial blank state.
+        return Ok((cur_state, None));
+    };
 
-    // Locate latest keyframe <= target_beat across borrowed blocks.
     let mut kf_loc = None;
     for bpos in (0..=tpos).rev() {
         let blk = blocks[bpos];
@@ -295,7 +280,7 @@ pub fn seek_recorder_tick(rec: &PinotRecorder, tick: Tick) -> Result<LiveSeekFra
         }
     }
     let Some((kf_pos, kf_in)) = kf_loc else {
-        return Ok(cur_state.encode_keyframe());
+        return Ok((cur_state, None));
     };
     let kf_blk = blocks[kf_pos];
     let kf_rec = kf_blk.get_beat(kf_in).ok_or(Error::Corrupt)?;
@@ -304,7 +289,6 @@ pub fn seek_recorder_tick(rec: &PinotRecorder, tick: Tick) -> Result<LiveSeekFra
     cur_state.apply_record(kf_rec, false)?;
 
     let mut target_rec_opt = if target_beat == kf_beat { Some(kf_rec) } else { None };
-    let mut deferred_subbeats = false;
     for &blk in &blocks[kf_pos..=tpos] {
         let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
         for r in &blk.records {
@@ -312,21 +296,122 @@ pub fn seek_recorder_tick(rec: &PinotRecorder, tick: Tick) -> Result<LiveSeekFra
             if abs <= kf_beat || abs > target_beat {
                 continue;
             }
-            let defer = abs == target_beat
-                && tick.sub() > 0
-                && !r.is_keyframe()
-                && r.ops.iter().any(|o| matches!(o, BeatOp::SubBeat(sbs) if !sbs.is_empty()));
-            cur_state.apply_record(r, defer)?;
+            cur_state.apply_record(r, false)?;
             if abs == target_beat {
                 target_rec_opt = Some(r);
-                deferred_subbeats = defer;
             }
         }
     }
-    if deferred_subbeats {
-        if let Some(tr) = target_rec_opt {
-            cur_state.apply_subticks(tr, tick.sub())?;
+    Ok((cur_state, target_rec_opt))
+}
+
+fn step_subbeat_to(st: &mut LiveCursor<'_>, rec: &BeatRecord, stop_at: usize) -> Result<()> {
+    let mut seen = 0usize;
+    for op in &rec.ops {
+        match op {
+            BeatOp::SpatialResize { new_w, new_h_spatial, new_term_rows, flags, .. } => {
+                st.spatial.resize_spatial(*new_w, *new_h_spatial, *new_term_rows, *flags);
+            }
+            BeatOp::SubBeat(sbs) => {
+                if st.spatial.h_spatial == 0 && !sbs.is_empty() {
+                    let (r, c) = (st.spatial.term_rows, st.spatial.term_cols);
+                    st.spatial.resize_spatial(c, r, r, 0);
+                }
+                for sb in sbs {
+                    apply_spatial_xor(&mut st.spatial.grid, &sb.payload)?;
+                    if seen == stop_at {
+                        return Ok(());
+                    }
+                    seen += 1;
+                }
+            }
+            _ => {}
         }
     }
-    Ok(cur_state.encode_keyframe())
+    Ok(())
+}
+
+/// Reconstruct `(dict, keyframe)` at `tick` directly from borrowed recorder slices.
+///
+/// Convention:
+/// - `sub == 0` performs a whole-beat seek returning the beat-end picture (matching `seek_beat`).
+/// - `sub in 1..=63` maps chronologically across the `sb_count + 1` intra-beat pictures
+///   (`sub == 63` always selects the final beat-end picture, matching `PinotPlayer::seek_subbeat`).
+/// - Seeking before the first recorded block (leading silence) returns an initial blank keyframe.
+pub fn seek_recorder_tick(rec: &PinotRecorder, tick: Tick) -> Result<LiveSeekFrame> {
+    let sealed = rec.sealed_blocks();
+    let cur = rec.current_block();
+    let mut blocks: Vec<&PinotBlock> = sealed.iter().collect();
+    if !cur.records.is_empty() {
+        blocks.push(cur);
+    }
+
+    let target_beat = tick.beat();
+    let sub = tick.sub() & 63;
+    if sub == 0 || blocks.is_empty() {
+        let (st, _) = seek_whole_beat(rec, &blocks, target_beat)?;
+        return Ok(st.encode_keyframe());
+    }
+
+    let Some(tr) = find_block_record(&blocks, target_beat) else {
+        let (st, _) = seek_whole_beat(rec, &blocks, target_beat)?;
+        return Ok(st.encode_keyframe());
+    };
+    let sb_count: usize = tr.ops.iter().map(|o| match o {
+        BeatOp::SubBeat(s) => s.len(),
+        _ => 0,
+    }).sum();
+    let total = sb_count + 1;
+    let idx = if sub == 63 { total - 1 } else { (usize::from(sub) * total) / 64 };
+    if sb_count == 0 || idx >= sb_count {
+        let (st, _) = seek_whole_beat(rec, &blocks, target_beat)?;
+        return Ok(st.encode_keyframe());
+    }
+
+    let first_is_subbeat = tr
+        .ops
+        .iter()
+        .find(|o| matches!(o, BeatOp::SubBeat(_) | BeatOp::SpatialResize { .. }))
+        .is_some_and(|o| matches!(o, BeatOp::SubBeat(_)));
+    let has_resize = tr.ops.iter().any(|o| matches!(o, BeatOp::SpatialResize { .. }));
+    let mut st = if target_beat == 0 {
+        let (mut st, _) = seek_whole_beat(rec, &blocks, 0)?;
+        if first_is_subbeat {
+            if let Some(BeatOp::SpatialResize { prev_spatial_undo_off, .. }) =
+                tr.ops.iter().find(|o| matches!(o, BeatOp::SpatialResize { .. }))
+            {
+                if *prev_spatial_undo_off != 0 {
+                    if let UndoEntry::SpatialResize { old_w, old_h_spatial, old_term_rows, old_flags, .. } =
+                        rec.undo.get(*prev_spatial_undo_off)?
+                    {
+                        st.spatial.resize_spatial(old_w, old_h_spatial, old_term_rows, old_flags);
+                    }
+                }
+            }
+        }
+        st.spatial.grid = Screen::new(st.spatial.h_spatial, st.spatial.term_cols);
+        st
+    } else if !first_is_subbeat && (tr.is_barrier() || has_resize) {
+        let (mut st, _) = seek_whole_beat(rec, &blocks, target_beat)?;
+        st.spatial.grid = Screen::new(st.spatial.h_spatial, st.spatial.term_cols);
+        st
+    } else {
+        let (mut st, _) = seek_whole_beat(rec, &blocks, target_beat - 1)?;
+        if let Some(m) = tr.mouse_mode { st.mouse_mode = m; }
+        if let Some(snap) = &tr.glyphs {
+            if snap.epoch == st.glyphs.epoch { st.glyphs.restore_snapshot(snap); }
+        } else {
+            for (id, text) in &tr.glyph_adds {
+                st.glyphs.apply_additions(*id, std::slice::from_ref(text));
+            }
+        }
+        for op in &tr.ops {
+            if !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. } | BeatOp::SpatialResize { .. } | BeatOp::SubBeat(_) | BeatOp::Mouse(_)) {
+                st.apply_op(op)?;
+            }
+        }
+        st
+    };
+    step_subbeat_to(&mut st, tr, idx)?;
+    Ok(st.encode_keyframe())
 }

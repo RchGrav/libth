@@ -388,9 +388,13 @@ fn inline_top_zero_avoids_spatial_resize_and_emits_reversible_spatial_rotate() {
 
 #[test]
 fn pinot002_rejects_other_header_versions() {
+    // Also checks arch.version reflects actual v2 vs v3 header byte (#40).
     let mut bytes = PinotArchive::new(24, 80, Codec::Stored).encode().unwrap();
     assert_eq!(bytes[8], 3);
     PinotArchive::decode(&bytes).unwrap();
+    let mut v2 = bytes.clone(); v2[8] = 2;
+    assert_eq!(PinotArchive::decode(&v2).unwrap().version, 2);
+    assert_eq!(PinotArchive::decode(&bytes).unwrap().version, 3);
     for version in [1, 4] {
         bytes[8] = version;
         assert!(matches!(PinotArchive::decode(&bytes), Err(th::Error::Unsupported)));

@@ -372,9 +372,45 @@ fn live_two_way_spatial_rotate_round_trips_inputs_and_ctrl_seek() {
     assert!(core.input_ring.total_pending() > 2, "expected UP_TEXT + SGR mouse queued");
 
     // Live zero-clone CTRL_SEEK across rotated beats decodes cleanly and matches live resume.
-    let seek = seek_recorder_tick(&core.rec, Tick::from_beat(10)).expect("live seek across SpatialRotate");
-    assert!(!seek.frame_bytes.is_empty());
-    let (decoded, _) = BeatRecord::decode(&seek.frame_bytes, 0).expect("decode seek keyframe");
-    assert!(decoded.is_keyframe());
+    let arch = PinotArchive::decode(&core.rec.finish().encode().unwrap()).unwrap();
+    let mut np = PinotPlayer::from_archive(arch);
+    for b in [15u64, 19u64] {
+        let seek = seek_recorder_tick(&core.rec, Tick::from_beat(b)).expect("live seek across SpatialRotate");
+        let (decoded, _) = BeatRecord::decode(&seek.frame_bytes, 0).expect("decode seek keyframe");
+        assert!(decoded.is_keyframe());
+        let mut lp = PinotPlayer::from_archive(PinotArchive::new(14, 60, Codec::Stored));
+        lp.apply_forward(&decoded).unwrap();
+        np.seek_beat(b).unwrap();
+        assert_eq!(lp.spatial.grid, np.spatial.grid, "live_seek != PinotPlayer on rotated beat {b}");
+    }
     let _ = r0;
+}
+
+#[test]
+fn live_seek_leading_silence_and_multi_picture_sub63() {
+    let mut rec = PinotRecorder::new(4, 16, Codec::Stored);
+    let mut vt = PinotVt::new(4, 16);
+    vt.feed(&mut rec, b"\x1b[?1049hZ");
+    rec.commit_beat(241).unwrap();
+    // Exact astra repro: leading silence beat 0 must return blank keyframe, not Err(Corrupt).
+    let sf0 = seek_recorder_tick(&rec, Tick::from_beat(0)).expect("leading silence seek");
+    let (r0, _) = BeatRecord::decode(&sf0.frame_bytes, 0).unwrap();
+    assert!(r0.is_keyframe());
+    assert_eq!(r0.keyframe.as_ref().unwrap().logical_line_head, 0);
+
+    // Three ED2+home redraws A, B, C in one chunk at beat 242 -> sub 1=A, 32=B, 63=C, 0=C.
+    vt.feed(&mut rec, b"\x1b[2J\x1b[HA\x1b[2J\x1b[HB\x1b[2J\x1b[HC");
+    vt.on_beat_boundary(&mut rec);
+    rec.commit_beat(242).unwrap();
+    let ch = |sub: u8| -> String {
+        let sf = seek_recorder_tick(&rec, Tick::new(242, sub)).unwrap();
+        let (r, _) = BeatRecord::decode(&sf.frame_bytes, 0).unwrap();
+        let mut p = PinotPlayer::from_archive(PinotArchive::new(4, 16, Codec::Stored));
+        p.apply_forward(&r).unwrap();
+        p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]).to_owned()
+    };
+    assert_eq!(ch(1), "A");
+    assert_eq!(ch(32), "B");
+    assert_eq!(ch(63), "C");
+    assert_eq!(ch(0), "C");
 }
