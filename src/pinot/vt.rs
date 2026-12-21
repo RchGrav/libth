@@ -170,14 +170,15 @@ impl PinotVt {
                 col: self.cursor_col.min(cols.saturating_sub(1)),
                 flags: self.cursor_flags,
             };
-            self.prev_primary_snap = self.primary.clone();
+            if !self.pinned_bottom && top > 0 {
+                self.prev_primary_snap = self.primary.clone();
+            }
         } else {
             let byte_off = self.tail_byte_col as u32;
             rec.spatial_curr.cursor = CursorState::Logical {
                 byte_offset: byte_off,
                 flags: self.cursor_flags,
             };
-            self.prev_primary_snap = self.primary.clone();
         }
     }
 }
@@ -231,8 +232,13 @@ impl Performer<'_> {
             let h = self.vt.max_touched_row.max(new_top).saturating_sub(new_top) + 1;
             self.rec.resize_spatial(self.cols(), h, self.rows(), 0, false);
         } else if let Some(cur) = self.vt.spatial_top_row {
-            if new_top < cur {
+            if new_top < cur && !self.vt.pinned_bottom {
                 self.vt.spatial_top_row = Some(new_top);
+                if self.rec.logical.lines.len() <= usize::from(self.rows())
+                    && self.rec.logical.lines.len() > usize::from(new_top)
+                {
+                    self.rec.logical_truncate(u64::from(new_top));
+                }
             }
         }
     }

@@ -115,6 +115,7 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
         if(name&&lcd?.active){lcd.show(false);refresh();}
         if (name === 'terminal') {
             if (crt?.on) ctl.disable();
+            if (typeof document !== 'undefined' && document.fullscreenElement === root) { lens.set(0, 0); refresh(); }
         } else if (name&&monitor) {
             monitor.select(name);
             ctl.setAspect(name === 'wide' ? '16:9' : '4:3');

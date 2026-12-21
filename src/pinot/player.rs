@@ -150,6 +150,13 @@ impl PinotPlayer {
             }
             return Ok(());
         }
+        if let Some(an) = &rec.anchor {
+            if !an.anchor_prev_spatial.is_empty()
+                && !rec.ops.iter().any(|o| matches!(o, BeatOp::SpatialXor(_)))
+            {
+                apply_spatial_xor(&mut self.spatial.grid, &an.anchor_prev_spatial)?;
+            }
+        }
         for op in &rec.ops {
             self.apply_op_forward(op)?;
         }
@@ -189,10 +196,19 @@ impl PinotPlayer {
             if let Some(k) = bitmap_prev_set(&self.archive.blocks[tpos].keyframe_bitmap, target_in) {
                 k
             } else {
-                kf_pos = self.archive.active_kf_block_pos(tpos).ok_or(Error::Corrupt)?;
-                if kf_pos == tpos { return Err(Error::Corrupt); }
-                bitmap_prev_set(&self.archive.blocks[kf_pos].keyframe_bitmap, BLOCK_BEATS - 1)
-                    .ok_or(Error::Corrupt)?
+                match tpos.checked_sub(1).and_then(|p| self.archive.active_kf_block_pos(p)) {
+                    Some(prev_kf) => {
+                        kf_pos = prev_kf;
+                        bitmap_prev_set(&self.archive.blocks[kf_pos].keyframe_bitmap, BLOCK_BEATS - 1)
+                            .ok_or(Error::Corrupt)?
+                    }
+                    None => {
+                        self.pos = Tick::from_beat(target_beat);
+                        self.last_seek_ops = 0;
+                        self.last_seek_blocks = 1;
+                        return Ok(());
+                    }
+                }
             }
         } else {
             kf_pos = self.archive.active_kf_block_pos(tpos).ok_or(Error::Corrupt)?;
@@ -293,6 +309,7 @@ impl PinotPlayer {
             let (nbp, nbi, nabs) = next_anchor.unwrap();
             let nrec = self.archive.blocks[nbp].get_beat(nbi).ok_or(Error::Corrupt)?.clone();
             if let Some(an) = &nrec.anchor {
+                self.replay_glyph_adds(kf_pos, kf_beat, nbp, nabs);
                 self.apply_anchor(an, &kf_spatial_grid)?;
                 ops += 1;
                 if nabs > target_beat {
@@ -311,9 +328,10 @@ impl PinotPlayer {
                 ops += 1;
             }
         } else {
-            if let Some((abp, abi, _)) = prev_anchor {
+            if let Some((abp, abi, aabs)) = prev_anchor {
                 let arec = self.archive.blocks[abp].get_beat(abi).ok_or(Error::Corrupt)?.clone();
                 if let Some(an) = &arec.anchor {
+                    self.replay_glyph_adds(kf_pos, kf_beat, abp, aabs);
                     self.apply_anchor(an, &kf_spatial_grid)?;
                     ops += 1;
                 }
@@ -329,6 +347,20 @@ impl PinotPlayer {
         self.last_seek_ops = ops;
         self.last_seek_blocks = blocks_touched;
         Ok(())
+    }
+
+    fn replay_glyph_adds(&mut self, kf_pos: usize, kf_beat: u64, end_pos: usize, end_beat: u64) {
+        for bpos in kf_pos..=end_pos {
+            let blk = &self.archive.blocks[bpos];
+            let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
+            for rec in &blk.records {
+                let abs = base + u64::from(rec.beat_in_block);
+                if abs <= kf_beat || abs > end_beat { continue; }
+                for (id, text) in &rec.glyph_adds {
+                    self.glyphs.apply_additions(*id, std::slice::from_ref(text));
+                }
+            }
+        }
     }
 
     fn apply_anchor(&mut self, an: &super::block::AnchorMeta, kf_grid: &Screen) -> Result<()> {

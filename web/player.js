@@ -96,6 +96,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     }
     function relayout() { resize(); if (source) update(0); }
 
+    const isFullscreenTerminal = () => document.fullscreenElement === root && !(crt && crt.on) && !lcd?.active;
     function draw(everything) {
         const f = source && source.f;
         if (!f) return;
@@ -103,8 +104,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (crt) crt.setExternalHousing(crtCtl.hasMonitorBody());
         const res = thDrawCanvas({
             ctx, canvas, frame, source, bounds: bounds(), cols: f.cols, rows: f.rows,
-            cellRatio, maxCellH: recording?.history?.terminal() ? cellHeight() : Infinity,
-            crtOn, aspect, baseRatio: window.devicePixelRatio || 1, scale: lens.scale,
+            cellRatio, maxCellH: isFullscreenTerminal() ? Infinity : (recording?.history?.terminal() ? cellHeight() : Infinity),
+            crtOn, aspect, baseRatio: window.devicePixelRatio || 1, scale: isFullscreenTerminal() ? 1 : lens.scale,
             background, foreground, color, fonts, drawShape, colorEmoji,
             everything, shown, lastLayoutKey,
         });
@@ -170,7 +171,9 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
         thTerminalModes(root, recording.f.extra, originalAgent, originalMouse);
         controls?.geometry(source.f.cols * cellRatio / source.f.rows);
-        recording.history ??= thHistory(recording);
+        recording.history ??= recording.starts
+            ? thHistory(recording)
+            : {select(){}, terminal: () => false, view: () => recording};
         recording.history.select(root.dataset.mouseReporting === 'on');
         const [width, height] = stageViewport();
         const rows = Math.floor(height * source.f.cols * cellRatio / Math.max(1, width));
@@ -361,6 +364,10 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         textRows = rows;
     }
     size.onchange = () => { resize(); try { update(0); } catch (e) { fail(e); } };
+    document.addEventListener('fullscreenchange', () => {
+        if (isFullscreenTerminal()) lens.set(0, 0);
+        try { relayout(); } catch (e) { fail(e); }
+    });
     new ResizeObserver(() => {
         root.style.setProperty('--room', Math.max(48, stage.clientHeight - 18) + 'px');
         try { relayout(); } catch (e) { fail(e); }

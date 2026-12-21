@@ -331,6 +331,8 @@ impl PinotRecorder {
         if self.pending_resize_barrier { rec_flags |= flags::IS_RESIZE_BARRIER; }
         if self.pending_alt_barrier { rec_flags |= flags::IS_ALT_BARRIER; }
 
+        let resize_undo_off = pending_resize.as_ref().map(|e| self.undo.push(e));
+        let undo_watermark = self.undo.byte_len() + 1;
         let tail_bytes = self.current_tail_bytes();
         let mut keyframe = None;
         let mut anchor = None;
@@ -345,7 +347,7 @@ impl PinotRecorder {
             keyframe = Some(KeyframeHeader {
                 logical_line_head: cur_len,
                 logical_tail_bytes: tail_bytes,
-                undo_arena_offset: self.undo.byte_len(),
+                undo_arena_offset: undo_watermark,
                 term_rows: self.spatial_curr.term_rows,
                 term_cols: self.spatial_curr.term_cols,
                 spatial_h: self.spatial_curr.h_spatial,
@@ -378,7 +380,7 @@ impl PinotRecorder {
                 keyframe = Some(KeyframeHeader {
                     logical_line_head: cur_len,
                     logical_tail_bytes: tail_bytes,
-                    undo_arena_offset: self.undo.byte_len(),
+                    undo_arena_offset: undo_watermark,
                     term_rows: self.spatial_curr.term_rows,
                     term_cols: self.spatial_curr.term_cols,
                     spatial_h: self.spatial_curr.h_spatial,
@@ -392,7 +394,7 @@ impl PinotRecorder {
                 anchor = Some(AnchorMeta {
                     logical_line_head: cur_len,
                     logical_tail_bytes: tail_bytes,
-                    undo_arena_offset: self.undo.byte_len(),
+                    undo_arena_offset: undo_watermark,
                     spatial_w: self.spatial_curr.term_cols,
                     spatial_h: self.spatial_curr.h_spatial,
                     spatial_flags: self.spatial_curr.flags,
@@ -405,17 +407,14 @@ impl PinotRecorder {
             glyph_adds = self.glyphs.take_additions();
         }
 
-        if let Some(prev_entry) = pending_resize {
-            let undo_off = self.undo.push(&prev_entry);
+        let is_kf = keyframe.is_some();
+        if let Some(undo_off) = resize_undo_off {
             ops.push(BeatOp::SpatialResize {
-                new_w: self.spatial_curr.term_cols,
-                new_h_spatial: self.spatial_curr.h_spatial,
-                new_term_rows: self.spatial_curr.term_rows,
-                flags: self.spatial_curr.flags,
-                prev_spatial_undo_off: undo_off,
-                kf_planes: spatial_delta,
+                new_w: self.spatial_curr.term_cols, new_h_spatial: self.spatial_curr.h_spatial,
+                new_term_rows: self.spatial_curr.term_rows, flags: self.spatial_curr.flags,
+                prev_spatial_undo_off: undo_off, kf_planes: if is_kf { Vec::new() } else { spatial_delta },
             });
-        } else if !spatial_delta.is_empty() && !force_kf {
+        } else if !spatial_delta.is_empty() && !is_kf && anchor.is_none() {
             ops.push(BeatOp::SpatialXor(spatial_delta));
         }
         if force_kf || cursor_moved {

@@ -109,13 +109,31 @@ impl Perform for Performer<'_> {
                 self.vt.cursor_row = self.vt.cursor_row.saturating_sub(param_at(params, 0, 1)).max(self.vt.scroll_top);
                 if self.vt.active == 0 && self.vt.cursor_row < self.vt.max_touched_row { self.enter_inline_spatial(self.vt.cursor_row); }
             }
-            (false, [], 'B') => { self.vt.wrap_next = false; self.vt.cursor_row = self.vt.cursor_row.saturating_add(param_at(params, 0, 1)).min(self.vt.scroll_bot); }
-            (false, [], 'C') => { self.vt.wrap_next = false; self.vt.cursor_col = self.vt.cursor_col.saturating_add(param_at(params, 0, 1)).min(self.cols().saturating_sub(1)); }
+            (false, [], 'B') => {
+                self.vt.wrap_next = false;
+                let old_r = self.vt.cursor_row;
+                self.vt.cursor_row = self.vt.cursor_row.saturating_add(param_at(params, 0, 1)).min(self.vt.scroll_bot);
+                if self.pure_console() && self.vt.cursor_row != old_r {
+                    self.enter_inline_spatial(old_r);
+                }
+            }
+            (false, [], 'C') => {
+                self.vt.wrap_next = false;
+                let old_c = self.vt.cursor_col;
+                self.vt.cursor_col = self.vt.cursor_col.saturating_add(param_at(params, 0, 1)).min(self.cols().saturating_sub(1));
+                if self.pure_console() && self.vt.cursor_col != old_c && self.vt.cursor_col != 0 {
+                    self.enter_inline_spatial(self.vt.cursor_row);
+                }
+            }
             (false, [], 'D') => { self.vt.wrap_next = false; self.vt.cursor_col = self.vt.cursor_col.saturating_sub(param_at(params, 0, 1)); }
             (false, [], 'E') => {
                 self.vt.wrap_next = false;
+                let old_r = self.vt.cursor_row;
                 self.vt.cursor_col = 0;
                 self.vt.cursor_row = self.vt.cursor_row.saturating_add(param_at(params, 0, 1)).min(self.vt.scroll_bot);
+                if self.pure_console() && self.vt.cursor_row != old_r {
+                    self.enter_inline_spatial(old_r);
+                }
             }
             (false, [], 'F') => {
                 self.vt.wrap_next = false;
@@ -123,14 +141,28 @@ impl Perform for Performer<'_> {
                 self.vt.cursor_row = self.vt.cursor_row.saturating_sub(param_at(params, 0, 1)).max(self.vt.scroll_top);
                 if self.vt.active == 0 && self.vt.cursor_row < self.vt.max_touched_row { self.enter_inline_spatial(self.vt.cursor_row); }
             }
-            (false, [], 'G') => { self.vt.wrap_next = false; self.vt.cursor_col = param_at(params, 0, 1).saturating_sub(1).min(self.cols().saturating_sub(1)); }
+            (false, [], 'G') => {
+                self.vt.wrap_next = false;
+                let old_c = self.vt.cursor_col;
+                self.vt.cursor_col = param_at(params, 0, 1).saturating_sub(1).min(self.cols().saturating_sub(1));
+                if self.pure_console() && self.vt.cursor_col != old_c && self.vt.cursor_col != 0 {
+                    self.enter_inline_spatial(self.vt.cursor_row);
+                }
+            }
             (false, [], 'H') | (false, [], 'f') => {
                 self.vt.wrap_next = false;
+                let (old_r, old_c) = (self.vt.cursor_row, self.vt.cursor_col);
                 let r = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
                 let c = param_at(params, 1, 1).saturating_sub(1).min(self.cols().saturating_sub(1));
                 self.vt.cursor_row = r;
                 self.vt.cursor_col = c;
-                if self.vt.active == 0 && r < self.vt.max_touched_row { self.enter_inline_spatial(r); }
+                if self.vt.active == 0 {
+                    if self.pure_console() && (r != old_r || c != old_c) && !(r == old_r && c == 0) {
+                        self.enter_inline_spatial(r.min(old_r));
+                    } else if r < self.vt.max_touched_row {
+                        self.enter_inline_spatial(r);
+                    }
+                }
             }
             (false, [], 'K') => {
                 let m = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
@@ -157,8 +189,14 @@ impl Perform for Performer<'_> {
                 let (r, c, cols) = (self.vt.cursor_row, self.vt.cursor_col, self.cols());
                 self.erase_row_range(r, c, c.saturating_add(n).min(cols));
             }
-            (false, [], 'S') => self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, i32::from(param_at(params, 0, 1))),
-            (false, [], 'T') => self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, -i32::from(param_at(params, 0, 1))),
+            (false, [], 'S') => {
+                if self.pure_console() { self.enter_inline_spatial(0); }
+                self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, i32::from(param_at(params, 0, 1)));
+            }
+            (false, [], 'T') => {
+                if self.pure_console() { self.enter_inline_spatial(0); }
+                self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, -i32::from(param_at(params, 0, 1)));
+            }
             (false, [], 'r') => {
                 let top = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
                 let bot = param_at(params, 1, self.rows()).saturating_sub(1).min(self.rows().saturating_sub(1));

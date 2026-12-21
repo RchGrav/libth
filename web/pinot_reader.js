@@ -422,6 +422,9 @@ const thPinotRecording = inflate => {
                 for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
                 return;
             }
+            if (rec.anchor && rec.anchor.prevSp.length && !rec.ops.some(o => o.op === 0x11)) {
+                applySpatialXor(this.grid, rec.anchor.prevSp);
+            }
             for (const op of rec.ops) {
                 if (op.op === 0x01) for (const l of op.lines) { this.lineOv.set(this.logicalHead++, l); this.tailBytes = enc.encode(l.text).length; }
                 else if (op.op === 0x02 && this.logicalHead > 0) {
@@ -456,11 +459,12 @@ const thPinotRecording = inflate => {
             const blocks = this.arch.blocks;
             if (!blocks.length) { this.compose(); return; }
             const tBlk = Math.floor(target / BLOCK_BEATS), tIn = target % BLOCK_BEATS;
-            let tPos = blocks.findIndex(b => b.index === tBlk);
-            if (tPos < 0) tPos = blocks.length - 1;
-            let kfPos = tPos, kfIn = bmPrev(blocks[tPos].kfBm, tIn);
+            let tPos = -1;
+            for (let i = 0; i < blocks.length; i++) { if (blocks[i].index <= tBlk) tPos = i; else break; }
+            if (tPos < 0) { this.compose(); return; }
+            let kfPos = tPos, kfIn = bmPrev(blocks[tPos].kfBm, blocks[tPos].index === tBlk ? tIn : BLOCK_BEATS - 1);
             while (kfIn < 0 && kfPos > 0) { kfPos--; kfIn = bmPrev(blocks[kfPos].kfBm, BLOCK_BEATS - 1); }
-            if (kfIn < 0) return;
+            if (kfIn < 0) { this.compose(); return; }
             const kfRec = blocks[kfPos].map.get(kfIn);
             this.unwindUndo(kfRec.kf ? kfRec.kf.uo : 0);
             this.applyRec(kfRec);
@@ -478,6 +482,9 @@ const thPinotRecording = inflate => {
             let aIdx = -1;
             for (let i = 0; i < refs.length; i++) if (refs[i][1].anchor) aIdx = i;
             if (aIdx >= 0) {
+                for (let i = 0; i <= aIdx; i++) {
+                    for (const [id, txt] of refs[i][1].glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
+                }
                 const an = refs[aIdx][1].anchor;
                 this.unwindUndo(an.uo);
                 this.logicalHead = an.lh; this.tailBytes = an.tb;
@@ -495,7 +502,7 @@ const thPinotRecording = inflate => {
             const alt = (this.spFl & 1) !== 0, pinned = (this.spFl & 2) !== 0;
             if (alt) {
                 this.blitSpatial(scr, 0, h, w);
-                this.f = { rows: h, cols: w, active: 0, cursor: [this.cursor.row || 0, this.cursor.col || 0, this.cursor.flags || 1], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, this.spH) };
+                this.f = { rows: h, cols: w, active: 0, row: this.cursor.row || 0, col: this.cursor.col || 0, flags: this.cursor.flags || 1, cursor: [this.cursor.row || 0, this.cursor.col || 0, this.cursor.flags || 1], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, this.spH) };
                 return this.f;
             }
             const hLog = Math.max(0, h - this.spH);
@@ -524,7 +531,7 @@ const thPinotRecording = inflate => {
             if (visSp > 0 && ySp < h) this.blitSpatial(scr, ySp, visSp, w);
             this._wrapped = allWrapped;
             this._topRow = startIdx;
-            this.f = { rows: h, cols: w, active: 0, cursor: [0, 0, this.cursor.flags || 1], s: [scr, scr], ySpatial: yBase, visibleSpatial: visSp, rWrapped };
+            this.f = { rows: h, cols: w, active: 0, row: this.cursor.row || 0, col: this.cursor.col || 0, flags: this.cursor.flags || 1, cursor: [0, 0, this.cursor.flags || 1], s: [scr, scr], ySpatial: yBase, visibleSpatial: visSp, rWrapped };
             return this.f;
         }
         blitSpatial(scr, yDst, maxRows, wPlay) {

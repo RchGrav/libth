@@ -15,8 +15,8 @@ function thFold(text, offsets) {
 function thSearchWorker() {
     const beat = 62500000, decode = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
     const channel = new MessageChannel();
-    let rec, scope, scan, done, bounds, generation = 0, query = '', edge = 0;
-    let stages = [[]], matches = [], target, examples = [], height = 20;
+    let rec, pinot, scope, scan, done, bounds, generation = 0, query = '', edge = 0;
+    let stages = [[]], matches = [], target, examples = [], nextExId = 0, height = 20;
     let floor=0, scanned=0, scans=0, issue='', requestedLine;
     function profile(text) {
         const terms = new Set();
@@ -34,8 +34,8 @@ function thSearchWorker() {
         const terms = profile(r.text);
         return !examples.some(e => {
             let n = 0;
-            for (const h of e) if (terms.has(h)) n++;
-            return 40 * n >= 9 * (e.size + terms.size);
+            for (const h of e.terms) if (terms.has(h)) n++;
+            return 40 * n >= 9 * (e.terms.size + terms.size);
         });
     }
     function refine(r, common) {
@@ -99,8 +99,9 @@ function thSearchWorker() {
         if (done && matches[index]) target = matches[index];
         const first = Math.max(0, Math.min(index - Math.floor(height / 2), matches.length - height));
         postMessage({generation, done, issue, bounds, rows: matches.slice(first, first + height), index: index - first,
-            count: matches.length, examples: examples.length, center: scope.center,
-            retained: retained(), scans, prefixChars: Array.from(query.slice(0,floor)).length});
+            count: matches.length, examples: examples.length,
+            excluded: examples.map(e => ({id: e.id, text: e.text})),
+            center: scope.center, retained: retained(), scans, prefixChars: Array.from(query.slice(0,floor)).length});
     }
     function physical(y, end = Infinity) {
         const f = rec.f, cells = f.s[f.active];
@@ -164,13 +165,73 @@ function thSearchWorker() {
             start=i+1;
         }
     }
+    function peekNextBeat(r) {
+        const rd = r.rd, top = r.marks.at(-1);
+        if (!rd || !top || rd.i >= rd.end) return null;
+        const op = rd.b[rd.i];
+        if (op === 243) return null;
+        if (op === 224) return top.beat + 1;
+        if (op === 225) {
+            let pos = rd.i + 1, delta = 0, shift = 0;
+            while (pos < rd.end && shift <= 28) {
+                const byte = rd.b[pos++];
+                delta |= (byte & 0x7f) << shift;
+                if ((byte & 0x80) === 0) return top.beat + delta;
+                shift += 7;
+            }
+            return top.beat + 1;
+        }
+        return top.beat;
+    }
+    function* pinotScreens() {
+        if (!pinot) return;
+        const lines = pinot.arch.logical.lines;
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
+            if (l && !l.truncated && l.text) {
+                yield {text: l.text, at: 0, op: i, line: i, time: 0};
+            }
+        }
+        const blocks = pinot.arch.blocks;
+        let before = [], activeSeen = 0, lastRows = 0, lastCols = 0;
+        for (const blk of blocks) {
+            const base = blk.index * 240;
+            for (let bit = 0; bit < 240; bit++) {
+                if (!(blk.activeBm[bit >> 3] & (1 << (bit & 7)))) continue;
+                const r = blk.map.get(bit);
+                if (!r) continue;
+                pinot.applyRec(r);
+                const g = pinot.grid, rows = g.rows, cols = g.cols;
+                if (!rows || !cols) continue;
+                const p0 = g.layers[0][0], p1 = g.layers[0][1];
+                if (!p0) continue;
+                if (rows !== lastRows || cols !== lastCols) { before = []; lastRows = rows; lastCols = cols; }
+                const absBeat = base + bit, at = absBeat * beat;
+                for (let y = 0; y < rows; y++) {
+                    const rowOff = y * cols;
+                    let s = '';
+                    for (let x = 0; x < cols; x++) {
+                        const idx = rowOff + x;
+                        const id = p0[idx] | (p1 ? (p1[idx] << 8) : 0);
+                        s += id ? (pinot.glyphs[id] || ' ') : ' ';
+                    }
+                    const text = s.replace(/ +$/, '');
+                    if (text !== before[y]) {
+                        before[y] = text;
+                        if (text) yield {text, at, op: Number.MAX_SAFE_INTEGER - 1, line: y, time: at};
+                    }
+                }
+                if (++activeSeen % 64 === 0) yield null;
+            }
+        }
+    }
     function* screens() {
         if (!rec) return;
         const windows = [];
         for (let i=0; i<rec.starts.length; i++) {
-            const start=rec.starts[i], end=Math.min(scope.end+1,rec.starts[i+1] ?? Infinity,start+3840*beat);
-            for (let t=start; t<end; t+=32*beat)
-                if (t+32*beat>scope.start) windows.push({start,t,end:Math.min(end,t+32*beat)});
+            const start=rec.starts[i], c=rec.chunk(start);
+            const end=Math.min(scope.end+1,rec.starts[i+1] ?? Infinity,start+c.offsets.length*3840*beat);
+            if (end>scope.start) windows.push({start,t:Math.max(start,scope.start),end});
         }
         let pivot=0;
         while (pivot<windows.length && windows[pivot].t<=scope.center) pivot++;
@@ -187,8 +248,9 @@ function thSearchWorker() {
             c.events ??= c.scrolls.map(ref=>({...ref,index:start,at:start+ref.offset}));
             let j=0;
             while (j<c.events.length && c.events[j].at<t) j++;
-            for (let time=t;time<end;time+=beat) {
+            for (let time=t;time<end;) {
                 const at=Math.max(scope.start,time), last=Math.min(scope.end,time+beat-1);
+                let moved=false, hadStops=false;
                 if (!(c.events[j]?.at<=time)) {
                     rec.show(time/1e9,false);
                     const mark=rec.marks.at(-1), stops=[];
@@ -204,6 +266,7 @@ function thSearchWorker() {
                         });
                     }
                     const finalFrame={active:rec.f.active,extra:rec.f.extra};
+                    if (stops.length) hadStops=true;
                     for (const op of stops) {
                         const e={index:start,offset:time-start,move:op};
                         move(e);
@@ -219,6 +282,7 @@ function thSearchWorker() {
                 while (j<c.events.length && c.events[j].at<=time) {
                     const e=c.events[j++];
                     if (!e.k) continue;
+                    moved=true;
                     move(e);
                     const first=e.k>0?e.top:e.bottom+1+e.k;
                     for (let y=first;y<first+Math.abs(e.k);y++) {
@@ -229,21 +293,30 @@ function thSearchWorker() {
                     for (let y=e.top;y<=e.bottom;y++)
                         before[y]=y+e.k>=e.top && y+e.k<=e.bottom ? old[y+e.k] : '';
                 }
-                rec.show(time/1e9,false);
+                if (hadStops || moved) rec.show(time/1e9,false);
+                const full=rec.all || before.length!==rec.f.rows;
                 before.length=rec.f.rows;
                 for (let line=0;line<rec.f.rows;line++) {
+                    if (!full && !rec.rows[line]) continue;
+                    rec.rows[line]=0;
                     const text=row(line);
                     if (text!==before[line]) {
                         before[line]=text;
                         yield {text,at:last,op:Number.MAX_SAFE_INTEGER-1,line,time};
                     }
                 }
+                rec.all=false;
                 yield null;
+                const nextEv=c.events[j]?.at ?? end;
+                const nb=peekNextBeat(rec);
+                const nextRec=nb===null ? end : rec.index+(rec.slice*3840+nb)*beat;
+                time=Math.max(time+beat, Math.min(end, nextEv, nextRec));
             }
         }
     }
     function* discover() {
-        if (scope.region) yield* region();
+        if (pinot) yield* pinotScreens();
+        else if (scope.region) yield* region();
         else yield* screens();
     }
     let scheduled=false;
@@ -283,10 +356,14 @@ function thSearchWorker() {
             requestedLine=undefined;
         }
         if (d.source) {
-            const {chunks}=d.source;
-            if (chunks.length) {
+            const {chunks, pinot: pinotB64} = d.source;
+            if (pinotB64 && typeof thPinotRecording === 'function') {
+                pinot = new (thPinotRecording(fzstd.decompress))(decode(pinotB64));
+                rec = null;
+            } else if (chunks && chunks.length) {
                 const map=new Map(chunks);
                 rec=new (thRecording(fzstd.decompress))([...map.keys()].sort((a,b)=>a-b),k=>decode(map.get(k)));
+                pinot = null;
             }
         }
         if (d.scope) {
@@ -299,7 +376,11 @@ function thSearchWorker() {
         }
         const i=selected(), key=d.key;
         let filter=false;
-        if (key==='Home'||key==='End') edge=key==='Home'?-1:1;
+        if (d.unexcludeId !== undefined) {
+            const before = examples.length;
+            examples = examples.filter(e => e.id !== d.unexcludeId);
+            if (examples.length !== before) filter = true;
+        } else if (key==='Home'||key==='End') edge=key==='Home'?-1:1;
         else if (['ArrowDown','ArrowUp','PageUp','PageDown'].includes(key)) {
             edge=0;
             const step=(key.endsWith('Up')?-1:1)*(key.startsWith('Page')?height:1);
@@ -309,13 +390,14 @@ function thSearchWorker() {
             if (item) {
                 const terms=profile(item.text);
                 if (!terms.size) issue='No words to exclude';
-                else if (examples.length>=8) issue='Limit 8  Ctrl-Z undo';
-                else {examples.push(terms);filter=true;target=item;edge=0;}
+                else if (examples.length>=32) issue='Limit 32  Ctrl-Z undo';
+                else {examples.push({id:++nextExId,text:item.text,terms});filter=true;target=item;edge=0;}
             } else issue='Match unavailable';
         } else if (key==='Ctrl-z') {
             if (!examples.length) issue='Nothing to undo';
             else {examples.pop();filter=true;}
         }
+        else if (key==='unexclude-all') {examples=[];filter=true;}
         else if (key==='Ctrl-r') {examples=[];filter=true;}
         else if (key==='goto') requestedLine=d.line;
         if (d.query!==query) {

@@ -47,6 +47,10 @@ impl PinotArchive {
     }
 
     pub fn encode_with_dict(&self, dict: &[u8]) -> Result<Vec<u8>> {
+        self.encode_with_level(dict, PINOT_ZSTD_LEVEL)
+    }
+
+    pub fn encode_with_level(&self, dict: &[u8], zstd_level: i32) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC_ARCHIVE);
         out.push(2); // format version 2 (Quad-Stream Split-Plane)
@@ -68,7 +72,7 @@ impl PinotArchive {
                 active_keyframe_block_offset: last_kf_offset,
             });
             let raw = blk.encode();
-            let (stored_codec, payload) = compress_section(&raw, self.codec, dict)?;
+            let (stored_codec, payload) = compress_section(&raw, self.codec, dict, zstd_level)?;
             out.push(stored_codec as u8);
             out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
             out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -78,7 +82,7 @@ impl PinotArchive {
         // Write `PNLG` logical arena section.
         let logical_offset = out.len() as u64;
         let lg_raw = self.logical.encode();
-        let (lg_codec, lg_payload) = compress_section(&lg_raw, self.codec, dict)?;
+        let (lg_codec, lg_payload) = compress_section(&lg_raw, self.codec, dict, zstd_level)?;
         out.extend_from_slice(MAGIC_LOGICAL);
         out.push(lg_codec as u8);
         out.extend_from_slice(&(lg_raw.len() as u32).to_le_bytes());
@@ -88,7 +92,7 @@ impl PinotArchive {
         // Write `PNUN` undo arena section.
         let undo_offset = out.len() as u64;
         let un_raw = self.undo.encode();
-        let (un_codec, un_payload) = compress_section(&un_raw, self.codec, dict)?;
+        let (un_codec, un_payload) = compress_section(&un_raw, self.codec, dict, zstd_level)?;
         out.extend_from_slice(MAGIC_UNDO);
         out.push(un_codec as u8);
         out.extend_from_slice(&(un_raw.len() as u32).to_le_bytes());
@@ -227,25 +231,24 @@ fn decode_tagged_section(slice: &[u8], magic: &[u8; 4], dict: &[u8]) -> Result<V
     decompress_section(&slice[13..13 + comp_len], raw_len, codec, dict)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 const PINOT_ZSTD_LEVEL: i32 = 12;
 
-fn compress_section(raw: &[u8], codec: Codec, dict: &[u8]) -> Result<(Codec, Vec<u8>)> {
+fn compress_section(raw: &[u8], codec: Codec, dict: &[u8], zstd_level: i32) -> Result<(Codec, Vec<u8>)> {
     match codec {
         Codec::Stored => Ok((Codec::Stored, raw.to_vec())),
         #[cfg(not(target_arch = "wasm32"))]
-        Codec::Zstd => match crate::zstd_native::compress(raw, PINOT_ZSTD_LEVEL)? {
+        Codec::Zstd => match crate::zstd_native::compress(raw, zstd_level)? {
             Some(c) => Ok((Codec::Zstd, c)),
             None => Ok((Codec::Stored, raw.to_vec())),
         },
         #[cfg(not(target_arch = "wasm32"))]
-        Codec::ZstdDict => match crate::zstd_native::compress_with_seed(raw, PINOT_ZSTD_LEVEL, dict)? {
+        Codec::ZstdDict => match crate::zstd_native::compress_with_seed(raw, zstd_level, dict)? {
             Some(c) => Ok((Codec::ZstdDict, c)),
             None => Ok((Codec::Stored, raw.to_vec())),
         },
         #[cfg(target_arch = "wasm32")]
         Codec::Zstd | Codec::ZstdDict => {
-            let _ = dict;
+            let _ = (dict, zstd_level);
             Ok((Codec::Stored, raw.to_vec()))
         }
     }

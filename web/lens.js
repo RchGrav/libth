@@ -8,6 +8,9 @@ function thLens(root, stage, onSettle) {
 
     const isZoomedOrPanned = () =>
         Math.abs(zoom) > 1e-3 || Math.abs(x) > 1e-3 || Math.abs(y) > 1e-3;
+    const isFullscreenLocked = () =>
+        typeof document !== 'undefined' && document.fullscreenElement === root &&
+        !root.hasAttribute?.('data-housing') && !root.hasAttribute?.('data-lcd-on');
 
     function clampPan(nx, ny, scale) {
         const limit = Math.max(0.65, (scale - 1) * 0.5 + 0.65);
@@ -48,6 +51,7 @@ function thLens(root, stage, onSettle) {
 
     function set(z, duration, e) {
         if (!Number.isFinite(z)) return;
+        if (isFullscreenLocked()) { z = 0; duration = 0; e = undefined; }
         cancelRaf(anim);
         z = Math.max(-1, Math.min(2, z));
         const start = typeof performance !== 'undefined' ? performance.now() : 0;
@@ -77,6 +81,7 @@ function thLens(root, stage, onSettle) {
     }
 
     function panBy(dxPx, dyPx) {
+        if (isFullscreenLocked()) return;
         const box = port?.getBoundingClientRect?.();
         const bw = box?.width || 1, bh = box?.height || 1;
         [x, y] = clampPan(x + dxPx / bw, y + dyPx / bh, 2 ** zoom);
@@ -108,7 +113,7 @@ function thLens(root, stage, onSettle) {
 
     if (port && port.addEventListener) {
         port.addEventListener('pointerdown', (e) => {
-            if (e._thClaimed || !e.isPrimary || e.button || root.dataset?.live || root.hasAttribute?.('data-search')) return;
+            if (isFullscreenLocked() || e._thClaimed || !e.isPrimary || e.button || root.dataset?.live || root.hasAttribute?.('data-search')) return;
             if (isUiTarget(e.target)) return;
             if (!isZoomedOrPanned() && !e.shiftKey) return;
             const inFrame = Boolean(e.target?.closest?.('[data-frame]'));
@@ -140,7 +145,7 @@ function thLens(root, stage, onSettle) {
         port.addEventListener('pointercancel', endPan);
         port.addEventListener('lostpointercapture', endPan);
         port.addEventListener('dblclick', (e) => {
-            if (root.dataset?.live || root.hasAttribute?.('data-search') || isUiTarget(e.target)) return;
+            if (isFullscreenLocked() || root.dataset?.live || root.hasAttribute?.('data-search') || isUiTarget(e.target)) return;
             if (isZoomedOrPanned()) {
                 e.preventDefault();
                 set(0, 0.28);
