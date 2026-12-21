@@ -19,7 +19,7 @@ pub fn pack_binary_bundle(exe_bytes: &[u8], archive_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Extract an embedded `PINOT001` archive from a `PINBIN01` executable trailer.
+/// Extract an embedded `PINOT002` archive from a `PINBIN01` executable trailer.
 pub fn unpack_binary_bundle(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() < 16 || &bytes[bytes.len() - 8..] != MAGIC_BIN_TRAILER {
         return None;
@@ -55,7 +55,7 @@ pub fn export_html(archive: &PinotArchive, title: &str) -> Result<String> {
         .replace('>', "&gt;")
         .replace('"', "&quot;");
     let head_json = format!(
-        "{{\"theme\":\"{theme_b64}\",\"from\":0,\"to\":{dur_s:.4},\"widths\":[[0,{}]],\"format\":\"pinot001\"}}",
+        "{{\"theme\":\"{theme_b64}\",\"from\":0,\"to\":{dur_s:.4},\"widths\":[[0,{}]],\"format\":\"pinot002\"}}",
         archive.initial_cols
     );
     let opts = HtmlOptions::default();
@@ -129,7 +129,8 @@ pub fn export_mp4(archive: &PinotArchive, out_path: &std::path::Path) -> std::re
     for blk in &archive.blocks {
         for rec in &blk.records {
             player.apply_forward(rec).map_err(|e| format!("decode error: {e:?}"))?;
-            let (_, _, rgb) = rasterize_rgb24(&player.frame, &player.glyphs);
+            let view = player.compose_native();
+            let (_, _, rgb) = rasterize_rgb24(&view, &player.glyphs);
             stdin.write_all(&rgb).map_err(|e| format!("ffmpeg pipe error: {e}"))?;
         }
     }

@@ -245,13 +245,14 @@ fn cmd_inspect(args: &[String]) -> Result<i32, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let arch = PinotArchive::decode(&bytes).map_err(|e| format!("decode error: {e:?}"))?;
     println!(
-        "PINOT001 v1 codec={:?} size={}x{} blocks={} total_beats={} scrollback_rows={} bytes={}",
+        "PINOT002 v2 codec={:?} size={}x{} blocks={} total_beats={} logical_lines={} h_spatial={} bytes={}",
         arch.codec,
         arch.initial_cols,
         arch.initial_rows,
         arch.blocks.len(),
         arch.total_beats,
-        arch.scrollback.scoped_primary_len(),
+        arch.logical.scoped_count(),
+        arch.blocks.last().map_or(0, |b| b.initial_h_spatial),
         bytes.len()
     );
     Ok(0)

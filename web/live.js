@@ -12,10 +12,20 @@ function thLive({root,frame,hooks,crt}, options, clear) {
         const nx = (event.clientX - box.left) / box.width;
         const ny = (event.clientY - box.top) / box.height;
         const [ux, uy] = crt && crt.on ? crt.screenUv(nx, ny) : [nx, ny];
-        const col = Math.floor(ux * f.cols);
-        const row = Math.floor(uy * f.rows);
+        const fc = ux * f.cols, fr = uy * f.rows;
+        const col = Math.floor(fc), row = Math.floor(fr);
         if (col < 0 || col >= f.cols || row < 0 || row >= f.rows) return null;
-        return {col, row};
+        const fx = Math.max(0, Math.min(15, Math.floor((fc - col) * 16)));
+        const fy = Math.max(0, Math.min(15, Math.floor((fr - row) * 16)));
+        return {col, row, subcellQ4: (fx << 4) | fy};
+    }
+
+    function encodePinotUpMouse(kind, col, row, button, mods, subcellQ4) {
+        const k = kind === 'press' ? 0 : kind === 'release' ? 1 : (kind === 'move' || kind === 'drag') ? 2
+            : kind === 'wheelUp' ? 3 : kind === 'wheelDown' ? 4 : kind === 'wheelLeft' ? 5 : 6;
+        const b = button === 1 ? 2 : button === 2 ? 3 : (kind === 'move' ? 0 : 1);
+        const m = (mods && mods.shiftKey ? 1 : 0) | (mods && mods.altKey ? 2 : 0) | (mods && mods.ctrlKey ? 4 : 0);
+        return Uint8Array.of(0x30, 8, k, b, m, subcellQ4 & 0xff, col & 0xff, (col >>> 8) & 0xff, row & 0xff, (row >>> 8) & 0xff);
     }
 
     function attachStream(options) {
@@ -33,9 +43,16 @@ function thLive({root,frame,hooks,crt}, options, clear) {
             queued=0;
             while(link.hasPending()) emit(link.flushPacket(),lastMove);
         }
-        function sendMouse(kind,col,row,button,mods) {
+        function sendMouse(kind,col,row,button,mods,subcellQ4) {
+            const q4 = (subcellQ4 | 0) & 0xff;
+            if (opts.protocol === 'pinot') {
+                const pkt = encodePinotUpMouse(kind, col, row, button, mods, q4);
+                lastMove = {type: 'mouse', kind, col, row, subcellQ4: q4};
+                emit(pkt, lastMove);
+                return;
+            }
             if (!link.push(kind,col,row,button,mods)) return;
-            lastMove={type:'mouse',kind,col,row};
+            lastMove={type:'mouse',kind,col,row,subcellQ4:q4};
             if (kind==='move'||kind==='drag') queued ||= requestAnimationFrame(flush);
             else flush();
         }
@@ -146,7 +163,7 @@ function thLive({root,frame,hooks,crt}, options, clear) {
                 e.preventDefault();
                 last=cell;
                 held.add(e.button);
-                sendMouse('press',cell.col,cell.row,e.button,e);
+                sendMouse('press',cell.col,cell.row,e.button,e,cell.subcellQ4);
             });
             listen(window,'mousemove', e=>{
                 const tracking=(client.source.f.extra?.[5]>>3)&3;
@@ -154,12 +171,12 @@ function thLive({root,frame,hooks,crt}, options, clear) {
                 const cell=cellFromPointer(e);
                 if (!cell) return;
                 last=cell;
-                sendMouse(held.size?'drag':'move',cell.col,cell.row,held.values().next().value,e);
+                sendMouse(held.size?'drag':'move',cell.col,cell.row,held.values().next().value,e,cell.subcellQ4);
             });
             function release(btn,e) {
                 if (!held.delete(btn)) return;
                 const cell=cellFromPointer(e)||last;
-                sendMouse('release',cell.col,cell.row,btn,e);
+                sendMouse('release',cell.col,cell.row,btn,e,cell.subcellQ4);
             }
             listen(window,'mouseup',e=>release(e.button,e));
             listen(window,'blur',()=>{for(const btn of held) release(btn,{clientX:-1,clientY:-1});});
@@ -169,8 +186,8 @@ function thLive({root,frame,hooks,crt}, options, clear) {
                 if (!cell) return;
                 e.preventDefault();
                 e.stopImmediatePropagation();
-                if (e.deltaY) sendMouse(e.deltaY<0?'wheelUp':'wheelDown',cell.col,cell.row,0,e);
-                if (e.deltaX) sendMouse(e.deltaX<0?'wheelLeft':'wheelRight',cell.col,cell.row,0,e);
+                if (e.deltaY) sendMouse(e.deltaY<0?'wheelUp':'wheelDown',cell.col,cell.row,0,e,cell.subcellQ4);
+                if (e.deltaX) sendMouse(e.deltaX<0?'wheelLeft':'wheelRight',cell.col,cell.row,0,e,cell.subcellQ4);
             },{capture:true,passive:false});
         }
 
@@ -178,6 +195,7 @@ function thLive({root,frame,hooks,crt}, options, clear) {
             client,
             ime,
             liveButton: liveBtn,
+            cellFromPointer,
             isLive: () => !liveDetached,
             detachLive() {
                 liveDetached = true;

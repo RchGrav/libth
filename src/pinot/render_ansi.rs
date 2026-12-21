@@ -1,13 +1,14 @@
-//! Incremental ANSI terminal renderer for Pinot `FrameState` + `GlyphTable`.
+//! Incremental ANSI terminal renderer for Pinot v2.0 `ComposedView` + `GlyphTable`.
 
-use super::color::{attr, color_to_rgb, decode_color, DecodedColor};
+use super::color::{attr, decode_color, DecodedColor};
+use super::compose::ComposedView;
 use super::glyphs::GlyphTable;
-use super::layers::{FrameState, L_ATTR, L_BG, L_FG, L_GLYPH};
+use super::layers::{L_ATTR, L_BG, L_FG, L_GLYPH};
 use std::fmt::Write as _;
 
-/// Render a full `FrameState` into ANSI escape bytes inside `?2026` sync brackets.
-pub fn render_frame_ansi(frame: &FrameState, glyphs: &GlyphTable, hud: Option<&str>) -> Vec<u8> {
-    let screen = frame.current();
+/// Render a `ComposedView` into ANSI escape bytes inside `?2026` sync brackets.
+pub fn render_view_ansi(view: &ComposedView, glyphs: &GlyphTable, hud: Option<&str>) -> Vec<u8> {
+    let screen = &view.screen;
     let rows = screen.rows;
     let cols = screen.cols;
     let content_rows = if hud.is_some() && rows > 1 { rows - 1 } else { rows };
@@ -44,25 +45,20 @@ pub fn render_frame_ansi(frame: &FrameState, glyphs: &GlyphTable, hud: Option<&s
             let _ = write!(out, "\x1b[{rows};1H\x1b[0;38;5;254;48;5;236m");
             let mut n = 0usize;
             for ch in bar.chars() {
-                if n >= usize::from(cols) {
-                    break;
-                }
+                if n >= usize::from(cols) { break; }
                 out.push(ch);
                 n += 1;
             }
-            while n < usize::from(cols) {
-                out.push(' ');
-                n += 1;
-            }
+            while n < usize::from(cols) { out.push(' '); n += 1; }
             out.push_str("\x1b[0m");
         }
     } else if last_fg != 0 || last_bg != 0 || last_attr != 0 {
         out.push_str("\x1b[0m");
     }
-    let cr = frame.cursor_row.saturating_add(1).min(content_rows.max(1));
-    let cc = frame.cursor_col.saturating_add(1).min(cols.max(1));
+    let cr = view.cursor_row.saturating_add(1).min(content_rows.max(1));
+    let cc = view.cursor_col.saturating_add(1).min(cols.max(1));
     let _ = write!(out, "\x1b[{cr};{cc}H");
-    if (frame.cursor_flags & 1) != 0 {
+    if (view.cursor_flags & 1) != 0 {
         out.push_str("\x1b[?25h");
     }
     out.push_str("\x1b[?2026l");
@@ -88,5 +84,4 @@ fn emit_style(out: &mut String, fg: u32, bg: u32, a: u32) {
         DecodedColor::Rgb(r, g, b) => { let _ = write!(out, ";48;2;{r};{g};{b}"); }
     }
     out.push('m');
-    let _ = color_to_rgb(0);
 }

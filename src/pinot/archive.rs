@@ -1,13 +1,11 @@
-//! `PINOT001` archive container with `PNSB` compressed scrollback section,
-//! `PNIX` footer index, and codec 0/1/2 support.
+//! `PINOT002` archive container with `PNLG` (`LOGICAL_ARENA`), `PNUN`
+//! (`UNDO_ARENA`), `PNIX` footer index, and codec 0/1/2 support.
 
 use super::block::PinotBlock;
-use super::scrollback::ScrollbackStream;
-use super::{Codec, MAGIC_ARCHIVE, MAGIC_INDEX};
+use super::logical::LogicalArena;
+use super::undo::UndoArena;
+use super::{Codec, MAGIC_ARCHIVE, MAGIC_INDEX, MAGIC_LOGICAL, MAGIC_UNDO};
 use crate::{Error, Result};
-
-/// Compressed scrollback section magic (`PNSB`).
-pub const MAGIC_SCROLLBACK: &[u8; 4] = b"PNSB";
 
 /// One `PNIX` footer index entry mapping `block_index` to file offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +15,7 @@ pub struct IndexEntry {
     pub active_keyframe_block_offset: u64,
 }
 
-/// Complete decoded or assembled `PINOT001` archive.
+/// Complete decoded or assembled `PINOT002` Quad-Stream archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinotArchive {
     pub codec: Codec,
@@ -25,7 +23,8 @@ pub struct PinotArchive {
     pub initial_cols: u16,
     pub total_beats: u64,
     pub blocks: Vec<PinotBlock>,
-    pub scrollback: ScrollbackStream,
+    pub logical: LogicalArena,
+    pub undo: UndoArena,
     pub index: Vec<IndexEntry>,
 }
 
@@ -37,7 +36,8 @@ impl PinotArchive {
             initial_cols: cols,
             total_beats: 0,
             blocks: Vec::new(),
-            scrollback: ScrollbackStream::default(),
+            logical: LogicalArena::default(),
+            undo: UndoArena::new(),
             index: Vec::new(),
         }
     }
@@ -49,7 +49,7 @@ impl PinotArchive {
     pub fn encode_with_dict(&self, dict: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC_ARCHIVE);
-        out.push(1); // format version
+        out.push(2); // format version 2 (Quad-Stream Split-Plane)
         out.push(self.codec as u8);
         out.extend_from_slice(&self.initial_rows.to_le_bytes());
         out.extend_from_slice(&self.initial_cols.to_le_bytes());
@@ -68,23 +68,32 @@ impl PinotArchive {
                 active_keyframe_block_offset: last_kf_offset,
             });
             let raw = blk.encode();
-            let raw_len = raw.len() as u32;
-            let (stored_codec, payload) = compress_block(&raw, self.codec, dict)?;
+            let (stored_codec, payload) = compress_section(&raw, self.codec, dict)?;
             out.push(stored_codec as u8);
-            out.extend_from_slice(&raw_len.to_le_bytes());
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
             out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             out.extend_from_slice(&payload);
         }
 
-        // Write `PNSB` compressed scrollback section.
-        let scrollback_offset = out.len() as u64;
-        let sb_raw = self.scrollback.encode();
-        let (sb_codec, sb_payload) = compress_block(&sb_raw, self.codec, dict)?;
-        out.extend_from_slice(MAGIC_SCROLLBACK);
-        out.push(sb_codec as u8);
-        out.extend_from_slice(&(sb_raw.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(sb_payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&sb_payload);
+        // Write `PNLG` logical arena section.
+        let logical_offset = out.len() as u64;
+        let lg_raw = self.logical.encode();
+        let (lg_codec, lg_payload) = compress_section(&lg_raw, self.codec, dict)?;
+        out.extend_from_slice(MAGIC_LOGICAL);
+        out.push(lg_codec as u8);
+        out.extend_from_slice(&(lg_raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(lg_payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&lg_payload);
+
+        // Write `PNUN` undo arena section.
+        let undo_offset = out.len() as u64;
+        let un_raw = self.undo.encode();
+        let (un_codec, un_payload) = compress_section(&un_raw, self.codec, dict)?;
+        out.extend_from_slice(MAGIC_UNDO);
+        out.push(un_codec as u8);
+        out.extend_from_slice(&(un_raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(un_payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&un_payload);
 
         // Write `PNIX` footer index.
         let index_offset = out.len() as u64;
@@ -95,8 +104,9 @@ impl PinotArchive {
             out.extend_from_slice(&e.file_offset.to_le_bytes());
             out.extend_from_slice(&e.active_keyframe_block_offset.to_le_bytes());
         }
-        // Trailer (20B): scrollback_offset: u64 | index_offset: u64 | "PNIX"
-        out.extend_from_slice(&scrollback_offset.to_le_bytes());
+        // Trailer (28B): logical_off | undo_off | index_off | "PNIX"
+        out.extend_from_slice(&logical_offset.to_le_bytes());
+        out.extend_from_slice(&undo_offset.to_le_bytes());
         out.extend_from_slice(&index_offset.to_le_bytes());
         out.extend_from_slice(MAGIC_INDEX);
         Ok(out)
@@ -107,11 +117,11 @@ impl PinotArchive {
     }
 
     pub fn decode_with_dict(src: &[u8], dict: &[u8]) -> Result<Self> {
-        // Header (22B) + footer trailer (20B: u64 sb_off + u64 idx_off + "PNIX")
-        if src.len() < 42 || &src[..8] != MAGIC_ARCHIVE {
+        // Header (22B) + trailer (28B)
+        if src.len() < 50 || &src[..8] != MAGIC_ARCHIVE {
             return Err(Error::Corrupt);
         }
-        if src[8] != 1 {
+        if src[8] != 2 {
             return Err(Error::Unsupported);
         }
         let codec = Codec::from_u8(src[9]).ok_or(Error::Corrupt)?;
@@ -122,35 +132,25 @@ impl PinotArchive {
         if &src[src.len() - 4..] != MAGIC_INDEX {
             return Err(Error::Corrupt);
         }
-        let sb_offset = u64::from_le_bytes(src[src.len() - 20..src.len() - 12].try_into().unwrap()) as usize;
-        let index_offset = u64::from_le_bytes(src[src.len() - 12..src.len() - 4].try_into().unwrap()) as usize;
-        if sb_offset < 22 || sb_offset > index_offset || index_offset + 8 > src.len() - 20 {
+        let lg_off = u64::from_le_bytes(src[src.len() - 28..src.len() - 20].try_into().unwrap()) as usize;
+        let un_off = u64::from_le_bytes(src[src.len() - 20..src.len() - 12].try_into().unwrap()) as usize;
+        let idx_off = u64::from_le_bytes(src[src.len() - 12..src.len() - 4].try_into().unwrap()) as usize;
+        if lg_off < 22 || lg_off > un_off || un_off > idx_off || idx_off + 8 > src.len() - 28 {
             return Err(Error::Corrupt);
         }
-        if &src[sb_offset..sb_offset + 4] != MAGIC_SCROLLBACK
-            || &src[index_offset..index_offset + 4] != MAGIC_INDEX
-        {
-            return Err(Error::Corrupt);
-        }
+        let lg_raw = decode_tagged_section(&src[lg_off..un_off], MAGIC_LOGICAL, dict)?;
+        let logical = LogicalArena::decode(&lg_raw)?;
+        let un_raw = decode_tagged_section(&src[un_off..idx_off], MAGIC_UNDO, dict)?;
+        let undo = UndoArena::decode(&un_raw)?;
 
-        // Decode `PNSB` scrollback section.
-        if sb_offset + 13 > index_offset {
+        if &src[idx_off..idx_off + 4] != MAGIC_INDEX {
             return Err(Error::Corrupt);
         }
-        let sb_codec = Codec::from_u8(src[sb_offset + 4]).ok_or(Error::Corrupt)?;
-        let sb_raw_len = u32::from_le_bytes(src[sb_offset + 5..sb_offset + 9].try_into().unwrap()) as usize;
-        let sb_comp_len = u32::from_le_bytes(src[sb_offset + 9..sb_offset + 13].try_into().unwrap()) as usize;
-        if sb_offset + 13 + sb_comp_len > index_offset {
-            return Err(Error::Corrupt);
-        }
-        let sb_raw = decompress_block(&src[sb_offset + 13..sb_offset + 13 + sb_comp_len], sb_raw_len, sb_codec, dict)?;
-        let scrollback = ScrollbackStream::decode(&sb_raw)?;
-
-        let count = u32::from_le_bytes(src[index_offset + 4..index_offset + 8].try_into().unwrap()) as usize;
-        let mut ipos = index_offset + 8;
+        let count = u32::from_le_bytes(src[idx_off + 4..idx_off + 8].try_into().unwrap()) as usize;
+        let mut ipos = idx_off + 8;
         let mut index = Vec::with_capacity(count);
         for _ in 0..count {
-            if ipos + 20 > src.len() - 20 {
+            if ipos + 20 > src.len() - 28 {
                 return Err(Error::Corrupt);
             }
             index.push(IndexEntry {
@@ -164,17 +164,17 @@ impl PinotArchive {
         let mut blocks = Vec::with_capacity(count);
         for e in &index {
             let mut pos = e.file_offset as usize;
-            if pos + 9 > sb_offset {
+            if pos + 9 > lg_off {
                 return Err(Error::Corrupt);
             }
             let bc = Codec::from_u8(src[pos]).ok_or(Error::Corrupt)?;
             let raw_len = u32::from_le_bytes(src[pos + 1..pos + 5].try_into().unwrap()) as usize;
             let comp_len = u32::from_le_bytes(src[pos + 5..pos + 9].try_into().unwrap()) as usize;
             pos += 9;
-            if pos + comp_len > sb_offset {
+            if pos + comp_len > lg_off {
                 return Err(Error::Corrupt);
             }
-            let raw = decompress_block(&src[pos..pos + comp_len], raw_len, bc, dict)?;
+            let raw = decompress_section(&src[pos..pos + comp_len], raw_len, bc, dict)?;
             blocks.push(PinotBlock::decode(&raw)?);
         }
 
@@ -184,31 +184,24 @@ impl PinotArchive {
             initial_cols,
             total_beats,
             blocks,
-            scrollback,
+            logical,
+            undo,
             index,
         })
     }
 
-    /// Look up a block position in O(log N) via binary search.
     pub fn find_block_pos(&self, block_index: u32) -> Option<usize> {
-        self.blocks
-            .binary_search_by_key(&block_index, |b| b.block_index)
-            .ok()
+        self.blocks.binary_search_by_key(&block_index, |b| b.block_index).ok()
     }
 
-    /// Look up a block in O(log N).
     pub fn find_block(&self, block_index: u32) -> Option<&PinotBlock> {
         self.find_block_pos(block_index).map(|i| &self.blocks[i])
     }
 
-    /// Look up a block position in O(log N) by its `PNIX` `file_offset`.
     pub fn block_pos_by_offset(&self, file_offset: u64) -> Option<usize> {
-        self.index
-            .binary_search_by_key(&file_offset, |e| e.file_offset)
-            .ok()
+        self.index.binary_search_by_key(&file_offset, |e| e.file_offset).ok()
     }
 
-    /// Build `index` entries in-memory if constructed directly without `encode`.
     pub fn active_kf_block_pos(&self, block_pos: usize) -> Option<usize> {
         if let Some(entry) = self.index.get(block_pos) {
             if let Some(p) = self.block_pos_by_offset(entry.active_keyframe_block_offset) {
@@ -221,7 +214,20 @@ impl PinotArchive {
     }
 }
 
-fn compress_block(raw: &[u8], codec: Codec, dict: &[u8]) -> Result<(Codec, Vec<u8>)> {
+fn decode_tagged_section(slice: &[u8], magic: &[u8; 4], dict: &[u8]) -> Result<Vec<u8>> {
+    if slice.len() < 13 || &slice[..4] != magic {
+        return Err(Error::Corrupt);
+    }
+    let codec = Codec::from_u8(slice[4]).ok_or(Error::Corrupt)?;
+    let raw_len = u32::from_le_bytes(slice[5..9].try_into().unwrap()) as usize;
+    let comp_len = u32::from_le_bytes(slice[9..13].try_into().unwrap()) as usize;
+    if 13 + comp_len > slice.len() {
+        return Err(Error::Corrupt);
+    }
+    decompress_section(&slice[13..13 + comp_len], raw_len, codec, dict)
+}
+
+fn compress_section(raw: &[u8], codec: Codec, dict: &[u8]) -> Result<(Codec, Vec<u8>)> {
     match codec {
         Codec::Stored => Ok((Codec::Stored, raw.to_vec())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -242,7 +248,7 @@ fn compress_block(raw: &[u8], codec: Codec, dict: &[u8]) -> Result<(Codec, Vec<u
     }
 }
 
-fn decompress_block(data: &[u8], raw_len: usize, codec: Codec, dict: &[u8]) -> Result<Vec<u8>> {
+fn decompress_section(data: &[u8], raw_len: usize, codec: Codec, dict: &[u8]) -> Result<Vec<u8>> {
     match codec {
         Codec::Stored => {
             if data.len() != raw_len {

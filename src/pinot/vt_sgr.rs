@@ -1,7 +1,8 @@
-//! SGR attribute & extended color parser for `PinotVt`.
+//! SGR attribute & extended color parser and private mode handler for `PinotVt` v2.
 
 use super::color::{attr, encode_indexed, encode_rgb};
-use super::layers::NUM_LAYERS;
+use super::layers::{spatial_flags, NUM_LAYERS};
+use super::logical::StyleSpan;
 use super::recorder::PinotRecorder;
 use super::vt::PinotVt;
 use super::vt_modes::mode;
@@ -25,6 +26,19 @@ impl Pen {
     #[inline]
     pub fn with_glyph(self, gid: u32, extra_attr: u32) -> [u32; NUM_LAYERS] {
         [gid, self.fg, self.bg, self.attrs | extra_attr, self.ul_color, self.link]
+    }
+
+    #[inline]
+    pub fn as_style(self) -> StyleSpan {
+        StyleSpan {
+            offset: 0,
+            byte_len: 0,
+            fg: self.fg,
+            bg: self.bg,
+            attrs: (self.attrs & 0x07ff) as u16,
+            ul_color: self.ul_color,
+            link_id: self.link,
+        }
     }
 }
 
@@ -117,36 +131,50 @@ impl PinotVt {
             1 => self.modes.set(mode::DECCKM, on),
             6 => {
                 self.modes.set(mode::ORIGIN, on);
-                rec.b_curr.cursor_row = if on { self.scroll_top } else { 0 };
-                rec.b_curr.cursor_col = 0;
+                self.cursor_row = if on { self.scroll_top } else { 0 };
+                self.cursor_col = 0;
             }
             7 => self.modes.set(mode::AUTOWRAP, on),
             25 => {
-                if on {
-                    rec.b_curr.cursor_flags |= 1;
-                } else {
-                    rec.b_curr.cursor_flags &= !1;
-                }
+                if on { self.cursor_flags |= 1; } else { self.cursor_flags &= !1; }
             }
             47 | 1047 | 1049 => {
-                if param == 1049 && on {
-                    let s = usize::from(rec.b_curr.active & 1);
-                    self.saved[s] = (rec.b_curr.cursor_row, rec.b_curr.cursor_col, self.pen);
+                if on && self.active == 0 {
+                    if param == 1049 {
+                        self.saved[0] = (self.cursor_row, self.cursor_col, self.pen);
+                    }
+                    self.saved_primary_spatial = (self.spatial_top_row, self.pinned_bottom, self.max_touched_row);
+                    self.active = 1;
+                    self.modes.set(mode::ALT_SCREEN, true);
+                    self.alt.clear();
+                    self.scroll_top = 0;
+                    self.scroll_bot = rows.saturating_sub(1);
+                    rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, true);
+                    rec.sync_spatial_from(&self.alt, 0, rows);
+                } else if !on && self.active != 0 {
+                    self.active = 0;
+                    self.modes.set(mode::ALT_SCREEN, false);
+                    let (top, pinned, max_t) = self.saved_primary_spatial;
+                    self.spatial_top_row = top;
+                    self.pinned_bottom = pinned;
+                    self.max_touched_row = max_t;
+                    if param == 1049 {
+                        let (r, c, p) = self.saved[0];
+                        self.cursor_row = r.min(rows.saturating_sub(1));
+                        self.cursor_col = c.min(cols.saturating_sub(1));
+                        self.pen = p;
+                    }
+                    self.scroll_top = 0;
+                    self.scroll_bot = rows.saturating_sub(1);
+                    let (h_sp, fl) = match top {
+                        Some(t) => (rows.saturating_sub(t), if pinned { spatial_flags::PINNED_BOTTOM } else { 0 }),
+                        None => (0, 0),
+                    };
+                    rec.resize_spatial(cols, h_sp, rows, fl, true);
+                    if let Some(t) = top {
+                        rec.sync_spatial_from(&self.primary, t, h_sp);
+                    }
                 }
-                self.modes.set(mode::ALT_SCREEN, on);
-                rec.set_alt_screen(on);
-                if on {
-                    rec.b_curr.current_mut().clear();
-                } else if param == 1049 {
-                    let s = usize::from(rec.b_curr.active & 1);
-                    let (r, c, p) = self.saved[s];
-                    rec.b_curr.cursor_row = r.min(rows.saturating_sub(1));
-                    rec.b_curr.cursor_col = c.min(cols.saturating_sub(1));
-                    self.pen = p;
-                }
-                self.scroll_top = 0;
-                self.scroll_bot = rows.saturating_sub(1);
-                self.inline_cut_row = None;
             }
             1000 => {
                 self.modes.set(mode::MOUSE_1000, on);
@@ -166,7 +194,12 @@ impl PinotVt {
                 rec.mouse_mode = self.modes.mouse_mode_byte();
             }
             2004 => self.modes.set(mode::BRACKETED_PASTE, on),
-            2026 => self.modes.set(mode::SYNC_UPDATE, on),
+            2026 => {
+                self.modes.set(mode::SYNC_UPDATE, on);
+                if !on {
+                    self.flush_spatial_sync(rec);
+                }
+            }
             _ => {}
         }
     }

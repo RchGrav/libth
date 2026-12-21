@@ -1,469 +1,411 @@
-//! Authoritative pure-Rust VT parser & screen model built on `vte` + `unicode-width`.
+//! Authoritative pure-Rust VT parser driving Quad-Stream Split-Plane v2.0.
 //!
-//! Writes directly into `PinotRecorder::b_curr` with NO per-escape `EL`/`ED` damage
-//! hooks (eliminating old A -> B -> A erase noise), holds commits across
-//! `CSI ? 2026 h..l`, detects Hybrid-Composer `footer_rows`, and queues zero-RTT
-//! local VT query replies (`CSI 5 n`, `CSI 6 n`, `DA1`, `DA2`, `DECRQM`, `OSC 10/11`).
+//! - Pure console beats emit `0 B` in `SPATIAL_ARENA` (`H_spatial == 0`).
+//! - Explicit `DECSTBM` (`CSI 1 ; H r`, `H < rows`) sets `pinned_bottom = 1`.
+//! - Relative upward cursor jumps (`CUU` / `CPL` / `RI` / `CUP` to `r < max_touched_row`)
+//!   track inline `agy` BubbleTea v2 widgets without requiring `DECSTBM` or `?1049h`,
+//!   graduating scrolled/above-ceiling rows into unwrapped `LOGICAL_ARENA` lines.
+//! - `?1049h` freezes `LOGICAL_ARENA` untouched until `?1049l`.
 
 use super::color::attr;
+use super::compose::{detect_fnv_shift, rows_to_line_record};
+use super::layers::{spatial_flags, CursorState, Screen};
+use super::logical::LineRecord;
 use super::recorder::PinotRecorder;
-use super::vt_modes::{cpr_reply, da1_reply, da2_reply, dsr_ok_reply, mode, VtModes};
-use super::vt_sgr::{apply_sgr, Pen};
-use super::{RecordMode, ScrollKind};
+use super::vt_modes::{mode, VtModes};
+use super::vt_sgr::Pen;
 use unicode_width::UnicodeWidthChar;
-use vte::{Params, Parser, Perform};
+use vte::Parser;
 
-/// Complete VT terminal state driving a `PinotRecorder`.
+/// Complete VT terminal state driving a Quad-Stream `PinotRecorder`.
 pub struct PinotVt {
     parser: Parser,
     pub modes: VtModes,
+    pub(super) primary: Screen,
+    pub(super) alt: Screen,
+    pub(super) active: u8,
+    pub(super) cursor_row: u16,
+    pub(super) cursor_col: u16,
+    pub(super) cursor_flags: u8,
     pub(super) pen: Pen,
     pub(super) scroll_top: u16,
     pub(super) scroll_bot: u16,
     pub(super) saved: [(u16, u16, Pen); 2],
-    wrap_next: bool,
-    last_glyph: Option<char>,
-    /// Local query replies (`DSR`/`CPR`/`DA1`/`DA2`/`DECRQM`/`OSC 10/11`).
+    pub(super) saved_primary_spatial: (Option<u16>, bool, u16),
+    pub(super) spatial_top_row: Option<u16>,
+    pub(super) pinned_bottom: bool,
+    pub(super) max_touched_row: u16,
+    prev_primary_snap: Screen,
+    pub(super) wrap_next: bool,
+    /// Tracks active logical tail line edited in pure console mode.
+    pub(super) tail_line_id: Option<u64>,
+    pub(super) tail_byte_col: usize,
+    pub(super) tail_dirty_cr: bool,
+    pub(super) kitty_stack: [Vec<u8>; 2],
     pub query_replies: Vec<Vec<u8>>,
-    /// Tracks inline `CUU`/`CUP` + `ED 0` ceiling before `\n` scroll (Sec 4.2(b)).
-    pub(super) inline_cut_row: Option<u16>,
-    osc8_links: Vec<String>,
-    kitty_stack: [Vec<u8>; 2],
 }
 
 impl PinotVt {
-    pub fn new(rows: u16, _cols: u16) -> Self {
+    pub fn new(rows: u16, cols: u16) -> Self {
         Self {
             parser: Parser::new(),
             modes: VtModes::default(),
+            primary: Screen::new(rows, cols),
+            alt: Screen::new(rows, cols),
+            active: 0,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_flags: 1,
             pen: Pen::default(),
             scroll_top: 0,
             scroll_bot: rows.saturating_sub(1),
             saved: [(0, 0, Pen::default()); 2],
+            saved_primary_spatial: (None, false, 0),
+            spatial_top_row: None,
+            pinned_bottom: false,
+            max_touched_row: 0,
+            prev_primary_snap: Screen::new(rows, cols),
             wrap_next: false,
-            last_glyph: None,
-            query_replies: Vec::new(),
-            inline_cut_row: None,
-            osc8_links: Vec::new(),
+            tail_line_id: None,
+            tail_byte_col: 0,
+            tail_dirty_cr: false,
             kitty_stack: [Vec::new(), Vec::new()],
+            query_replies: Vec::new(),
         }
     }
 
-    /// Feed a batch of PTY output bytes into `rec.b_curr` (drain-before-diff).
+    #[inline]
+    pub fn active_screen(&self) -> &Screen {
+        if self.active == 0 { &self.primary } else { &self.alt }
+    }
+
+    #[inline]
+    pub(super) fn active_screen_mut(&mut self) -> &mut Screen {
+        if self.active == 0 { &mut self.primary } else { &mut self.alt }
+    }
+
     pub fn feed(&mut self, rec: &mut PinotRecorder, bytes: &[u8]) {
         let mut parser = std::mem::take(&mut self.parser);
         let mut perf = Performer { vt: self, rec };
         parser.advance(&mut perf, bytes);
         self.parser = parser;
+        if !self.sync_held() {
+            self.flush_spatial_sync(rec);
+        }
     }
 
-    /// Drain all queued zero-RTT local VT query replies.
     pub fn take_query_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.query_replies)
     }
 
-    /// Sync scroll region after resize.
     pub fn on_resize(&mut self, rec: &mut PinotRecorder, rows: u16, cols: u16) {
+        self.primary = Screen::new(rows, cols);
+        self.alt = Screen::new(rows, cols);
+        self.prev_primary_snap = Screen::new(rows, cols);
         self.scroll_top = 0;
         self.scroll_bot = rows.saturating_sub(1);
+        self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
+        self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
         self.wrap_next = false;
-        self.inline_cut_row = None;
-        rec.resize(rows, cols);
+        self.max_touched_row = self.cursor_row;
+        if self.active != 0 {
+            rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, false);
+        } else if let Some(top) = self.spatial_top_row {
+            let new_top = top.min(rows.saturating_sub(1));
+            self.spatial_top_row = Some(new_top);
+            let h = rows.saturating_sub(new_top);
+            let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
+            rec.resize_spatial(cols, h, rows, fl, false);
+        } else {
+            rec.resize_spatial(cols, 0, rows, 0, false);
+        }
     }
 
-    /// True if the child requested synchronized update hold (`CSI ? 2026 h`).
     #[inline]
     pub fn sync_held(&self) -> bool {
         self.modes.has(mode::SYNC_UPDATE)
     }
+
+    /// Reconcile `SPATIAL_ARENA`, inline `agy` FNV shift graduation, and cursor domain.
+    pub fn flush_spatial_sync(&mut self, rec: &mut PinotRecorder) {
+        let rows = self.primary.rows;
+        let cols = self.primary.cols;
+        if self.active != 0 {
+            rec.sync_spatial_from(&self.alt, 0, rows);
+            rec.spatial_curr.cursor = CursorState::Spatial {
+                row: self.cursor_row.min(rows.saturating_sub(1)),
+                col: self.cursor_col.min(cols.saturating_sub(1)),
+                flags: self.cursor_flags,
+            };
+            return;
+        }
+        if let Some(top) = self.spatial_top_row {
+            // Check for upward shift in non-DECSTBM inline mode (BubbleTea v2).
+            if !self.pinned_bottom && top > 0 {
+                if let Some(k) = detect_fnv_shift(&self.prev_primary_snap, &self.primary, top.saturating_sub(1)) {
+                    let mut r = 0u16;
+                    while r < k {
+                        let mut end = r;
+                        while end + 1 < k && self.prev_primary_snap.wraps.get(usize::from(end)).copied().unwrap_or(false) {
+                            end += 1;
+                        }
+                        let lr = rows_to_line_record(&self.prev_primary_snap, &rec.glyphs, r, end, true);
+                        rec.logical_append(lr);
+                        r = end + 1;
+                    }
+                }
+            }
+            let bot = if self.pinned_bottom {
+                rows.saturating_sub(1)
+            } else {
+                self.max_touched_row.max(top).min(rows.saturating_sub(1))
+            };
+            let h_sp = bot.saturating_sub(top).saturating_add(1);
+            let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
+            rec.resize_spatial(cols, h_sp, rows, fl, false);
+            rec.sync_spatial_from(&self.primary, top, h_sp);
+            let sp_row = self.cursor_row.saturating_sub(top).min(h_sp.saturating_sub(1));
+            rec.spatial_curr.cursor = CursorState::Spatial {
+                row: sp_row,
+                col: self.cursor_col.min(cols.saturating_sub(1)),
+                flags: self.cursor_flags,
+            };
+            self.prev_primary_snap = self.primary.clone();
+        } else {
+            let byte_off = self.tail_byte_col as u32;
+            rec.spatial_curr.cursor = CursorState::Logical {
+                byte_offset: byte_off,
+                flags: self.cursor_flags,
+            };
+            self.prev_primary_snap = self.primary.clone();
+        }
+    }
 }
 
-struct Performer<'a> {
-    vt: &'a mut PinotVt,
-    rec: &'a mut PinotRecorder,
+pub(super) struct Performer<'a> {
+    pub(super) vt: &'a mut PinotVt,
+    pub(super) rec: &'a mut PinotRecorder,
 }
 
 impl Performer<'_> {
     #[inline]
-    fn rows(&self) -> u16 {
-        self.rec.b_curr.rows()
-    }
+    pub(super) fn rows(&self) -> u16 { self.vt.active_screen().rows }
+    #[inline]
+    pub(super) fn cols(&self) -> u16 { self.vt.active_screen().cols }
 
     #[inline]
-    fn cols(&self) -> u16 {
-        self.rec.b_curr.cols()
+    pub(super) fn pure_console(&self) -> bool { self.vt.is_pure_console() }
+
+    pub(super) fn ensure_tail_line(&mut self) -> u64 {
+        if let Some(id) = self.vt.tail_line_id {
+            if (id as usize) < self.rec.logical.lines.len()
+                && !self.rec.logical.lines[id as usize].hard_newline
+                && !self.rec.logical.lines[id as usize].truncated
+            {
+                return id;
+            }
+        }
+        let id = self.rec.logical_append(LineRecord::plain("", false));
+        self.vt.tail_line_id = Some(id);
+        self.vt.tail_byte_col = 0;
+        self.vt.tail_dirty_cr = false;
+        id
     }
 
-    fn erase_row_range(&mut self, row: u16, c0: u16, c1: u16) {
+    pub(super) fn enter_inline_spatial(&mut self, top: u16) {
+        if self.vt.active != 0 || self.vt.pinned_bottom {
+            return;
+        }
+        let new_top = top.min(self.rows().saturating_sub(1));
+        if self.vt.spatial_top_row.is_none() {
+            // Snapshot any existing logical lines above `new_top` cleanly and keep
+            // the live screen region `[new_top ..= max_touched_row]` in SPATIAL_ARENA.
+            let lines_to_keep = usize::from(new_top).min(self.rec.logical.lines.len());
+            if self.rec.logical.lines.len() > lines_to_keep {
+                // Only truncate lines that were written purely in-place below `new_top`.
+                self.rec.logical_truncate(lines_to_keep as u64);
+            }
+            self.vt.tail_line_id = None;
+            self.vt.tail_byte_col = 0;
+            self.vt.spatial_top_row = Some(new_top);
+            let h = self.vt.max_touched_row.max(new_top).saturating_sub(new_top) + 1;
+            self.rec.resize_spatial(self.cols(), h, self.rows(), 0, false);
+        } else if let Some(cur) = self.vt.spatial_top_row {
+            if new_top < cur {
+                self.vt.spatial_top_row = Some(new_top);
+            }
+        }
+    }
+
+    pub(super) fn erase_row_range(&mut self, row: u16, c0: u16, c1: u16) {
+        let cols = self.cols();
         let blank = self.vt.pen.blank();
-        self.rec.b_curr.current_mut().fill_row_range(row, c0, c1, blank);
-        if self.rec.b_curr.active == 0 && c1 >= self.cols() {
-            if let Some(w) = self.rec.b_curr.current_mut().wraps.get_mut(usize::from(row)) {
+        self.vt.active_screen_mut().fill_row_range(row, c0, c1, blank);
+        if self.vt.active == 0 && c1 >= cols {
+            if let Some(w) = self.vt.primary.wraps.get_mut(usize::from(row)) {
                 *w = false;
             }
         }
-        self.rec.mark_dirty_rows(row, row);
+        if self.pure_console() && row == self.vt.cursor_row && c1 >= cols {
+            let tid = self.ensure_tail_line();
+            if c0 == 0 {
+                self.rec.snapshot_for_patch(tid);
+                if let Some(l) = self.rec.logical.lines.get_mut(tid as usize) {
+                    l.text.clear();
+                    l.spans.clear();
+                }
+                self.vt.tail_byte_col = 0;
+                self.vt.tail_dirty_cr = true;
+            } else {
+                let target_b = self.vt.tail_byte_col;
+                self.rec.snapshot_for_patch(tid);
+                if let Some(l) = self.rec.logical.lines.get_mut(tid as usize) {
+                    l.text.truncate(target_b);
+                    l.spans.retain(|s| (s.offset as usize) < target_b);
+                    for s in &mut l.spans {
+                        if (s.offset + s.byte_len) as usize > target_b {
+                            s.byte_len = target_b as u32 - s.offset;
+                        }
+                    }
+                }
+                self.vt.tail_dirty_cr = true;
+            }
+        }
     }
 
-    fn scroll_region(&mut self, top: u16, bot: u16, k: i32) {
+    pub(super) fn scroll_region(&mut self, top: u16, bot: u16, k: i32) {
         if k == 0 || top > bot || bot >= self.rows() {
             return;
         }
-        let kind = if self.rec.b_curr.active == 0 && top == 0 && k > 0 {
-            ScrollKind::PrimaryHistory
-        } else {
-            ScrollKind::RegionEvict
-        };
-        // Record scroll from b_curr directly so b_curr shifts and evicted rows are kept.
-        self.rec.record_scroll_from_curr(top, bot, k, kind);
+        // On primary screen, graduate evicted top rows into LOGICAL_ARENA when in hybrid/DECSTBM.
+        if self.vt.active == 0 && k > 0 && top == 0 && self.vt.spatial_top_row.is_some() {
+            let span = (bot - top + 1) as usize;
+            let count = (k.unsigned_abs() as u16).min(span as u16);
+            let mut r = top;
+            let limit = top + count;
+            while r < limit {
+                let mut end = r;
+                while end + 1 < limit && self.vt.primary.wraps.get(usize::from(end)).copied().unwrap_or(false) {
+                    end += 1;
+                }
+                let lr = rows_to_line_record(&self.vt.primary, &self.rec.glyphs, r, end, true);
+                self.rec.logical_append(lr);
+                r = end + 1;
+            }
+        }
+        self.vt.active_screen_mut().shift_rows(top, bot, k);
         let bg = self.vt.pen.bg;
         if bg != 0 {
             let cols = self.cols();
-            let span = bot - top + 1;
-            let count = (k.unsigned_abs() as u16).min(span);
+            let count = (k.unsigned_abs() as u16).min(bot - top + 1);
             let blank = [0, 0, bg, 0, 0, 0];
             if k > 0 {
                 for r in (bot + 1 - count)..=bot {
-                    self.rec.b_curr.current_mut().fill_row_range(r, 0, cols, blank);
+                    self.vt.active_screen_mut().fill_row_range(r, 0, cols, blank);
                 }
             } else {
                 for r in top..(top + count) {
-                    self.rec.b_curr.current_mut().fill_row_range(r, 0, cols, blank);
+                    self.vt.active_screen_mut().fill_row_range(r, 0, cols, blank);
                 }
             }
         }
     }
 
-    fn line_feed(&mut self) {
+    pub(super) fn line_feed(&mut self, hard_nl: bool) {
+        if self.pure_console() && hard_nl {
+            let tid = self.ensure_tail_line();
+            if let Some(l) = self.rec.logical.lines.get_mut(tid as usize) {
+                l.hard_newline = true;
+            }
+            self.vt.tail_line_id = None;
+            self.vt.tail_byte_col = 0;
+            self.vt.tail_dirty_cr = false;
+        }
         let bot = self.vt.scroll_bot.min(self.rows().saturating_sub(1));
-        if self.rec.b_curr.cursor_row == bot {
-            // Section 4.2(b): honor inline ED 0 cut ceiling above footer on primary screen.
-            if self.rec.b_curr.active == 0 && self.vt.scroll_top == 0 {
-                if let Some(cut) = self.vt.inline_cut_row {
-                    if cut > 0 && cut < self.rows() && self.rec.footer_override.is_none() {
-                        let n = self.rows() - cut;
-                        self.rec.footer_rows = n;
-                        self.rec.mode = RecordMode::HybridComposer;
-                        self.scroll_region(0, cut - 1, 1);
-                        return;
-                    }
-                }
-            }
+        if self.vt.cursor_row == bot {
             self.scroll_region(self.vt.scroll_top, bot, 1);
-        } else if self.rec.b_curr.cursor_row + 1 < self.rows() {
-            self.rec.b_curr.cursor_row += 1;
+        } else if self.vt.cursor_row + 1 < self.rows() {
+            self.vt.cursor_row += 1;
+            if self.vt.active == 0 && self.vt.cursor_row > self.vt.max_touched_row {
+                self.vt.max_touched_row = self.vt.cursor_row;
+            }
         }
     }
 
-    fn put_char(&mut self, ch: char) {
+    pub(super) fn put_char(&mut self, ch: char) {
         let w = ch.width().unwrap_or(0);
-        if w == 0 {
+        if w == 0 || self.cols() == 0 || self.rows() == 0 {
             return;
         }
         let cols = self.cols();
-        if cols == 0 || self.rows() == 0 {
-            return;
-        }
-        if self.vt.wrap_next || (w == 2 && self.rec.b_curr.cursor_col + 1 >= cols) {
+        if self.vt.wrap_next || (w == 2 && self.vt.cursor_col + 1 >= cols) {
             if self.vt.modes.has(mode::AUTOWRAP) {
-                if self.rec.b_curr.active == 0 {
-                    let r = usize::from(self.rec.b_curr.cursor_row);
-                    if let Some(wf) = self.rec.b_curr.current_mut().wraps.get_mut(r) {
-                        *wf = true;
-                    }
+                if self.vt.active == 0 {
+                    let r = usize::from(self.vt.cursor_row);
+                    if let Some(wf) = self.vt.primary.wraps.get_mut(r) { *wf = true; }
                 }
-                self.rec.b_curr.cursor_col = 0;
-                self.line_feed();
+                self.vt.cursor_col = 0;
+                // Autowrap stays inside the same unwrapped logical line!
+                self.line_feed(false);
             } else {
-                self.rec.b_curr.cursor_col = cols.saturating_sub(w as u16);
+                self.vt.cursor_col = cols.saturating_sub(w as u16);
             }
             self.vt.wrap_next = false;
         }
-        let r = self.rec.b_curr.cursor_row;
-        let c = self.rec.b_curr.cursor_col;
+        let r = self.vt.cursor_row;
+        let c = self.vt.cursor_col;
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
         let gid = if ch == ' ' && self.vt.pen.bg == 0 && self.vt.pen.attrs == 0 && self.vt.pen.link == 0 {
             0
         } else {
-            let mut buf = [0u8; 4];
-            self.rec.glyphs.intern(ch.encode_utf8(&mut buf))
+            self.rec.glyphs.intern(s)
         };
+        let pen = self.vt.pen;
         if w == 2 {
-            self.rec.b_curr.current_mut().set_cell(r, c, self.vt.pen.with_glyph(gid, attr::WIDE_LEAD));
+            self.vt.active_screen_mut().set_cell(r, c, pen.with_glyph(gid, attr::WIDE_LEAD));
             if c + 1 < cols {
-                self.rec.b_curr.current_mut().set_cell(r, c + 1, self.vt.pen.with_glyph(0, attr::WIDE_TRAIL));
+                self.vt.active_screen_mut().set_cell(r, c + 1, pen.with_glyph(0, attr::WIDE_TRAIL));
             }
         } else {
-            self.rec.b_curr.current_mut().set_cell(r, c, self.vt.pen.with_glyph(gid, 0));
+            self.vt.active_screen_mut().set_cell(r, c, pen.with_glyph(gid, 0));
         }
-        self.rec.mark_dirty_rows(r, r);
-        self.vt.last_glyph = Some(ch);
+        if self.vt.active == 0 && r > self.vt.max_touched_row {
+            self.vt.max_touched_row = r;
+        }
+        if self.pure_console() {
+            let tid = self.ensure_tail_line();
+            let style = pen.as_style();
+            let byte_pos = self.vt.tail_byte_col;
+            if self.vt.tail_dirty_cr || byte_pos < self.rec.logical.lines[tid as usize].text.len() {
+                self.rec.snapshot_for_patch(tid);
+                let l = &mut self.rec.logical.lines[tid as usize];
+                if byte_pos >= l.text.len() {
+                    l.push_styled(s, style);
+                } else {
+                    let mut end = byte_pos + 1;
+                    while end < l.text.len() && !l.text.is_char_boundary(end) { end += 1; }
+                    l.text.replace_range(byte_pos..end, s);
+                    if !style.is_default_style() {
+                        l.spans.retain(|sp| {
+                            let se = sp.offset + sp.byte_len;
+                            (se as usize) <= byte_pos || (sp.offset as usize) >= byte_pos + s.len()
+                        });
+                        l.spans.push(super::logical::StyleSpan { offset: byte_pos as u32, byte_len: s.len() as u32, ..style });
+                        l.spans.sort_by_key(|sp| sp.offset);
+                    }
+                }
+                self.vt.tail_byte_col = byte_pos + s.len();
+            } else {
+                self.rec.logical.lines[tid as usize].push_styled(s, style);
+                self.vt.tail_byte_col += s.len();
+            }
+        }
         if c + (w as u16) >= cols {
-            self.rec.b_curr.cursor_col = cols - 1;
+            self.vt.cursor_col = cols - 1;
             self.vt.wrap_next = true;
         } else {
-            self.rec.b_curr.cursor_col = c + (w as u16);
-        }
-    }
-
-    fn apply_sgr(&mut self, params: &Params) {
-        apply_sgr(&mut self.vt.pen, params);
-    }
-
-    fn set_private_mode(&mut self, param: u16, on: bool) {
-        let r = self.rows();
-        let c = self.cols();
-        self.vt.apply_private_mode(self.rec, param, on, r, c);
-    }
-}
-
-fn param_at(params: &Params, idx: usize, default: u16) -> u16 {
-    params
-        .iter()
-        .nth(idx)
-        .and_then(|s| s.first().copied())
-        .filter(|&v| v != 0)
-        .unwrap_or(default)
-}
-
-impl Perform for Performer<'_> {
-    fn print(&mut self, c: char) {
-        self.put_char(c);
-    }
-
-    fn execute(&mut self, byte: u8) {
-        match byte {
-            0x07 => self.vt.modes.pending_bell = true,
-            0x08 => {
-                self.vt.wrap_next = false;
-                self.rec.b_curr.cursor_col = self.rec.b_curr.cursor_col.saturating_sub(1);
-            }
-            0x09 => {
-                self.vt.wrap_next = false;
-                let next = ((self.rec.b_curr.cursor_col / 8) + 1) * 8;
-                self.rec.b_curr.cursor_col = next.min(self.cols().saturating_sub(1));
-            }
-            0x0a..=0x0c => {
-                self.vt.wrap_next = false;
-                self.line_feed();
-            }
-            0x0d => {
-                self.vt.wrap_next = false;
-                self.rec.b_curr.cursor_col = 0;
-            }
-            _ => {}
-        }
-    }
-
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
-        match (intermediates, byte) {
-            ([], b'=') => self.vt.modes.set(mode::DECKPAM, true),
-            ([], b'>') => self.vt.modes.set(mode::DECKPAM, false),
-            ([], b'D') => self.line_feed(),
-            ([], b'E') => {
-                self.rec.b_curr.cursor_col = 0;
-                self.line_feed();
-            }
-            ([], b'M') => {
-                if self.rec.b_curr.cursor_row == self.vt.scroll_top {
-                    self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, -1);
-                } else {
-                    self.rec.b_curr.cursor_row = self.rec.b_curr.cursor_row.saturating_sub(1);
-                }
-            }
-            ([], b'7') => {
-                let s = usize::from(self.rec.b_curr.active & 1);
-                self.vt.saved[s] = (self.rec.b_curr.cursor_row, self.rec.b_curr.cursor_col, self.vt.pen);
-            }
-            ([], b'8') => {
-                let s = usize::from(self.rec.b_curr.active & 1);
-                let (r, c, p) = self.vt.saved[s];
-                self.rec.b_curr.cursor_row = r.min(self.rows().saturating_sub(1));
-                self.rec.b_curr.cursor_col = c.min(self.cols().saturating_sub(1));
-                self.vt.pen = p;
-            }
-            _ => {}
-        }
-    }
-
-    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
-        let priv_q = intermediates == b"?";
-        match (priv_q, intermediates, action) {
-            (true, _, 'h') => { for s in params.iter() { self.set_private_mode(s[0], true); } }
-            (true, _, 'l') => { for s in params.iter() { self.set_private_mode(s[0], false); } }
-            _ if intermediates == b"?$" && action == 'p' => {
-                let ps = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
-                let vis = (self.rec.b_curr.cursor_flags & 1) != 0;
-                self.vt.query_replies.push(self.vt.modes.decrqm_reply(ps, vis));
-            }
-            (false, b">", 'm') => {
-                let p = params.iter().nth(1).and_then(|s| s.first().copied()).unwrap_or(0);
-                self.vt.modes.modify_other_keys = p as u8;
-            }
-            (false, b">", 'u') => {
-                let f = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0) as u8;
-                let s = usize::from(self.rec.b_curr.active & 1);
-                self.vt.kitty_stack[s].push(self.vt.modes.kitty_flags);
-                self.vt.modes.kitty_flags = f;
-                self.vt.modes.set(mode::KITTY_KBD, f != 0);
-            }
-            (false, b"<", 'u') => {
-                let s = usize::from(self.rec.b_curr.active & 1);
-                let prev = self.vt.kitty_stack[s].pop().unwrap_or(0);
-                self.vt.modes.kitty_flags = prev;
-                self.vt.modes.set(mode::KITTY_KBD, prev != 0);
-            }
-            (false, b">", 'c') => self.vt.query_replies.push(da2_reply()),
-            (false, [], 'c') => self.vt.query_replies.push(da1_reply()),
-            (false, [], 'n') => {
-                match params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0) {
-                    5 => self.vt.query_replies.push(dsr_ok_reply()),
-                    6 => self.vt.query_replies.push(cpr_reply(self.rec.b_curr.cursor_row, self.rec.b_curr.cursor_col)),
-                    _ => {}
-                }
-            }
-            (false, [], 'm') => self.apply_sgr(params),
-            (false, [], 'A') => {
-                self.vt.wrap_next = false;
-                let n = param_at(params, 0, 1);
-                self.rec.b_curr.cursor_row = self.rec.b_curr.cursor_row.saturating_sub(n).max(self.vt.scroll_top);
-            }
-            (false, [], 'B') => {
-                self.vt.wrap_next = false;
-                let n = param_at(params, 0, 1);
-                self.rec.b_curr.cursor_row = self.rec.b_curr.cursor_row.saturating_add(n).min(self.vt.scroll_bot);
-            }
-            (false, [], 'C') => {
-                self.vt.wrap_next = false;
-                let n = param_at(params, 0, 1);
-                self.rec.b_curr.cursor_col = self.rec.b_curr.cursor_col.saturating_add(n).min(self.cols().saturating_sub(1));
-            }
-            (false, [], 'D') => {
-                self.vt.wrap_next = false;
-                let n = param_at(params, 0, 1);
-                self.rec.b_curr.cursor_col = self.rec.b_curr.cursor_col.saturating_sub(n);
-            }
-            (false, [], 'G') => {
-                self.vt.wrap_next = false;
-                self.rec.b_curr.cursor_col = param_at(params, 0, 1).saturating_sub(1).min(self.cols().saturating_sub(1));
-            }
-            (false, [], 'H') | (false, [], 'f') => {
-                self.vt.wrap_next = false;
-                let r = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
-                let c = param_at(params, 1, 1).saturating_sub(1).min(self.cols().saturating_sub(1));
-                self.rec.b_curr.cursor_row = r;
-                self.rec.b_curr.cursor_col = c;
-            }
-            (false, [], 'K') => {
-                let mode = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
-                let (r, c, cols) = (self.rec.b_curr.cursor_row, self.rec.b_curr.cursor_col, self.cols());
-                match mode {
-                    0 => self.erase_row_range(r, c, cols),
-                    1 => self.erase_row_range(r, 0, c.saturating_add(1)),
-                    2 => self.erase_row_range(r, 0, cols),
-                    _ => {}
-                }
-            }
-            (false, [], 'J') => {
-                let mode = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
-                let (r, c, rows, cols) = (self.rec.b_curr.cursor_row, self.rec.b_curr.cursor_col, self.rows(), self.cols());
-                match mode {
-                    0 => {
-                        if self.rec.b_curr.active == 0 && r > 0 && r < rows {
-                            self.vt.inline_cut_row = Some(r);
-                        }
-                        self.erase_row_range(r, c, cols);
-                        for rr in (r + 1)..rows {
-                            self.erase_row_range(rr, 0, cols);
-                        }
-                    }
-                    1 => {
-                        for rr in 0..r {
-                            self.erase_row_range(rr, 0, cols);
-                        }
-                        self.erase_row_range(r, 0, c.saturating_add(1));
-                    }
-                    2 | 3 => {
-                        for rr in 0..rows {
-                            self.erase_row_range(rr, 0, cols);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (false, [], 'S') => self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, i32::from(param_at(params, 0, 1))),
-            (false, [], 'T') => self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, -i32::from(param_at(params, 0, 1))),
-            (false, [], 'r') => {
-                let top = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
-                let bot = param_at(params, 1, self.rows()).saturating_sub(1).min(self.rows().saturating_sub(1));
-                if top < bot {
-                    self.vt.scroll_top = top;
-                    self.vt.scroll_bot = bot;
-                    // Section 4.2(a): explicit top-anchored DECSTBM sets footer_rows = rows - H.
-                    if self.rec.b_curr.active == 0 && top == 0 && self.rec.footer_override.is_none() {
-                        let n = self.rows().saturating_sub(bot + 1);
-                        self.rec.footer_rows = n;
-                        self.rec.mode = if n > 0 { RecordMode::HybridComposer } else { RecordMode::ScrollbackSplit };
-                    }
-                }
-                self.rec.b_curr.cursor_row = 0;
-                self.rec.b_curr.cursor_col = 0;
-            }
-            _ => {}
-        }
-    }
-
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        let Some(cmd) = params.first().and_then(|p| std::str::from_utf8(p).ok()) else {
-            return;
-        };
-        match cmd {
-            "0" | "2" => {
-                if let Some(t) = params.get(1).and_then(|b| std::str::from_utf8(b).ok()) {
-                    self.vt.modes.title = t.to_owned();
-                }
-            }
-            "7" => {
-                if let Some(u) = params.get(1).and_then(|b| std::str::from_utf8(b).ok()) {
-                    self.vt.modes.cwd_uri = u.to_owned();
-                }
-            }
-            "8" => {
-                let uri = params.get(2).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
-                if uri.is_empty() {
-                    self.vt.pen.link = 0;
-                } else {
-                    self.vt.osc8_links.push(uri.to_owned());
-                    self.vt.pen.link = self.vt.osc8_links.len() as u32;
-                }
-            }
-            "10" => {
-                if params.get(1).is_some_and(|p| *p == b"?") {
-                    self.vt.query_replies.push(self.vt.modes.osc_color_reply(10, false));
-                }
-            }
-            "11" => {
-                if params.get(1).is_some_and(|p| *p == b"?") {
-                    self.vt.query_replies.push(self.vt.modes.osc_color_reply(11, true));
-                }
-            }
-            "52" => {
-                if let Some(data) = params.get(2) {
-                    if *data != b"?" {
-                        self.vt.modes.pending_osc52 = Some(data.to_vec());
-                    }
-                }
-            }
-            "1337" | "777" => {
-                // Optional explicit metadata hint: footer_rows=<N> (Sec 4.2(d)).
-                if let Some(val) = params.get(1).and_then(|b| std::str::from_utf8(b).ok()) {
-                    if let Some(n_str) = val.strip_prefix("pinot_footer=") {
-                        if let Ok(n) = n_str.parse::<u16>() {
-                            self.rec.set_footer_override((n > 0).then_some(n));
-                        }
-                    }
-                }
-            }
-            _ => {}
+            self.vt.cursor_col = c + (w as u16);
         }
     }
 }

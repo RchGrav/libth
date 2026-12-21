@@ -1,14 +1,14 @@
-//! Plain-text extraction (`--cat`) and full-text search across Pinot live beats
-//! and `PRIMARY_HISTORY` scrollback rows (used by `PINBIN01` and `CTRL_EXPORT`).
+//! Plain-text extraction (`--cat`) and full-text search across Pinot v2.0
+//! `LOGICAL_ARENA` unwrapped lines and active `SPATIAL_ARENA` beats.
 
 use super::archive::PinotArchive;
+use super::compose::ComposedView;
 use super::glyphs::GlyphTable;
-use super::layers::{FrameState, RowData, L_GLYPH};
+use super::layers::{Screen, L_GLYPH};
 use super::player::PinotPlayer;
 use super::BLOCK_BEATS;
 use crate::Result;
 
-/// One search match returned by `search_archive`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
     pub source: &'static str,
@@ -16,9 +16,8 @@ pub struct SearchHit {
     pub line: String,
 }
 
-/// Dump a single `FrameState` screen to plain UTF-8 lines (trimming trailing spaces).
-pub fn dump_screen_text(frame: &FrameState, glyphs: &GlyphTable) -> String {
-    let screen = frame.current();
+/// Dump a single `Screen` grid to plain UTF-8 lines (trimming trailing spaces).
+pub fn dump_screen_text(screen: &Screen, glyphs: &GlyphTable) -> String {
     let mut out = String::new();
     for r in 0..screen.rows {
         let mut line = String::new();
@@ -36,78 +35,66 @@ pub fn dump_screen_text(frame: &FrameState, glyphs: &GlyphTable) -> String {
     out
 }
 
-/// Dump a `RowData` entry against a `GlyphTable`.
-pub fn dump_row_text(row: &RowData, glyphs: &GlyphTable) -> String {
-    let mut line = String::new();
-    for c in 0..usize::from(row.cols) {
-        let gid = row.glyph_at(c);
-        if gid == 0 {
-            line.push(' ');
-        } else {
-            line.push_str(glyphs.resolve(gid));
-        }
-    }
-    line.trim_end().to_owned()
+/// Dump a `ComposedView` to plain UTF-8 lines.
+pub fn dump_view_text(view: &ComposedView, glyphs: &GlyphTable) -> String {
+    dump_screen_text(&view.screen, glyphs)
 }
 
-/// Dump all `PRIMARY_HISTORY` rows followed by the final frame screen.
+/// Dump all active unwrapped `LOGICAL_ARENA` lines (skipping `inherited_rows`)
+/// followed by the final `SPATIAL_ARENA` grid.
 pub fn cat_archive(archive: &PinotArchive) -> Result<String> {
     let mut player = PinotPlayer::from_archive(archive.clone());
-    let mut out = String::new();
-    let mut seen_glyphs = GlyphTable::new();
     for blk in &archive.blocks {
         for rec in &blk.records {
             player.apply_forward(rec)?;
-            seen_glyphs = player.glyphs.clone();
         }
     }
-    let skip = usize::from(archive.scrollback.inherited_rows).min(archive.scrollback.primary_rows.len());
-    for (_, row) in &archive.scrollback.primary_rows[skip..] {
-        let line = dump_row_text(row, &seen_glyphs);
-        if !line.is_empty() {
-            out.push_str(&line);
+    let mut out = String::new();
+    let skip = usize::from(archive.logical.inherited_rows).min(archive.logical.lines.len());
+    for line in &archive.logical.lines[skip..] {
+        if !line.truncated {
+            out.push_str(&line.text);
             out.push('\n');
         }
     }
-    let tail = dump_screen_text(&player.frame, &player.glyphs);
-    out.push_str(&tail);
+    if player.spatial.h_spatial > 0 {
+        out.push_str(&dump_screen_text(&player.spatial.grid, &player.glyphs));
+    }
     Ok(out)
 }
 
-/// Full-text case-insensitive search across `PRIMARY_HISTORY` and every active beat.
+/// Case-insensitive full-text search across unwrapped `LOGICAL_ARENA` and spatial beats.
 pub fn search_archive(archive: &PinotArchive, query: &str) -> Result<Vec<SearchHit>> {
     let needle = query.to_ascii_lowercase();
     let mut hits = Vec::new();
+    let skip = usize::from(archive.logical.inherited_rows).min(archive.logical.lines.len());
+    for (idx, line) in archive.logical.lines[skip..].iter().enumerate() {
+        if !line.truncated && !line.text.is_empty() && line.text.to_ascii_lowercase().contains(&needle) {
+            hits.push(SearchHit {
+                source: "logical",
+                beat_or_row: (skip + idx) as u64,
+                line: line.text.clone(),
+            });
+        }
+    }
     let mut player = PinotPlayer::from_archive(archive.clone());
     for blk in &archive.blocks {
         let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
         for rec in &blk.records {
             let abs = base + u64::from(rec.beat_in_block);
             player.apply_forward(rec)?;
-            let text = dump_screen_text(&player.frame, &player.glyphs);
+            if player.spatial.h_spatial == 0 {
+                continue;
+            }
+            let text = dump_screen_text(&player.spatial.grid, &player.glyphs);
             for line in text.lines() {
                 if !line.is_empty()
                     && line.to_ascii_lowercase().contains(&needle)
-                    && !hits.iter().any(|h: &SearchHit| h.source == "beat" && h.line == line)
+                    && !hits.iter().any(|h| h.source == "spatial" && h.line == line)
                 {
-                    hits.push(SearchHit {
-                        source: "beat",
-                        beat_or_row: abs,
-                        line: line.to_owned(),
-                    });
+                    hits.push(SearchHit { source: "spatial", beat_or_row: abs, line: line.to_owned() });
                 }
             }
-        }
-    }
-    let skip = usize::from(archive.scrollback.inherited_rows).min(archive.scrollback.primary_rows.len());
-    for (idx, (_, row)) in archive.scrollback.primary_rows[skip..].iter().enumerate() {
-        let line = dump_row_text(row, &player.glyphs);
-        if !line.is_empty() && line.to_ascii_lowercase().contains(&needle) {
-            hits.push(SearchHit {
-                source: "history",
-                beat_or_row: idx as u64,
-                line,
-            });
         }
     }
     Ok(hits)

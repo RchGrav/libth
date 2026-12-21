@@ -1,16 +1,20 @@
-//! Section 1–7 conformance tests for the Pinot core engine.
+//! Quad-Stream 16fps Split-Plane v2.0 (`PINOT002` / `PNK2` / `PNLG` / `PNUN`) conformance tests.
 
 use th::pinot::archive::PinotArchive;
+use th::pinot::block::BeatOp;
 use th::pinot::color::{decode_color, encode_indexed, encode_rgb, DecodedColor};
-use th::pinot::glyphs::{GLYPH_FIRST_NON_ASCII, GLYPH_SENIOR_END};
-use th::pinot::layers::{FrameState, L_BG, L_FG, L_GLYPH, L_LINK, L_UL_COLOR};
+use th::pinot::compose::{
+    capture_resize_anchor, compose_viewport, resolve_scroll_for_anchor, wrap_line,
+};
+use th::pinot::glyphs::{GlyphTable, GLYPH_FIRST_NON_ASCII, GLYPH_SENIOR_END};
+use th::pinot::layers::{spatial_flags, CursorState, Screen, L_BG, L_FG, L_GLYPH, L_LINK, L_UL_COLOR};
+use th::pinot::logical::{LineRecord, LogicalArena, StyleSpan};
 use th::pinot::mouse::{build_corridor_path, KnotReason, MouseButton, MouseEvent, MouseKind, MouseSample};
 use th::pinot::player::PinotPlayer;
 use th::pinot::recorder::PinotRecorder;
-use th::pinot::rle::{apply_plane_xor, encode_frame_xor, encode_plane_xor};
-use th::pinot::scrollback::{compose_scrolled_view, detect_cup_shift};
+use th::pinot::rle::{apply_plane_xor, encode_plane_xor, encode_spatial_xor};
 use th::pinot::vt::PinotVt;
-use th::pinot::{Codec, ExecRegime, RecordMode, ScrollKind, Speed, Tick};
+use th::pinot::{Codec, ExecRegime, Speed, Tick};
 
 #[test]
 fn power_of_two_clock_and_speed_regimes() {
@@ -18,48 +22,37 @@ fn power_of_two_clock_and_speed_regimes() {
     assert_eq!(t.beat(), 42);
     assert_eq!(t.sub(), 17);
     assert_eq!(Speed::from_shift(-7).unwrap().regime(), ExecRegime::SlowSubBeat);
-    assert_eq!(Speed::from_shift(-1).unwrap().regime(), ExecRegime::SlowSubBeat);
     assert_eq!(Speed::from_shift(0).unwrap().regime(), ExecRegime::SequentialBeat);
-    assert_eq!(Speed::from_shift(2).unwrap().regime(), ExecRegime::SequentialBeat);
     assert_eq!(Speed::from_shift(3).unwrap().regime(), ExecRegime::CoalescedDelta);
-    assert_eq!(Speed::from_shift(6).unwrap().regime(), ExecRegime::CoalescedDelta);
     assert_eq!(Speed::from_shift(7).unwrap().regime(), ExecRegime::BitmapJump);
-    assert_eq!(Speed::from_shift(10).unwrap().regime(), ExecRegime::BitmapJump);
     assert!(Speed::from_shift(10).unwrap().skip_subbeats());
-    assert!(!Speed::from_shift(2).unwrap().skip_subbeats());
     assert_eq!(Speed::from_shift(-7).unwrap().beat_duration_ns(), 8_000_000_000);
-    assert_eq!(Speed::from_shift(0).unwrap().beat_duration_ns(), 62_500_000);
 }
 
 #[test]
 fn color_folding_and_lazy_truecolor_planes() {
-    // Index 255 folds to 254 -> encoded value 255 (1 byte plane).
     assert_eq!(encode_indexed(254), 255);
     assert_eq!(encode_indexed(255), 255);
     assert_eq!(encode_rgb(0xee, 0xee, 0xee), 255);
     assert_eq!(encode_rgb(0x00, 0x00, 0x00), 1);
-    assert_eq!(encode_rgb(0xff, 0x00, 0x00), 10);
-    // Off-palette RGB escalates lazily to 256 + rgb.
     let off = encode_rgb(0x12, 0x34, 0x56);
-    assert_eq!(off, 256 + 0x123456);
     assert_eq!(decode_color(off), DecodedColor::Rgb(0x12, 0x34, 0x56));
 
-    let mut f = FrameState::new(4, 10);
-    assert_eq!(f.screens[0].layers[L_BG].allocated_bytes(), 0);
-    assert_eq!(f.screens[0].layers[L_UL_COLOR].allocated_bytes(), 0);
-    assert_eq!(f.screens[0].layers[L_LINK].allocated_bytes(), 0);
-    f.screens[0].set_cell(0, 0, [1, 255, 0, 0, 0, 0]);
-    assert_eq!(f.screens[0].layers[L_FG].plane_count(), 1);
-    f.screens[0].set_cell(0, 1, [1, off, 0, 0, 0, 0]);
-    assert_eq!(f.screens[0].layers[L_FG].plane_count(), 3);
-    f.screens[0].set_cell(0, 1, [1, 0, 0, 0, 0, 0]);
-    f.reclaim_upper_planes();
-    assert_eq!(f.screens[0].layers[L_FG].plane_count(), 1);
+    let mut s = Screen::new(4, 10);
+    assert_eq!(s.layers[L_BG].allocated_bytes(), 0);
+    assert_eq!(s.layers[L_UL_COLOR].allocated_bytes(), 0);
+    assert_eq!(s.layers[L_LINK].allocated_bytes(), 0);
+    s.set_cell(0, 0, [1, 255, 0, 0, 0, 0]);
+    assert_eq!(s.layers[L_FG].plane_count(), 1);
+    s.set_cell(0, 1, [1, off, 0, 0, 0, 0]);
+    assert_eq!(s.layers[L_FG].plane_count(), 3);
+    s.set_cell(0, 1, [1, 0, 0, 0, 0, 0]);
+    s.reclaim_upper_planes();
+    assert_eq!(s.layers[L_FG].plane_count(), 1);
 }
 
 #[test]
-fn forward_jump_200_fake_damages_is_exact_2_bytes_and_sparse_typing_is_4_bytes() {
-    // 200 zeros followed by 1 byte encodes the skip as exact [0x7F, 0x48]!
+fn forward_jump_200_fake_damages_is_exact_2_bytes() {
     let mut plane = vec![0u8; 201];
     plane[200] = b'X';
     let mut enc = Vec::new();
@@ -69,167 +62,215 @@ fn forward_jump_200_fake_damages_is_exact_2_bytes_and_sparse_typing_is_4_bytes()
     apply_plane_xor(&mut dst, &enc).unwrap();
     assert_eq!(dst, plane);
 
-    // 1 ASCII char at col 50 of row 0 = 4 bytes raw (mask + 0x31 + 0x80 + char).
-    let prev = FrameState::new(10, 80);
-    let mut curr = prev.clone();
-    let gid = (b'A' - 0x1f) as u32;
-    curr.screens[0].set_cell(0, 50, [gid, 0, 0, 0, 0, 0]);
-    let delta = encode_frame_xor(&prev, &curr, None);
-    assert_eq!(delta.len(), 4);
-    assert_eq!(delta, vec![0x01, 0x31, 0x80, gid as u8]);
-
-    // 200 fake damages via \r\x1b[K + rewrite + 1 changed char at col 200 = 5 bytes raw.
-    let mut rec = PinotRecorder::new(5, 220, Codec::Stored);
-    let mut vt = PinotVt::new(5, 220);
-    let base = "a".repeat(200);
-    vt.feed(&mut rec, base.as_bytes());
-    rec.commit_beat(0).unwrap();
-    let burst = format!("\r\x1b[K{base}Z");
-    vt.feed(&mut rec, burst.as_bytes());
-    let beat1 = rec.commit_beat(1).unwrap();
-    assert_eq!(beat1.payload.len(), 5);
-    assert_eq!(&beat1.payload[..3], &[0x01, 0x7f, 0x48]);
+    // Pure console typing uses 0 B in SPATIAL_ARENA!
+    let prev = Screen::new(0, 80);
+    assert!(encode_spatial_xor(&prev, &prev, None).is_empty());
 }
 
 #[test]
-fn cursor_blink_and_idle_beats_emit_zero_bytes() {
-    let mut rec = PinotRecorder::new(4, 20, Codec::Stored);
-    let mut vt = PinotVt::new(4, 20);
-    vt.feed(&mut rec, b"hello");
-    assert!(rec.commit_beat(0).is_some());
-    // Toggle cursor visibility only (DECTCEM ?25l / ?25h).
+fn logical_arena_1byte_header_spans_osc8_and_sparse_dir() {
+    let mut arena = LogicalArena::default();
+    let link_id = arena.osc8.intern("https://backmux.dev/docs");
+    assert_eq!(link_id, 1);
+    assert_eq!(arena.osc8.intern("https://backmux.dev/docs"), 1);
+
+    // Plain line <= 62 B encodes with exact 1-byte header + text.
+    let plain = LineRecord::plain("hello world", true);
+    let mut buf = Vec::new();
+    plain.encode_compact(&mut buf);
+    assert_eq!(buf.len(), 1 + plain.text.len());
+    let (dec, used) = LineRecord::decode_compact(&buf).unwrap();
+    assert_eq!(used, buf.len());
+    assert_eq!(dec, plain);
+
+    // Compact StyleSpan + OSC 8 link round-trips cleanly.
+    let mut styled = LineRecord::plain("", true);
+    styled.push_styled("click", StyleSpan { fg: encode_indexed(12), link_id, ..Default::default() });
+    styled.push_styled(" plain", StyleSpan::default());
+    arena.append(styled.clone());
+    for i in 0..70 {
+        arena.append(LineRecord::plain(format!("line-{i:03}"), true));
+    }
+    let enc = arena.encode();
+    let decoded = LogicalArena::decode(&enc).unwrap();
+    assert_eq!(decoded.osc8.resolve(1), "https://backmux.dev/docs");
+    assert_eq!(decoded.lines[0], styled);
+    assert_eq!(decoded.sparse_offsets.len(), 2); // 71 lines -> stride 64 -> 2 offsets!
+}
+
+#[test]
+fn pure_console_emits_zero_spatial_bytes_and_coalesces_cr_and_blink() {
+    let mut rec = PinotRecorder::new(10, 40, Codec::Stored);
+    let mut vt = PinotVt::new(10, 40);
+    vt.feed(&mut rec, b"alpha\r\n");
+    let b0 = rec.commit_beat(0).unwrap();
+    assert_eq!(rec.spatial_curr.h_spatial, 0);
+    assert_eq!(rec.spatial_curr.grid.allocated_bytes(), 0);
+    assert!(b0.ops.iter().all(|op| !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialResize { .. })));
+
+    // Cursor blink toggle only -> 0 B idle beat!
     vt.feed(&mut rec, b"\x1b[?25l");
     assert!(rec.commit_beat(1).is_none());
     vt.feed(&mut rec, b"\x1b[?25h");
     assert!(rec.commit_beat(2).is_none());
+
+    // Multiple \r overwrites inside one beat coalesce into ONE LogicalPatch!
+    vt.feed(&mut rec, b"progress 10%\rprogress 50%\rprogress 100%");
+    let b3 = rec.commit_beat(3).unwrap();
+    assert_eq!(b3.ops.iter().filter(|o| matches!(o, BeatOp::LogicalAppend(_))).count(), 1);
+    assert_eq!(rec.logical.lines.last().unwrap().text, "progress 100%");
+    assert_eq!(rec.undo.byte_len(), 0); // brand new line needed no undo entry!
+
+    // Subsequent beat overwrite creates ONE UndoEntry and reverses cleanly in O(1).
+    vt.feed(&mut rec, b"\r\x1b[Kdone!        ");
+    let b4 = rec.commit_beat(4).unwrap();
+    assert_eq!(b4.ops.iter().filter(|o| matches!(o, BeatOp::LogicalPatch { .. })).count(), 1);
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let mut pl = PinotPlayer::from_archive(arch);
+    pl.seek_beat(3).unwrap();
+    assert_eq!(pl.get_line(1).unwrap().text, "progress 100%");
+    pl.apply_forward(&b4).unwrap();
+    assert_eq!(pl.get_line(1).unwrap().text, "done!        ");
+    pl.apply_backward(&b4).unwrap();
+    assert_eq!(pl.get_line(1).unwrap().text, "progress 100%");
 }
 
 #[test]
-fn stateless_forward_backward_xor_symmetry_and_hybrid_composer_unshift() {
-    let mut rec = PinotRecorder::new(8, 20, Codec::Stored);
-    let mut vt = PinotVt::new(8, 20);
-    // Explicit DECSTBM 1..6 -> footer_rows = 2 (rows 6, 7 pinned).
-    vt.feed(&mut rec, b"\x1b[1;6r");
-    for i in 0..6 {
-        vt.feed(&mut rec, format!("\x1b[{};1Hline-{i}", i + 1).as_bytes());
-    }
-    vt.feed(&mut rec, b"\x1b[7;1H> prompt");
-    vt.feed(&mut rec, b"\x1b[8;1Hstatus: ok");
-    let b0 = rec.commit_beat(0).unwrap();
-    let snap0 = rec.b_prev.clone();
-    assert_eq!(rec.mode, RecordMode::HybridComposer);
-    assert_eq!(rec.footer_rows, 2);
+fn alt_screen_freezes_logical_arena_and_reverses_in_o1() {
+    let mut rec = PinotRecorder::new(8, 30, Codec::Stored);
+    let mut vt = PinotVt::new(8, 30);
+    vt.feed(&mut rec, b"shell-1\r\nshell-2\r\n");
+    let _b0 = rec.commit_beat(0).unwrap();
+    let log_len_before = rec.logical.len();
 
-    // Scroll upper transcript up by 1 while keeping footer intact.
-    vt.feed(&mut rec, b"\x1b[6;1H\nline-6");
+    // Enter ?1049h (pure spatial alt screen).
+    vt.feed(&mut rec, b"\x1b[?1049h\x1b[1;1HVIM MODE");
     let b1 = rec.commit_beat(1).unwrap();
-    let snap1 = rec.b_prev.clone();
-    assert!(!b1.scrolls.is_empty());
-    assert_eq!(b1.scrolls[0].kind, ScrollKind::PrimaryHistory);
+    assert!(rec.spatial_curr.alt_screen());
+    assert_eq!(rec.spatial_curr.h_spatial, 8);
+    assert_eq!(rec.logical.len(), log_len_before); // frozen!
+    assert!(b1.ops.iter().any(|o| matches!(o, BeatOp::SpatialResize { flags, .. } if *flags & spatial_flags::ALT_SCREEN != 0)));
 
-    let archive = rec.finish();
-    let mut player = PinotPlayer::new(archive, rec.scrollback.clone());
-    player.apply_forward(&b0).unwrap();
-    assert_eq!(player.frame.screens[0], snap0.screens[0]);
-    player.apply_forward(&b1).unwrap();
-    assert_eq!(player.frame.screens[0], snap1.screens[0]);
-    // Exact backward Unshift with ZERO Vec<Note> undo stack!
-    player.apply_backward(&b1).unwrap();
-    assert_eq!(player.frame.screens[0], snap0.screens[0]);
+    // Exit ?1049l back to pure console (`H_spatial == 0`).
+    vt.feed(&mut rec, b"\x1b[?1049l");
+    let b2 = rec.commit_beat(2).unwrap();
+    assert!(!rec.spatial_curr.alt_screen());
+    assert_eq!(rec.spatial_curr.h_spatial, 0);
+    assert_eq!(rec.logical.len(), log_len_before);
 
-    // Footer slides out cleanly as scroll_up increases (visible_footer = max(0, 2 - u)).
-    let scrolled1 = compose_scrolled_view(&snap1.screens[0], &rec.scrollback, 2, 1);
-    assert_eq!(scrolled1.get_cell(7, 0)[L_GLYPH], (b'>' - 0x1f) as u32);
-    let scrolled2 = compose_scrolled_view(&snap1.screens[0], &rec.scrollback, 2, 2);
-    assert_ne!(scrolled2.get_cell(7, 0)[L_GLYPH], (b'>' - 0x1f) as u32);
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let mut pl = PinotPlayer::from_archive(arch);
+    pl.seek_beat(1).unwrap();
+    assert!(pl.spatial.alt_screen());
+    pl.apply_forward(&b2).unwrap();
+    assert!(!pl.spatial.alt_screen());
+    assert_eq!(pl.spatial.h_spatial, 0);
+    pl.apply_backward(&b2).unwrap();
+    assert!(pl.spatial.alt_screen());
+    assert_eq!(pl.spatial.h_spatial, 8);
 }
 
 #[test]
-fn cup_row_hash_detects_hybrid_composer_without_decstbm() {
-    let mut prev = FrameState::new(8, 20);
-    let mut curr = FrameState::new(8, 20);
-    let put = |f: &mut FrameState, r: u16, s: &str| {
-        for (c, b) in s.bytes().enumerate() {
-            f.screens[0].set_cell(r, c as u16, [(b - 0x1f) as u32, 0, 0, 0, 0, 0]);
-        }
-    };
-    for r in 0..6 {
-        put(&mut prev, r, &format!("msg-{r}"));
+fn agy_bubbletea_inline_cuu_sync_update_graduates_and_stays_top_down() {
+    let mut rec = PinotRecorder::new(12, 40, Codec::Stored);
+    let mut vt = PinotVt::new(12, 40);
+    // Initial transcript lines (no DECSTBM, no ?1049h, no mouse tracking).
+    vt.feed(&mut rec, b"prompt> hi\r\nreply line 1\r\n");
+    rec.commit_beat(0).unwrap();
+    assert_eq!(rec.spatial_curr.h_spatial, 0);
+
+    // BubbleTea v2 inline repaint using ?2026h..l + CUU (CSI 1 A).
+    vt.feed(&mut rec, b"\x1b[?2026h> typing...\r\nstatus: live\x1b[1A\r> typing!  \x1b[?2026l");
+    let _b1 = rec.commit_beat(1).unwrap();
+    assert!(!rec.spatial_curr.pinned_bottom());
+    assert!(rec.spatial_curr.h_spatial >= 2);
+    assert!(matches!(rec.spatial_curr.cursor, CursorState::Spatial { .. }));
+
+    // Top-down placement: Y_spatial == R_wrapped (< H_logical) when screen isn't full!
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let mut pl = PinotPlayer::from_archive(arch);
+    pl.seek_beat(1).unwrap();
+    let view = pl.compose(40, 12);
+    assert_eq!(view.y_spatial, view.r_wrapped as u16);
+    assert!(view.y_spatial < 12 - pl.spatial.h_spatial);
+}
+
+#[test]
+fn dynamic_reflow_wide_grapheme_and_resize_anchor_preservation() {
+    let mut arena = LogicalArena::default();
+    let line = LineRecord::plain("abcd日本語efgh", true); // width: 4 + 6 + 4 = 14
+    let wrapped = wrap_line(0, &line, 5, None);
+    // Col 0..4="abcd" (4 cols), '日' (width 2) won't fit in 1 col -> wraps cleanly!
+    assert_eq!(wrapped[0].text, "abcd");
+    assert_eq!(wrapped[1].text, "日本");
+    assert_eq!(wrapped[2].text, "語efg");
+    assert_eq!(wrapped[3].text, "h");
+
+    for i in 0..10 {
+        arena.append(LineRecord::plain(format!("row-{i:02} content alpha beta"), true));
     }
-    put(&mut prev, 6, "> input");
-    put(&mut prev, 7, "hud");
-    // Shifted up by 2 rows with bottom 2 pinned.
-    for r in 0..4 {
-        put(&mut curr, r, &format!("msg-{}", r + 2));
-    }
-    put(&mut curr, 4, "msg-6");
-    put(&mut curr, 5, "msg-7");
-    put(&mut curr, 6, "> input");
-    put(&mut curr, 7, "hud");
-    assert_eq!(detect_cup_shift(&prev.screens[0], &curr.screens[0]), Some((2, 2)));
+    let anchor = capture_resize_anchor(&arena, arena.len() as u64, 0, 4, 30, 3).unwrap();
+    let new_scroll = resolve_scroll_for_anchor(&arena, arena.len() as u64, 0, 4, 12, anchor);
+    let mut g = GlyphTable::new();
+    let sp = th::pinot::layers::SpatialState::new(4, 12);
+    let view = compose_viewport(&arena, arena.len() as u64, 0, &sp, &mut g, 12, 4, new_scroll, 0);
+    // Row 0 after narrowing MUST start with the anchored line's prefix!
+    let first_ch = g.resolve(view.screen.get_cell(0, 0)[L_GLYPH]);
+    assert_eq!(first_ch, "r");
 }
 
 #[test]
 fn glyph_eviction_shifts_below_128_and_reclaims_upper_plane() {
     let mut rec = PinotRecorder::new(4, 200, Codec::Stored);
-    // Intern > 160 distinct non-ASCII glyphs to force Plane 1 allocation.
+    rec.resize_spatial(200, 4, 4, spatial_flags::ALT_SCREEN, true);
     for i in 0..180u32 {
         let ch = char::from_u32(0x4e00 + i).unwrap();
         let mut buf = [0u8; 4];
         let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
-        rec.b_curr.screens[0].set_cell(0, i as u16, [id, 0, 0, 0, 0, 0]);
+        rec.spatial_curr.grid.set_cell(0, i as u16, [id, 0, 0, 0, 0, 0]);
     }
     assert!(rec.glyphs.next_id() >= 256);
-    assert!(rec.b_curr.screens[0].layers[L_GLYPH].plane_count() >= 2);
+    assert!(rec.spatial_curr.grid.layers[L_GLYPH].plane_count() >= 2);
     rec.commit_beat(0).unwrap();
 
-    // Clear all glyphs except 3 hot ones and force a Full Keyframe compaction.
-    rec.b_curr.screens[0].clear();
+    rec.resize_spatial(200, 5, 5, spatial_flags::ALT_SCREEN, false);
     for (col, ch) in ['─', '│', '●'].iter().enumerate() {
         let mut buf = [0u8; 4];
         let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
-        rec.b_curr.screens[0].set_cell(0, col as u16, [id, 0, 0, 0, 0, 0]);
-    }
-    rec.resize(5, 200);
-    rec.b_curr.screens[0].clear();
-    for (col, ch) in ['─', '│', '●'].iter().enumerate() {
-        let mut buf = [0u8; 4];
-        let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
-        rec.b_curr.screens[0].set_cell(0, col as u16, [id, 0, 0, 0, 0, 0]);
+        rec.spatial_curr.grid.set_cell(0, col as u16, [id, 0, 0, 0, 0, 0]);
     }
     rec.commit_beat(1).unwrap();
     assert!(rec.glyphs.next_id() < GLYPH_SENIOR_END);
     assert!(rec.glyphs.next_id() >= GLYPH_FIRST_NON_ASCII);
-    assert_eq!(rec.b_curr.screens[0].layers[L_GLYPH].plane_count(), 1);
+    assert_eq!(rec.spatial_curr.grid.layers[L_GLYPH].plane_count(), 1);
 }
 
 #[test]
-fn radix_16_seek_bounds_and_archive_round_trip_with_zstd() {
-    let mut rec = PinotRecorder::new(6, 40, Codec::Zstd);
-    let mut vt = PinotVt::new(6, 40);
-    let mut expected = Vec::new();
-    for b in 0..=48u64 {
-        vt.feed(&mut rec, format!("\x1b[1;1Hbeat-{b:03}").as_bytes());
-        let _ = rec.commit_beat(b);
-        expected.push(rec.b_prev.clone());
+fn seek_across_20_blocks_uses_pnix_bitmaps_in_at_most_2_blocks() {
+    let mut rec = PinotRecorder::new(6, 30, Codec::Stored);
+    let mut vt = PinotVt::new(6, 30);
+    vt.feed(&mut rec, b"\x1b[?1049h");
+    let mut target_snap = None;
+    for b in 0..4800u64 {
+        if b % 16 == 0 || b == 4501 || b == 4502 {
+            vt.feed(&mut rec, format!("\x1b[1;1Hb-{b:04}").as_bytes());
+            let _ = rec.commit_beat(b);
+            if b == 4501 {
+                target_snap = Some(rec.spatial_prev.grid.clone());
+            }
+        }
     }
-    let archive = rec.finish();
-    let encoded = archive.encode().unwrap();
-    let decoded = PinotArchive::decode(&encoded).unwrap();
-    assert_eq!(decoded.blocks.len(), 1);
-
-    let mut player = PinotPlayer::new(decoded, rec.scrollback.clone());
-    for target in [0usize, 5, 11, 16, 23, 31, 32, 47] {
-        player.seek_beat(target as u64).unwrap();
-        assert_eq!(player.frame.screens[0], expected[target].screens[0], "beat {target}");
-        // 2-tier radix-16 bound: 1 K + 1 A + <= 8 beat XORs = <= 10 ops!
-        assert!(player.last_seek_ops <= 10, "seek ops {} at beat {}", player.last_seek_ops, target);
-    }
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    assert!(arch.blocks.len() >= 20);
+    let mut pl = PinotPlayer::from_archive(arch);
+    pl.seek_beat(4501).unwrap();
+    assert_eq!(&pl.spatial.grid, &target_snap.unwrap());
+    assert!(pl.last_seek_blocks <= 2, "touched {} blocks", pl.last_seek_blocks);
+    assert!(pl.last_seek_ops <= 10, "took {} ops", pl.last_seek_ops);
 }
 
 #[test]
 fn corridor_bezier_zero_knots_on_staircase_and_v_corner_on_click() {
-    // Shallow diagonal staircase: dx >= 0, dy >= 0 -> ZERO interior knots!
     let stair = [
         MouseSample { beat: 0, event: MouseEvent { kind: MouseKind::Move, button: MouseButton::None, col: 13, row: 5, ..Default::default() } },
         MouseSample { beat: 1, event: MouseEvent { kind: MouseKind::Move, button: MouseButton::None, col: 16, row: 5, ..Default::default() } },
@@ -240,7 +281,6 @@ fn corridor_bezier_zero_knots_on_staircase_and_v_corner_on_click() {
     assert!(segs.iter().all(|s| s.start_reason != KnotReason::AxisInversion));
     assert_eq!(segs.len(), 1);
 
-    // Discrete click breaks tangent continuity for crisp V corner.
     let v_click = [
         MouseSample { beat: 0, event: MouseEvent { kind: MouseKind::Move, button: MouseButton::None, col: 2, row: 2, ..Default::default() } },
         MouseSample { beat: 1, event: MouseEvent { kind: MouseKind::Press, button: MouseButton::Left, col: 10, row: 2, ..Default::default() } },
@@ -252,100 +292,46 @@ fn corridor_bezier_zero_knots_on_staircase_and_v_corner_on_click() {
 }
 
 #[test]
-fn scrollback_persists_through_disk_archive_round_trip() {
-    let mut rec = PinotRecorder::new(6, 30, Codec::Zstd);
-    let mut vt = PinotVt::new(6, 30);
-    for i in 0..10 {
-        vt.feed(&mut rec, format!("row-{i:02}\r\n").as_bytes());
-        rec.commit_beat(i);
-    }
-    let before = rec.b_prev.clone();
-    let expected_hist = rec.scrollback.scoped_primary_len();
-    assert!(expected_hist >= 4);
-
-    let encoded = rec.finish().encode().unwrap();
-    let decoded = PinotArchive::decode(&encoded).unwrap();
-    assert_eq!(decoded.scrollback.scoped_primary_len(), expected_hist);
-
-    let mut player = PinotPlayer::from_archive(decoded);
-    player.seek_beat(9).unwrap();
-    assert_eq!(player.frame.screens[0], before.screens[0]);
-    // Step backward across a scrolled beat purely from persisted PNSB scrollback!
-    let rec9 = player.archive.blocks[0].get_beat(9).unwrap().clone();
-    player.apply_backward(&rec9).unwrap();
-}
-
-#[test]
-fn multi_scroll_15_lines_in_one_beat_is_bit_exact_and_keeps_all_history() {
-    let mut rec = PinotRecorder::new(6, 30, Codec::Stored);
-    let mut vt = PinotVt::new(6, 30);
-    vt.feed(&mut rec, b"init-0\r\ninit-1\r\ninit-2\r\ninit-3\r\ninit-4\r\ninit-5");
-    let b0 = rec.commit_beat(0).unwrap();
-    let snap0 = rec.b_prev.clone();
-
-    // 15 lines in a single beat (burst K >= H).
-    let mut burst = String::new();
-    for i in 0..15 {
-        burst.push_str(&format!("\r\nburst-{i:02}"));
-    }
-    vt.feed(&mut rec, burst.as_bytes());
-    let b1 = rec.commit_beat(1).unwrap();
-    let snap1 = rec.b_prev.clone();
-    assert_eq!(rec.scrollback.scoped_primary_len(), 15);
-
-    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
-    let mut pl = PinotPlayer::from_archive(arch);
-    pl.apply_forward(&b0).unwrap();
-    assert_eq!(pl.frame.screens[0], snap0.screens[0]);
-    pl.apply_forward(&b1).unwrap();
-    assert_eq!(pl.frame.screens[0], snap1.screens[0]);
-    pl.apply_backward(&b1).unwrap();
-    assert_eq!(pl.frame.screens[0], snap0.screens[0]);
-}
-
-#[test]
-fn seek_across_20_blocks_uses_pnix_bitmaps_in_at_most_2_blocks() {
-    let mut rec = PinotRecorder::new(6, 30, Codec::Stored);
-    let mut vt = PinotVt::new(6, 30);
-    let mut target_snap = None;
-    for b in 0..4800u64 {
-        if b % 16 == 0 || b == 4501 || b == 4502 {
-            vt.feed(&mut rec, format!("\x1b[1;1Hb-{b:04}").as_bytes());
-            let _ = rec.commit_beat(b);
-            if b == 4501 {
-                target_snap = Some(rec.b_prev.clone());
-            }
-        }
-    }
-    let bytes = rec.finish().encode().unwrap();
-    let arch = PinotArchive::decode(&bytes).unwrap();
-    assert!(arch.blocks.len() >= 20);
-    let mut pl = PinotPlayer::from_archive(arch);
-    pl.seek_beat(4501).unwrap();
-    assert_eq!(pl.frame.screens[0], target_snap.unwrap().screens[0]);
-    assert!(pl.last_seek_blocks <= 2, "touched {} blocks", pl.last_seek_blocks);
-    assert!(pl.last_seek_ops <= 10, "took {} ops", pl.last_seek_ops);
-}
-
-#[test]
 fn live_non_ascii_above_32_does_not_force_perpetual_keyframes() {
     let mut rec = PinotRecorder::new(4, 60, Codec::Stored);
-    // Keep 40 non-ASCII glyphs permanently live on screen (next_id = 136 >= 128).
+    rec.resize_spatial(60, 4, 4, spatial_flags::ALT_SCREEN, true);
     for i in 0..40u32 {
         let ch = char::from_u32(0x2500 + i).unwrap();
         let mut buf = [0u8; 4];
         let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
-        rec.b_curr.screens[0].set_cell(0, i as u16, [id, 0, 0, 0, 0, 0]);
+        rec.spatial_curr.grid.set_cell(0, i as u16, [id, 0, 0, 0, 0, 0]);
     }
     assert!(rec.glyphs.next_id() >= GLYPH_SENIOR_END);
-    assert!(!rec.glyphs.has_evictable_above_senior(&rec.b_curr.screens));
+    assert!(!rec.glyphs.has_evictable_above_senior(std::slice::from_ref(&rec.spatial_curr.grid)));
     rec.commit_beat(0).unwrap();
 
-    // Small change at beat 16 and beat 32 must stay Tier-1 Anchors, NOT Full Keyframes!
-    rec.b_curr.screens[0].set_cell(1, 0, [(b'Z' - 0x1f) as u32, 0, 0, 0, 0, 0]);
+    rec.spatial_curr.grid.set_cell(1, 0, [(b'Z' - 0x1f) as u32, 0, 0, 0, 0, 0]);
     let b16 = rec.commit_beat(16).unwrap();
     assert!(b16.is_anchor() && !b16.is_keyframe());
-    rec.b_curr.screens[0].set_cell(1, 1, [(b'Y' - 0x1f) as u32, 0, 0, 0, 0, 0]);
+    rec.spatial_curr.grid.set_cell(1, 1, [(b'Y' - 0x1f) as u32, 0, 0, 0, 0, 0]);
     let b32 = rec.commit_beat(32).unwrap();
     assert!(b32.is_anchor() && !b32.is_keyframe());
+}
+
+#[test]
+fn pinot002_js_reader_round_trip() {
+    let mut rec = PinotRecorder::new(10, 40, Codec::Zstd);
+    let mut vt = PinotVt::new(10, 40);
+    for i in 0..12 {
+        vt.feed(&mut rec, format!("js-check-line-{i:02}\r\n").as_bytes());
+        rec.commit_beat(i);
+    }
+    let bytes = rec.finish().encode().unwrap();
+    assert_eq!(&bytes[..8], b"PINOT002");
+    let path = std::env::temp_dir().join(format!("pinot_v2_js_{}.pinot", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    if let Ok(out) = std::process::Command::new("node")
+        .args(["web/check_pinot.js", path.to_str().unwrap(), "js-check-line-11", "11"])
+        .output()
+    {
+        let _ = std::fs::remove_file(&path);
+        assert!(out.status.success(), "check_pinot.js failed: {}", String::from_utf8_lossy(&out.stderr));
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
 }

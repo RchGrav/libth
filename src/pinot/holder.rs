@@ -1,26 +1,26 @@
-//! Pure-logic `HolderCore`, `HolderConfig`, and `ClientOutcome` for `pinotcord`
-//! (Unix domain socket + zero-Tokio `--web` `poll` loop lives in `holder_loop.rs`).
+//! Pure-logic `HolderCore`, `HolderConfig`, and `ClientOutcome` for `pinotcord` v2.0.
 
 pub use super::holder_loop::run_holder;
 
-use super::block::{flags, BeatRecord, ExtraMeta};
+use super::block::{flags, BeatOp, BeatRecord, KeyframeHeader};
+use super::compose::compose_viewport;
 use super::glyphs::GlyphTable;
 use super::hooks::HolderHooks;
 use super::input_encode::{encode_focus, encode_key, encode_paste, route_mouse, MouseRoute};
-use super::layers::FrameState;
+use super::layers::SpatialState;
+use super::logical::LogicalArena;
 use super::pty_ring::PtyInputRing;
 use super::recorder::PinotRecorder;
-use super::rle::encode_full_keyframe;
+use super::rle::encode_spatial_keyframe;
 use super::vt::PinotVt;
 use super::web_http::WebKeys;
 use super::wire::{caps, encode_history_slice, ExportFormat, Welcome, WireFrame};
-use super::{Codec, RecordMode};
+use super::Codec;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-/// Startup readiness notice (used by tests & CLI `--web` banner).
 #[derive(Clone, Debug)]
 pub struct HolderReady {
     pub web_addr: Option<SocketAddr>,
@@ -29,7 +29,6 @@ pub struct HolderReady {
     pub child_pid: i32,
 }
 
-/// Holder configuration.
 #[derive(Clone, Debug)]
 pub struct HolderConfig {
     pub command: Vec<String>,
@@ -65,7 +64,6 @@ impl Default for HolderConfig {
     }
 }
 
-/// Pure-logic session core shared by the live Unix holder and unit tests.
 pub struct HolderCore<H: HolderHooks = ()> {
     pub rec: PinotRecorder,
     pub vt: PinotVt,
@@ -97,21 +95,35 @@ impl<H: HolderHooks> HolderCore<H> {
         let mut bp = None;
         for reply in self.vt.take_query_replies() {
             let (_, w) = self.input_ring.push(&reply);
-            if w.is_some() {
-                bp = w;
-            }
+            if w.is_some() { bp = w; }
         }
         bp
     }
 
     pub fn welcome(&self) -> Welcome {
         Welcome {
-            rows: self.rec.b_curr.rows(),
-            cols: self.rec.b_curr.cols(),
+            rows: self.rec.spatial_curr.term_rows,
+            cols: self.rec.spatial_curr.term_cols,
             term_modes: self.vt.modes.bits,
-            footer_rows: self.rec.footer_rows,
-            scrollback_rows: self.rec.scrollback.scoped_primary_len() as u32,
-            keyframe_epoch: self.rec.glyphs.epoch,
+            h_spatial: self.rec.spatial_curr.h_spatial,
+            logical_lines: self.rec.logical.len() as u64,
+            epoch: self.rec.glyphs.epoch,
+        }
+    }
+
+    fn current_y_spatial(&self) -> u16 {
+        let h_sp = self.rec.spatial_curr.h_spatial;
+        if h_sp == 0 {
+            return self.rec.spatial_curr.term_rows;
+        }
+        if self.rec.spatial_curr.alt_screen() {
+            return 0;
+        }
+        let h_log = self.rec.spatial_curr.term_rows.saturating_sub(h_sp);
+        if self.rec.spatial_curr.pinned_bottom() {
+            h_log
+        } else {
+            self.vt.spatial_top_row.unwrap_or(h_log).min(h_log)
         }
     }
 
@@ -154,8 +166,8 @@ impl<H: HolderHooks> HolderCore<H> {
                 self.beat_dirty = true;
                 match route_mouse(
                     &self.vt.modes,
-                    self.rec.b_curr.rows(),
-                    self.rec.footer_rows,
+                    self.rec.spatial_curr.h_spatial,
+                    self.current_y_spatial(),
                     *client_scroll_up,
                     ev,
                 ) {
@@ -190,9 +202,7 @@ impl<H: HolderHooks> HolderCore<H> {
             }
             WireFrame::CtrlSignal(sig) => out.signal = Some(sig),
             WireFrame::CtrlSeek(tick) => out.seek = Some(tick),
-            WireFrame::CtrlHistory { before_row, count } => {
-                out.history = Some((before_row, count));
-            }
+            WireFrame::CtrlHistory { before_line, count } => out.history = Some((before_line, count)),
             WireFrame::CtrlLive => {
                 *client_scroll_up = 0;
                 out.live = true;
@@ -210,54 +220,62 @@ impl<H: HolderHooks> HolderCore<H> {
         out
     }
 
-    /// Build a canonical `BeatRecord` Full Keyframe encoding `frame` for `DN_FRAME`.
+    /// Build a canonical `BeatRecord` Full Keyframe encoding `(spatial, visible logical tail)`.
     pub fn build_frame_keyframe_bytes(
-        frame: &FrameState,
+        spatial: &SpatialState,
         glyphs: &GlyphTable,
-        footer_rows: u16,
+        logical: &LogicalArena,
+        logical_head: u64,
+        tail_bytes: u32,
         mouse_mode: u8,
     ) -> Vec<u8> {
-        let mode = if frame.active != 0 {
-            RecordMode::FixedFrame
-        } else if footer_rows > 0 {
-            RecordMode::HybridComposer
-        } else {
-            RecordMode::ScrollbackSplit
-        };
+        let mut ops = Vec::new();
+        let take = usize::from(spatial.term_rows).min(logical_head as usize);
+        let start = (logical_head as usize).saturating_sub(take);
+        if start < logical_head as usize {
+            // Send visible logical tail lines cleanly as a single LogicalAppend
+            // preceded by KeyframeHeader pointing at `start`.
+            let lines = logical.lines[start..logical_head as usize].to_vec();
+            ops.push(BeatOp::LogicalAppend(lines));
+        }
+        ops.push(BeatOp::Cursor(spatial.cursor));
         let rec = BeatRecord {
             beat_in_block: 0,
-            flags: flags::KEYFRAME | ((mode as u8) << flags::MODE_SHIFT),
-            flags2: 0,
-            cursor: Some((frame.cursor_row, frame.cursor_col, frame.cursor_flags)),
-            scrolls: Vec::new(),
-            extra: Some(ExtraMeta {
-                mouse_mode: Some(mouse_mode),
-                footer_rows: Some(footer_rows),
-                inherited_rows: None,
-                rows: Some(frame.rows()),
-                cols: Some(frame.cols()),
-                active_screen: Some(frame.active),
+            flags: flags::KEYFRAME,
+            mouse_mode: Some(mouse_mode),
+            keyframe: Some(KeyframeHeader {
+                logical_line_head: logical_head,
+                logical_tail_bytes: tail_bytes,
+                undo_arena_offset: 0,
+                term_rows: spatial.term_rows,
+                term_cols: spatial.term_cols,
+                spatial_h: spatial.h_spatial,
+                spatial_flags: spatial.flags,
+                mouse_mode,
+                spatial_snapshot: encode_spatial_keyframe(&spatial.grid),
             }),
+            anchor: None,
             glyphs: Some(glyphs.snapshot()),
             glyph_adds: Vec::new(),
-            payload: encode_full_keyframe(frame),
-            anchor_prev_payload: Vec::new(),
-            subbeats: Vec::new(),
-            mouse: Vec::new(),
+            ops,
         };
         let mut enc = Vec::new();
         rec.encode(&mut enc);
         enc
     }
 
-    /// Bootstrap frames sent on mid-session attach: `DN_WELCOME`, `DN_DICT`, Keyframe `DN_FRAME`.
+    /// Bootstrap frames sent on mid-session attach: `DN_WELCOME`, `DN_DICT`, Keyframe `DN_FRAME`,
+    /// plus `DN_HISTORY` tail so attached clients render unwrapped console lines immediately.
     pub fn bootstrap_frames(&self) -> [WireFrame; 3] {
         let mut dict_bytes = Vec::new();
         self.rec.glyphs.snapshot().encode(&mut dict_bytes);
+        let tail_bytes = self.rec.current_tail_bytes();
         let frame_bytes = Self::build_frame_keyframe_bytes(
-            &self.rec.b_curr,
+            &self.rec.spatial_curr,
             &self.rec.glyphs,
-            self.rec.footer_rows,
+            &self.rec.logical,
+            self.rec.logical.len() as u64,
+            tail_bytes,
             self.rec.mouse_mode,
         );
         [
@@ -267,16 +285,33 @@ impl<H: HolderHooks> HolderCore<H> {
         ]
     }
 
-    /// Build a real `DN_HISTORY` frame for `CTRL_HISTORY`.
-    pub fn history_frame(&self, before_row: u32, count: u16) -> WireFrame {
-        let total = self.rec.scrollback.scoped_primary_len();
-        let end = if before_row == 0 { total } else { (before_row as usize).min(total) };
-        let rows = self.rec.scrollback.primary_slice(end, usize::from(count));
-        let start_row = end.saturating_sub(rows.len()) as u32;
-        WireFrame::History(encode_history_slice(start_row, self.rec.glyphs.epoch, rows))
+    /// Build a real `DN_HISTORY` slice from `LOGICAL_ARENA`.
+    pub fn history_frame(&self, before_line: u64, count: u16) -> WireFrame {
+        let skip = usize::from(self.rec.logical.inherited_rows).min(self.rec.logical.len());
+        let total = self.rec.logical.len();
+        let end = if before_line == 0 { total } else { (before_line as usize).min(total) };
+        let start = end.saturating_sub(usize::from(count)).max(skip);
+        let slice = &self.rec.logical.lines[start..end];
+        WireFrame::History(encode_history_slice(start as u64, &self.rec.logical.osc8, slice))
     }
 
-    /// Commit the current beat if dirty and not held by `CSI ? 2026 h`.
+    /// Compose current live screen for log export / diagnostics.
+    pub fn compose_current(&mut self) -> super::compose::ComposedView {
+        let w = self.rec.spatial_curr.term_cols.max(1);
+        let h = self.rec.spatial_curr.term_rows.max(1);
+        compose_viewport(
+            &self.rec.logical,
+            self.rec.logical.len() as u64,
+            self.rec.current_tail_bytes(),
+            &self.rec.spatial_curr,
+            &mut self.rec.glyphs,
+            w,
+            h,
+            0,
+            0,
+        )
+    }
+
     pub fn try_commit_beat(&mut self) -> Option<BeatRecord> {
         if !self.beat_dirty || self.vt.sync_held() {
             return None;
@@ -294,7 +329,7 @@ pub struct ClientOutcome {
     pub resize: Option<(u16, u16, u16, u16)>,
     pub signal: Option<u8>,
     pub seek: Option<u64>,
-    pub history: Option<(u32, u16)>,
+    pub history: Option<(u64, u16)>,
     pub live: bool,
     pub export: Option<ExportFormat>,
     pub local_scroll: Option<usize>,

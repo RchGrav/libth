@@ -1,52 +1,42 @@
-//! Dual-buffer 16fps Pinot recorder with drain-before-diff, cursor blink
-//! suppression, Hybrid-Composer split-zone shifting, `< 128` glyph compaction,
-//! and 16-beat Direct Diff Anchors with 90% promotion to Full Keyframe `K`.
+//! Quad-Stream 16fps Split-Plane recorder:
+//! - Stream 1: `LOGICAL_ARENA` (unwrapped lines, intra-beat CR coalescing, `0 B` spatial)
+//! - Stream 2: `SPATIAL_ARENA` (`0x10 SPATIAL_RESIZE`, `0x11 SPATIAL_XOR`, 90% promotion)
+//! - CoW `UNDO_ARENA` snapshots for `O(1)` reverse stepping.
 
 use super::archive::PinotArchive;
-use super::block::{flags, flags2, BeatRecord, ExtraMeta, PinotBlock, SubBeatEntry};
+use super::block::{flags, AnchorMeta, BeatOp, BeatRecord, KeyframeHeader, PinotBlock, SubBeatEntry};
 use super::glyphs::GlyphTable;
-use super::layers::{FrameState, RowData};
+use super::layers::{Screen, SpatialState};
 use super::mouse::{MouseCoalescer, MouseEvent};
-use super::rle::{encode_frame_xor, encode_full_keyframe};
-use super::scrollback::{
-    detect_cup_shift, encode_rows_patch, extract_evicted, pack_wrap_mask, ScrollSlice,
-    ScrollbackStream,
-};
-use super::{Codec, RecordMode, ScrollKind, ANCHOR_INTERVAL, ANCHOR_PROMOTE_DEN, ANCHOR_PROMOTE_NUM, BLOCK_BEATS};
+use super::rle::{encode_spatial_keyframe, encode_spatial_xor};
+use super::undo::{UndoArena, UndoEntry};
+use super::logical::{LineRecord, LogicalArena, StyleSpan};
+use super::{Codec, ANCHOR_INTERVAL, ANCHOR_PROMOTE_DEN, ANCHOR_PROMOTE_NUM, BLOCK_BEATS};
+use std::collections::BTreeMap;
 
-/// Pending scroll event queued during a beat window before commit.
-#[derive(Clone, Debug)]
-struct PendingScroll {
-    top: u16,
-    bot: u16,
-    k: i16,
-    kind: ScrollKind,
-    evicted: Vec<RowData>,
-    wrap_mask: Vec<u8>,
-}
-
-/// Pure-Rust stateful 16fps Pinot recorder (no PTY or OS dependencies).
+/// Pure-Rust stateful 16fps Quad-Stream Pinot recorder.
 pub struct PinotRecorder {
-    pub b_prev: FrameState,
-    pub b_curr: FrameState,
-    pub b_sub_prev: FrameState,
-    pub b_keyframe: FrameState,
+    pub logical: LogicalArena,
+    pub undo: UndoArena,
+    pub spatial_prev: SpatialState,
+    pub spatial_curr: SpatialState,
+    pub spatial_sub_prev: SpatialState,
+    pub spatial_kf: SpatialState,
     pub glyphs: GlyphTable,
-    pub scrollback: ScrollbackStream,
     pub mouse: MouseCoalescer,
-    pub mode: RecordMode,
-    pub footer_rows: u16,
-    pub footer_override: Option<u16>,
     pub mouse_mode: u8,
     pub beat: u64,
     pub dirty_row_min: Option<u16>,
     pub dirty_row_max: Option<u16>,
-    pending_scrolls: Vec<PendingScroll>,
+    committed_logical_len: u64,
+    committed_tail_bytes: u32,
+    committed_tail_hard_nl: bool,
+    pending_patches: BTreeMap<u64, LineRecord>,
+    pending_truncate_old: Option<u64>,
+    pending_spatial_resize: Option<UndoEntry>,
     pending_subbeats: Vec<SubBeatEntry>,
     pending_resize_barrier: bool,
     pending_alt_barrier: bool,
-    last_mode: RecordMode,
-    last_footer: u16,
     last_mouse_mode: u8,
     codec: Codec,
     blocks: Vec<PinotBlock>,
@@ -56,156 +46,152 @@ pub struct PinotRecorder {
 
 impl PinotRecorder {
     pub fn new(rows: u16, cols: u16, codec: Codec) -> Self {
-        let initial = FrameState::new(rows, cols);
+        let initial = SpatialState::new(rows, cols);
         Self {
-            b_prev: initial.clone(),
-            b_curr: initial.clone(),
-            b_sub_prev: initial.clone(),
-            b_keyframe: initial,
+            logical: LogicalArena::default(),
+            undo: UndoArena::new(),
+            spatial_prev: initial.clone(),
+            spatial_curr: initial.clone(),
+            spatial_sub_prev: initial.clone(),
+            spatial_kf: initial,
             glyphs: GlyphTable::new(),
-            scrollback: ScrollbackStream::default(),
             mouse: MouseCoalescer::default(),
-            mode: RecordMode::ScrollbackSplit,
-            footer_rows: 0,
-            footer_override: None,
             mouse_mode: 0,
             beat: 0,
             dirty_row_min: None,
             dirty_row_max: None,
-            pending_scrolls: Vec::new(),
+            committed_logical_len: 0,
+            committed_tail_bytes: 0,
+            committed_tail_hard_nl: true,
+            pending_patches: BTreeMap::new(),
+            pending_truncate_old: None,
+            pending_spatial_resize: None,
             pending_subbeats: Vec::new(),
             pending_resize_barrier: false,
             pending_alt_barrier: false,
-            last_mode: RecordMode::ScrollbackSplit,
-            last_footer: 0,
             last_mouse_mode: 0,
             codec,
             blocks: Vec::new(),
-            cur_block: PinotBlock::new(0, rows, cols, 0),
+            cur_block: PinotBlock::new(0, cols, 0, 0),
             committed_any: false,
         }
     }
 
-    /// Mark rows `r0..=r1` dirty for bounded delta scanning.
-    #[inline]
+    pub fn set_inherited_rows(&mut self, inherited: u16) {
+        self.logical.inherited_rows = inherited;
+    }
+
     pub fn mark_dirty_rows(&mut self, r0: u16, r1: u16) {
         let (lo, hi) = (r0.min(r1), r0.max(r1));
         self.dirty_row_min = Some(self.dirty_row_min.map_or(lo, |m| m.min(lo)));
         self.dirty_row_max = Some(self.dirty_row_max.map_or(hi, |m| m.max(hi)));
     }
 
-    /// Record a hosting-shell `AppBoundary` with `inherited_rows` pre-existing rows.
-    pub fn set_inherited_rows(&mut self, inherited: u16) {
-        self.scrollback.inherited_rows = inherited;
+    /// Append a new unwrapped `LineRecord` to `LOGICAL_ARENA`.
+    pub fn logical_append(&mut self, line: LineRecord) -> u64 {
+        self.logical.append(line)
     }
 
-    /// Override `footer_rows` explicitly (e.g. from OSC metadata).
-    pub fn set_footer_override(&mut self, footer: Option<u16>) {
-        self.footer_override = footer;
-        if let Some(n) = footer {
-            self.footer_rows = n.min(self.b_curr.rows());
-            self.mode = if self.b_curr.active != 0 {
-                RecordMode::FixedFrame
-            } else if self.footer_rows > 0 {
-                RecordMode::HybridComposer
-            } else {
-                RecordMode::ScrollbackSplit
-            };
-        }
-    }
-
-    /// Apply a resize barrier (`SIGWINCH` or `CTRL_RESIZE`).
-    pub fn resize(&mut self, rows: u16, cols: u16) {
-        if rows == self.b_curr.rows() && cols == self.b_curr.cols() {
-            return;
-        }
-        self.b_curr.resize(rows, cols);
-        self.b_prev.resize(rows, cols);
-        self.b_sub_prev.resize(rows, cols);
-        self.pending_resize_barrier = true;
-        self.mark_dirty_rows(0, rows.saturating_sub(1));
-    }
-
-    /// Notify alt-screen switch (`1049`/`47`/`1047`), forcing a Full Keyframe barrier.
-    pub fn set_alt_screen(&mut self, alt: bool) {
-        let target = u8::from(alt);
-        if self.b_curr.active != target {
-            self.b_curr.active = target;
-            self.pending_alt_barrier = true;
-            self.mode = if alt {
-                RecordMode::FixedFrame
-            } else if self.footer_rows > 0 {
-                RecordMode::HybridComposer
-            } else {
-                RecordMode::ScrollbackSplit
-            };
-            self.mark_dirty_rows(0, self.b_curr.rows().saturating_sub(1));
-        }
-    }
-
-    /// Record a scroll of rows `top..=bot` by `k` (called after `b_curr` is updated or before shift).
-    /// Coalesces consecutive scrolls sharing `(top, bot, kind)` and direction `k.signum()`.
-    pub fn record_scroll_from_curr(&mut self, top: u16, bot: u16, k: i32, kind: ScrollKind) {
-        if k == 0 || top > bot || bot >= self.b_curr.rows() {
-            return;
-        }
-        let (evicted, wrap_mask) = extract_evicted(self.b_curr.current(), top, bot, k);
-        self.b_curr.current_mut().shift_rows(top, bot, k);
-        if let Some(last) = self.pending_scrolls.last_mut() {
-            if last.top == top
-                && last.bot == bot
-                && last.kind == kind
-                && last.k.signum() == (k as i16).signum()
-            {
-                let mut wraps: Vec<bool> = Vec::with_capacity(last.evicted.len() + evicted.len());
-                for r in &last.evicted {
-                    wraps.push(r.wrapped);
-                }
-                for r in &evicted {
-                    wraps.push(r.wrapped);
-                }
-                last.k = last.k.saturating_add(k as i16);
-                last.evicted.extend(evicted);
-                last.wrap_mask = pack_wrap_mask(&wraps);
-                self.mark_dirty_rows(top, bot);
-                return;
+    /// Save the pre-beat snapshot of committed `line_id` once so intra-beat `\r`
+    /// overwrites coalesce into a single `0x03 LOGICAL_PATCH` (or 0 B if unchanged).
+    pub fn snapshot_for_patch(&mut self, line_id: u64) {
+        if line_id < self.committed_logical_len && !self.pending_patches.contains_key(&line_id) {
+            if let Some(orig) = self.logical.lines.get(line_id as usize) {
+                self.pending_patches.insert(line_id, orig.clone());
             }
         }
-        self.pending_scrolls.push(PendingScroll {
-            top,
-            bot,
-            k: k as i16,
-            kind,
-            evicted,
-            wrap_mask,
-        });
-        self.mark_dirty_rows(top, bot);
     }
 
-    /// Queue a pointer event anchored to the current beat.
+    /// Replace `line_id` with `new_line`, coalescing multiple intra-beat writes.
+    pub fn logical_patch(&mut self, line_id: u64, new_line: LineRecord) {
+        self.snapshot_for_patch(line_id);
+        if let Some(slot) = self.logical.lines.get_mut(line_id as usize) {
+            let (ver, prev_u) = (slot.version, slot.prev_undo_off);
+            *slot = new_line;
+            slot.version = ver;
+            slot.prev_undo_off = prev_u;
+        }
+    }
+
+    /// Append text/style onto the open tail line (starting a new line if empty or sealed).
+    pub fn logical_append_tail(&mut self, text: &str, style: StyleSpan, hard_newline: bool) {
+        if self.logical.lines.is_empty() || self.logical.lines.last().is_some_and(|l| l.hard_newline) {
+            let mut l = LineRecord::plain("", false);
+            l.push_styled(text, style);
+            l.hard_newline = hard_newline;
+            self.logical.append(l);
+            return;
+        }
+        if let Some(tail) = self.logical.lines.last_mut() {
+            tail.push_styled(text, style);
+            if hard_newline {
+                tail.hard_newline = true;
+            }
+        }
+    }
+
+    /// Truncate logical lines starting at `new_count` (marking them `truncated = true`).
+    pub fn logical_truncate(&mut self, new_count: u64) {
+        if new_count < self.committed_logical_len && self.pending_truncate_old.is_none() { self.pending_truncate_old = Some(self.committed_logical_len); }
+        self.logical.truncate_from(new_count);
+    }
+
+    /// Resize or mode-switch `SPATIAL_ARENA`, saving pre-beat snapshot once for `O(1)` reverse.
+    pub fn resize_spatial(&mut self, new_w: u16, new_h_spatial: u16, new_term_rows: u16, new_flags: u8, is_alt: bool) {
+        let clamped_h = new_h_spatial.min(new_term_rows);
+        if self.spatial_curr.term_cols == new_w && self.spatial_curr.h_spatial == clamped_h && self.spatial_curr.term_rows == new_term_rows && self.spatial_curr.flags == new_flags { return; }
+        if self.committed_any && self.pending_spatial_resize.is_none() {
+            let old_planes = encode_spatial_keyframe(&self.spatial_prev.grid);
+            self.pending_spatial_resize = Some(UndoEntry::SpatialResize {
+                old_w: self.spatial_prev.term_cols, old_h_spatial: self.spatial_prev.h_spatial,
+                old_term_rows: self.spatial_prev.term_rows, old_flags: self.spatial_prev.flags, old_planes,
+            });
+        }
+        let term_resized = self.spatial_curr.term_cols != new_w || self.spatial_curr.term_rows != new_term_rows;
+        self.spatial_curr.resize_spatial(new_w, clamped_h, new_term_rows, new_flags);
+        if is_alt {
+            self.pending_alt_barrier = true;
+        } else if term_resized {
+            self.pending_resize_barrier = true;
+        }
+        self.dirty_row_min = Some(0);
+        self.dirty_row_max = Some(clamped_h.saturating_sub(1));
+    }
+
+    /// Sync rows `top_row .. top_row + h_spatial` from a live VT screen into `spatial_curr.grid`.
+    pub fn sync_spatial_from(&mut self, screen: &Screen, top_row: u16, h_spatial: u16) {
+        if h_spatial == 0 {
+            return;
+        }
+        self.spatial_curr.grid.copy_rows_from(screen, top_row, h_spatial);
+        self.mark_dirty_rows(0, h_spatial.saturating_sub(1));
+    }
+
     pub fn push_mouse(&mut self, ev: MouseEvent) {
         self.mouse.push(ev);
     }
 
-    /// Capture a sub-beat live delta (Section 4.4) reusing Section 4.3 bytecode.
-    /// Returns the emitted `SubBeatEntry` if cells actually changed (idle/fake-damage = None).
     pub fn capture_subbeat(&mut self, subtick: u8) -> Option<SubBeatEntry> {
+        if self.spatial_curr.h_spatial == 0 {
+            return None;
+        }
         let range = self.dirty_row_min.zip(self.dirty_row_max);
-        let payload = encode_frame_xor(&self.b_sub_prev, &self.b_curr, range);
+        let payload = encode_spatial_xor(&self.spatial_sub_prev.grid, &self.spatial_curr.grid, range);
         if payload.is_empty() {
             return None;
         }
-        self.b_sub_prev = self.b_curr.clone();
-        let entry = SubBeatEntry {
-            subtick: subtick & 63,
-            payload,
-        };
+        self.spatial_sub_prev = self.spatial_curr.clone();
+        let entry = SubBeatEntry { subtick: subtick & 63, payload };
         self.pending_subbeats.push(entry.clone());
         Some(entry)
     }
 
-    /// Commit Beat `beat`, emitting `Some(BeatRecord)` iff mutations, scrolls,
-    /// barriers, or mouse events occurred (Idle Beat Elision = `None`, 0 bytes!).
+    /// Current logical tail byte length (0 if empty).
+    pub fn current_tail_bytes(&self) -> u32 {
+        self.logical.lines.last().map_or(0, |l| l.text.len() as u32)
+    }
+
+    /// Commit beat `beat`, emitting `None` (0 bytes!) for silent / blink-only beats.
     pub fn commit_beat(&mut self, beat: u64) -> Option<BeatRecord> {
         let block_idx = (beat / u64::from(BLOCK_BEATS)) as u32;
         let beat_in_block = (beat % u64::from(BLOCK_BEATS)) as u16;
@@ -213,173 +199,256 @@ impl PinotRecorder {
             self.rotate_block(block_idx);
         }
 
-        // Section 4.2(c): automatic CUP shift detection when K_vt == 0 and no override.
-        let mut scrolls: Vec<ScrollSlice> = Vec::new();
-        if self.pending_scrolls.is_empty()
-            && self.b_curr.active == 0
-            && self.footer_override.is_none()
-            && self.committed_any
-            && !self.pending_resize_barrier
-            && !self.pending_alt_barrier
-        {
-            if let Some((n, k)) = detect_cup_shift(&self.b_prev.screens[0], &self.b_curr.screens[0]) {
-                self.footer_rows = n;
-                self.mode = RecordMode::HybridComposer;
-                let h = self.b_prev.rows().saturating_sub(n);
-                let bot = h.saturating_sub(1);
-                let (evicted, wrap_mask) = extract_evicted(&self.b_prev.screens[0], 0, bot, i32::from(k));
-                self.b_prev.screens[0].shift_rows(0, bot, i32::from(k));
-                let offset = self.scrollback.push_batch(ScrollKind::PrimaryHistory, self.glyphs.epoch, evicted);
-                scrolls.push(ScrollSlice {
-                    top: 0,
-                    bot,
-                    k,
-                    kind: ScrollKind::PrimaryHistory,
-                    evict_offset: offset,
-                    keyframe_epoch: self.glyphs.epoch,
-                    wrap_mask,
-                    unshift_patch: Vec::new(),
-                });
+        let mut ops: Vec<BeatOp> = Vec::new();
+        let cur_len = self.logical.lines.len() as u64;
+
+        // 1. Collect coalesced logical patches (skipping A -> 0 -> A no-op rewrites).
+        let patches = std::mem::take(&mut self.pending_patches);
+        for (line_id, orig) in patches {
+            let Some(curr) = self.logical.lines.get_mut(line_id as usize) else { continue };
+            let is_prev_open_tail = line_id + 1 == self.committed_logical_len && !self.committed_tail_hard_nl;
+            if curr.text == orig.text && curr.spans == orig.spans && curr.hard_newline == orig.hard_newline {
+                continue;
             }
-        } else if !self.pending_scrolls.is_empty() {
-            let pending = std::mem::take(&mut self.pending_scrolls);
-            let s = usize::from(self.b_prev.active & 1);
-            for sc in pending {
-                // Capture true pre-scroll b_prev edge rows if any pre-scroll write mutated them
-                // in the same beat, so PRIMARY_HISTORY keeps printed lines while backward Unshift
-                // restores b_prev bit-for-bit.
-                let (prev_edge, _) = extract_evicted(&self.b_prev.screens[s], sc.top, sc.bot, i32::from(sc.k));
-                let count = prev_edge.len();
-                let mut patch_rows = Vec::new();
-                if prev_edge != sc.evicted.iter().take(count).cloned().collect::<Vec<_>>() {
-                    patch_rows = prev_edge;
+            // Append-only growth on previously open tail line emits compact 0x02 LOGICAL_EXTEND.
+            if is_prev_open_tail
+                && curr.text.starts_with(&orig.text)
+                && curr.spans.len() >= orig.spans.len()
+                && curr.spans[..orig.spans.len()] == orig.spans[..]
+            {
+                let base = orig.text.len() as u32;
+                let utf8 = curr.text[orig.text.len()..].to_owned();
+                let spans: Vec<StyleSpan> = curr.spans[orig.spans.len()..]
+                    .iter()
+                    .map(|sp| StyleSpan { offset: sp.offset.saturating_sub(base), ..*sp })
+                    .collect();
+                ops.push(BeatOp::LogicalExtend { utf8, spans, hard_newline: curr.hard_newline });
+                continue;
+            }
+            if orig.spans == curr.spans && orig.hard_newline == curr.hard_newline {
+                if let Some((p, old_mid, new_mid)) = compact_splice(&orig.text, &curr.text) {
+                    let undo_off = self.undo.push(&UndoEntry::LogicalSplice {
+                        target_line_id: line_id,
+                        prefix: p as u32,
+                        old_bytes: old_mid.to_owned(),
+                        new_len: new_mid.len() as u32,
+                    });
+                    curr.version = curr.version.saturating_add(1);
+                    curr.prev_undo_off = undo_off;
+                    ops.push(BeatOp::LogicalSplice {
+                        target_line_id: line_id,
+                        undo_off,
+                        prefix: p as u32,
+                        old_bytes: old_mid.to_owned(),
+                        new_bytes: new_mid.to_owned(),
+                    });
+                    continue;
                 }
-                let unshift_patch = encode_rows_patch(&patch_rows);
-                self.b_prev.screens[s].shift_rows(sc.top, sc.bot, i32::from(sc.k));
-                let offset = self.scrollback.push_batch(sc.kind, self.glyphs.epoch, sc.evicted);
-                scrolls.push(ScrollSlice {
-                    top: sc.top,
-                    bot: sc.bot,
-                    k: sc.k,
-                    kind: sc.kind,
-                    evict_offset: offset,
-                    keyframe_epoch: self.glyphs.epoch,
-                    wrap_mask: sc.wrap_mask,
-                    unshift_patch,
-                });
+            }
+            let prev_undo = self.undo.push(&UndoEntry::LogicalPatch {
+                target_line_id: line_id,
+                old_version: orig.version,
+                prev_undo_off: orig.prev_undo_off,
+                old_line: orig,
+            });
+            curr.version = curr.version.saturating_add(1);
+            curr.prev_undo_off = prev_undo;
+            ops.push(BeatOp::LogicalPatch {
+                target_line_id: line_id,
+                prev_undo_off: prev_undo,
+                version: curr.version,
+                line: curr.clone(),
+            });
+        }
+
+        // 2. Append-only growth on committed open tail line (if not already in patches).
+        if !self.committed_tail_hard_nl && self.committed_logical_len > 0 && cur_len >= self.committed_logical_len {
+            let tid = (self.committed_logical_len - 1) as usize;
+            let tail = &self.logical.lines[tid];
+            let already_handled = ops.iter().any(|o| match o {
+                BeatOp::LogicalExtend { .. } => true,
+                BeatOp::LogicalPatch { target_line_id, .. } => *target_line_id == tid as u64,
+                _ => false,
+            });
+            if !already_handled && (tail.text.len() as u32 > self.committed_tail_bytes || tail.hard_newline) {
+                let base = self.committed_tail_bytes;
+                let utf8 = tail.text[base as usize..].to_owned();
+                let spans: Vec<StyleSpan> = tail.spans.iter()
+                    .filter(|s| s.offset >= base)
+                    .map(|s| StyleSpan { offset: s.offset - base, ..*s })
+                    .collect();
+                ops.push(BeatOp::LogicalExtend { utf8, spans, hard_newline: tail.hard_newline });
             }
         }
 
-        let force_kf = !self.committed_any
-            || self.pending_resize_barrier
-            || self.pending_alt_barrier;
+        // 3. Newly appended lines (`committed_logical_len .. cur_len`).
+        if cur_len > self.committed_logical_len {
+            let start = self.committed_logical_len as usize;
+            let appended = self.logical.lines[start..].to_vec();
+            ops.push(BeatOp::LogicalAppend(appended));
+        }
+
+        // 4. Truncation marker (if any).
+        if let Some(old_count) = self.pending_truncate_old.take() {
+            let new_count = self.logical.lines.iter().take_while(|l| !l.truncated).count() as u64;
+            if new_count < old_count {
+                let undo_off = self.undo.push(&UndoEntry::LogicalTruncate { old_head: old_count, new_head: new_count });
+                ops.push(BeatOp::LogicalTruncate { old_count, new_count, undo_off });
+            }
+        }
+
+        let force_kf = !self.committed_any || self.pending_resize_barrier || self.pending_alt_barrier;
         let is_anchor_beat = beat > 0 && beat.is_multiple_of(u64::from(ANCHOR_INTERVAL));
-        let range = if force_kf || is_anchor_beat || !scrolls.is_empty() {
+        let pending_resize = self.pending_spatial_resize.take();
+        let spatial_changed = pending_resize.is_some();
+        let range = if force_kf || is_anchor_beat || spatial_changed {
             None
         } else {
             self.dirty_row_min.zip(self.dirty_row_max)
         };
 
-        let delta_payload = encode_frame_xor(&self.b_prev, &self.b_curr, range);
-        let cursor_moved = (self.b_curr.cursor_row, self.b_curr.cursor_col)
-            != (self.b_prev.cursor_row, self.b_prev.cursor_col);
+        let spatial_delta = if self.spatial_curr.h_spatial == 0 {
+            Vec::new()
+        } else if spatial_changed {
+            encode_spatial_keyframe(&self.spatial_curr.grid)
+        } else {
+            encode_spatial_xor(&self.spatial_prev.grid, &self.spatial_curr.grid, range)
+        };
+
+        let cursor_moved = !self.spatial_curr.cursor.same_position(self.spatial_prev.cursor);
         let mouse_events = self.mouse.take();
         let subbeats = std::mem::take(&mut self.pending_subbeats);
-        let mode_changed = self.mode != self.last_mode
-            || self.footer_rows != self.last_footer
-            || self.mouse_mode != self.last_mouse_mode;
+        let mouse_mode_changed = self.mouse_mode != self.last_mouse_mode;
 
-        // Cursor blink suppression: DECTCEM / blink-flag-only change with no cell mutation = idle!
-        if !force_kf
-            && !is_anchor_beat
-            && delta_payload.is_empty()
-            && scrolls.is_empty()
-            && !cursor_moved
-            && mouse_events.is_empty()
-            && !mode_changed
-        {
-            self.b_prev.cursor_flags = self.b_curr.cursor_flags;
+        if !force_kf && !is_anchor_beat && ops.is_empty() && !spatial_changed && spatial_delta.is_empty() && !cursor_moved && mouse_events.is_empty() && !mouse_mode_changed {
+            self.spatial_prev.cursor.set_flags(self.spatial_curr.cursor.flags());
             self.dirty_row_min = None;
             self.dirty_row_max = None;
             return None;
         }
 
-        let mut rec_flags = (self.mode as u8) << flags::MODE_SHIFT;
-        let mut rec_flags2 = 0u8;
-        if self.pending_resize_barrier {
-            rec_flags2 |= flags2::IS_RESIZE_BARRIER;
-        }
-        if self.pending_alt_barrier {
-            rec_flags2 |= flags2::IS_ALT_BARRIER;
-        }
+        let mut rec_flags = 0u8;
+        if self.pending_resize_barrier { rec_flags |= flags::IS_RESIZE_BARRIER; }
+        if self.pending_alt_barrier { rec_flags |= flags::IS_ALT_BARRIER; }
 
-        let (payload, anchor_prev_payload, glyphs, glyph_adds) = if force_kf {
+        let tail_bytes = self.current_tail_bytes();
+        let mut keyframe = None;
+        let mut anchor = None;
+        let mut glyphs = None;
+        let mut glyph_adds = Vec::new();
+
+        if force_kf {
             rec_flags |= flags::KEYFRAME;
-            let snap = self.glyphs.compact_on_keyframe(&mut self.b_curr.screens);
-            let p = encode_full_keyframe(&self.b_curr);
-            self.b_keyframe = self.b_curr.clone();
-            (p, Vec::new(), Some(snap), Vec::new())
+            let snap = self.glyphs.compact_on_keyframe(std::slice::from_mut(&mut self.spatial_curr.grid));
+            let kf_planes = encode_spatial_keyframe(&self.spatial_curr.grid);
+            self.spatial_kf = self.spatial_curr.clone();
+            keyframe = Some(KeyframeHeader {
+                logical_line_head: cur_len,
+                logical_tail_bytes: tail_bytes,
+                undo_arena_offset: self.undo.byte_len(),
+                term_rows: self.spatial_curr.term_rows,
+                term_cols: self.spatial_curr.term_cols,
+                spatial_h: self.spatial_curr.h_spatial,
+                spatial_flags: self.spatial_curr.flags,
+                mouse_mode: self.mouse_mode,
+                spatial_snapshot: kf_planes,
+            });
+            glyphs = Some(snap);
         } else if is_anchor_beat {
-            // Section 5.1: Direct Diff Anchor B_K ^ B_A with 90% promotion rule.
-            let diff_ka = encode_frame_xor(&self.b_keyframe, &self.b_curr, None);
-            let full_a = encode_full_keyframe(&self.b_curr);
-            let promote = diff_ka.len().saturating_mul(ANCHOR_PROMOTE_DEN)
-                >= full_a.len().saturating_mul(ANCHOR_PROMOTE_NUM);
-            if promote || self.glyphs.has_evictable_above_senior(&self.b_curr.screens) {
+            let diff_ka = if self.spatial_curr.h_spatial == self.spatial_kf.h_spatial
+                && self.spatial_curr.term_cols == self.spatial_kf.term_cols
+                && self.spatial_curr.flags == self.spatial_kf.flags
+            {
+                encode_spatial_xor(&self.spatial_kf.grid, &self.spatial_curr.grid, None)
+            } else {
+                encode_spatial_keyframe(&self.spatial_curr.grid)
+            };
+            let full_a = encode_spatial_keyframe(&self.spatial_curr.grid);
+            let promote = (!full_a.is_empty()
+                && diff_ka.len().saturating_mul(ANCHOR_PROMOTE_DEN)
+                    >= full_a.len().saturating_mul(ANCHOR_PROMOTE_NUM))
+                || self.spatial_curr.h_spatial != self.spatial_kf.h_spatial
+                || self.spatial_curr.flags != self.spatial_kf.flags
+                || self.glyphs.has_evictable_above_senior(std::slice::from_ref(&self.spatial_curr.grid));
+            if promote {
                 rec_flags |= flags::KEYFRAME;
-                let snap = self.glyphs.compact_on_keyframe(&mut self.b_curr.screens);
-                let p = encode_full_keyframe(&self.b_curr);
-                self.b_keyframe = self.b_curr.clone();
-                (p, Vec::new(), Some(snap), Vec::new())
+                let snap = self.glyphs.compact_on_keyframe(std::slice::from_mut(&mut self.spatial_curr.grid));
+                let kf_planes = encode_spatial_keyframe(&self.spatial_curr.grid);
+                self.spatial_kf = self.spatial_curr.clone();
+                keyframe = Some(KeyframeHeader {
+                    logical_line_head: cur_len,
+                    logical_tail_bytes: tail_bytes,
+                    undo_arena_offset: self.undo.byte_len(),
+                    term_rows: self.spatial_curr.term_rows,
+                    term_cols: self.spatial_curr.term_cols,
+                    spatial_h: self.spatial_curr.h_spatial,
+                    spatial_flags: self.spatial_curr.flags,
+                    mouse_mode: self.mouse_mode,
+                    spatial_snapshot: kf_planes,
+                });
+                glyphs = Some(snap);
             } else {
                 rec_flags |= flags::ANCHOR;
-                (diff_ka, delta_payload, None, self.glyphs.take_additions())
+                anchor = Some(AnchorMeta {
+                    logical_line_head: cur_len,
+                    logical_tail_bytes: tail_bytes,
+                    undo_arena_offset: self.undo.byte_len(),
+                    spatial_w: self.spatial_curr.term_cols,
+                    spatial_h: self.spatial_curr.h_spatial,
+                    spatial_flags: self.spatial_curr.flags,
+                    diff_from_kf: diff_ka,
+                    anchor_prev_spatial: spatial_delta.clone(),
+                });
+                glyph_adds = self.glyphs.take_additions();
             }
         } else {
-            (delta_payload, Vec::new(), None, self.glyphs.take_additions())
-        };
+            glyph_adds = self.glyphs.take_additions();
+        }
 
-        let extra = if force_kf || mode_changed {
-            Some(ExtraMeta {
-                mouse_mode: (force_kf || self.mouse_mode != self.last_mouse_mode)
-                    .then_some(self.mouse_mode),
-                footer_rows: (force_kf || self.footer_rows != self.last_footer)
-                    .then_some(self.footer_rows),
-                inherited_rows: (!self.committed_any && self.scrollback.inherited_rows > 0)
-                    .then_some(self.scrollback.inherited_rows),
-                rows: force_kf.then_some(self.b_curr.rows()),
-                cols: force_kf.then_some(self.b_curr.cols()),
-                active_screen: force_kf.then_some(self.b_curr.active),
-            })
-        } else {
-            None
-        };
+        if let Some(prev_entry) = pending_resize {
+            let undo_off = self.undo.push(&prev_entry);
+            ops.push(BeatOp::SpatialResize {
+                new_w: self.spatial_curr.term_cols,
+                new_h_spatial: self.spatial_curr.h_spatial,
+                new_term_rows: self.spatial_curr.term_rows,
+                flags: self.spatial_curr.flags,
+                prev_spatial_undo_off: undo_off,
+                kf_planes: spatial_delta,
+            });
+        } else if !spatial_delta.is_empty() && !force_kf {
+            ops.push(BeatOp::SpatialXor(spatial_delta));
+        }
+        if force_kf || cursor_moved {
+            ops.push(BeatOp::Cursor(self.spatial_curr.cursor));
+        }
+        if !subbeats.is_empty() {
+            ops.push(BeatOp::SubBeat(subbeats));
+        }
+        if !mouse_events.is_empty() {
+            ops.push(BeatOp::Mouse(mouse_events));
+        }
 
         let rec = BeatRecord {
             beat_in_block,
             flags: rec_flags,
-            flags2: rec_flags2,
-            cursor: (force_kf || cursor_moved)
-                .then_some((self.b_curr.cursor_row, self.b_curr.cursor_col, self.b_curr.cursor_flags)),
-            scrolls,
-            extra,
+            mouse_mode: (force_kf || mouse_mode_changed).then_some(self.mouse_mode),
+            keyframe,
+            anchor,
             glyphs,
             glyph_adds,
-            payload,
-            anchor_prev_payload,
-            subbeats,
-            mouse: mouse_events,
+            ops,
         };
 
         self.cur_block.push(rec.clone());
-        self.b_prev = self.b_curr.clone();
-        self.b_sub_prev = self.b_curr.clone();
+        self.spatial_prev = self.spatial_curr.clone();
+        self.spatial_sub_prev = self.spatial_curr.clone();
+        self.committed_logical_len = cur_len;
+        self.committed_tail_bytes = tail_bytes;
+        self.committed_tail_hard_nl = self.logical.lines.last().is_none_or(|l| l.hard_newline);
         self.dirty_row_min = None;
         self.dirty_row_max = None;
         self.pending_resize_barrier = false;
         self.pending_alt_barrier = false;
-        self.last_mode = self.mode;
-        self.last_footer = self.footer_rows;
         self.last_mouse_mode = self.mouse_mode;
         self.committed_any = true;
         self.beat = beat;
@@ -392,44 +461,37 @@ impl PinotRecorder {
                 &mut self.cur_block,
                 PinotBlock::new(
                     next_idx,
-                    self.b_curr.rows(),
-                    self.b_curr.cols(),
-                    self.scrollback.batches.len() as u64,
+                    self.spatial_curr.term_cols,
+                    self.spatial_curr.h_spatial,
+                    self.logical.lines.len() as u64,
                 ),
             );
             self.blocks.push(done);
         } else {
             self.cur_block.block_index = next_idx;
-            self.cur_block.initial_rows = self.b_curr.rows();
-            self.cur_block.initial_cols = self.b_curr.cols();
-            self.cur_block.scrollback_stream_offset = self.scrollback.batches.len() as u64;
+            self.cur_block.initial_w = self.spatial_curr.term_cols;
+            self.cur_block.initial_h_spatial = self.spatial_curr.h_spatial;
+            self.cur_block.logical_head = self.logical.lines.len() as u64;
         }
     }
 
-    /// Number of completed (sealed) 15-second `PNK1` blocks.
-    pub fn sealed_block_count(&self) -> usize {
-        self.blocks.len()
-    }
+    pub fn sealed_block_count(&self) -> usize { self.blocks.len() }
+    pub fn sealed_block(&self, idx: usize) -> Option<&PinotBlock> { self.blocks.get(idx) }
+    pub fn current_block(&self) -> &PinotBlock { &self.cur_block }
 
-    /// Borrow a completed `PNK1` block by ordinal index.
-    pub fn sealed_block(&self, idx: usize) -> Option<&PinotBlock> {
-        self.blocks.get(idx)
-    }
-
-    /// Borrow the active in-progress `PNK1` block.
-    pub fn current_block(&self) -> &PinotBlock {
-        &self.cur_block
-    }
-
-    /// Seal all recorded blocks and `ScrollbackStream` into a `PinotArchive`.
     pub fn finish(&self) -> PinotArchive {
-        let mut archive = PinotArchive::new(self.b_curr.rows(), self.b_curr.cols(), self.codec);
+        let mut archive = PinotArchive::new(self.spatial_curr.term_rows, self.spatial_curr.term_cols, self.codec);
         archive.total_beats = self.beat.saturating_add(1);
         archive.blocks = self.blocks.clone();
         if !self.cur_block.records.is_empty() {
             archive.blocks.push(self.cur_block.clone());
         }
-        archive.scrollback = self.scrollback.clone();
+        archive.logical = self.logical.clone();
+        archive.undo = self.undo.clone();
         archive
     }
+}
+
+fn compact_splice<'a>(orig: &'a str, curr: &'a str) -> Option<(usize, &'a str, &'a str)> {
+    super::logical::compact_splice(orig, curr)
 }

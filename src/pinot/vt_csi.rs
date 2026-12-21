@@ -1,0 +1,206 @@
+//! `vte::Perform` ESC / CSI / OSC dispatch helpers for `PinotVt` v2.0.
+
+use super::layers::spatial_flags;
+use super::vt::{Performer, PinotVt};
+use super::vt_modes::{cpr_reply, da1_reply, da2_reply, dsr_ok_reply, mode};
+use super::vt_sgr::apply_sgr;
+use vte::{Params, Perform};
+
+fn param_at(params: &Params, idx: usize, default: u16) -> u16 {
+    params.iter().nth(idx).and_then(|s| s.first().copied()).filter(|&v| v != 0).unwrap_or(default)
+}
+
+impl Perform for Performer<'_> {
+    fn print(&mut self, c: char) { self.put_char(c); }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x07 => self.vt.modes.pending_bell = true,
+            0x08 => {
+                self.vt.wrap_next = false;
+                self.vt.cursor_col = self.vt.cursor_col.saturating_sub(1);
+                if self.pure_console() && self.vt.tail_byte_col > 0 {
+                    let tid = self.ensure_tail_line();
+                    let t = &self.rec.logical.lines[tid as usize].text;
+                    let mut p = self.vt.tail_byte_col.min(t.len());
+                    if p > 0 { p -= 1; while p > 0 && !t.is_char_boundary(p) { p -= 1; } }
+                    self.vt.tail_byte_col = p;
+                }
+            }
+            0x09 => {
+                self.vt.wrap_next = false;
+                let next = ((self.vt.cursor_col / 8) + 1) * 8;
+                self.vt.cursor_col = next.min(self.cols().saturating_sub(1));
+            }
+            0x0a..=0x0c => { self.vt.wrap_next = false; self.line_feed(true); }
+            0x0d => {
+                self.vt.wrap_next = false;
+                self.vt.cursor_col = 0;
+                if self.pure_console() { self.vt.tail_byte_col = 0; }
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        match (intermediates, byte) {
+            ([], b'=') => self.vt.modes.set(mode::DECKPAM, true),
+            ([], b'>') => self.vt.modes.set(mode::DECKPAM, false),
+            ([], b'D') => self.line_feed(true),
+            ([], b'E') => { self.vt.cursor_col = 0; self.line_feed(true); }
+            ([], b'M') => {
+                if self.vt.cursor_row == self.vt.scroll_top {
+                    self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, -1);
+                } else {
+                    self.vt.cursor_row = self.vt.cursor_row.saturating_sub(1);
+                    if self.vt.active == 0 && self.vt.cursor_row < self.vt.max_touched_row {
+                        self.enter_inline_spatial(self.vt.cursor_row);
+                    }
+                }
+            }
+            ([], b'7') => {
+                let s = usize::from(self.vt.active & 1);
+                self.vt.saved[s] = (self.vt.cursor_row, self.vt.cursor_col, self.vt.pen);
+            }
+            ([], b'8') => {
+                let s = usize::from(self.vt.active & 1);
+                let (r, c, p) = self.vt.saved[s];
+                self.vt.cursor_row = r.min(self.rows().saturating_sub(1));
+                self.vt.cursor_col = c.min(self.cols().saturating_sub(1));
+                self.vt.pen = p;
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+        let priv_q = intermediates == b"?";
+        match (priv_q, intermediates, action) {
+            (true, _, 'h') => { for s in params.iter() { let (r, c) = (self.rows(), self.cols()); self.vt.apply_private_mode(self.rec, s[0], true, r, c); } }
+            (true, _, 'l') => { for s in params.iter() { let (r, c) = (self.rows(), self.cols()); self.vt.apply_private_mode(self.rec, s[0], false, r, c); } }
+            _ if intermediates == b"?$" && action == 'p' => {
+                let ps = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
+                self.vt.query_replies.push(self.vt.modes.decrqm_reply(ps, (self.vt.cursor_flags & 1) != 0));
+            }
+            (false, b">", 'm') => { self.vt.modes.modify_other_keys = params.iter().nth(1).and_then(|s| s.first().copied()).unwrap_or(0) as u8; }
+            (false, b">", 'u') => {
+                let f = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0) as u8;
+                let s = usize::from(self.vt.active & 1);
+                self.vt.kitty_stack[s].push(self.vt.modes.kitty_flags);
+                self.vt.modes.kitty_flags = f;
+                self.vt.modes.set(mode::KITTY_KBD, f != 0);
+            }
+            (false, b"<", 'u') => {
+                let s = usize::from(self.vt.active & 1);
+                let prev = self.vt.kitty_stack[s].pop().unwrap_or(0);
+                self.vt.modes.kitty_flags = prev;
+                self.vt.modes.set(mode::KITTY_KBD, prev != 0);
+            }
+            (false, b">", 'c') => self.vt.query_replies.push(da2_reply()),
+            (false, [], 'c') => self.vt.query_replies.push(da1_reply()),
+            (false, [], 'n') => match params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0) {
+                5 => self.vt.query_replies.push(dsr_ok_reply()),
+                6 => self.vt.query_replies.push(cpr_reply(self.vt.cursor_row, self.vt.cursor_col)),
+                _ => {}
+            },
+            (false, [], 'm') => apply_sgr(&mut self.vt.pen, params),
+            (false, [], 'A') => {
+                self.vt.wrap_next = false;
+                self.vt.cursor_row = self.vt.cursor_row.saturating_sub(param_at(params, 0, 1)).max(self.vt.scroll_top);
+                if self.vt.active == 0 && self.vt.cursor_row < self.vt.max_touched_row { self.enter_inline_spatial(self.vt.cursor_row); }
+            }
+            (false, [], 'B') => { self.vt.wrap_next = false; self.vt.cursor_row = self.vt.cursor_row.saturating_add(param_at(params, 0, 1)).min(self.vt.scroll_bot); }
+            (false, [], 'C') => { self.vt.wrap_next = false; self.vt.cursor_col = self.vt.cursor_col.saturating_add(param_at(params, 0, 1)).min(self.cols().saturating_sub(1)); }
+            (false, [], 'D') => { self.vt.wrap_next = false; self.vt.cursor_col = self.vt.cursor_col.saturating_sub(param_at(params, 0, 1)); }
+            (false, [], 'E') => {
+                self.vt.wrap_next = false;
+                self.vt.cursor_col = 0;
+                self.vt.cursor_row = self.vt.cursor_row.saturating_add(param_at(params, 0, 1)).min(self.vt.scroll_bot);
+            }
+            (false, [], 'F') => {
+                self.vt.wrap_next = false;
+                self.vt.cursor_col = 0;
+                self.vt.cursor_row = self.vt.cursor_row.saturating_sub(param_at(params, 0, 1)).max(self.vt.scroll_top);
+                if self.vt.active == 0 && self.vt.cursor_row < self.vt.max_touched_row { self.enter_inline_spatial(self.vt.cursor_row); }
+            }
+            (false, [], 'G') => { self.vt.wrap_next = false; self.vt.cursor_col = param_at(params, 0, 1).saturating_sub(1).min(self.cols().saturating_sub(1)); }
+            (false, [], 'H') | (false, [], 'f') => {
+                self.vt.wrap_next = false;
+                let r = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
+                let c = param_at(params, 1, 1).saturating_sub(1).min(self.cols().saturating_sub(1));
+                self.vt.cursor_row = r;
+                self.vt.cursor_col = c;
+                if self.vt.active == 0 && r < self.vt.max_touched_row { self.enter_inline_spatial(r); }
+            }
+            (false, [], 'K') => {
+                let m = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
+                let (r, c, cols) = (self.vt.cursor_row, self.vt.cursor_col, self.cols());
+                match m {
+                    0 => self.erase_row_range(r, c, cols),
+                    1 => self.erase_row_range(r, 0, c.saturating_add(1)),
+                    2 => self.erase_row_range(r, 0, cols),
+                    _ => {}
+                }
+            }
+            (false, [], 'J') => {
+                let m = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
+                let (r, c, rows, cols) = (self.vt.cursor_row, self.vt.cursor_col, self.rows(), self.cols());
+                match m {
+                    0 => { self.erase_row_range(r, c, cols); for rr in (r + 1)..rows { self.erase_row_range(rr, 0, cols); } }
+                    1 => { for rr in 0..r { self.erase_row_range(rr, 0, cols); } self.erase_row_range(r, 0, c.saturating_add(1)); }
+                    2 | 3 => { for rr in 0..rows { self.erase_row_range(rr, 0, cols); } }
+                    _ => {}
+                }
+            }
+            (false, [], 'S') => self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, i32::from(param_at(params, 0, 1))),
+            (false, [], 'T') => self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, -i32::from(param_at(params, 0, 1))),
+            (false, [], 'r') => {
+                let top = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
+                let bot = param_at(params, 1, self.rows()).saturating_sub(1).min(self.rows().saturating_sub(1));
+                if top < bot {
+                    self.vt.scroll_top = top;
+                    self.vt.scroll_bot = bot;
+                    if self.vt.active == 0 && top == 0 {
+                        let rows = self.rows();
+                        let h_sp = rows.saturating_sub(bot + 1);
+                        if h_sp > 0 {
+                            self.vt.pinned_bottom = true;
+                            self.vt.spatial_top_row = Some(bot + 1);
+                            self.vt.tail_line_id = None;
+                            self.rec.resize_spatial(self.cols(), h_sp, rows, spatial_flags::PINNED_BOTTOM, false);
+                        } else {
+                            self.vt.pinned_bottom = false;
+                            self.vt.spatial_top_row = None;
+                            self.rec.resize_spatial(self.cols(), 0, rows, 0, false);
+                        }
+                    }
+                }
+                self.vt.cursor_row = 0;
+                self.vt.cursor_col = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        let Some(cmd) = params.first().and_then(|p| std::str::from_utf8(p).ok()) else { return; };
+        match cmd {
+            "0" | "2" => if let Some(t) = params.get(1).and_then(|b| std::str::from_utf8(b).ok()) { self.vt.modes.title = t.to_owned(); },
+            "7" => if let Some(u) = params.get(1).and_then(|b| std::str::from_utf8(b).ok()) { self.vt.modes.cwd_uri = u.to_owned(); },
+            "8" => {
+                let uri = params.get(2).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+                self.vt.pen.link = self.rec.logical.osc8.intern(uri);
+            }
+            "10" => if params.get(1).is_some_and(|p| *p == b"?") { self.vt.query_replies.push(self.vt.modes.osc_color_reply(10, false)); },
+            "11" => if params.get(1).is_some_and(|p| *p == b"?") { self.vt.query_replies.push(self.vt.modes.osc_color_reply(11, true)); },
+            "52" => if let Some(data) = params.get(2) { if *data != b"?" { self.vt.modes.pending_osc52 = Some(data.to_vec()); } },
+            _ => {}
+        }
+    }
+}
+
+impl PinotVt {
+    pub(super) fn is_pure_console(&self) -> bool {
+        self.active == 0 && self.spatial_top_row.is_none()
+    }
+}

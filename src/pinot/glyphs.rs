@@ -219,7 +219,7 @@ impl GlyphTable {
     /// True iff `next_id >= 128` AND compacting on a Full Keyframe would
     /// actually evict at least one off-screen glyph (preventing perpetual 1s
     /// Full-Keyframe cliffs when `>= 33` non-ASCII glyphs remain live).
-    pub fn has_evictable_above_senior(&self, screens: &[Screen; 2]) -> bool {
+    pub fn has_evictable_above_senior(&self, screens: &[Screen]) -> bool {
         if self.next_id() < GLYPH_SENIOR_END {
             return false;
         }
@@ -260,7 +260,7 @@ impl GlyphTable {
     /// 3. Sort survivors descending by `(aged_freq + live_count)`, tie-break by
     ///    descending `seniority` then ascending old ID.
     /// 4. Remap `screens[0..2]`, reclaim upper planes when `max_id <= 255`, bump epoch.
-    pub fn compact_on_keyframe(&mut self, screens: &mut [Screen; 2]) -> GlyphSnapshot {
+    pub fn compact_on_keyframe(&mut self, screens: &mut [Screen]) -> GlyphSnapshot {
         let count = self.entries.len();
         if count == 0 {
             self.epoch = self.epoch.wrapping_add(1);

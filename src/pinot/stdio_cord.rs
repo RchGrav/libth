@@ -1,5 +1,4 @@
-//! Direct stdin/stdout `PNSTRM01` cord state and shared spool/reap helpers
-//! for `holder_loop.rs`.
+//! Direct stdin/stdout `PNSTRM01` cord state and shared spool/reap helpers.
 
 use super::holder::HolderCore;
 use super::hooks::HolderHooks;
@@ -11,7 +10,6 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Pre-handshaked `ROLE_CONTROL` cord bound to `STDIN_FILENO` / `STDOUT_FILENO`.
 pub struct StdioCord {
     pub in_fd: i32,
     pub out_fd: i32,
@@ -66,12 +64,8 @@ impl StdioCord {
                 self.tx.drain(..n as usize);
             } else if n < 0 {
                 let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    break;
-                }
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
+                if e.kind() == io::ErrorKind::WouldBlock { break; }
+                if e.kind() == io::ErrorKind::Interrupted { continue; }
                 self.closed = true;
                 break;
             } else {
@@ -81,99 +75,80 @@ impl StdioCord {
     }
 }
 
-/// Manages incremental `PNK1` + `PNSB` spooling alongside `HolderCore`.
+/// Manages incremental `PNK2` + `PNLG` + `PNUN` spooling alongside `HolderCore`.
 pub struct SpoolTracker {
     pub dir: SpoolDir,
     last_sealed: usize,
-    last_sb_len: usize,
+    last_logical_len: usize,
+    last_undo_len: u64,
 }
 
 impl SpoolTracker {
     pub fn open(path: &Path, rows: u16, cols: u16, codec: Codec) -> io::Result<Self> {
         let dir = SpoolDir::open_or_create(path, rows, cols, codec)?;
-        Ok(Self {
-            dir,
-            last_sealed: 0,
-            last_sb_len: 0,
-        })
+        Ok(Self { dir, last_sealed: 0, last_logical_len: 0, last_undo_len: 0 })
     }
 
     pub fn pending_frames(&self) -> Vec<WireFrame> {
-        let Ok(chunks) = self.dir.pending_since(self.dir.confirmed_offset()) else {
-            return Vec::new();
-        };
-        chunks.into_iter().map(chunk_to_frame).collect()
+        self.dir
+            .pending_since(self.dir.confirmed_offset())
+            .unwrap_or_default()
+            .into_iter()
+            .map(chunk_to_frame)
+            .collect()
     }
 
-    /// Persist any newly sealed blocks (and final snapshot when `include_current`).
     pub fn sync<H: HolderHooks>(&mut self, core: &HolderCore<H>, include_current: bool) -> Vec<WireFrame> {
         let mut out = Vec::new();
         let sealed = core.rec.sealed_block_count();
         while self.last_sealed < sealed {
             if let Some(blk) = core.rec.sealed_block(self.last_sealed) {
-                if let Ok(ch) = self.dir.append_block(blk) {
-                    out.push(chunk_to_frame(ch));
-                }
+                if let Ok(ch) = self.dir.append_block(blk) { out.push(chunk_to_frame(ch)); }
             }
             self.last_sealed += 1;
         }
         if include_current && !core.rec.current_block().records.is_empty() {
-            if let Ok(ch) = self.dir.append_block(core.rec.current_block()) {
-                out.push(chunk_to_frame(ch));
-            }
+            if let Ok(ch) = self.dir.append_block(core.rec.current_block()) { out.push(chunk_to_frame(ch)); }
         }
-        let sb_len = core.rec.scrollback.batches.len();
-        if sb_len > self.last_sb_len || (include_current && sb_len > 0) {
-            if let Ok(ch) = self.dir.append_scrollback(&core.rec.scrollback) {
-                out.push(chunk_to_frame(ch));
-            }
-            self.last_sb_len = sb_len;
+        let lg_len = core.rec.logical.len();
+        if lg_len > self.last_logical_len || (include_current && lg_len > 0) {
+            if let Ok(ch) = self.dir.append_logical(&core.rec.logical) { out.push(chunk_to_frame(ch)); }
+            self.last_logical_len = lg_len;
+        }
+        let un_len = core.rec.undo.byte_len();
+        if un_len > self.last_undo_len || (include_current && un_len > 0) {
+            if let Ok(ch) = self.dir.append_undo(&core.rec.undo) { out.push(chunk_to_frame(ch)); }
+            self.last_undo_len = un_len;
         }
         out
     }
 }
 
 pub fn chunk_to_frame(ch: SpoolChunk) -> WireFrame {
-    WireFrame::SpoolChunk {
-        offset: ch.offset,
-        kind: ch.kind as u8,
-        data: ch.data,
-    }
+    WireFrame::SpoolChunk { offset: ch.offset, kind: ch.kind as u8, data: ch.data }
 }
 
-/// Gracefully terminate `child` (`SIGTERM`, wait up to `grace`, then `SIGKILL`).
 pub fn reap_child(child: &PtyChild, grace: Duration) -> i32 {
     child.signal(libc::SIGTERM);
     let deadline = Instant::now() + grace;
     loop {
-        if let Some(code) = child.try_wait() {
-            return code;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
+        if let Some(code) = child.try_wait() { return code; }
+        if Instant::now() >= deadline { break; }
         std::thread::sleep(Duration::from_millis(10));
     }
     child.signal(libc::SIGKILL);
     let hard_deadline = Instant::now() + Duration::from_millis(500);
     loop {
-        if let Some(code) = child.try_wait() {
-            return code;
-        }
-        if Instant::now() >= hard_deadline {
-            return 137;
-        }
+        if let Some(code) = child.try_wait() { return code; }
+        if Instant::now() >= hard_deadline { return 137; }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// Drain non-blocking bytes from `fd`.
 pub fn drain_wake_fd(fd: i32) {
     let mut tmp = [0u8; 64];
     loop {
         let n = unsafe { libc::read(fd, tmp.as_mut_ptr().cast(), tmp.len()) };
-        if n <= 0 {
-            break;
-        }
+        if n <= 0 { break; }
     }
 }

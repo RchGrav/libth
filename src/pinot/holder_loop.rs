@@ -62,7 +62,7 @@ fn apply_outcome<H: HolderHooks>(
             pl.glyphs.snapshot().encode(&mut dict_bytes);
             out_frames.push(WireFrame::Dict(dict_bytes));
             out_frames.push(WireFrame::Frame(HolderCore::<H>::build_frame_keyframe_bytes(
-                &pl.frame, &pl.glyphs, pl.footer_rows, pl.mouse_mode,
+                &pl.spatial, &pl.glyphs, &pl.archive.logical, pl.logical_head, pl.logical_tail_bytes, pl.mouse_mode,
             )));
         }
     }
@@ -87,7 +87,7 @@ fn apply_outcome<H: HolderHooks>(
 }
 
 fn export_with_format<H: HolderHooks>(
-    core: &HolderCore<H>,
+    core: &mut HolderCore<H>,
     base: &std::path::Path,
     fmt: ExportFormat,
 ) -> io::Result<String> {
@@ -110,7 +110,8 @@ fn export_with_format<H: HolderHooks>(
             std::fs::write(&path, bytes)?;
         }
         ExportFormat::Log => {
-            let text = dump_screen_text(&core.rec.b_curr, &core.rec.glyphs);
+            let view = core.compose_current();
+            let text = dump_screen_text(&view.screen, &core.rec.glyphs);
             std::fs::write(&path, text)?;
         }
     }

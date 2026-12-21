@@ -1,8 +1,9 @@
-//! Section 8 `PNSTRM01` bidirectional PTY wire protocol & frame codec.
+//! Section 6 `PNSTRM01` bidirectional PTY wire protocol & frame codec (v2.0).
 //!
 //! - 9-byte handshake: `"PNSTRM01"` (8 B) + `caps: u8`.
 //! - Envelope: `tag: u8 | len: varint (LEB128) | payload[len]` (bounded to `1 MiB`).
 
+use super::logical::{LineRecord, Osc8Table};
 use super::mouse::MouseEvent;
 use super::{get_varint, put_varint, MAGIC_STREAM, MAX_WIRE_PAYLOAD};
 use crate::{Error, Result};
@@ -39,7 +40,6 @@ pub mod tag {
     pub const CTRL_TOMBSTONE_REAP: u8 = 0x48;
 }
 
-/// Key event kinds for `UP_KEY`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {
@@ -59,7 +59,6 @@ impl KeyKind {
     }
 }
 
-/// Logical key codes for `UP_KEY` (ASCII chars `0x20..=0x7e` use their scalar value).
 pub mod key_code {
     pub const ENTER: u16 = 0x000d;
     pub const TAB: u16 = 0x0009;
@@ -79,7 +78,6 @@ pub mod key_code {
     pub const F12: u16 = 0x020c;
 }
 
-/// Key modifier bits for `UP_KEY`.
 pub mod key_mod {
     pub const SHIFT: u8 = 1 << 0;
     pub const ALT: u8 = 1 << 1;
@@ -87,40 +85,40 @@ pub mod key_mod {
     pub const SUPER: u8 = 1 << 3;
 }
 
-/// `DN_WELCOME` initial session snapshot metadata.
+/// `DN_WELCOME` initial session snapshot metadata (20 bytes, v2.0 Split-Plane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Welcome {
     pub rows: u16,
     pub cols: u16,
     pub term_modes: u16,
-    pub footer_rows: u16,
-    pub scrollback_rows: u32,
-    pub keyframe_epoch: u32,
+    pub h_spatial: u16,
+    pub logical_lines: u64,
+    pub epoch: u32,
 }
 
 impl Welcome {
-    pub fn encode(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
+    pub fn encode(&self) -> [u8; 20] {
+        let mut out = [0u8; 20];
         out[0..2].copy_from_slice(&self.rows.to_le_bytes());
         out[2..4].copy_from_slice(&self.cols.to_le_bytes());
         out[4..6].copy_from_slice(&self.term_modes.to_le_bytes());
-        out[6..8].copy_from_slice(&self.footer_rows.to_le_bytes());
-        out[8..12].copy_from_slice(&self.scrollback_rows.to_le_bytes());
-        out[12..16].copy_from_slice(&self.keyframe_epoch.to_le_bytes());
+        out[6..8].copy_from_slice(&self.h_spatial.to_le_bytes());
+        out[8..16].copy_from_slice(&self.logical_lines.to_le_bytes());
+        out[16..20].copy_from_slice(&self.epoch.to_le_bytes());
         out
     }
 
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() != 16 {
+        if b.len() != 20 {
             return Err(Error::Corrupt);
         }
         Ok(Self {
             rows: u16::from_le_bytes([b[0], b[1]]),
             cols: u16::from_le_bytes([b[2], b[3]]),
             term_modes: u16::from_le_bytes([b[4], b[5]]),
-            footer_rows: u16::from_le_bytes([b[6], b[7]]),
-            scrollback_rows: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-            keyframe_epoch: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            h_spatial: u16::from_le_bytes([b[6], b[7]]),
+            logical_lines: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            epoch: u32::from_le_bytes(b[16..20].try_into().unwrap()),
         })
     }
 }
@@ -141,26 +139,11 @@ impl DnEvent {
         let mut out = Vec::new();
         match self {
             Self::Bell => out.push(0),
-            Self::Title(s) => {
-                out.push(1);
-                out.extend_from_slice(s.as_bytes());
-            }
-            Self::Osc52Clipboard(b) => {
-                out.push(2);
-                out.extend_from_slice(b);
-            }
-            Self::ChildExit(code) => {
-                out.push(3);
-                out.extend_from_slice(&code.to_le_bytes());
-            }
-            Self::InputBackpressure(queued) => {
-                out.push(4);
-                out.extend_from_slice(&queued.to_le_bytes());
-            }
-            Self::ExportReady(path) => {
-                out.push(5);
-                out.extend_from_slice(path.as_bytes());
-            }
+            Self::Title(s) => { out.push(1); out.extend_from_slice(s.as_bytes()); }
+            Self::Osc52Clipboard(b) => { out.push(2); out.extend_from_slice(b); }
+            Self::ChildExit(code) => { out.push(3); out.extend_from_slice(&code.to_le_bytes()); }
+            Self::InputBackpressure(queued) => { out.push(4); out.extend_from_slice(&queued.to_le_bytes()); }
+            Self::ExportReady(path) => { out.push(5); out.extend_from_slice(path.as_bytes()); }
         }
         out
     }
@@ -180,7 +163,6 @@ impl DnEvent {
     }
 }
 
-/// Export format selector for `CTRL_EXPORT`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -189,7 +171,6 @@ pub enum ExportFormat {
     Log = 2,
 }
 
-/// Typed `PNSTRM01` frame in either direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireFrame {
     Welcome(Welcome),
@@ -205,7 +186,7 @@ pub enum WireFrame {
     CtrlFocus(bool),
     CtrlSignal(u8),
     CtrlSeek(u64),
-    CtrlHistory { before_row: u32, count: u16 },
+    CtrlHistory { before_line: u64, count: u16 },
     CtrlLive,
     CtrlExport(ExportFormat),
     SpoolChunk { offset: u64, kind: u8, data: Vec<u8> },
@@ -214,7 +195,6 @@ pub enum WireFrame {
 }
 
 impl WireFrame {
-    /// True if this frame requires `caps::ROLE_CONTROL`.
     pub const fn requires_control(&self) -> bool {
         matches!(
             self,
@@ -256,10 +236,10 @@ impl WireFrame {
             Self::CtrlFocus(on) => push_env(&mut out, tag::CTRL_FOCUS, &[u8::from(*on)]),
             Self::CtrlSignal(sig) => push_env(&mut out, tag::CTRL_SIGNAL, &[*sig]),
             Self::CtrlSeek(tick) => push_env(&mut out, tag::CTRL_SEEK, &tick.to_le_bytes()),
-            Self::CtrlHistory { before_row, count } => {
-                let mut p = [0u8; 6];
-                p[0..4].copy_from_slice(&before_row.to_le_bytes());
-                p[4..6].copy_from_slice(&count.to_le_bytes());
+            Self::CtrlHistory { before_line, count } => {
+                let mut p = [0u8; 10];
+                p[0..8].copy_from_slice(&before_line.to_le_bytes());
+                p[8..10].copy_from_slice(&count.to_le_bytes());
                 push_env(&mut out, tag::CTRL_HISTORY, &p);
             }
             Self::CtrlLive => push_env(&mut out, tag::CTRL_LIVE, &[]),
@@ -277,17 +257,13 @@ impl WireFrame {
         out
     }
 
-    /// Decode one envelope from `src`, returning `Ok(None)` if incomplete.
     pub fn decode(src: &[u8]) -> Result<Option<(Self, usize)>> {
         if src.len() < 2 {
             return Ok(None);
         }
         let t = src[0];
         let Some((len, n)) = get_varint(&src[1..]) else {
-            if src.len() > 12 {
-                return Err(Error::Corrupt);
-            }
-            return Ok(None);
+            return if src.len() > 12 { Err(Error::Corrupt) } else { Ok(None) };
         };
         let len = usize::try_from(len).map_err(|_| Error::BudgetExceeded)?;
         if len > MAX_WIRE_PAYLOAD {
@@ -322,9 +298,9 @@ impl WireFrame {
             tag::CTRL_FOCUS if p.len() == 1 => Self::CtrlFocus(p[0] != 0),
             tag::CTRL_SIGNAL if p.len() == 1 => Self::CtrlSignal(p[0]),
             tag::CTRL_SEEK if p.len() == 8 => Self::CtrlSeek(u64::from_le_bytes(p.try_into().unwrap())),
-            tag::CTRL_HISTORY if p.len() == 6 => Self::CtrlHistory {
-                before_row: u32::from_le_bytes(p[0..4].try_into().unwrap()),
-                count: u16::from_le_bytes([p[4], p[5]]),
+            tag::CTRL_HISTORY if p.len() == 10 => Self::CtrlHistory {
+                before_line: u64::from_le_bytes(p[0..8].try_into().unwrap()),
+                count: u16::from_le_bytes([p[8], p[9]]),
             },
             tag::CTRL_LIVE if p.is_empty() => Self::CtrlLive,
             tag::CTRL_EXPORT if p.len() == 1 => {
@@ -341,9 +317,7 @@ impl WireFrame {
                 kind: p[8],
                 data: p[9..].to_vec(),
             },
-            tag::CTRL_SPOOL_ACK if p.len() == 8 => {
-                Self::CtrlSpoolAck(u64::from_le_bytes(p.try_into().unwrap()))
-            }
+            tag::CTRL_SPOOL_ACK if p.len() == 8 => Self::CtrlSpoolAck(u64::from_le_bytes(p.try_into().unwrap())),
             tag::CTRL_TOMBSTONE_REAP if p.len() == 1 => Self::CtrlTombstoneReap(p[0]),
             _ => return Err(Error::Corrupt),
         };
@@ -357,7 +331,6 @@ fn push_env(out: &mut Vec<u8>, t: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// Encode the 9-byte client handshake (`"PNSTRM01"` + `caps`).
 pub fn encode_handshake(cap_bits: u8) -> [u8; 9] {
     let mut out = [0u8; 9];
     out[..8].copy_from_slice(MAGIC_STREAM);
@@ -365,7 +338,6 @@ pub fn encode_handshake(cap_bits: u8) -> [u8; 9] {
     out
 }
 
-/// Decode the 9-byte handshake, returning `Ok(None)` if incomplete.
 pub fn decode_handshake(src: &[u8]) -> Result<Option<u8>> {
     if src.len() < 9 {
         if !src.is_empty() && src[..src.len().min(8)] != MAGIC_STREAM[..src.len().min(8)] {
@@ -379,43 +351,35 @@ pub fn decode_handshake(src: &[u8]) -> Result<Option<u8>> {
     Ok(Some(src[8]))
 }
 
-/// Encode a `DN_HISTORY` slice response (`start_row: u32`, `keyframe_epoch: u32`, rows).
-pub fn encode_history_slice(
-    start_row: u32,
-    keyframe_epoch: u32,
-    rows: &[(u32, super::layers::RowData)],
-) -> Vec<u8> {
+/// Encode a `DN_HISTORY` unwrapped `LOGICAL_ARENA` slice response.
+pub fn encode_history_slice(start_line: u64, osc8: &Osc8Table, lines: &[LineRecord]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&start_row.to_le_bytes());
-    out.extend_from_slice(&keyframe_epoch.to_le_bytes());
-    put_varint(&mut out, rows.len() as u64);
-    for (ep, row) in rows {
-        put_varint(&mut out, u64::from(*ep));
-        super::scrollback::encode_row_data(row, &mut out);
+    out.extend_from_slice(&start_line.to_le_bytes());
+    osc8.encode(&mut out);
+    put_varint(&mut out, lines.len() as u64);
+    for l in lines {
+        l.encode_compact(&mut out);
     }
     out
 }
 
-/// Decoded `DN_HISTORY` slice payload: `(start_row, keyframe_epoch, rows)`.
-pub type HistorySlice = (u32, u32, Vec<(u32, super::layers::RowData)>);
+pub type HistorySlice = (u64, Osc8Table, Vec<LineRecord>);
 
-/// Decode a `DN_HISTORY` slice response produced by `encode_history_slice`.
 pub fn decode_history_slice(src: &[u8]) -> Result<HistorySlice> {
-    if src.len() < 9 {
+    if src.len() < 10 {
         return Err(Error::Corrupt);
     }
-    let start_row = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-    let epoch = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
-    let (cnt, mut off) = get_varint(&src[8..]).ok_or(Error::Corrupt)?;
+    let start_line = u64::from_le_bytes(src[0..8].try_into().unwrap());
+    let (osc8, mut off) = Osc8Table::decode(&src[8..])?;
     off += 8;
+    let (cnt, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
+    off += n;
     let cnt = usize::try_from(cnt).map_err(|_| Error::Corrupt)?;
-    let mut rows = Vec::with_capacity(cnt);
+    let mut lines = Vec::with_capacity(cnt);
     for _ in 0..cnt {
-        let (ep, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
-        off += n;
-        let (row, n) = super::scrollback::decode_row_data(&src[off..])?;
-        off += n;
-        rows.push((ep as u32, row));
+        let (l, m) = LineRecord::decode_compact(&src[off..])?;
+        off += m;
+        lines.push(l);
     }
-    Ok((start_row, epoch, rows))
+    Ok((start_line, osc8, lines))
 }

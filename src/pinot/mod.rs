@@ -1,24 +1,30 @@
-//! Pinot (`PINOT001` / `PNK1` / `PNSTRM01`) recording, bidirectional replay,
-//! VT terminal model, and standalone `pinotcord` PTY holder.
+//! Pinot v2.0 (`PINOT002` / `PNK2` / `PNIX` / `PNSTRM01`) Quad-Stream Split-Plane
+//! recording, bidirectional replay, VT terminal model, and standalone `pinotcord` holder.
 
 pub mod archive;
+mod beat_op;
 pub mod block;
 pub mod color;
+pub mod compose;
 pub mod export;
 pub mod glyphs;
 pub mod hooks;
 pub mod input_encode;
 pub mod layers;
+pub mod logical;
+mod logical_span;
 pub mod mouse;
 pub mod player;
+mod player_ops;
 pub mod pty_ring;
 pub mod raster;
 pub mod recorder;
 pub mod render_ansi;
 pub mod rle;
-pub mod scrollback;
 pub mod search_pinot;
+pub mod undo;
 pub mod vt;
+mod vt_csi;
 pub mod vt_modes;
 mod vt_sgr;
 pub mod wire;
@@ -40,10 +46,14 @@ pub mod web_http;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod web_server;
 
-/// Archive file header magic (`PINOT001`).
-pub const MAGIC_ARCHIVE: &[u8; 8] = b"PINOT001";
-/// Block container magic (`PNK1`).
-pub const MAGIC_BLOCK: &[u8; 4] = b"PNK1";
+/// Archive file header magic (`PINOT002`).
+pub const MAGIC_ARCHIVE: &[u8; 8] = b"PINOT002";
+/// Block container magic (`PNK2`).
+pub const MAGIC_BLOCK: &[u8; 4] = b"PNK2";
+/// Archive logical arena section magic (`PNLG`).
+pub const MAGIC_LOGICAL: &[u8; 4] = b"PNLG";
+/// Archive undo arena section magic (`PNUN`).
+pub const MAGIC_UNDO: &[u8; 4] = b"PNUN";
 /// Archive footer index magic (`PNIX`).
 pub const MAGIC_INDEX: &[u8; 4] = b"PNIX";
 /// Live bidirectional wire protocol magic (`PNSTRM01`).
@@ -176,7 +186,7 @@ impl Default for Speed {
     }
 }
 
-/// Section 7 execution strategy for a speed multiplier.
+/// Section 5.2 execution strategy for a speed multiplier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecRegime {
     /// `1/128x..=1/2x`: replay sub-beat mutation table at `2^-10 s` resolution.
@@ -205,46 +215,6 @@ impl Codec {
             0 => Some(Self::Stored),
             1 => Some(Self::Zstd),
             2 => Some(Self::ZstdDict),
-            _ => None,
-        }
-    }
-}
-
-/// Section 4.2 recording presentation mode.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RecordMode {
-    FixedFrame = 0,
-    #[default]
-    ScrollbackSplit = 1,
-    HybridComposer = 2,
-}
-
-impl RecordMode {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::FixedFrame),
-            1 => Some(Self::ScrollbackSplit),
-            2 => Some(Self::HybridComposer),
-            _ => None,
-        }
-    }
-}
-
-/// Evicted row destination kind.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ScrollKind {
-    #[default]
-    PrimaryHistory = 0,
-    RegionEvict = 1,
-}
-
-impl ScrollKind {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::PrimaryHistory),
-            1 => Some(Self::RegionEvict),
             _ => None,
         }
     }

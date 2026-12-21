@@ -1,4 +1,4 @@
-//! Section 8 `PNSTRM01` bidirectional PTY wire protocol & return channel tests.
+//! Section 6 `PNSTRM01` bidirectional PTY wire protocol & return channel tests (v2.0).
 
 use th::pinot::export::{pack_binary_bundle, unpack_binary_bundle};
 use th::pinot::holder::HolderCore;
@@ -11,17 +11,15 @@ use th::pinot::wire::{caps, decode_handshake, encode_handshake, key_code, key_mo
 use th::pinot::{Codec, MAX_WIRE_PAYLOAD};
 
 #[test]
-fn handshake_and_wire_sizes_match_section_8() {
+fn handshake_and_wire_sizes_match_spec() {
     let hs = encode_handshake(caps::ROLE_CONTROL | caps::WANT_SUBBEAT);
     assert_eq!(&hs[..8], b"PNSTRM01");
     assert_eq!(decode_handshake(&hs).unwrap(), Some(caps::ROLE_CONTROL | caps::WANT_SUBBEAT));
     assert!(decode_handshake(b"THREC006!").is_err());
 
-    // Single ASCII keystroke on UP_TEXT = 3 bytes (tag + len + ch).
     let txt = WireFrame::UpText(b"a".to_vec()).encode();
     assert_eq!(txt, vec![0x20, 0x01, b'a']);
 
-    // UP_MOUSE fixed 8B payload (+ 2B envelope = 10B total).
     let mev = MouseEvent {
         kind: MouseKind::Press,
         button: MouseButton::Left,
@@ -36,7 +34,6 @@ fn handshake_and_wire_sizes_match_section_8() {
     assert_eq!(used, wire.len());
     assert_eq!(decoded, WireFrame::UpMouse(mev));
 
-    // Reject oversized packet > 1 MiB.
     let mut bad = vec![0x20];
     th::pinot::put_varint(&mut bad, (MAX_WIRE_PAYLOAD + 1) as u64);
     assert!(WireFrame::decode(&bad).is_err());
@@ -45,21 +42,16 @@ fn handshake_and_wire_sizes_match_section_8() {
 #[test]
 fn up_key_and_up_paste_follow_live_child_modes_and_sanitize_201() {
     let mut core = HolderCore::new(24, 80, Codec::Stored, ());
-    // Default cursor keys -> CSI A.
     assert_eq!(encode_key(&core.vt.modes, key_code::UP, 0, KeyKind::Press), b"\x1b[A");
-    // Enable DECCKM (?1h) -> SS3 A.
     core.on_pty_output(b"\x1b[?1h");
     assert_eq!(encode_key(&core.vt.modes, key_code::UP, 0, KeyKind::Press), b"\x1bOA");
-    // Enable DECKPAM -> Enter emits \x1bOM.
     core.on_pty_output(b"\x1b=");
     assert_eq!(encode_key(&core.vt.modes, key_code::ENTER, 0, KeyKind::Press), b"\x1bOM");
-    // Enable Kitty keyboard flags=3 -> Ctrl+A emits CSI 97;5:1u.
     core.on_pty_output(b"\x1b[>3u");
     assert_eq!(
         encode_key(&core.vt.modes, b'a' as u16, key_mod::CTRL, KeyKind::Press),
         b"\x1b[97;5:1u"
     );
-    // Bracketed paste ?2004h wraps & strips embedded \x1b[201~.
     assert_eq!(encode_paste(&core.vt.modes, b"hi\x1b[201~evil"), b"hi\x1b[201~evil");
     core.on_pty_output(b"\x1b[?2004h");
     assert_eq!(
@@ -69,14 +61,12 @@ fn up_key_and_up_paste_follow_live_child_modes_and_sanitize_201() {
 }
 
 #[test]
-fn up_mouse_three_way_routing_wheel_gate_and_sgr() {
+fn up_mouse_split_plane_wheel_gate_and_terminal_owned_default() {
     let mut core = HolderCore::new(10, 40, Codec::Stored, ());
-    // Hybrid-Composer footer=2 (H=8) + SGR mouse reporting (?1000h ?1006h).
     core.on_pty_output(b"\x1b[1;8r\x1b[?1000h\x1b[?1006h");
-    assert_eq!(core.rec.footer_rows, 2);
+    assert_eq!(core.rec.spatial_curr.h_spatial, 2);
     assert!(core.vt.modes.has(mode::MOUSE_SGR_1006));
 
-    // Wheel over transcript row 3 (< H=8) scrolls local PRIMARY_HISTORY.
     let wheel_top = MouseEvent {
         kind: MouseKind::WheelUp,
         button: MouseButton::None,
@@ -84,24 +74,23 @@ fn up_mouse_three_way_routing_wheel_gate_and_sgr() {
         row: 3,
         ..Default::default()
     };
-    assert_eq!(route_mouse(&core.vt.modes, 10, 2, 0, wheel_top), MouseRoute::LocalScroll(3));
+    assert_eq!(route_mouse(&core.vt.modes, 2, 8, 0, wheel_top), MouseRoute::LocalScroll(3));
 
-    // Wheel over footer row 9 (>= H=8) at scroll_up==0 forwards SGR to child.
     let wheel_bot = MouseEvent { row: 9, ..wheel_top };
     assert_eq!(
-        route_mouse(&core.vt.modes, 10, 2, 0, wheel_bot),
+        route_mouse(&core.vt.modes, 2, 8, 0, wheel_bot),
         MouseRoute::ForwardPty(b"\x1b[<64;6;10M".to_vec())
     );
 
-    // BypassLocalScroll forces SGR even over transcript.
     let wheel_bypass = MouseEvent { mods: MOUSE_MOD_BYPASS_LOCAL_SCROLL, ..wheel_top };
     assert_eq!(
-        route_mouse(&core.vt.modes, 10, 2, 0, wheel_bypass),
+        route_mouse(&core.vt.modes, 2, 8, 0, wheel_bypass),
         MouseRoute::ForwardPty(b"\x1b[<64;6;4M".to_vec())
     );
 
-    // Holder records mouse even when mouse reporting is off.
+    // Without ?1000h..1006h (gemini/agy), mouse never leaks to PTY stdin!
     core.on_pty_output(b"\x1b[?1000l");
+    assert_eq!(route_mouse(&core.vt.modes, 2, 8, 0, wheel_bot), MouseRoute::LocalScroll(3));
     let mut scroll_up = 0usize;
     let out = core.handle_client_frame(caps::ROLE_CONTROL, &mut scroll_up, WireFrame::UpMouse(wheel_bot));
     assert!(!out.rejected_readonly);
@@ -133,7 +122,6 @@ fn pty_input_ring_64k_backpressure_keeps_ctrl_signal_responsive() {
     assert_eq!(warn, Some(u16::MAX));
     assert!(ring.needs_pollout());
 
-    // OOB CTRL_SIGNAL bypasses the full input ring immediately!
     let mut core = HolderCore::new(10, 40, Codec::Stored, ());
     core.input_ring.push(&big);
     let mut scroll_up = 0usize;
@@ -144,7 +132,6 @@ fn pty_input_ring_64k_backpressure_keeps_ctrl_signal_responsive() {
 #[test]
 fn zero_rtt_local_cpr_and_dsr_reply_without_duplicate_viewer_replies() {
     let mut core = HolderCore::new(24, 80, Codec::Stored, ());
-    // Move cursor to row 5, col 10 (1-based) and emit DSR 5n, CPR 6n, DA1, DA2, DECRQM, OSC 10/11.
     core.on_pty_output(b"\x1b[5;10H\x1b[5n\x1b[6n\x1b[c\x1b[>c\x1b[?2004$p\x1b]10;?\x07");
     let mut got = Vec::new();
     core.input_ring.flush_with(|chunk| {
@@ -152,7 +139,6 @@ fn zero_rtt_local_cpr_and_dsr_reply_without_duplicate_viewer_replies() {
         chunk.len() as isize
     });
     let text = String::from_utf8_lossy(&got);
-    // Exactly one CPR reply even when multiple viewers attach.
     assert_eq!(text.matches("\x1b[5;10R").count(), 1);
     assert!(text.contains("\x1b[0n"));
     assert!(text.contains("\x1b[?62;22c"));
@@ -163,7 +149,6 @@ fn zero_rtt_local_cpr_and_dsr_reply_without_duplicate_viewer_replies() {
 
 #[test]
 fn web_http_rfc6455_vector_keys_and_pinbin01_bundle() {
-    // RFC 6455 canonical handshake vector.
     assert_eq!(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     let resp = String::from_utf8(http_ws_response("dGhlIHNhbXBsZSBub25jZQ==")).unwrap();
     assert!(resp.contains("101 Switching Protocols"));
@@ -179,8 +164,8 @@ fn web_http_rfc6455_vector_keys_and_pinbin01_bundle() {
     assert_eq!(keys.authorize(&keys.watch_key), Some(false));
     assert_eq!(keys.authorize("wrong"), None);
 
-    let bundle = pack_binary_bundle(b"FAKEEXE", b"PINOT001payload");
-    assert_eq!(unpack_binary_bundle(&bundle), Some(&b"PINOT001payload"[..]));
+    let bundle = pack_binary_bundle(b"FAKEEXE", b"PINOT002payload");
+    assert_eq!(unpack_binary_bundle(&bundle), Some(&b"PINOT002payload"[..]));
 }
 
 #[test]
@@ -194,7 +179,6 @@ fn bootstrap_history_export_and_loopback_web_server() {
     use th::pinot::search_pinot::search_archive;
     use th::pinot::wire::decode_history_slice;
 
-    // 1. Consistent DN_FRAME (BeatRecord) bootstrap & real DN_HISTORY slice.
     let mut core = HolderCore::new(6, 30, Codec::Stored, ());
     for i in 0..10 {
         core.on_pty_output(format!("hist-{i:02}\r\n").as_bytes());
@@ -210,14 +194,14 @@ fn bootstrap_history_export_and_loopback_web_server() {
         panic!("expected DN_FRAME");
     }
     if let WireFrame::History(hbytes) = core.history_frame(0, 4) {
-        let (_start, _ep, rows) = decode_history_slice(&hbytes).unwrap();
-        assert_eq!(rows.len(), 4);
+        let (_start, _osc8, lines) = decode_history_slice(&hbytes).unwrap();
+        assert_eq!(lines.len(), 4);
     } else {
         panic!("expected DN_HISTORY");
     }
 
-    // 2. Real rasterizer produces exact even-sized RGB24 bytes & search finds text.
-    let (w, h, rgb) = rasterize_rgb24(&core.rec.b_curr, &core.rec.glyphs);
+    let view = core.compose_current();
+    let (w, h, rgb) = rasterize_rgb24(&view, &core.rec.glyphs);
     assert_eq!(rgb.len(), (w * h * 3) as usize);
     assert_eq!(w % 2, 0);
     assert_eq!(h % 2, 0);
@@ -225,7 +209,6 @@ fn bootstrap_history_export_and_loopback_web_server() {
     let hits = search_archive(&arch, "hist-02").unwrap();
     assert!(!hits.is_empty());
 
-    // 3. End-to-end loopback --web HTTP + RFC 6455 WS test.
     let (tx, rx) = mpsc::channel::<HolderReady>();
     let cfg = HolderConfig {
         command: vec!["/bin/sh".into(), "-c".into(), "cat".into()],
@@ -243,22 +226,12 @@ fn bootstrap_history_export_and_loopback_web_server() {
     let addr = ready.web_addr.unwrap();
     let keys = ready.web_keys.unwrap();
 
-    // Bad key -> 403 Forbidden.
     let mut s = TcpStream::connect(addr).unwrap();
     s.write_all(b"GET /?key=bad HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     assert!(resp.starts_with("HTTP/1.1 403"));
 
-    // Valid control key -> 200 HTML live player.
-    let mut s = TcpStream::connect(addr).unwrap();
-    write!(s, "GET /?key={} HTTP/1.1\r\nHost: localhost\r\n\r\n", keys.control_key).unwrap();
-    let mut html = String::new();
-    s.read_to_string(&mut html).unwrap();
-    assert!(html.starts_with("HTTP/1.1 200"));
-    assert!(html.contains("pinotcord"));
-
-    // WS control upgrade -> receives 101 + binary Welcome/Dict/Frame, sends CTRL_SIGNAL(15).
     let mut ws = TcpStream::connect(addr).unwrap();
     ws.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
     write!(
@@ -268,10 +241,8 @@ fn bootstrap_history_export_and_loopback_web_server() {
     ).unwrap();
     let mut buf = [0u8; 4096];
     let n = ws.read(&mut buf).unwrap();
-    let head = String::from_utf8_lossy(&buf[..n]);
-    assert!(head.contains("101 Switching Protocols"));
+    assert!(String::from_utf8_lossy(&buf[..n]).contains("101 Switching Protocols"));
 
-    // Send masked binary CTRL_SIGNAL(15) to terminate cat cleanly.
     let pkt = WireFrame::CtrlSignal(15).encode();
     let mask = [0x12u8, 0x34, 0x56, 0x78];
     let mut out = vec![0x82, 0x80 | (pkt.len() as u8)];

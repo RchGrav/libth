@@ -1,14 +1,12 @@
 //! Interactive raw-mode TTY & headless client for `pinotcord attach <sock>`.
 
-use super::block::BeatRecord;
-use super::glyphs::{GlyphSnapshot, GlyphTable};
-use super::layers::FrameState;
+use super::archive::PinotArchive;
+use super::block::{BeatOp, BeatRecord};
+use super::glyphs::GlyphSnapshot;
 use super::mouse::{MouseButton, MouseEvent, MouseKind};
 use super::player::PinotPlayer;
-use super::archive::PinotArchive;
 use super::pty_unix::{set_nonblocking, terminal_size};
-use super::render_ansi::render_frame_ansi;
-use super::scrollback::ScrollbackStream;
+use super::render_ansi::render_view_ansi;
 use super::wire::{caps, encode_handshake, DnEvent, WireFrame};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -48,9 +46,6 @@ impl Drop for RawTerm {
     }
 }
 
-/// Attach to a running `pinotcord` Unix domain socket.
-/// When stdin is a TTY (and `!headless`), enters raw mode, renders incoming
-/// `DN_FRAME`s via ANSI, forwards stdin (`Ctrl-]` detaches), SGR mouse, and `SIGWINCH`.
 pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, String> {
     let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
     set_nonblocking(stream.as_raw_fd()).map_err(|e| e.to_string())?;
@@ -70,10 +65,7 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
     };
     stream.write_all(&encode_handshake(cb)).map_err(|e| e.to_string())?;
 
-    let mut frame_state = FrameState::new(24, 80);
-    let mut glyphs = GlyphTable::new();
-    let mut footer_rows = 0u16;
-    let mut mouse_mode = 0u8;
+    let mut player = PinotPlayer::from_archive(PinotArchive::new(24, 80, super::Codec::Stored));
     let mut rx = Vec::new();
     let mut buf = [0u8; 8192];
     let mut exit_code = 0i32;
@@ -114,31 +106,32 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
                 rx.drain(..used);
                 match wf {
                     WireFrame::Welcome(w) => {
-                        frame_state.resize(w.rows, w.cols);
-                        footer_rows = w.footer_rows;
+                        player = PinotPlayer::from_archive(PinotArchive::new(w.rows, w.cols, super::Codec::Stored));
+                        player.spatial.term_rows = w.rows;
+                        player.spatial.term_cols = w.cols;
+                        player.spatial.h_spatial = w.h_spatial;
                     }
                     WireFrame::Dict(bytes) => {
                         if let Some((snap, _)) = GlyphSnapshot::decode(&bytes) {
-                            glyphs.restore_snapshot(&snap);
+                            player.glyphs.restore_snapshot(&snap);
                         }
                     }
                     WireFrame::Frame(bytes) => {
                         if let Ok((rec, _)) = BeatRecord::decode(&bytes, 0) {
-                            let mut pl = PinotPlayer::new(
-                                PinotArchive::new(frame_state.rows(), frame_state.cols(), super::Codec::Stored),
-                                ScrollbackStream::default(),
-                            );
-                            pl.frame = frame_state.clone();
-                            pl.glyphs = glyphs.clone();
-                            pl.footer_rows = footer_rows;
-                            pl.mouse_mode = mouse_mode;
-                            if pl.apply_forward(&rec).is_ok() {
-                                frame_state = pl.frame;
-                                glyphs = pl.glyphs;
-                                footer_rows = pl.footer_rows;
-                                mouse_mode = pl.mouse_mode;
+                            let kf_lines = rec.ops.iter().find_map(|op| match op {
+                                BeatOp::LogicalAppend(ls) if rec.is_keyframe() => Some(ls.clone()),
+                                _ => None,
+                            });
+                            if player.apply_forward(&rec).is_ok() {
+                                if let (Some(kf), Some(ls)) = (&rec.keyframe, kf_lines) {
+                                    let start = (kf.logical_line_head as usize).saturating_sub(ls.len());
+                                    for (i, l) in ls.into_iter().enumerate() {
+                                        player.line_overlay.insert(start + i, l);
+                                    }
+                                }
                                 if is_tty {
-                                    let ansi = render_frame_ansi(&frame_state, &glyphs, None);
+                                    let view = player.compose_native();
+                                    let ansi = render_view_ansi(&view, &player.glyphs, None);
                                     let _ = io::stdout().write_all(&ansi);
                                     let _ = io::stdout().flush();
                                 }
@@ -159,7 +152,6 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
                 Ok(0) => break,
                 Ok(n) => {
                     let slice = &in_buf[..n];
-                    // Ctrl-] (0x1d) detaches cleanly.
                     if slice.contains(&0x1d) {
                         break;
                     }

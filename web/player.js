@@ -49,8 +49,12 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (lcd?.active||crt?.on) [nx,ny]=thPlane(frame,clientX,clientY);
         if (lcd?.active) [nx,ny]=lcd.invert(nx,ny);
         const [ux, uy] = crt && crt.on ? crt.screenUv(nx, ny) : [nx, ny], [px, py, pw, ph] = padBounds;
-        const col=Math.floor((ux-px)*f.cols/pw+1e-5), row=Math.floor((uy-py)*f.rows/ph+1e-5);
-        return col>=0&&col<f.cols&&row>=0&&row<f.rows?{col,row}:null;
+        const fc = (ux - px) * f.cols / pw + 1e-5, fr = (uy - py) * f.rows / ph + 1e-5;
+        const col = Math.floor(fc), row = Math.floor(fr);
+        if (col < 0 || col >= f.cols || row < 0 || row >= f.rows) return null;
+        const fx = Math.max(0, Math.min(15, Math.floor((fc - col) * 16)));
+        const fy = Math.max(0, Math.min(15, Math.floor((fr - row) * 16)));
+        return {col, row, subcellQ4: (fx << 4) | fy};
     };
 
     const jog = thJog(jogSlider, jogSpeed, speed, (rate, fromJog) => {

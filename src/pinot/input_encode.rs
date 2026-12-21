@@ -1,6 +1,5 @@
-//! Section 8.3 & 8.4 mode-accurate live translation for `UP_KEY`, `UP_PASTE`,
-//! and 3-way `UP_MOUSE` routing (recording capture, Hybrid-Composer wheel gate,
-//! and `?1000`/`?1002`/`?1003`/`?1006` SGR / X10 encoding).
+//! Section 6 mode-accurate live translation for `UP_KEY`, `UP_PASTE`, and
+//! split-plane 3-way `UP_MOUSE` routing (terminal-owned default when `!?1000h..1006h`).
 
 use super::mouse::{MouseButton, MouseEvent, MouseKind};
 use super::vt_modes::{mode, VtModes};
@@ -19,7 +18,6 @@ pub fn encode_key(modes: &VtModes, code: u16, mods: u8, kind: KeyKind) -> Vec<u8
     let super_k = (mods & key_mod::SUPER) != 0;
     let csi_mod = 1 + u8::from(shift) + (u8::from(alt) << 1) + (u8::from(ctrl) << 2) + (u8::from(super_k) << 3);
 
-    // Kitty keyboard protocol when active and modifiers/release are present.
     if modes.has(mode::KITTY_KBD) && (kind != KeyKind::Press || mods != 0 || code == key_code::ESC) {
         let ev_type = match kind {
             KeyKind::Press => 1,
@@ -34,12 +32,10 @@ pub fn encode_key(modes: &VtModes, code: u16, mods: u8, kind: KeyKind) -> Vec<u8
         }
     }
 
-    // Legacy terminals ignore key releases.
     if kind == KeyKind::Release {
         return Vec::new();
     }
 
-    // Cursor keys follow live DECCKM (?1).
     let cursor = match code {
         key_code::UP => Some('A'),
         key_code::DOWN => Some('B'),
@@ -57,7 +53,6 @@ pub fn encode_key(modes: &VtModes, code: u16, mods: u8, kind: KeyKind) -> Vec<u8
         return vec![0x1b, intro as u8, final_ch as u8];
     }
 
-    // Special navigation / function keys.
     let tilde = match code {
         key_code::INSERT => Some(2),
         key_code::DELETE => Some(3),
@@ -77,63 +72,38 @@ pub fn encode_key(modes: &VtModes, code: u16, mods: u8, kind: KeyKind) -> Vec<u8
         let idx = code - key_code::F1;
         return if idx < 4 {
             let fch = (b'P' + idx as u8) as char;
-            if csi_mod > 1 {
-                format!("\x1b[1;{csi_mod}{fch}").into_bytes()
-            } else {
-                format!("\x1bO{fch}").into_bytes()
-            }
+            if csi_mod > 1 { format!("\x1b[1;{csi_mod}{fch}").into_bytes() } else { format!("\x1bO{fch}").into_bytes() }
         } else {
             const FNUM: [u8; 8] = [15, 17, 18, 19, 20, 21, 23, 24];
             let n = FNUM[(idx - 4) as usize];
-            if csi_mod > 1 {
-                format!("\x1b[{n};{csi_mod}~").into_bytes()
-            } else {
-                format!("\x1b[{n}~").into_bytes()
-            }
+            if csi_mod > 1 { format!("\x1b[{n};{csi_mod}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() }
         };
     }
 
-    // modifyOtherKeys for Ctrl/Shift Enter or printable modified keys when enabled.
     if modes.modify_other_keys >= 2 && mods != 0 && (0x09..=0x7f).contains(&code) {
         return format!("\x1b[27;{csi_mod};{code}~").into_bytes();
     }
 
     let mut out = Vec::with_capacity(4);
-    if alt {
-        out.push(0x1b);
-    }
+    if alt { out.push(0x1b); }
     match code {
         key_code::ENTER => {
-            if modes.has(mode::DECKPAM) && csi_mod == 1 {
-                out.extend_from_slice(b"\x1bOM");
-            } else {
-                out.push(b'\r');
-            }
+            if modes.has(mode::DECKPAM) && csi_mod == 1 { out.extend_from_slice(b"\x1bOM"); } else { out.push(b'\r'); }
         }
         key_code::TAB => {
-            if shift {
-                out.extend_from_slice(b"\x1b[Z");
-            } else {
-                out.push(b'\t');
-            }
+            if shift { out.extend_from_slice(b"\x1b[Z"); } else { out.push(b'\t'); }
         }
         key_code::BACKSPACE => out.push(0x7f),
         key_code::ESC => out.push(0x1b),
         0x20..=0x7e => {
             let ch = code as u8;
-            if ctrl {
-                out.push(ch & 0x1f);
-            } else {
-                out.push(ch);
-            }
+            if ctrl { out.push(ch & 0x1f); } else { out.push(ch); }
         }
         _ => {}
     }
     out
 }
 
-/// Encode `UP_PASTE`, wrapping in `\x1b[200~ ... \x1b[201~` iff `?2004h` is active
-/// and stripping embedded `\x1b[201~` escape breaks to prevent paste injection.
 pub fn encode_paste(modes: &VtModes, raw: &[u8]) -> Vec<u8> {
     if !modes.has(mode::BRACKETED_PASTE) {
         return raw.to_vec();
@@ -154,23 +124,20 @@ pub fn encode_paste(modes: &VtModes, raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Outcome of 3-way `UP_MOUSE` routing (Section 8.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MouseRoute {
-    /// Scroll local `PRIMARY_HISTORY` by `delta` lines (`> 0` up, `< 0` down).
     LocalScroll(i32),
-    /// Forward encoded escape bytes to the PTY master input ring.
     ForwardPty(Vec<u8>),
-    /// Captured for recording only (child did not subscribe to this event class).
     RecordOnly,
 }
 
 /// Route an incoming 8-byte `UP_MOUSE` packet using the child's live modes and
-/// Hybrid-Composer `footer_rows` state.
+/// split-plane `(h_spatial, y_spatial)`. When `!modes.mouse_reporting()` (`gemini`,
+/// `agy`), mouse never leaks to PTY stdin.
 pub fn route_mouse(
     modes: &VtModes,
-    rows: u16,
-    footer_rows: u16,
+    h_spatial: u16,
+    y_spatial: u16,
     scroll_up: usize,
     ev: MouseEvent,
 ) -> MouseRoute {
@@ -182,11 +149,9 @@ pub fn route_mouse(
     let shift = (ev.mods & MOUSE_MOD_SHIFT) != 0;
     let alt_active = modes.has(mode::ALT_SCREEN);
 
-    // Hybrid-Composer wheel gate (Section 4.2 & 8.4).
     if is_wheel && !alt_active && !bypass {
-        let h = rows.saturating_sub(footer_rows);
-        let in_transcript = footer_rows > 0 && ev.row < h;
-        let force_local = shift || scroll_up > 0 || in_transcript || !modes.mouse_reporting();
+        let in_logical = h_spatial == 0 || ev.row < y_spatial;
+        let force_local = shift || scroll_up > 0 || in_logical || !modes.mouse_reporting();
         if force_local {
             return match ev.kind {
                 MouseKind::WheelUp => MouseRoute::LocalScroll(3),
@@ -200,7 +165,6 @@ pub fn route_mouse(
         return MouseRoute::RecordOnly;
     }
 
-    // Filter move events per active tracking mode (?1000 / ?1002 / ?1003).
     if ev.kind == MouseKind::Move {
         let dragging = ev.button != MouseButton::None;
         let allow = modes.has(mode::MOUSE_1003) || (modes.has(mode::MOUSE_1002) && dragging);
@@ -214,15 +178,12 @@ pub fn route_mouse(
         MouseKind::WheelDown => 65,
         MouseKind::WheelLeft => 66,
         MouseKind::WheelRight => 67,
-        MouseKind::Move => {
-            let base = match ev.button {
-                MouseButton::Left => 0,
-                MouseButton::Middle => 1,
-                MouseButton::Right => 2,
-                MouseButton::None => 3,
-            };
-            32 + base
-        }
+        MouseKind::Move => 32 + match ev.button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            MouseButton::None => 3,
+        },
         MouseKind::Press | MouseKind::Release => match ev.button {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
@@ -240,7 +201,6 @@ pub fn route_mouse(
         let suffix = if ev.kind == MouseKind::Release { 'm' } else { 'M' };
         MouseRoute::ForwardPty(format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes())
     } else {
-        // Classic X10 fallback (clamped to 223).
         let x10_cb = if ev.kind == MouseKind::Release { 3 } else { cb };
         let bx = (cx.min(223) as u8).saturating_add(32);
         let by = (cy.min(223) as u8).saturating_add(32);
@@ -248,14 +208,9 @@ pub fn route_mouse(
     }
 }
 
-/// Encode `CTRL_FOCUS` (`\x1b[I` / `\x1b[O`) iff `?1004h` is active.
 pub fn encode_focus(modes: &VtModes, focused: bool) -> Vec<u8> {
     if !modes.has(mode::FOCUS_1004) {
         return Vec::new();
     }
-    if focused {
-        b"\x1b[I".to_vec()
-    } else {
-        b"\x1b[O".to_vec()
-    }
+    if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() }
 }

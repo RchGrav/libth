@@ -1,4 +1,5 @@
-//! Section 3 lazy bit-sliced byte-plane layers, screens, and frames.
+//! Section 2.3 lazy 6-layer bit-sliced byte-plane `Screen`, `CursorState`,
+//! and `SpatialState` sized strictly to `(W_rec, H_spatial)` (`0 B` when `H_spatial == 0`).
 
 pub const L_GLYPH: usize = 0;
 pub const L_FG: usize = 1;
@@ -8,6 +9,55 @@ pub const L_UL_COLOR: usize = 4;
 pub const L_LINK: usize = 5;
 pub const NUM_LAYERS: usize = 6;
 pub const MAX_PLANES: usize = 4;
+
+/// Bitflags for `SpatialState::flags` and `SPATIAL_RESIZE`.
+pub mod spatial_flags {
+    /// Pure spatial mode (`?1049h` / `?47h` / `?1047h`): `LOGICAL_ARENA` frozen.
+    pub const ALT_SCREEN: u8 = 1 << 0;
+    /// Explicit `DECSTBM` (`CSI 1 ; H r`): `R_spatial` pinned to viewport bottom.
+    pub const PINNED_BOTTOM: u8 = 1 << 1;
+}
+
+/// Reflow-safe cursor state carrying a 1-bit domain tag (`0` = logical, `1` = spatial).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorState {
+    Logical { byte_offset: u32, flags: u8 },
+    Spatial { row: u16, col: u16, flags: u8 },
+}
+
+impl Default for CursorState {
+    fn default() -> Self {
+        Self::Logical { byte_offset: 0, flags: 1 }
+    }
+}
+
+impl CursorState {
+    #[inline]
+    pub const fn flags(self) -> u8 {
+        match self {
+            Self::Logical { flags, .. } | Self::Spatial { flags, .. } => flags,
+        }
+    }
+
+    #[inline]
+    pub fn set_flags(&mut self, new_flags: u8) {
+        match self {
+            Self::Logical { flags, .. } | Self::Spatial { flags, .. } => *flags = new_flags,
+        }
+    }
+
+    #[inline]
+    pub const fn same_position(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Logical { byte_offset: a, .. }, Self::Logical { byte_offset: b, .. }) => a == b,
+            (
+                Self::Spatial { row: r1, col: c1, .. },
+                Self::Spatial { row: r2, col: c2, .. },
+            ) => r1 == r2 && c1 == c2,
+            _ => false,
+        }
+    }
+}
 
 /// A single cell layer stored as lazy little-endian 8-bit byte planes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,7 +106,6 @@ impl Layer {
         }
     }
 
-    /// Drop trailing all-zero planes (including plane 0 if entire layer is zero).
     pub fn reclaim_zero_planes(&mut self) {
         while let Some(last) = self.planes.last() {
             if last.iter().all(|&b| b == 0) {
@@ -67,7 +116,6 @@ impl Layer {
         }
     }
 
-    /// Drop trailing all-zero upper planes (`p >= 1`), keeping plane 0 if allocated.
     pub fn reclaim_upper_planes(&mut self) {
         while self.planes.len() > 1 {
             if self.planes.last().is_some_and(|p| p.iter().all(|&b| b == 0)) {
@@ -100,7 +148,6 @@ impl Layer {
         }
     }
 
-    /// Shift rows `top..=bot` by `k` (`k > 0` upward, `k < 0` downward), zeroing vacated rows.
     pub fn shift_rows(&mut self, cols: usize, top: usize, bot: usize, k: i32) {
         if k == 0 || cols == 0 || self.planes.is_empty() {
             return;
@@ -123,25 +170,9 @@ impl Layer {
             }
         }
     }
-
-    /// Max encoded value currently stored in this layer.
-    pub fn max_value(&self) -> u32 {
-        let Some(top) = self.planes.len().checked_sub(1) else {
-            return 0;
-        };
-        let mut max_v = 0u32;
-        for i in 0..self.planes[0].len() {
-            let v = self.get(i);
-            if v > max_v {
-                max_v = v;
-            }
-            let _ = top;
-        }
-        max_v
-    }
 }
 
-/// One screen grid (primary or alternate) with 6 lazy layers and wrap flags.
+/// One 2D cell grid with 6 lazy layers and row soft-wrap flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
     pub rows: u16,
@@ -179,6 +210,9 @@ impl Screen {
     #[inline]
     pub fn set_cell(&mut self, row: u16, col: u16, vals: [u32; NUM_LAYERS]) {
         let cells = self.cells();
+        if cells == 0 || row >= self.rows || col >= self.cols {
+            return;
+        }
         let i = self.idx(row, col);
         for (layer, &val) in self.layers.iter_mut().zip(&vals) {
             if val != 0 || !layer.planes.is_empty() {
@@ -189,7 +223,10 @@ impl Screen {
 
     pub fn fill_row_range(&mut self, row: u16, c0: u16, c1: u16, vals: [u32; NUM_LAYERS]) {
         let cells = self.cells();
-        let start = self.idx(row, c0);
+        if cells == 0 || row >= self.rows {
+            return;
+        }
+        let start = self.idx(row, c0.min(self.cols));
         let end = self.idx(row, c1.min(self.cols));
         for (layer, &val) in self.layers.iter_mut().zip(&vals) {
             layer.fill_range(cells, start, end, val);
@@ -201,13 +238,8 @@ impl Screen {
         self.wraps.fill(false);
     }
 
-    pub fn clear_with_bg(&mut self, bg: u32) {
-        let cells = self.cells();
-        self.layers = std::array::from_fn(|_| Layer::default());
-        if bg != 0 {
-            self.layers[L_BG].fill_range(cells, 0, cells, bg);
-        }
-        self.wraps.fill(false);
+    pub fn allocated_bytes(&self) -> usize {
+        self.layers.iter().map(Layer::allocated_bytes).sum()
     }
 
     pub fn reclaim_upper_planes(&mut self) {
@@ -245,7 +277,7 @@ impl Screen {
         }
     }
 
-    /// FNV-1a 64-bit fingerprint of all 6 layers on `row` (for Hybrid-Composer correlation).
+    /// Zero-heap FNV-1a 64-bit fingerprint of all 6 layers on `row`.
     pub fn row_hash64(&self, row: u16) -> u64 {
         let cols = usize::from(self.cols);
         let start = usize::from(row) * cols;
@@ -276,7 +308,6 @@ impl Screen {
         h
     }
 
-    /// True if every cell on `row` is completely blank across all 6 layers.
     pub fn row_is_blank(&self, row: u16) -> bool {
         let cols = usize::from(self.cols);
         let start = usize::from(row) * cols;
@@ -291,7 +322,6 @@ impl Screen {
         true
     }
 
-    /// Ensure plane `p` exists in `layer` and return a mutable slice of length `cells`.
     pub fn plane_mut(&mut self, layer: usize, plane: usize) -> &mut [u8] {
         let cells = self.cells();
         if self.layers[layer].planes.len() <= plane {
@@ -303,136 +333,71 @@ impl Screen {
         &mut self.layers[layer].planes[plane][..cells]
     }
 
-    /// Read plane `p` if allocated.
     pub fn plane(&self, layer: usize, plane: usize) -> Option<&[u8]> {
         self.layers[layer].planes.get(plane).map(Vec::as_slice)
     }
 
-    /// Extract one row as compact per-layer vectors.
-    pub fn extract_row(&self, row: u16) -> RowData {
-        let cols = usize::from(self.cols);
-        let start = usize::from(row) * cols;
-        let end = start + cols;
-        let layers = std::array::from_fn(|l| {
-            let mut vals = Vec::new();
-            if !self.layers[l].planes.is_empty() {
-                vals.reserve(cols);
-                for idx in start..end {
-                    vals.push(self.layers[l].get(idx));
-                }
-                if vals.iter().all(|&v| v == 0) {
-                    vals.clear();
+    /// Copy rows `src_start .. src_start + count` from `src` into `self[0..count]`.
+    pub fn copy_rows_from(&mut self, src: &Screen, src_start: u16, count: u16) {
+        let copy_r = count.min(self.rows).min(src.rows.saturating_sub(src_start));
+        let copy_c = self.cols.min(src.cols);
+        self.clear();
+        for r in 0..copy_r {
+            let sr = src_start + r;
+            for c in 0..copy_c {
+                let vals = src.get_cell(sr, c);
+                if vals.iter().any(|&v| v != 0) {
+                    self.set_cell(r, c, vals);
                 }
             }
-            vals
-        });
-        RowData {
-            cols: self.cols,
-            layers,
-            wrapped: self.wraps.get(usize::from(row)).copied().unwrap_or(false),
-        }
-    }
-
-    /// Write a `RowData` back into `row`.
-    pub fn write_row(&mut self, row: u16, data: &RowData) {
-        let cols = usize::from(self.cols);
-        let cells = self.cells();
-        let copy_cols = cols.min(usize::from(data.cols));
-        let start = usize::from(row) * cols;
-        for l in 0..NUM_LAYERS {
-            let src = &data.layers[l];
-            if src.is_empty() && self.layers[l].planes.is_empty() {
-                continue;
-            }
-            for c in 0..cols {
-                let v = if c < copy_cols {
-                    src.get(c).copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                if v != 0 || !self.layers[l].planes.is_empty() {
-                    self.layers[l].set(cells, start + c, v);
-                }
-            }
-        }
-        if let Some(w) = self.wraps.get_mut(usize::from(row)) {
-            *w = data.wrapped;
         }
     }
 }
 
-/// Extracted row snapshot used by `PRIMARY_HISTORY`, `REGION_EVICT`, and backward `Unshift`.
+/// Active Stream 2 (`SPATIAL_ARENA`) state sized strictly to `(term_cols, h_spatial)`.
+/// Allocates `0 B` when `h_spatial == 0` (pure console beats).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowData {
-    pub cols: u16,
-    pub layers: [Vec<u32>; NUM_LAYERS],
-    pub wrapped: bool,
+pub struct SpatialState {
+    pub term_rows: u16,
+    pub term_cols: u16,
+    pub h_spatial: u16,
+    pub flags: u8,
+    pub grid: Screen,
+    pub cursor: CursorState,
 }
 
-impl RowData {
-    pub fn blank(cols: u16) -> Self {
+impl SpatialState {
+    pub fn new(term_rows: u16, term_cols: u16) -> Self {
         Self {
-            cols,
-            layers: std::array::from_fn(|_| Vec::new()),
-            wrapped: false,
-        }
-    }
-
-    pub fn glyph_at(&self, col: usize) -> u32 {
-        self.layers[L_GLYPH].get(col).copied().unwrap_or(0)
-    }
-}
-
-/// Dual-screen terminal frame state (primary + alternate + cursor).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrameState {
-    pub screens: [Screen; 2],
-    pub active: u8,
-    pub cursor_row: u16,
-    pub cursor_col: u16,
-    /// bit 0: visible, bit 1: blink, bits 2..=3: shape.
-    pub cursor_flags: u8,
-}
-
-impl FrameState {
-    pub fn new(rows: u16, cols: u16) -> Self {
-        Self {
-            screens: [Screen::new(rows, cols), Screen::new(rows, cols)],
-            active: 0,
-            cursor_row: 0,
-            cursor_col: 0,
-            cursor_flags: 1,
+            term_rows,
+            term_cols,
+            h_spatial: 0,
+            flags: 0,
+            grid: Screen::new(0, term_cols),
+            cursor: CursorState::default(),
         }
     }
 
     #[inline]
-    pub fn rows(&self) -> u16 {
-        self.screens[0].rows
+    pub const fn alt_screen(&self) -> bool {
+        (self.flags & spatial_flags::ALT_SCREEN) != 0
     }
 
     #[inline]
-    pub fn cols(&self) -> u16 {
-        self.screens[0].cols
+    pub const fn pinned_bottom(&self) -> bool {
+        (self.flags & spatial_flags::PINNED_BOTTOM) != 0
     }
 
-    #[inline]
-    pub fn current(&self) -> &Screen {
-        &self.screens[usize::from(self.active & 1)]
-    }
-
-    #[inline]
-    pub fn current_mut(&mut self) -> &mut Screen {
-        &mut self.screens[usize::from(self.active & 1)]
-    }
-
-    pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.screens = [Screen::new(rows, cols), Screen::new(rows, cols)];
-        self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
-        self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
+    pub fn resize_spatial(&mut self, new_w: u16, new_h_spatial: u16, new_term_rows: u16, new_flags: u8) {
+        let h = new_h_spatial.min(new_term_rows);
+        self.term_rows = new_term_rows;
+        self.term_cols = new_w;
+        self.h_spatial = h;
+        self.flags = new_flags;
+        self.grid = Screen::new(h, new_w);
     }
 
     pub fn reclaim_upper_planes(&mut self) {
-        self.screens[0].reclaim_upper_planes();
-        self.screens[1].reclaim_upper_planes();
+        self.grid.reclaim_upper_planes();
     }
 }
