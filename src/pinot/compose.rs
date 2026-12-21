@@ -233,8 +233,8 @@ pub fn compose_viewport(
         CursorState::Logical { byte_offset, flags } => {
             if let Some(tl) = tail_line_ref {
                 let (lr, lc) = logical_cursor_pos(tl, byte_offset, w_play);
-                let tail_start = vis.len().saturating_sub(tail_line_wrap_count);
-                let r = (tail_start + lr).min(usize::from(h_play.saturating_sub(1))) as u16;
+                let rel_row = (vis.len() + skip + lr).saturating_sub(tail_line_wrap_count);
+                let r = rel_row.min(usize::from(h_play.saturating_sub(1))) as u16;
                 (r, lc.min(w_play.saturating_sub(1)), flags)
             } else {
                 (0, 0, flags)

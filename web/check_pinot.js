@@ -57,6 +57,15 @@ function checkSpec133() {
     const cached0 = r.wrapCache.get(0);
     r.compose();
     assert.strictEqual(r.wrapCache.get(0), cached0, 'wrapCache must reuse wrapped rows for unchanged (lineId, version, wPlay, clamp)');
+
+    // Verify clipped-prefix wrapped-tail logical cursor: visible rows are "I" and "L" from "TAIL".
+    const out2 = out.slice();
+    out2[66] = 1; // visible cursor
+    out2[67] = 2; // byte_offset = 2 ('I' in "TAIL")
+    const r2 = new (thPinotRecording(fzstd.decompress))(out2);
+    r2.seekBeat(0);
+    r2.resizeViewport(1, 2);
+    assert.deepStrictEqual(r2.f.cursor, [0, 0, 1], 'clipped wrapped-tail logical cursor at byte_offset 2 must land on row 0 ("I")');
 }
 
 checkSpec133();

@@ -490,3 +490,29 @@ fn initial_geometry_and_promoted_keyframe_cursor_and_exact_splice_pricing() {
     let b3 = rec3.commit_beat(3).unwrap();
     assert!(b3.ops.iter().any(|o| matches!(o, BeatOp::LogicalPatch { .. })), "short full rewrite should use LogicalPatch");
 }
+
+#[test]
+fn compose_clipped_wrapped_tail_logical_cursor() {
+    use th::pinot::compose::compose_viewport;
+    use th::pinot::glyphs::GlyphTable;
+    use th::pinot::layers::SpatialState;
+    use th::pinot::logical::LogicalArena;
+
+    let mut arena = LogicalArena::default();
+    arena.append(LineRecord::plain("HELLO", true));
+    arena.append(LineRecord::plain("TAIL", false));
+    let mut sp = SpatialState::new(4, 20);
+    sp.h_spatial = 0;
+    sp.cursor = CursorState::Logical { byte_offset: 2, flags: 1 };
+    let mut glyphs = GlyphTable::new();
+
+    let v = compose_viewport(&arena, 2, 4, &sp, &mut glyphs, 1, 2, 0, 0);
+    assert_eq!((v.cursor_row, v.cursor_col, v.cursor_flags), (0, 0, 1));
+    assert_eq!(v.screen.get_cell(0, 0)[L_GLYPH], (b'I' - 0x1f) as u32);
+    assert_eq!(v.screen.get_cell(1, 0)[L_GLYPH], (b'L' - 0x1f) as u32);
+
+    let v_up = compose_viewport(&arena, 2, 4, &sp, &mut glyphs, 1, 2, 1, 0);
+    assert_eq!((v_up.cursor_row, v_up.cursor_col, v_up.cursor_flags), (1, 0, 1));
+    assert_eq!(v_up.screen.get_cell(0, 0)[L_GLYPH], (b'A' - 0x1f) as u32);
+    assert_eq!(v_up.screen.get_cell(1, 0)[L_GLYPH], (b'I' - 0x1f) as u32);
+}

@@ -645,9 +645,8 @@ const thPinotRecording = inflate => {
                 cc = Math.min(Math.max(0, w - 1), this.cursor.col || 0);
             } else if (tailLine) {
                 const [lr, lc] = logicalCursorPos(tailLine, this.cursor.byteOffset || 0, w);
-                const visLen = endIdx - startIdx;
-                const tailStart = Math.max(0, visLen - tailWrapCount);
-                cr = Math.min(Math.max(0, h - 1), tailStart + lr);
+                const absRow = (rWrapped - tailWrapCount) + lr;
+                cr = Math.min(Math.max(0, h - 1), Math.max(0, absRow - startIdx));
                 cc = Math.min(Math.max(0, w - 1), lc);
             }
             this.f = { rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: yBase, visibleSpatial: visSp, rWrapped };
