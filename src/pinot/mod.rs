@@ -18,6 +18,7 @@ pub mod player;
 mod player_ops;
 pub mod pty_ring;
 pub mod raster;
+pub mod raw_beat;
 pub mod recorder;
 pub mod render_ansi;
 pub mod rle;
