@@ -227,16 +227,19 @@ fn decode_tagged_section(slice: &[u8], magic: &[u8; 4], dict: &[u8]) -> Result<V
     decompress_section(&slice[13..13 + comp_len], raw_len, codec, dict)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const PINOT_ZSTD_LEVEL: i32 = 12;
+
 fn compress_section(raw: &[u8], codec: Codec, dict: &[u8]) -> Result<(Codec, Vec<u8>)> {
     match codec {
         Codec::Stored => Ok((Codec::Stored, raw.to_vec())),
         #[cfg(not(target_arch = "wasm32"))]
-        Codec::Zstd => match crate::zstd_native::compress(raw, 3)? {
+        Codec::Zstd => match crate::zstd_native::compress(raw, PINOT_ZSTD_LEVEL)? {
             Some(c) => Ok((Codec::Zstd, c)),
             None => Ok((Codec::Stored, raw.to_vec())),
         },
         #[cfg(not(target_arch = "wasm32"))]
-        Codec::ZstdDict => match crate::zstd_native::compress_with_seed(raw, 3, dict)? {
+        Codec::ZstdDict => match crate::zstd_native::compress_with_seed(raw, PINOT_ZSTD_LEVEL, dict)? {
             Some(c) => Ok((Codec::ZstdDict, c)),
             None => Ok((Codec::Stored, raw.to_vec())),
         },
