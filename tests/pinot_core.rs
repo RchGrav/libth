@@ -124,8 +124,8 @@ fn stateless_forward_backward_xor_symmetry_and_hybrid_composer_unshift() {
     vt.feed(&mut rec, b"\x1b[6;1H\nline-6");
     let b1 = rec.commit_beat(1).unwrap();
     let snap1 = rec.b_prev.clone();
-    assert!(b1.scroll.is_some());
-    assert_eq!(b1.scroll.as_ref().unwrap().kind, ScrollKind::PrimaryHistory);
+    assert!(!b1.scrolls.is_empty());
+    assert_eq!(b1.scrolls[0].kind, ScrollKind::PrimaryHistory);
 
     let archive = rec.finish();
     let mut player = PinotPlayer::new(archive, rec.scrollback.clone());
@@ -249,4 +249,103 @@ fn corridor_bezier_zero_knots_on_staircase_and_v_corner_on_click() {
     let psegs = build_corridor_path(&v_click, 4);
     assert_eq!(psegs.len(), 2);
     assert_eq!(psegs[1].start_reason, KnotReason::DiscreteAction);
+}
+
+#[test]
+fn scrollback_persists_through_disk_archive_round_trip() {
+    let mut rec = PinotRecorder::new(6, 30, Codec::Zstd);
+    let mut vt = PinotVt::new(6, 30);
+    for i in 0..10 {
+        vt.feed(&mut rec, format!("row-{i:02}\r\n").as_bytes());
+        rec.commit_beat(i);
+    }
+    let before = rec.b_prev.clone();
+    let expected_hist = rec.scrollback.scoped_primary_len();
+    assert!(expected_hist >= 4);
+
+    let encoded = rec.finish().encode().unwrap();
+    let decoded = PinotArchive::decode(&encoded).unwrap();
+    assert_eq!(decoded.scrollback.scoped_primary_len(), expected_hist);
+
+    let mut player = PinotPlayer::from_archive(decoded);
+    player.seek_beat(9).unwrap();
+    assert_eq!(player.frame.screens[0], before.screens[0]);
+    // Step backward across a scrolled beat purely from persisted PNSB scrollback!
+    let rec9 = player.archive.blocks[0].get_beat(9).unwrap().clone();
+    player.apply_backward(&rec9).unwrap();
+}
+
+#[test]
+fn multi_scroll_15_lines_in_one_beat_is_bit_exact_and_keeps_all_history() {
+    let mut rec = PinotRecorder::new(6, 30, Codec::Stored);
+    let mut vt = PinotVt::new(6, 30);
+    vt.feed(&mut rec, b"init-0\r\ninit-1\r\ninit-2\r\ninit-3\r\ninit-4\r\ninit-5");
+    let b0 = rec.commit_beat(0).unwrap();
+    let snap0 = rec.b_prev.clone();
+
+    // 15 lines in a single beat (burst K >= H).
+    let mut burst = String::new();
+    for i in 0..15 {
+        burst.push_str(&format!("\r\nburst-{i:02}"));
+    }
+    vt.feed(&mut rec, burst.as_bytes());
+    let b1 = rec.commit_beat(1).unwrap();
+    let snap1 = rec.b_prev.clone();
+    assert_eq!(rec.scrollback.scoped_primary_len(), 15);
+
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let mut pl = PinotPlayer::from_archive(arch);
+    pl.apply_forward(&b0).unwrap();
+    assert_eq!(pl.frame.screens[0], snap0.screens[0]);
+    pl.apply_forward(&b1).unwrap();
+    assert_eq!(pl.frame.screens[0], snap1.screens[0]);
+    pl.apply_backward(&b1).unwrap();
+    assert_eq!(pl.frame.screens[0], snap0.screens[0]);
+}
+
+#[test]
+fn seek_across_20_blocks_uses_pnix_bitmaps_in_at_most_2_blocks() {
+    let mut rec = PinotRecorder::new(6, 30, Codec::Stored);
+    let mut vt = PinotVt::new(6, 30);
+    let mut target_snap = None;
+    for b in 0..4800u64 {
+        if b % 16 == 0 || b == 4501 || b == 4502 {
+            vt.feed(&mut rec, format!("\x1b[1;1Hb-{b:04}").as_bytes());
+            let _ = rec.commit_beat(b);
+            if b == 4501 {
+                target_snap = Some(rec.b_prev.clone());
+            }
+        }
+    }
+    let bytes = rec.finish().encode().unwrap();
+    let arch = PinotArchive::decode(&bytes).unwrap();
+    assert!(arch.blocks.len() >= 20);
+    let mut pl = PinotPlayer::from_archive(arch);
+    pl.seek_beat(4501).unwrap();
+    assert_eq!(pl.frame.screens[0], target_snap.unwrap().screens[0]);
+    assert!(pl.last_seek_blocks <= 2, "touched {} blocks", pl.last_seek_blocks);
+    assert!(pl.last_seek_ops <= 10, "took {} ops", pl.last_seek_ops);
+}
+
+#[test]
+fn live_non_ascii_above_32_does_not_force_perpetual_keyframes() {
+    let mut rec = PinotRecorder::new(4, 60, Codec::Stored);
+    // Keep 40 non-ASCII glyphs permanently live on screen (next_id = 136 >= 128).
+    for i in 0..40u32 {
+        let ch = char::from_u32(0x2500 + i).unwrap();
+        let mut buf = [0u8; 4];
+        let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
+        rec.b_curr.screens[0].set_cell(0, i as u16, [id, 0, 0, 0, 0, 0]);
+    }
+    assert!(rec.glyphs.next_id() >= GLYPH_SENIOR_END);
+    assert!(!rec.glyphs.has_evictable_above_senior(&rec.b_curr.screens));
+    rec.commit_beat(0).unwrap();
+
+    // Small change at beat 16 and beat 32 must stay Tier-1 Anchors, NOT Full Keyframes!
+    rec.b_curr.screens[0].set_cell(1, 0, [(b'Z' - 0x1f) as u32, 0, 0, 0, 0, 0]);
+    let b16 = rec.commit_beat(16).unwrap();
+    assert!(b16.is_anchor() && !b16.is_keyframe());
+    rec.b_curr.screens[0].set_cell(1, 1, [(b'Y' - 0x1f) as u32, 0, 0, 0, 0, 0]);
+    let b32 = rec.commit_beat(32).unwrap();
+    assert!(b32.is_anchor() && !b32.is_keyframe());
 }

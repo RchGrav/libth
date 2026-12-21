@@ -182,3 +182,102 @@ fn web_http_rfc6455_vector_keys_and_pinbin01_bundle() {
     let bundle = pack_binary_bundle(b"FAKEEXE", b"PINOT001payload");
     assert_eq!(unpack_binary_bundle(&bundle), Some(&b"PINOT001payload"[..]));
 }
+
+#[test]
+fn bootstrap_history_export_and_loopback_web_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::mpsc;
+    use th::pinot::block::BeatRecord;
+    use th::pinot::holder::{run_holder, HolderConfig, HolderReady};
+    use th::pinot::raster::rasterize_rgb24;
+    use th::pinot::search_pinot::search_archive;
+    use th::pinot::wire::decode_history_slice;
+
+    // 1. Consistent DN_FRAME (BeatRecord) bootstrap & real DN_HISTORY slice.
+    let mut core = HolderCore::new(6, 30, Codec::Stored, ());
+    for i in 0..10 {
+        core.on_pty_output(format!("hist-{i:02}\r\n").as_bytes());
+    }
+    core.try_commit_beat();
+    let [wf_w, wf_d, wf_f] = core.bootstrap_frames();
+    assert!(matches!(wf_w, WireFrame::Welcome(_)));
+    assert!(matches!(wf_d, WireFrame::Dict(_)));
+    if let WireFrame::Frame(bytes) = wf_f {
+        let (rec, _) = BeatRecord::decode(&bytes, 0).expect("DN_FRAME must be valid BeatRecord");
+        assert!(rec.is_keyframe());
+    } else {
+        panic!("expected DN_FRAME");
+    }
+    if let WireFrame::History(hbytes) = core.history_frame(0, 4) {
+        let (_start, _ep, rows) = decode_history_slice(&hbytes).unwrap();
+        assert_eq!(rows.len(), 4);
+    } else {
+        panic!("expected DN_HISTORY");
+    }
+
+    // 2. Real rasterizer produces exact even-sized RGB24 bytes & search finds text.
+    let (w, h, rgb) = rasterize_rgb24(&core.rec.b_curr, &core.rec.glyphs);
+    assert_eq!(rgb.len(), (w * h * 3) as usize);
+    assert_eq!(w % 2, 0);
+    assert_eq!(h % 2, 0);
+    let arch = core.rec.finish();
+    let hits = search_archive(&arch, "hist-02").unwrap();
+    assert!(!hits.is_empty());
+
+    // 3. End-to-end loopback --web HTTP + RFC 6455 WS test.
+    let (tx, rx) = mpsc::channel::<HolderReady>();
+    let cfg = HolderConfig {
+        command: vec!["/bin/sh".into(), "-c".into(), "cat".into()],
+        rows: 10,
+        cols: 40,
+        socket_path: None,
+        out_path: None,
+        web_bind: Some("127.0.0.1:0".into()),
+        ready_notify: Some(tx),
+        codec: Codec::Stored,
+    };
+    let handle = std::thread::spawn(move || run_holder(&cfg, ()));
+    let ready = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let addr = ready.web_addr.unwrap();
+    let keys = ready.web_keys.unwrap();
+
+    // Bad key -> 403 Forbidden.
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /?key=bad HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 403"));
+
+    // Valid control key -> 200 HTML live player.
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(s, "GET /?key={} HTTP/1.1\r\nHost: localhost\r\n\r\n", keys.control_key).unwrap();
+    let mut html = String::new();
+    s.read_to_string(&mut html).unwrap();
+    assert!(html.starts_with("HTTP/1.1 200"));
+    assert!(html.contains("pinotcord"));
+
+    // WS control upgrade -> receives 101 + binary Welcome/Dict/Frame, sends CTRL_SIGNAL(15).
+    let mut ws = TcpStream::connect(addr).unwrap();
+    ws.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    write!(
+        ws,
+        "GET /ws?key={} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        keys.control_key
+    ).unwrap();
+    let mut buf = [0u8; 4096];
+    let n = ws.read(&mut buf).unwrap();
+    let head = String::from_utf8_lossy(&buf[..n]);
+    assert!(head.contains("101 Switching Protocols"));
+
+    // Send masked binary CTRL_SIGNAL(15) to terminate cat cleanly.
+    let pkt = WireFrame::CtrlSignal(15).encode();
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut out = vec![0x82, 0x80 | (pkt.len() as u8)];
+    out.extend_from_slice(&mask);
+    for (i, b) in pkt.iter().enumerate() {
+        out.push(b ^ mask[i & 3]);
+    }
+    ws.write_all(&out).unwrap();
+    let _ = handle.join().unwrap().unwrap();
+}

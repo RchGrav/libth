@@ -352,3 +352,44 @@ pub fn decode_handshake(src: &[u8]) -> Result<Option<u8>> {
     }
     Ok(Some(src[8]))
 }
+
+/// Encode a `DN_HISTORY` slice response (`start_row: u32`, `keyframe_epoch: u32`, rows).
+pub fn encode_history_slice(
+    start_row: u32,
+    keyframe_epoch: u32,
+    rows: &[(u32, super::layers::RowData)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&start_row.to_le_bytes());
+    out.extend_from_slice(&keyframe_epoch.to_le_bytes());
+    put_varint(&mut out, rows.len() as u64);
+    for (ep, row) in rows {
+        put_varint(&mut out, u64::from(*ep));
+        super::scrollback::encode_row_data(row, &mut out);
+    }
+    out
+}
+
+/// Decoded `DN_HISTORY` slice payload: `(start_row, keyframe_epoch, rows)`.
+pub type HistorySlice = (u32, u32, Vec<(u32, super::layers::RowData)>);
+
+/// Decode a `DN_HISTORY` slice response produced by `encode_history_slice`.
+pub fn decode_history_slice(src: &[u8]) -> Result<HistorySlice> {
+    if src.len() < 9 {
+        return Err(Error::Corrupt);
+    }
+    let start_row = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+    let epoch = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
+    let (cnt, mut off) = get_varint(&src[8..]).ok_or(Error::Corrupt)?;
+    off += 8;
+    let cnt = usize::try_from(cnt).map_err(|_| Error::Corrupt)?;
+    let mut rows = Vec::with_capacity(cnt);
+    for _ in 0..cnt {
+        let (ep, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
+        off += n;
+        let (row, n) = super::scrollback::decode_row_data(&src[off..])?;
+        off += n;
+        rows.push((ep as u32, row));
+    }
+    Ok((start_row, epoch, rows))
+}

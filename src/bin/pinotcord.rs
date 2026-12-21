@@ -2,15 +2,15 @@
 //!
 //! Subcommands:
 //!   pinotcord                        Record current shell immediately (zero-arg)
-//!   pinotcord record [-o FILE] [-s SOCK] [--codec stored|zstd] -- CMD...
-//!   pinotcord attach <sock> [--readonly]
+//!   pinotcord record [-o FILE] [-s SOCK] [--web ADDR:PORT] [--codec stored|zstd] -- CMD...
+//!   pinotcord attach <sock> [--readonly] [--headless]
 //!   pinotcord control <sock> resize <rows> <cols> | signal <num> | seek <beat> | live
 //!   pinotcord inspect <file.pinot>
-//!   pinotcord export <file.pinot> --html OUT | --binary OUT
+//!   pinotcord export <file.pinot> --html OUT | --mp4 OUT | --binary OUT
 //!   pinotcord web-keys
 
 #[cfg(unix)]
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
@@ -18,15 +18,19 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use th::pinot::archive::PinotArchive;
 #[cfg(unix)]
-use th::pinot::export::{export_html, pack_binary_bundle, unpack_binary_bundle};
+use th::pinot::attach::run_attach;
 #[cfg(unix)]
-use th::pinot::holder::{run_holder, HolderConfig};
+use th::pinot::export::{export_html, export_mp4, pack_binary_bundle, unpack_binary_bundle};
+#[cfg(unix)]
+use th::pinot::holder::{run_holder, HolderConfig, HolderReady};
 #[cfg(unix)]
 use th::pinot::pty_unix::terminal_size;
 #[cfg(unix)]
+use th::pinot::search_pinot::{cat_archive, search_archive};
+#[cfg(unix)]
 use th::pinot::web_http::WebKeys;
 #[cfg(unix)]
-use th::pinot::wire::{caps, decode_handshake, encode_handshake, WireFrame};
+use th::pinot::wire::{caps, encode_handshake, WireFrame};
 #[cfg(unix)]
 use th::pinot::{Codec, Tick};
 
@@ -39,21 +43,16 @@ fn main() {
 #[cfg(unix)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Auto-launch embedded PINBIN01 archive when renamed/exported as standalone binary.
-    if args.is_empty() {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Ok(bytes) = std::fs::read(exe) {
-                if let Some(packed) = unpack_binary_bundle(&bytes) {
-                    if let Ok(arch) = PinotArchive::decode(packed) {
-                        println!(
-                            "PINBIN01 embedded recording: {}x{}, {} blocks, {} beats",
-                            arch.initial_cols,
-                            arch.initial_rows,
-                            arch.blocks.len(),
-                            arch.total_beats
-                        );
-                        return;
-                    }
+    // Auto-launch embedded PINBIN01 archive when exported as a standalone binary.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(bytes) = std::fs::read(exe) {
+            if let Some(packed) = unpack_binary_bundle(&bytes) {
+                if let Ok(arch) = PinotArchive::decode(packed) {
+                    let code = run_embedded(&arch, &args).unwrap_or_else(|e| {
+                        eprintln!("pinotcord: {e}");
+                        1
+                    });
+                    std::process::exit(code);
                 }
             }
         }
@@ -63,6 +62,25 @@ fn main() {
         1
     });
     std::process::exit(code);
+}
+
+#[cfg(unix)]
+fn run_embedded(arch: &PinotArchive, args: &[String]) -> Result<i32, String> {
+    if args.len() >= 2 && args[0] == "--search" {
+        let hits = search_archive(arch, &args[1]).map_err(|e| format!("search error: {e:?}"))?;
+        for h in hits {
+            println!("[{}:{}] {}", h.source, h.beat_or_row, h.line);
+        }
+        return Ok(0);
+    }
+    if args.iter().any(|a| a == "--cat") {
+        let text = cat_archive(arch).map_err(|e| format!("cat error: {e:?}"))?;
+        print!("{text}");
+        return Ok(0);
+    }
+    let text = cat_archive(arch).map_err(|e| format!("playback error: {e:?}"))?;
+    print!("{text}");
+    Ok(0)
 }
 
 #[cfg(unix)]
@@ -95,6 +113,7 @@ fn run(args: &[String]) -> Result<i32, String> {
 fn cmd_record(args: &[String]) -> Result<i32, String> {
     let mut out_path: Option<PathBuf> = None;
     let mut socket_path: Option<PathBuf> = None;
+    let mut web_bind: Option<String> = None;
     let mut codec = Codec::Zstd;
     let mut i = 0;
     while i < args.len() {
@@ -105,6 +124,10 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
             }
             "-s" | "--socket" if i + 1 < args.len() => {
                 socket_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--web" if i + 1 < args.len() => {
+                web_bind = Some(args[i + 1].clone());
                 i += 2;
             }
             "--codec" if i + 1 < args.len() => {
@@ -128,14 +151,27 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
         vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
     };
     let (rows, cols) = terminal_size();
+    let (tx, rx) = std::sync::mpsc::channel::<HolderReady>();
     let cfg = HolderConfig {
         command,
         rows,
         cols,
         socket_path,
         out_path: out_path.clone(),
+        web_bind: web_bind.clone(),
+        ready_notify: web_bind.as_ref().map(|_| tx),
         codec,
     };
+    if web_bind.is_some() {
+        std::thread::spawn(move || {
+            if let Ok(ready) = rx.recv() {
+                if let (Some(addr), Some(keys)) = (ready.web_addr, ready.web_keys) {
+                    eprintln!("pinotcord web control: http://{addr}/?key={}", keys.control_key);
+                    eprintln!("pinotcord web watch:   http://{addr}/?key={}", keys.watch_key);
+                }
+            }
+        });
+    }
     let (code, rec) = run_holder(&cfg, ()).map_err(|e| e.to_string())?;
     if let Some(path) = out_path {
         let archive = rec.finish();
@@ -149,30 +185,8 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
 fn cmd_attach(args: &[String]) -> Result<i32, String> {
     let sock = args.first().ok_or("attach requires <socket>")?;
     let readonly = args.iter().any(|a| a == "--readonly");
-    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
-    let cb = if readonly {
-        caps::WANT_SUBBEAT
-    } else {
-        caps::ROLE_CONTROL | caps::WANT_SUBBEAT | caps::WANT_MOUSE_OVERLAY
-    };
-    stream.write_all(&encode_handshake(cb)).map_err(|e| e.to_string())?;
-    let mut rx = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        rx.extend_from_slice(&buf[..n]);
-        while let Ok(Some((frame, used))) = WireFrame::decode(&rx) {
-            rx.drain(..used);
-            if let WireFrame::Event(th::pinot::wire::DnEvent::ChildExit(c)) = frame {
-                return Ok(c);
-            }
-        }
-    }
-    let _ = decode_handshake(&[]);
-    Ok(0)
+    let headless = args.iter().any(|a| a == "--headless");
+    run_attach(sock, readonly, headless)
 }
 
 #[cfg(unix)]
@@ -212,8 +226,14 @@ fn cmd_inspect(args: &[String]) -> Result<i32, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let arch = PinotArchive::decode(&bytes).map_err(|e| format!("decode error: {e:?}"))?;
     println!(
-        "PINOT001 v1 codec={:?} size={}x{} blocks={} total_beats={} bytes={}",
-        arch.codec, arch.initial_cols, arch.initial_rows, arch.blocks.len(), arch.total_beats, bytes.len()
+        "PINOT001 v1 codec={:?} size={}x{} blocks={} total_beats={} scrollback_rows={} bytes={}",
+        arch.codec,
+        arch.initial_cols,
+        arch.initial_rows,
+        arch.blocks.len(),
+        arch.total_beats,
+        arch.scrollback.scoped_primary_len(),
+        bytes.len()
     );
     Ok(0)
 }
@@ -221,7 +241,7 @@ fn cmd_inspect(args: &[String]) -> Result<i32, String> {
 #[cfg(unix)]
 fn cmd_export(args: &[String]) -> Result<i32, String> {
     if args.len() < 3 {
-        return Err("usage: pinotcord export <file.pinot> --html <out> | --binary <out>".into());
+        return Err("usage: pinotcord export <file.pinot> --html <out> | --mp4 <out> | --binary <out>".into());
     }
     let raw = std::fs::read(&args[0]).map_err(|e| e.to_string())?;
     let arch = PinotArchive::decode(&raw).map_err(|e| format!("decode error: {e:?}"))?;
@@ -229,6 +249,10 @@ fn cmd_export(args: &[String]) -> Result<i32, String> {
         "--html" => {
             let html = export_html(&arch, &args[0]).map_err(|e| format!("export error: {e:?}"))?;
             std::fs::write(&args[2], html).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        "--mp4" => {
+            export_mp4(&arch, std::path::Path::new(&args[2]))?;
             Ok(0)
         }
         "--binary" => {

@@ -105,7 +105,7 @@ pub struct BeatRecord {
     pub flags: u8,
     pub flags2: u8,
     pub cursor: Option<(u16, u16, u8)>,
-    pub scroll: Option<ScrollSlice>,
+    pub scrolls: Vec<ScrollSlice>,
     pub extra: Option<ExtraMeta>,
     pub glyphs: Option<GlyphSnapshot>,
     /// Intra-epoch glyph additions for non-keyframe beats.
@@ -135,7 +135,7 @@ impl BeatRecord {
 
     pub fn encode(&self, out: &mut Vec<u8>) {
         let mut f = self.flags & 0x0f;
-        if self.scroll.is_some() { f |= flags::HAS_SCROLL; }
+        if !self.scrolls.is_empty() { f |= flags::HAS_SCROLL; }
         if self.cursor.is_some() { f |= flags::HAS_CURSOR; }
         if !self.mouse.is_empty() { f |= flags::HAS_MOUSE; }
         if !self.subbeats.is_empty() { f |= flags::HAS_SUBBEAT; }
@@ -151,8 +151,11 @@ impl BeatRecord {
             out.extend_from_slice(&c.to_le_bytes());
             out.push(cf);
         }
-        if let Some(s) = &self.scroll {
-            s.encode(out);
+        if !self.scrolls.is_empty() {
+            put_varint(out, self.scrolls.len() as u64);
+            for s in &self.scrolls {
+                s.encode(out);
+            }
         }
         if let Some(e) = &self.extra {
             e.encode(out);
@@ -210,13 +213,16 @@ impl BeatRecord {
         } else {
             None
         };
-        let scroll = if f & flags::HAS_SCROLL != 0 {
-            let (s, n) = ScrollSlice::decode(&src[off..]).ok_or(Error::Corrupt)?;
+        let mut scrolls = Vec::new();
+        if f & flags::HAS_SCROLL != 0 {
+            let (scnt, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
             off += n;
-            Some(s)
-        } else {
-            None
-        };
+            for _ in 0..usize::try_from(scnt).map_err(|_| Error::Corrupt)? {
+                let (s, n) = ScrollSlice::decode(&src[off..]).ok_or(Error::Corrupt)?;
+                off += n;
+                scrolls.push(s);
+            }
+        }
         let extra = if f2 & flags2::HAS_EXTRA != 0 {
             let (e, n) = ExtraMeta::decode(&src[off..]).ok_or(Error::Corrupt)?;
             off += n;
@@ -306,7 +312,7 @@ impl BeatRecord {
                 flags: f,
                 flags2: f2,
                 cursor,
-                scroll,
+                scrolls,
                 extra,
                 glyphs,
                 glyph_adds,

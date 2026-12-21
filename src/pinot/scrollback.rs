@@ -2,8 +2,10 @@
 //! Hybrid-Composer `footer_rows = N` automatic detection, `AppBoundary`
 //! `inherited_rows`, and `scroll_up` footer slide-out view composition.
 
-use super::layers::{RowData, Screen};
+use super::layers::{RowData, Screen, NUM_LAYERS};
+use super::rle::{apply_plane_xor, encode_plane_xor};
 use super::{get_varint, put_varint, ScrollKind};
+use crate::{Error, Result};
 
 /// One scroll event recorded with its beat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +19,10 @@ pub struct ScrollSlice {
     pub evict_offset: u64,
     pub keyframe_epoch: u32,
     pub wrap_mask: Vec<u8>,
+    /// Optional planar XOR patch restoring `b_prev` rows overwritten in the same
+    /// beat prior to scrolling (so `PRIMARY_HISTORY` keeps printed lines while
+    /// backward `Unshift` recovers `b_prev` bit-for-bit).
+    pub unshift_patch: Vec<u8>,
 }
 
 impl ScrollSlice {
@@ -29,6 +35,8 @@ impl ScrollSlice {
         put_varint(out, u64::from(self.keyframe_epoch));
         put_varint(out, self.wrap_mask.len() as u64);
         out.extend_from_slice(&self.wrap_mask);
+        put_varint(out, self.unshift_patch.len() as u64);
+        out.extend_from_slice(&self.unshift_patch);
     }
 
     pub fn decode(src: &[u8]) -> Option<(Self, usize)> {
@@ -52,6 +60,14 @@ impl ScrollSlice {
         }
         let wrap_mask = src[off..off + wlen].to_vec();
         off += wlen;
+        let (plen, n) = get_varint(&src[off..])?;
+        off += n;
+        let plen = usize::try_from(plen).ok()?;
+        if off + plen > src.len() {
+            return None;
+        }
+        let unshift_patch = src[off..off + plen].to_vec();
+        off += plen;
         Some((
             Self {
                 top,
@@ -61,6 +77,7 @@ impl ScrollSlice {
                 evict_offset,
                 keyframe_epoch: epoch as u32,
                 wrap_mask,
+                unshift_patch,
             },
             off,
         ))
@@ -73,6 +90,115 @@ pub struct EvictedBatch {
     pub kind: ScrollKind,
     pub keyframe_epoch: u32,
     pub rows: Vec<RowData>,
+}
+
+/// Encode a single `RowData` compactly with Section 4.3 planar RLE per active layer.
+pub fn encode_row_data(row: &RowData, out: &mut Vec<u8>) {
+    out.extend_from_slice(&row.cols.to_le_bytes());
+    let mut flags = u8::from(row.wrapped);
+    let mut lmask = 0u8;
+    let mut plane_max = [0usize; NUM_LAYERS];
+    for (l, vals) in row.layers.iter().enumerate() {
+        if let Some(&mv) = vals.iter().max() {
+            if mv != 0 {
+                lmask |= 1 << l;
+                plane_max[l] = ((32 - mv.leading_zeros()) as usize).div_ceil(8);
+            }
+        }
+    }
+    flags |= lmask << 1;
+    out.push(flags);
+    let cols = usize::from(row.cols);
+    let mut plane_buf = Vec::new();
+    for (l, &pcount) in plane_max.iter().enumerate() {
+        if (lmask & (1 << l)) == 0 {
+            continue;
+        }
+        out.push(pcount as u8);
+        for p in 0..pcount {
+            plane_buf.clear();
+            plane_buf.resize(cols, 0);
+            for (c, &v) in row.layers[l].iter().take(cols).enumerate() {
+                plane_buf[c] = ((v >> (p * 8)) & 0xff) as u8;
+            }
+            let mut enc = Vec::new();
+            encode_plane_xor(&plane_buf, &mut enc);
+            put_varint(out, enc.len() as u64);
+            out.extend_from_slice(&enc);
+        }
+    }
+}
+
+/// Decode a single `RowData` encoded by `encode_row_data`.
+pub fn decode_row_data(src: &[u8]) -> Result<(RowData, usize)> {
+    if src.len() < 3 {
+        return Err(Error::Corrupt);
+    }
+    let cols = u16::from_le_bytes([src[0], src[1]]);
+    let flags = src[2];
+    let wrapped = (flags & 1) != 0;
+    let lmask = (flags >> 1) & 0x3f;
+    let mut off = 3usize;
+    let mut layers: [Vec<u32>; NUM_LAYERS] = std::array::from_fn(|_| Vec::new());
+    let ncols = usize::from(cols);
+    let mut plane_buf = Vec::new();
+    for (l, slot) in layers.iter_mut().enumerate() {
+        if (lmask & (1 << l)) == 0 {
+            continue;
+        }
+        let pcount = *src.get(off).ok_or(Error::Corrupt)? as usize;
+        off += 1;
+        if pcount > 4 {
+            return Err(Error::Corrupt);
+        }
+        let mut vals = vec![0u32; ncols];
+        for p in 0..pcount {
+            let (elen, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
+            off += n;
+            let elen = usize::try_from(elen).map_err(|_| Error::Corrupt)?;
+            if off + elen > src.len() {
+                return Err(Error::Corrupt);
+            }
+            plane_buf.clear();
+            plane_buf.resize(ncols, 0);
+            apply_plane_xor(&mut plane_buf, &src[off..off + elen])?;
+            off += elen;
+            for (c, &b) in plane_buf.iter().enumerate() {
+                vals[c] |= u32::from(b) << (p * 8);
+            }
+        }
+        *slot = vals;
+    }
+    Ok((RowData { cols, layers, wrapped }, off))
+}
+
+/// Encode a `Vec<RowData>` patch (used for `ScrollSlice::unshift_patch`).
+pub fn encode_rows_patch(rows: &[RowData]) -> Vec<u8> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    put_varint(&mut out, rows.len() as u64);
+    for r in rows {
+        encode_row_data(r, &mut out);
+    }
+    out
+}
+
+/// Decode a `Vec<RowData>` patch produced by `encode_rows_patch`.
+pub fn decode_rows_patch(src: &[u8]) -> Result<Vec<RowData>> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (cnt, mut off) = get_varint(src).ok_or(Error::Corrupt)?;
+    let cnt = usize::try_from(cnt).map_err(|_| Error::Corrupt)?;
+    let mut rows = Vec::with_capacity(cnt);
+    for _ in 0..cnt {
+        let (r, n) = decode_row_data(&src[off..])?;
+        off += n;
+        rows.push(r);
+    }
+    Ok(rows)
 }
 
 /// Indexed store for `PRIMARY_HISTORY` and `REGION_EVICT` rows.
@@ -117,6 +243,56 @@ impl ScrollbackStream {
         let end = before_row.min(scoped.len());
         let start = end.saturating_sub(count);
         &scoped[start..end]
+    }
+
+    /// Serialize the full `ScrollbackStream` for `PINOT001`'s `PNSB` section.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.inherited_rows.to_le_bytes());
+        put_varint(&mut out, self.batches.len() as u64);
+        for batch in &self.batches {
+            out.push(batch.kind as u8);
+            put_varint(&mut out, u64::from(batch.keyframe_epoch));
+            put_varint(&mut out, batch.rows.len() as u64);
+            for row in &batch.rows {
+                encode_row_data(row, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Deserialize a `PNSB` section back into `ScrollbackStream` (rebuilding `primary_rows`).
+    pub fn decode(src: &[u8]) -> Result<Self> {
+        if src.len() < 3 {
+            return Err(Error::Corrupt);
+        }
+        let inherited_rows = u16::from_le_bytes([src[0], src[1]]);
+        let (bcnt, mut off) = get_varint(&src[2..]).ok_or(Error::Corrupt)?;
+        off += 2;
+        let bcnt = usize::try_from(bcnt).map_err(|_| Error::Corrupt)?;
+        let mut stream = Self {
+            batches: Vec::with_capacity(bcnt),
+            primary_rows: Vec::new(),
+            inherited_rows,
+        };
+        for _ in 0..bcnt {
+            let kind = ScrollKind::from_u8(*src.get(off).ok_or(Error::Corrupt)?)
+                .ok_or(Error::Corrupt)?;
+            off += 1;
+            let (epoch, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
+            off += n;
+            let (rcnt, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
+            off += n;
+            let rcnt = usize::try_from(rcnt).map_err(|_| Error::Corrupt)?;
+            let mut rows = Vec::with_capacity(rcnt);
+            for _ in 0..rcnt {
+                let (row, n) = decode_row_data(&src[off..])?;
+                off += n;
+                rows.push(row);
+            }
+            stream.push_batch(kind, epoch as u32, rows);
+        }
+        Ok(stream)
     }
 }
 

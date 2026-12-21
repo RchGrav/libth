@@ -216,6 +216,43 @@ impl GlyphTable {
         }
     }
 
+    /// True iff `next_id >= 128` AND compacting on a Full Keyframe would
+    /// actually evict at least one off-screen glyph (preventing perpetual 1s
+    /// Full-Keyframe cliffs when `>= 33` non-ASCII glyphs remain live).
+    pub fn has_evictable_above_senior(&self, screens: &[Screen; 2]) -> bool {
+        if self.next_id() < GLYPH_SENIOR_END {
+            return false;
+        }
+        let count = self.entries.len();
+        let mut live = vec![false; count];
+        let mut live_count = 0usize;
+        for screen in screens {
+            if screen.layers[L_GLYPH].planes.is_empty() {
+                continue;
+            }
+            for cell in 0..screen.cells() {
+                let id = screen.layers[L_GLYPH].get(cell);
+                if id >= GLYPH_FIRST_NON_ASCII {
+                    let idx = (id - GLYPH_FIRST_NON_ASCII) as usize;
+                    if idx < count && !live[idx] {
+                        live[idx] = true;
+                        live_count += 1;
+                    }
+                }
+            }
+        }
+        if live_count >= count {
+            return false;
+        }
+        let senior_cap = (GLYPH_SENIOR_END - GLYPH_FIRST_NON_ASCII) as usize;
+        let spare = senior_cap.saturating_sub(live_count);
+        let offscreen_hot = (0..count)
+            .filter(|&i| !live[i] && (self.entries[i].freq >> 1) >= HOT_MIN_FREQ)
+            .count();
+        let kept = live_count + offscreen_hot.min(spare);
+        kept < count
+    }
+
     /// Full-Keyframe compaction (Section 3.2):
     /// 1. Age all `freq >>= 1`, count live presence across `screens[0..2]`.
     /// 2. Evict absent zero-freq glyphs; when `next_id >= 128`, aggressively

@@ -234,7 +234,9 @@ impl Screen {
         }
         let span = b - t + 1;
         let abs_k = (k.unsigned_abs() as usize).min(span);
-        if k > 0 {
+        if abs_k >= span {
+            self.wraps[t..=b].fill(false);
+        } else if k > 0 {
             self.wraps.copy_within(t + abs_k..=b, t);
             self.wraps[b + 1 - abs_k..=b].fill(false);
         } else {

@@ -35,6 +35,11 @@ function thTimeline(root,head,go) {
 }
 
 function thSegments(root,bytes) {
+    const pinotEl=root.querySelector('[data-pinot-archive]');
+    if (pinotEl && typeof thPinotRecording==='function') {
+        const rec=new (thPinotRecording(fzstd.decompress))(bytes(pinotEl.textContent));
+        return ()=>({rec});
+    }
     const Recording=thRecording(fzstd.decompress), cache=new Map();
     return idx=>{
         if (!cache.has(idx)) {
@@ -56,7 +61,11 @@ function thSegments(root,bytes) {
         '"Liberation Mono", "Noto Sans Mono", "Symbols Nerd Font Mono", "Noto Sans Symbols 2", ' +
         '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", monospace';
 function thColors(palette) {
-    return (value, def) => value > 0 && value <= 256 ? palette()[value - 1] : def;
+    return (value, def) => {
+        if (value > 0 && value <= 256) return palette()[value - 1];
+        if (value > 256) return '#' + ((value - 256) & 0xffffff).toString(16).padStart(6, '0');
+        return def;
+    };
 }
 // Four zero-size markers sample the actual CSS perspective transform. Invert
 // the two linear equations of its homography for drags, wheel and searches.

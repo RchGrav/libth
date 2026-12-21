@@ -1,29 +1,31 @@
-//! Event-driven `pinotcord` PTY holder loop (Section 8 & 9).
-//!
-//! - Zero polling when idle (`poll(..., timeout = -1)`).
-//! - Single one-shot `62.5 ms` beat-commit timer armed only after PTY output.
-//! - Unix domain socket + optional zero-Tokio HTTP/WS `--web` listener.
-//! - Enforces `ROLE_CONTROL` vs `ROLE_WATCH`, handles independent viewer TiVo
-//!   seek/live states, non-blocking 64 KiB `POLLOUT` input ring, and zero-RTT
-//!   local VT query replies sent directly to the PTY ring (zero duplicate CPRs).
+//! Pure-logic `HolderCore`, `HolderConfig`, and `ClientOutcome` for `pinotcord`
+//! (Unix domain socket + zero-Tokio `--web` `poll` loop lives in `holder_loop.rs`).
 
-use super::block::BeatRecord;
+pub use super::holder_loop::run_holder;
+
+use super::block::{flags, BeatRecord, ExtraMeta};
+use super::glyphs::GlyphTable;
 use super::hooks::HolderHooks;
 use super::input_encode::{encode_focus, encode_key, encode_paste, route_mouse, MouseRoute};
-use super::player::PinotPlayer;
+use super::layers::FrameState;
 use super::pty_ring::PtyInputRing;
-use super::pty_unix::{set_nonblocking, PtyChild};
 use super::recorder::PinotRecorder;
+use super::rle::encode_full_keyframe;
 use super::vt::PinotVt;
-use super::wire::{
-    caps, decode_handshake, DnEvent, ExportFormat, Welcome, WireFrame,
-};
-use super::{Codec, BEAT_NS};
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use super::web_http::WebKeys;
+use super::wire::{caps, encode_history_slice, ExportFormat, Welcome, WireFrame};
+use super::{Codec, RecordMode};
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::sync::mpsc::Sender;
+use std::time::Instant;
+
+/// Startup readiness notice (used by tests & CLI `--web` banner).
+#[derive(Clone, Debug)]
+pub struct HolderReady {
+    pub web_addr: Option<SocketAddr>,
+    pub web_keys: Option<WebKeys>,
+}
 
 /// Holder configuration.
 #[derive(Clone, Debug)]
@@ -33,7 +35,24 @@ pub struct HolderConfig {
     pub cols: u16,
     pub socket_path: Option<PathBuf>,
     pub out_path: Option<PathBuf>,
+    pub web_bind: Option<String>,
+    pub ready_notify: Option<Sender<HolderReady>>,
     pub codec: Codec,
+}
+
+impl Default for HolderConfig {
+    fn default() -> Self {
+        Self {
+            command: vec!["/bin/sh".into()],
+            rows: 24,
+            cols: 80,
+            socket_path: None,
+            out_path: None,
+            web_bind: None,
+            ready_notify: None,
+            codec: Codec::Zstd,
+        }
+    }
 }
 
 /// Pure-logic session core shared by the live Unix holder and unit tests.
@@ -60,8 +79,6 @@ impl<H: HolderHooks> HolderCore<H> {
         }
     }
 
-    /// Feed PTY output bytes: run `HolderHooks::filter_pty_output`, parse VT
-    /// into `b_curr`, queue zero-RTT local query replies directly into `input_ring`.
     pub fn on_pty_output(&mut self, raw: &[u8]) -> Option<u16> {
         let filtered = self.hooks.filter_pty_output(raw);
         let bytes = filtered.as_deref().unwrap_or(raw);
@@ -77,7 +94,6 @@ impl<H: HolderHooks> HolderCore<H> {
         bp
     }
 
-    /// Build a `DN_WELCOME` snapshot from current terminal state.
     pub fn welcome(&self) -> Welcome {
         Welcome {
             rows: self.rec.b_curr.rows(),
@@ -89,8 +105,6 @@ impl<H: HolderHooks> HolderCore<H> {
         }
     }
 
-    /// Handle one decoded `PNSTRM01` frame from a client with `client_caps`.
-    /// Returns `(out_of_band_signal, local_scroll_delta, backpressure, export_req)`.
     pub fn handle_client_frame(
         &mut self,
         client_caps: u8,
@@ -126,7 +140,6 @@ impl<H: HolderHooks> HolderCore<H> {
                 *client_scroll_up = 0;
             }
             WireFrame::UpMouse(ev) => {
-                // Always capture for Section 6 Corridor-Bézier recording.
                 self.rec.push_mouse(ev);
                 self.beat_dirty = true;
                 match route_mouse(
@@ -184,6 +197,72 @@ impl<H: HolderHooks> HolderCore<H> {
         out
     }
 
+    /// Build a canonical `BeatRecord` Full Keyframe encoding `frame` for `DN_FRAME`.
+    pub fn build_frame_keyframe_bytes(
+        frame: &FrameState,
+        glyphs: &GlyphTable,
+        footer_rows: u16,
+        mouse_mode: u8,
+    ) -> Vec<u8> {
+        let mode = if frame.active != 0 {
+            RecordMode::FixedFrame
+        } else if footer_rows > 0 {
+            RecordMode::HybridComposer
+        } else {
+            RecordMode::ScrollbackSplit
+        };
+        let rec = BeatRecord {
+            beat_in_block: 0,
+            flags: flags::KEYFRAME | ((mode as u8) << flags::MODE_SHIFT),
+            flags2: 0,
+            cursor: Some((frame.cursor_row, frame.cursor_col, frame.cursor_flags)),
+            scrolls: Vec::new(),
+            extra: Some(ExtraMeta {
+                mouse_mode: Some(mouse_mode),
+                footer_rows: Some(footer_rows),
+                inherited_rows: None,
+                rows: Some(frame.rows()),
+                cols: Some(frame.cols()),
+                active_screen: Some(frame.active),
+            }),
+            glyphs: Some(glyphs.snapshot()),
+            glyph_adds: Vec::new(),
+            payload: encode_full_keyframe(frame),
+            anchor_prev_payload: Vec::new(),
+            subbeats: Vec::new(),
+            mouse: Vec::new(),
+        };
+        let mut enc = Vec::new();
+        rec.encode(&mut enc);
+        enc
+    }
+
+    /// Bootstrap frames sent on mid-session attach: `DN_WELCOME`, `DN_DICT`, Keyframe `DN_FRAME`.
+    pub fn bootstrap_frames(&self) -> [WireFrame; 3] {
+        let mut dict_bytes = Vec::new();
+        self.rec.glyphs.snapshot().encode(&mut dict_bytes);
+        let frame_bytes = Self::build_frame_keyframe_bytes(
+            &self.rec.b_curr,
+            &self.rec.glyphs,
+            self.rec.footer_rows,
+            self.rec.mouse_mode,
+        );
+        [
+            WireFrame::Welcome(self.welcome()),
+            WireFrame::Dict(dict_bytes),
+            WireFrame::Frame(frame_bytes),
+        ]
+    }
+
+    /// Build a real `DN_HISTORY` frame for `CTRL_HISTORY`.
+    pub fn history_frame(&self, before_row: u32, count: u16) -> WireFrame {
+        let total = self.rec.scrollback.scoped_primary_len();
+        let end = if before_row == 0 { total } else { (before_row as usize).min(total) };
+        let rows = self.rec.scrollback.primary_slice(end, usize::from(count));
+        let start_row = end.saturating_sub(rows.len()) as u32;
+        WireFrame::History(encode_history_slice(start_row, self.rec.glyphs.epoch, rows))
+    }
+
     /// Commit the current beat if dirty and not held by `CSI ? 2026 h`.
     pub fn try_commit_beat(&mut self) -> Option<BeatRecord> {
         if !self.beat_dirty || self.vt.sync_held() {
@@ -207,230 +286,4 @@ pub struct ClientOutcome {
     pub export: Option<ExportFormat>,
     pub local_scroll: Option<usize>,
     pub backpressure: Option<u16>,
-}
-
-struct UnixClient {
-    stream: UnixStream,
-    rx: Vec<u8>,
-    tx: Vec<u8>,
-    client_caps: Option<u8>,
-    scroll_up: usize,
-    detached: bool,
-    closed: bool,
-}
-
-impl UnixClient {
-    fn queue_frame(&mut self, f: &WireFrame) {
-        self.tx.extend_from_slice(&f.encode());
-    }
-}
-
-/// Run the standalone event-driven Unix domain socket PTY holder until child exit.
-pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i32, PinotRecorder)> {
-    let child = PtyChild::spawn(&cfg.command, cfg.rows, cfg.cols)?;
-    let listener = if let Some(path) = &cfg.socket_path {
-        let _ = std::fs::remove_file(path);
-        let l = UnixListener::bind(path)?;
-        l.set_nonblocking(true)?;
-        Some(l)
-    } else {
-        None
-    };
-
-    let mut core = HolderCore::new(cfg.rows, cfg.cols, cfg.codec, hooks);
-    let mut clients: Vec<UnixClient> = Vec::new();
-    let mut beat_deadline: Option<Instant> = None;
-    let mut buf = [0u8; 8192];
-    let mut exit_code = 0i32;
-
-    loop {
-        if let Some(code) = child.try_wait() {
-            exit_code = code;
-            break;
-        }
-        // Build pollfd set: [0]=pty_master, [1]=optional listener, [2..]=clients.
-        let mut fds = Vec::with_capacity(2 + clients.len());
-        let mut pty_ev = libc::POLLIN;
-        if core.input_ring.needs_pollout() {
-            pty_ev |= libc::POLLOUT;
-        }
-        fds.push(libc::pollfd { fd: child.master, events: pty_ev, revents: 0 });
-        let listen_idx = listener.as_ref().map(|l| {
-            let idx = fds.len();
-            fds.push(libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            idx
-        });
-        let client_base = fds.len();
-        for c in &clients {
-            let mut ev = libc::POLLIN;
-            if !c.tx.is_empty() {
-                ev |= libc::POLLOUT;
-            }
-            fds.push(libc::pollfd { fd: c.stream.as_raw_fd(), events: ev, revents: 0 });
-        }
-
-        // Strict event-driven wait: timeout = -1 when idle!
-        let timeout_ms: libc::c_int = match beat_deadline {
-            Some(dl) => {
-                let rem = dl.saturating_duration_since(Instant::now());
-                rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
-            }
-            None => -1,
-        };
-        let pr = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-        if pr < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-
-        // Flush PTY master input ring if writable.
-        if (fds[0].revents & libc::POLLOUT) != 0 {
-            core.input_ring.flush_with(|chunk| child.write_nonblocking(chunk));
-        }
-
-        // Read PTY master output.
-        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            match child.read_nonblocking(&mut buf) {
-                Ok(None) => {
-                    exit_code = child.try_wait().unwrap_or(0);
-                    break;
-                }
-                Ok(Some(0)) => {}
-                Ok(Some(n)) => {
-                    if let Some(bp) = core.on_pty_output(&buf[..n]) {
-                        broadcast(&mut clients, &WireFrame::Event(DnEvent::InputBackpressure(bp)), false);
-                    }
-                    if core.vt.modes.pending_bell {
-                        core.vt.modes.pending_bell = false;
-                        broadcast(&mut clients, &WireFrame::Event(DnEvent::Bell), false);
-                    }
-                    if beat_deadline.is_none() {
-                        beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
-                    }
-                    // Immediately flush any zero-RTT local VT query replies.
-                    core.input_ring.flush_with(|chunk| child.write_nonblocking(chunk));
-                }
-                Err(_) => break,
-            }
-        }
-
-        // Accept new Unix socket clients.
-        if let Some(li) = listen_idx {
-            if (fds[li].revents & libc::POLLIN) != 0 {
-                if let Some(l) = &listener {
-                    while let Ok((stream, _)) = l.accept() {
-                        let _ = set_nonblocking(stream.as_raw_fd());
-                        clients.push(UnixClient {
-                            stream,
-                            rx: Vec::new(),
-                            tx: Vec::new(),
-                            client_caps: None,
-                            scroll_up: 0,
-                            detached: false,
-                            closed: false,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Service existing clients.
-        for (idx, c) in clients.iter_mut().enumerate() {
-            let rev = fds[client_base + idx].revents;
-            if (rev & libc::POLLOUT) != 0 && !c.tx.is_empty() {
-                match c.stream.write(&c.tx) {
-                    Ok(n) => { c.tx.drain(..n); }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => c.closed = true,
-                }
-            }
-            if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                match c.stream.read(&mut buf) {
-                    Ok(0) => c.closed = true,
-                    Ok(n) => c.rx.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => c.closed = true,
-                }
-                if c.client_caps.is_none() {
-                    match decode_handshake(&c.rx) {
-                        Ok(Some(cb)) => {
-                            c.rx.drain(..9);
-                            c.client_caps = Some(cb);
-                            c.queue_frame(&WireFrame::Welcome(core.welcome()));
-                        }
-                        Ok(None) => {}
-                        Err(_) => c.closed = true,
-                    }
-                }
-                if let Some(cb) = c.client_caps {
-                    while let Ok(Some((frame, used))) = WireFrame::decode(&c.rx) {
-                        c.rx.drain(..used);
-                        let res = core.handle_client_frame(cb, &mut c.scroll_up, frame);
-                        if let Some((r, cols, x, y)) = res.resize {
-                            child.resize(r, cols, x, y);
-                        }
-                        if let Some(sig) = res.signal {
-                            child.signal(i32::from(sig));
-                        }
-                        if let Some(tick) = res.seek {
-                            c.detached = true;
-                            let archive = core.rec.finish();
-                            let mut pl = PinotPlayer::new(archive, core.rec.scrollback.clone());
-                            if pl.seek_beat(tick >> 6).is_ok() {
-                                let kf = super::rle::encode_full_keyframe(&pl.frame);
-                                c.queue_frame(&WireFrame::Frame(kf));
-                            }
-                        }
-                        if res.live {
-                            c.detached = false;
-                            let kf = super::rle::encode_full_keyframe(&core.rec.b_curr);
-                            c.queue_frame(&WireFrame::Frame(kf));
-                        }
-                        if res.history.is_some() {
-                            c.queue_frame(&WireFrame::History(Vec::new()));
-                        }
-                        if let Some(fmt) = res.export {
-                            if let Some(path) = &cfg.out_path {
-                                let _ = fmt;
-                                c.queue_frame(&WireFrame::Event(DnEvent::ExportReady(path.display().to_string())));
-                            }
-                        }
-                        core.input_ring.flush_with(|chunk| child.write_nonblocking(chunk));
-                    }
-                }
-            }
-        }
-        clients.retain(|c| !c.closed);
-
-        // One-shot 62.5 ms beat commit.
-        if beat_deadline.is_some_and(|dl| Instant::now() >= dl) {
-            if let Some(rec) = core.try_commit_beat() {
-                let mut enc = Vec::new();
-                rec.encode(&mut enc);
-                broadcast(&mut clients, &WireFrame::Frame(enc), true);
-            }
-            beat_deadline = None;
-        }
-    }
-
-    // Flush final beat & notify attached viewers.
-    let _ = core.try_commit_beat();
-    core.hooks.on_child_exit(exit_code);
-    broadcast(&mut clients, &WireFrame::Event(DnEvent::ChildExit(exit_code)), false);
-    if let Some(path) = &cfg.socket_path {
-        let _ = std::fs::remove_file(path);
-    }
-    Ok((exit_code, core.rec))
-}
-
-fn broadcast(clients: &mut [UnixClient], frame: &WireFrame, skip_detached: bool) {
-    let encoded = frame.encode();
-    for c in clients {
-        if c.client_caps.is_some() && !(skip_detached && c.detached) {
-            c.tx.extend_from_slice(&encoded);
-        }
-    }
 }

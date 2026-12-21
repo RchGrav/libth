@@ -8,7 +8,10 @@ use super::glyphs::GlyphTable;
 use super::layers::{FrameState, RowData};
 use super::mouse::{MouseCoalescer, MouseEvent};
 use super::rle::{encode_frame_xor, encode_full_keyframe};
-use super::scrollback::{detect_cup_shift, extract_evicted, ScrollSlice, ScrollbackStream};
+use super::scrollback::{
+    detect_cup_shift, encode_rows_patch, extract_evicted, pack_wrap_mask, ScrollSlice,
+    ScrollbackStream,
+};
 use super::{Codec, RecordMode, ScrollKind, ANCHOR_INTERVAL, ANCHOR_PROMOTE_DEN, ANCHOR_PROMOTE_NUM, BLOCK_BEATS};
 
 /// Pending scroll event queued during a beat window before commit.
@@ -141,12 +144,33 @@ impl PinotRecorder {
     }
 
     /// Record a scroll of rows `top..=bot` by `k` (called after `b_curr` is updated or before shift).
+    /// Coalesces consecutive scrolls sharing `(top, bot, kind)` and direction `k.signum()`.
     pub fn record_scroll_from_curr(&mut self, top: u16, bot: u16, k: i32, kind: ScrollKind) {
         if k == 0 || top > bot || bot >= self.b_curr.rows() {
             return;
         }
         let (evicted, wrap_mask) = extract_evicted(self.b_curr.current(), top, bot, k);
         self.b_curr.current_mut().shift_rows(top, bot, k);
+        if let Some(last) = self.pending_scrolls.last_mut() {
+            if last.top == top
+                && last.bot == bot
+                && last.kind == kind
+                && last.k.signum() == (k as i16).signum()
+            {
+                let mut wraps: Vec<bool> = Vec::with_capacity(last.evicted.len() + evicted.len());
+                for r in &last.evicted {
+                    wraps.push(r.wrapped);
+                }
+                for r in &evicted {
+                    wraps.push(r.wrapped);
+                }
+                last.k = last.k.saturating_add(k as i16);
+                last.evicted.extend(evicted);
+                last.wrap_mask = pack_wrap_mask(&wraps);
+                self.mark_dirty_rows(top, bot);
+                return;
+            }
+        }
         self.pending_scrolls.push(PendingScroll {
             top,
             bot,
@@ -190,6 +214,7 @@ impl PinotRecorder {
         }
 
         // Section 4.2(c): automatic CUP shift detection when K_vt == 0 and no override.
+        let mut scrolls: Vec<ScrollSlice> = Vec::new();
         if self.pending_scrolls.is_empty()
             && self.b_curr.active == 0
             && self.footer_override.is_none()
@@ -204,44 +229,52 @@ impl PinotRecorder {
                 let bot = h.saturating_sub(1);
                 let (evicted, wrap_mask) = extract_evicted(&self.b_prev.screens[0], 0, bot, i32::from(k));
                 self.b_prev.screens[0].shift_rows(0, bot, i32::from(k));
-                self.pending_scrolls.push(PendingScroll {
+                let offset = self.scrollback.push_batch(ScrollKind::PrimaryHistory, self.glyphs.epoch, evicted);
+                scrolls.push(ScrollSlice {
                     top: 0,
                     bot,
                     k,
                     kind: ScrollKind::PrimaryHistory,
-                    evicted,
+                    evict_offset: offset,
+                    keyframe_epoch: self.glyphs.epoch,
                     wrap_mask,
+                    unshift_patch: Vec::new(),
                 });
             }
         } else if !self.pending_scrolls.is_empty() {
-            // Apply queued VT scrolls onto b_prev before XOR diffing.
-            for sc in &self.pending_scrolls {
-                let s = usize::from(self.b_prev.active & 1);
+            let pending = std::mem::take(&mut self.pending_scrolls);
+            let s = usize::from(self.b_prev.active & 1);
+            for sc in pending {
+                // Capture true pre-scroll b_prev edge rows if any pre-scroll write mutated them
+                // in the same beat, so PRIMARY_HISTORY keeps printed lines while backward Unshift
+                // restores b_prev bit-for-bit.
+                let (prev_edge, _) = extract_evicted(&self.b_prev.screens[s], sc.top, sc.bot, i32::from(sc.k));
+                let count = prev_edge.len();
+                let mut patch_rows = Vec::new();
+                if prev_edge != sc.evicted.iter().take(count).cloned().collect::<Vec<_>>() {
+                    patch_rows = prev_edge;
+                }
+                let unshift_patch = encode_rows_patch(&patch_rows);
                 self.b_prev.screens[s].shift_rows(sc.top, sc.bot, i32::from(sc.k));
+                let offset = self.scrollback.push_batch(sc.kind, self.glyphs.epoch, sc.evicted);
+                scrolls.push(ScrollSlice {
+                    top: sc.top,
+                    bot: sc.bot,
+                    k: sc.k,
+                    kind: sc.kind,
+                    evict_offset: offset,
+                    keyframe_epoch: self.glyphs.epoch,
+                    wrap_mask: sc.wrap_mask,
+                    unshift_patch,
+                });
             }
         }
-
-        let scroll_slice = if let Some(sc) = self.pending_scrolls.pop() {
-            self.pending_scrolls.clear();
-            let offset = self.scrollback.push_batch(sc.kind, self.glyphs.epoch, sc.evicted);
-            Some(ScrollSlice {
-                top: sc.top,
-                bot: sc.bot,
-                k: sc.k,
-                kind: sc.kind,
-                evict_offset: offset,
-                keyframe_epoch: self.glyphs.epoch,
-                wrap_mask: sc.wrap_mask,
-            })
-        } else {
-            None
-        };
 
         let force_kf = !self.committed_any
             || self.pending_resize_barrier
             || self.pending_alt_barrier;
         let is_anchor_beat = beat > 0 && beat.is_multiple_of(u64::from(ANCHOR_INTERVAL));
-        let range = if force_kf || is_anchor_beat || scroll_slice.is_some() {
+        let range = if force_kf || is_anchor_beat || !scrolls.is_empty() {
             None
         } else {
             self.dirty_row_min.zip(self.dirty_row_max)
@@ -260,7 +293,7 @@ impl PinotRecorder {
         if !force_kf
             && !is_anchor_beat
             && delta_payload.is_empty()
-            && scroll_slice.is_none()
+            && scrolls.is_empty()
             && !cursor_moved
             && mouse_events.is_empty()
             && !mode_changed
@@ -292,7 +325,7 @@ impl PinotRecorder {
             let full_a = encode_full_keyframe(&self.b_curr);
             let promote = diff_ka.len().saturating_mul(ANCHOR_PROMOTE_DEN)
                 >= full_a.len().saturating_mul(ANCHOR_PROMOTE_NUM);
-            if promote || self.glyphs.next_id() >= super::glyphs::GLYPH_SENIOR_END {
+            if promote || self.glyphs.has_evictable_above_senior(&self.b_curr.screens) {
                 rec_flags |= flags::KEYFRAME;
                 let snap = self.glyphs.compact_on_keyframe(&mut self.b_curr.screens);
                 let p = encode_full_keyframe(&self.b_curr);
@@ -328,7 +361,7 @@ impl PinotRecorder {
             flags2: rec_flags2,
             cursor: (force_kf || cursor_moved)
                 .then_some((self.b_curr.cursor_row, self.b_curr.cursor_col, self.b_curr.cursor_flags)),
-            scroll: scroll_slice,
+            scrolls,
             extra,
             glyphs,
             glyph_adds,
@@ -373,7 +406,7 @@ impl PinotRecorder {
         }
     }
 
-    /// Seal all recorded blocks into a `PinotArchive`.
+    /// Seal all recorded blocks and `ScrollbackStream` into a `PinotArchive`.
     pub fn finish(&self) -> PinotArchive {
         let mut archive = PinotArchive::new(self.b_curr.rows(), self.b_curr.cols(), self.codec);
         archive.total_beats = self.beat.saturating_add(1);
@@ -381,6 +414,7 @@ impl PinotRecorder {
         if !self.cur_block.records.is_empty() {
             archive.blocks.push(self.cur_block.clone());
         }
+        archive.scrollback = self.scrollback.clone();
         archive
     }
 }

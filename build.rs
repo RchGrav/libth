@@ -37,7 +37,7 @@ fn bundle(name: &str, sources: &[&str]) {
 fn main() {
     #[cfg(feature = "player")]
     {
-        bundle("reader", &["mouse", "chunk", "reader", "history"]);
+        bundle("reader", &["mouse", "chunk", "reader", "pinot_reader", "history"]);
         bundle("filter", &["search_worker", "search"]);
         bundle(
             "core",

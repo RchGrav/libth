@@ -1,10 +1,10 @@
-//! Section 9 exports: self-contained `.html` (gated on `feature = "player"`),
-//! `.mp4` via `ffmpeg` pipe, and `--binary` standalone executable with
-//! `PINBIN01` trailer.
+//! Section 9 exports: real WebGL self-contained `.html` (gated on
+//! `feature = "player"`), real `.mp4` rasterization via `ffmpeg` pipe,
+//! and `--binary` standalone executable with `PINBIN01` trailer.
 
 use super::archive::PinotArchive;
 use super::MAGIC_BIN_TRAILER;
-#[cfg(not(feature = "player"))]
+#[cfg(not(all(feature = "player", not(target_arch = "wasm32"))))]
 use crate::Error;
 use crate::Result;
 
@@ -32,32 +32,48 @@ pub fn unpack_binary_bundle(bytes: &[u8]) -> Option<&[u8]> {
     Some(&bytes[end - len..end])
 }
 
-/// Export a self-contained HTML page (returns `Error::Unsupported` if `player` feature is off).
-#[cfg(not(feature = "player"))]
+/// Export a self-contained WebGL HTML page reusing `crates/libth`'s real player bundle.
+/// Returns `Error::Unsupported` when the `player` feature is disabled.
+#[cfg(not(all(feature = "player", not(target_arch = "wasm32"))))]
 pub fn export_html(_archive: &PinotArchive, _title: &str) -> Result<String> {
     Err(Error::Unsupported)
 }
 
-#[cfg(feature = "player")]
+#[cfg(all(feature = "player", not(target_arch = "wasm32")))]
 pub fn export_html(archive: &PinotArchive, title: &str) -> Result<String> {
+    use crate::rec::html::{write_markup, HtmlOptions, Theme};
+    use crate::rec::player_write_scripts as write_scripts;
+    use std::io::Write as _;
+
     let encoded = archive.encode()?;
     let b64 = super_b64(&encoded);
+    let theme_b64 = super_b64(&Theme::default().pack_bytes());
+    let dur_s = archive.total_beats as f64 / f64::from(super::BEAT_HZ);
     let escaped = title
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;");
-    Ok(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{escaped}</title></head>\
-<body><section data-pinot-title=\"{escaped}\" data-pinot-beats=\"{}\" \
-data-pinot-rows=\"{}\" data-pinot-cols=\"{}\" data-pinot-archive=\"{b64}\"></section>\
-<script>console.log('PINOT001 loaded:',document.querySelector('[data-pinot-archive]').dataset);</script>\
-</body></html>\n",
-        archive.total_beats, archive.initial_rows, archive.initial_cols
-    ))
+    let head_json = format!(
+        "{{\"theme\":\"{theme_b64}\",\"from\":0,\"to\":{dur_s:.4},\"widths\":[[0,{}]],\"format\":\"pinot001\"}}",
+        archive.initial_cols
+    );
+    let opts = HtmlOptions::default();
+    let mut out = Vec::new();
+    let _ = writeln!(out, "<!doctype html><html><head><meta charset=\"utf-8\"><title>{escaped}</title></head><body data-th-standalone>");
+    write_markup(&mut out, false, &opts)?;
+    let _ = writeln!(
+        out,
+        "<script type=\"application/json\" data-th-head>{head_json}</script>\n\
+<script type=\"text/plain\" data-pinot-archive=\"{}\" data-pinot-rows=\"{}\" data-pinot-cols=\"{}\" data-pinot-beats=\"{}\">{b64}</script>",
+        escaped, archive.initial_rows, archive.initial_cols, archive.total_beats
+    );
+    write_scripts(&mut out, &opts)?;
+    let _ = writeln!(out, "</body></html>");
+    String::from_utf8(out).map_err(|_| crate::Error::Io)
 }
 
-#[cfg(feature = "player")]
+#[cfg(all(feature = "player", not(target_arch = "wasm32")))]
 fn super_b64(src: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(src.len().div_ceil(3) * 4);
@@ -73,7 +89,7 @@ fn super_b64(src: &[u8]) -> String {
     out
 }
 
-/// Pipe raw RGB frames to `ffmpeg -c:v libx264 -movflags +faststart`.
+/// Pipe arguments for `ffmpeg -c:v libx264 -movflags +faststart`.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub fn export_mp4_command(out_path: &str, width: u32, height: u32, fps: u32) -> Vec<String> {
     vec![
@@ -88,4 +104,40 @@ pub fn export_mp4_command(out_path: &str, width: u32, height: u32, fps: u32) -> 
         "-pix_fmt".into(), "yuv420p".into(),
         out_path.into(),
     ]
+}
+
+/// Rasterize every beat in `archive` and pipe RGB24 frames into `ffmpeg`.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub fn export_mp4(archive: &PinotArchive, out_path: &std::path::Path) -> std::result::Result<(), String> {
+    use super::player::PinotPlayer;
+    use super::raster::{frame_pixel_size, rasterize_rgb24};
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let (w, h) = frame_pixel_size(archive.initial_rows, archive.initial_cols);
+    let args = export_mp4_command(&out_path.display().to_string(), w, h, super::BEAT_HZ);
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch ffmpeg (is ffmpeg installed?): {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
+
+    let mut player = PinotPlayer::from_archive(archive.clone());
+    for blk in &archive.blocks {
+        for rec in &blk.records {
+            player.apply_forward(rec).map_err(|e| format!("decode error: {e:?}"))?;
+            let (_, _, rgb) = rasterize_rgb24(&player.frame, &player.glyphs);
+            stdin.write_all(&rgb).map_err(|e| format!("ffmpeg pipe error: {e}"))?;
+        }
+    }
+    drop(stdin);
+    let out = child.wait_with_output().map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ffmpeg exited {}: {}", out.status, err.trim()));
+    }
+    Ok(())
 }

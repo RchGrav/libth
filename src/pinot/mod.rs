@@ -12,20 +12,29 @@ pub mod layers;
 pub mod mouse;
 pub mod player;
 pub mod pty_ring;
+pub mod raster;
 pub mod recorder;
+pub mod render_ansi;
 pub mod rle;
 pub mod scrollback;
+pub mod search_pinot;
 pub mod vt;
 pub mod vt_modes;
 mod vt_sgr;
 pub mod wire;
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
+pub mod attach;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod holder;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+mod holder_loop;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod pty_unix;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod web_http;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub mod web_server;
 
 /// Archive file header magic (`PINOT001`).
 pub const MAGIC_ARCHIVE: &[u8; 8] = b"PINOT001";
