@@ -335,3 +335,21 @@ fn pinot002_js_reader_round_trip() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[test]
+fn csi_ech_erases_cells_with_bce_without_moving_cursor() {
+    let mut rec = PinotRecorder::new(4, 16, Codec::Stored);
+    let mut vt = PinotVt::new(4, 16);
+    // Enter alt screen so SPATIAL_ARENA stores exact cell layers including BCE bg.
+    vt.feed(&mut rec, b"\x1b[?1049h\x1b[1;1HABCDEFGHIJ\x1b[1;3H\x1b[44m\x1b[4X");
+    rec.commit_beat(0).unwrap();
+    let grid = &rec.spatial_curr.grid;
+    let blue = encode_indexed(4);
+    assert_eq!(grid.get_cell(0, 1)[L_GLYPH], (b'B' - 0x1f) as u32);
+    for c in 2..6 {
+        assert_eq!(grid.get_cell(0, c)[L_GLYPH], 0, "col {c} should be erased");
+        assert_eq!(grid.get_cell(0, c)[L_BG], blue, "col {c} should carry BCE bg");
+    }
+    assert_eq!(grid.get_cell(0, 6)[L_GLYPH], (b'G' - 0x1f) as u32);
+    assert_eq!(rec.spatial_curr.cursor, CursorState::Spatial { row: 0, col: 2, flags: 1 });
+}

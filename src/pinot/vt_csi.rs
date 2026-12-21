@@ -152,6 +152,11 @@ impl Perform for Performer<'_> {
                     _ => {}
                 }
             }
+            (false, [], 'X') => {
+                let n = param_at(params, 0, 1);
+                let (r, c, cols) = (self.vt.cursor_row, self.vt.cursor_col, self.cols());
+                self.erase_row_range(r, c, c.saturating_add(n).min(cols));
+            }
             (false, [], 'S') => self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, i32::from(param_at(params, 0, 1))),
             (false, [], 'T') => self.scroll_region(self.vt.scroll_top, self.vt.scroll_bot, -i32::from(param_at(params, 0, 1))),
             (false, [], 'r') => {

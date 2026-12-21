@@ -228,7 +228,7 @@ fn decode_tagged_section(slice: &[u8], magic: &[u8; 4], dict: &[u8]) -> Result<V
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const PINOT_ZSTD_LEVEL: i32 = 3;
+const PINOT_ZSTD_LEVEL: i32 = 12;
 
 fn compress_section(raw: &[u8], codec: Codec, dict: &[u8]) -> Result<(Codec, Vec<u8>)> {
     match codec {
