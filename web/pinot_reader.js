@@ -502,7 +502,6 @@ const thPinotRecording = inflate => {
             const kfRec = blocks[kfPos].map.get(kfIn);
             this.unwindUndo(kfRec.kf ? kfRec.kf.uo : 0);
             this.applyRec(kfRec);
-            const kfGrid = { rows: this.grid.rows, cols: this.grid.cols, layers: this.grid.layers.map(ly => ly.map(p => new Uint8Array(p))) };
             const refs = [];
             for (let bp = kfPos; bp <= tPos; bp++) {
                 const blk = blocks[bp], base = blk.index * BLOCK_BEATS;
@@ -523,7 +522,7 @@ const thPinotRecording = inflate => {
                 this.unwindUndo(an.uo);
                 this.logicalHead = an.lh; this.tailBytes = an.tb;
                 this.spH = an.spH; this.spFl = an.spFl;
-                this.grid = kfGrid;
+                // Glyph additions leave the freshly decoded keyframe grid intact.
                 applySpatialXor(this.grid, an.diffKf);
             }
             for (let i = aIdx + 1; i < refs.length; i++) this.applyRec(refs[i][1]);

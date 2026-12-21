@@ -176,23 +176,24 @@ pub fn encode_spatial_xor(
             if !plane_differs(pa, pb, lo, hi) {
                 continue;
             }
-            xor_buf.clear();
-            xor_buf.resize(cells, 0);
-            if let Some(a) = pa {
-                let take = a.len().min(cells);
-                xor_buf[..take].copy_from_slice(&a[..take]);
-            }
-            if let Some(b) = pb {
-                let take = b.len().min(cells);
-                for (x, &bv) in xor_buf[..take].iter_mut().zip(&b[..take]) {
-                    *x ^= bv;
-                }
-            }
-            if xor_buf.iter().all(|&x| x == 0) {
-                continue;
-            }
             let mut enc = Vec::new();
-            encode_plane_xor(&xor_buf, &mut enc);
+            if let (None, Some(b)) = (pa, pb) {
+                // A snapshot has a zero baseline. Trailing zeros are implicit.
+                encode_plane_xor(&b[..b.len().min(cells)], &mut enc);
+            } else {
+                xor_buf.clear();
+                xor_buf.resize(cells, 0);
+                if let Some(a) = pa {
+                    let take = a.len().min(cells);
+                    xor_buf[..take].copy_from_slice(&a[..take]);
+                }
+                if let Some(b) = pb {
+                    for (x, &bv) in xor_buf.iter_mut().zip(b) {
+                        *x ^= bv;
+                    }
+                }
+                encode_plane_xor(&xor_buf, &mut enc);
+            }
             if !enc.is_empty() {
                 let bit = plane_bit(l, p);
                 mask |= bit;
@@ -292,6 +293,16 @@ pub fn detect_spatial_rotate(
     } else {
         None
     }
+
+/// Dense temporal XOR can destroy the repeated gradients in TrueColor frames.
+/// Only pay for a trial snapshot above two encoded bytes per cell. Allow
+/// some RLE growth for better matches across snapshots in the same block.
+pub(super) fn prefer_snapshot(grid: &Screen, delta: usize) -> bool {
+    use super::layers::{L_BG, L_FG};
+    grid.cells() >= 256
+        && delta / 2 >= grid.cells()
+        && (grid.plane(L_FG, 2).is_some() || grid.plane(L_BG, 2).is_some())
+        && encode_spatial_keyframe(grid).len() <= delta + delta / 4
 }
 
 /// Encode a Full Spatial Keyframe against an all-zero baseline.
@@ -348,6 +359,7 @@ fn plane_differs(pa: Option<&[u8]>, pb: Option<&[u8]>, lo: usize, hi: usize) -> 
         (None, None) => false,
         (Some(a), None) => a.iter().skip(lo).take(hi.saturating_sub(lo)).any(|&x| x != 0),
         (None, Some(b)) => b.iter().skip(lo).take(hi.saturating_sub(lo)).any(|&x| x != 0),
+        (Some(a), Some(b)) if hi <= a.len().min(b.len()) => lo < hi && a[lo..hi] != b[lo..hi],
         (Some(a), Some(b)) => {
             let max_end = hi.min(a.len().max(b.len()));
             for idx in lo..max_end {

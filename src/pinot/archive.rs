@@ -50,10 +50,15 @@ impl PinotArchive {
     }
 
     pub fn encode_with_dict(&self, dict: &[u8]) -> Result<Vec<u8>> {
-        self.encode_with_level(dict, PINOT_ZSTD_LEVEL)
+        self.encode_sections(dict, None)
     }
 
     pub fn encode_with_level(&self, dict: &[u8], zstd_level: i32) -> Result<Vec<u8>> {
+        self.encode_sections(dict, Some(zstd_level))
+    }
+
+    fn encode_sections(&self, dict: &[u8], level: Option<i32>) -> Result<Vec<u8>> {
+        let zstd_level = level.unwrap_or(PINOT_ZSTD_LEVEL);
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC_ARCHIVE);
         out.push(ARCHIVE_VERSION);
@@ -66,7 +71,8 @@ impl PinotArchive {
         let mut last_kf_offset = 0u64;
         for blk in &self.blocks {
             let file_offset = out.len() as u64;
-            if blk.records.iter().any(|r| r.is_keyframe()) {
+            let keyframes = blk.records.iter().filter(|r| r.is_keyframe()).count();
+            if keyframes > 0 {
                 last_kf_offset = file_offset;
             }
             index.push(IndexEntry {
@@ -75,7 +81,15 @@ impl PinotArchive {
                 active_keyframe_block_offset: last_kf_offset,
             });
             let raw = blk.encode();
-            let (stored_codec, payload) = compress_section(&raw, self.codec, dict, zstd_level)?;
+            // Spend the deeper match search on large, snapshot-heavy blocks.
+            let block_level = if level.is_none() && raw.len() >= 256 * 1024
+                && keyframes * 2 >= blk.records.len()
+            {
+                18
+            } else {
+                zstd_level
+            };
+            let (stored_codec, payload) = compress_section(&raw, self.codec, dict, block_level)?;
             out.push(stored_codec as u8);
             out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
             out.extend_from_slice(&(payload.len() as u32).to_le_bytes());

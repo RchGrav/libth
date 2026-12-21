@@ -284,7 +284,7 @@ impl PinotRecorder {
             self.dirty_row_min.zip(self.dirty_row_max)
         };
 
-        let spatial_delta = if self.spatial_curr.h_spatial == 0 {
+        let spatial_delta = if force_kf || self.spatial_curr.h_spatial == 0 {
             Vec::new()
         } else if spatial_changed {
             encode_spatial_keyframe(&self.spatial_curr.grid)
@@ -292,6 +292,8 @@ impl PinotRecorder {
             encode_spatial_xor(&self.spatial_prev.grid, &self.spatial_curr.grid, range)
         };
 
+        let force_kf = force_kf || (!spatial_changed && self.pending_subbeats.is_empty()
+            && ops.is_empty() && super::rle::prefer_snapshot(&self.spatial_curr.grid, spatial_delta.len()));
         let cursor_moved = !self.spatial_curr.cursor.same_position(self.spatial_prev.cursor);
         let mouse_events = self.mouse.take();
         let subbeats = std::mem::take(&mut self.pending_subbeats);

@@ -417,3 +417,34 @@ fn full_width_copy_preserves_sparse_planes_and_clears_unused_rows() {
     expected.set_cell(1, 4, src.get_cell(2, 4));
     assert_eq!(dst, expected);
 }
+
+#[test]
+fn dense_truecolor_snapshot_then_sparse_xor_seeks_both_ways() {
+    let mut rec = PinotRecorder::new(16, 32, Codec::Zstd);
+    rec.resize_spatial(32, 16, 16, spatial_flags::ALT_SCREEN, true);
+    rec.commit_beat(0).unwrap();
+    let mut frame = Screen::new(16, 32);
+    for y in 0..16 {
+        for x in 0..32 {
+            let i = u32::from(y * 32 + x);
+            let fg = 256 + ((i * 0x010307) & 0xffffff);
+            let bg = 256 + ((i * 0x050b0d) & 0xffffff);
+            frame.set_cell(y, x, [1, fg, bg, 0, 0, 0]);
+        }
+    }
+    rec.sync_spatial_from(&frame, 0, 16);
+    assert!(rec.commit_beat(1).unwrap().is_keyframe());
+    let mut sparse = frame.clone();
+    sparse.set_cell(7, 9, [1, 0, 0, 0, 0, 0]);
+    rec.sync_spatial_from(&sparse, 0, 16);
+    let edit = rec.commit_beat(2).unwrap();
+    assert!(!edit.is_keyframe());
+    assert!(edit.ops.iter().any(|op| matches!(op, BeatOp::SpatialXor(_))));
+
+    let bytes = rec.finish().encode().unwrap();
+    let mut player = PinotPlayer::from_archive(PinotArchive::decode(&bytes).unwrap());
+    for (beat, expected) in [(2, &sparse), (1, &frame), (2, &sparse)] {
+        player.seek_beat(beat).unwrap();
+        assert_eq!(&player.spatial.grid, expected);
+    }
+}

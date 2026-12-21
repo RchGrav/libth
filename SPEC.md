@@ -246,3 +246,25 @@ at 24.50/387.91 → 10.50/131.25 µs and peak RSS at 22,024 → 23,500 KiB.
 For `run_demoscene_80x23`, seek p50/p99 went from 131.83/387.91 to
 26.83/131.25 µs. Stored and Zstd totals stayed at 1,081,951 and 628,960
 bytes respectively. Encode CPU measured 2,249.46 → 2,316.36 ms.
+
+### 2026-12-21 — Dense TrueColor checkpoints (BM-7)
+
+PINOT002 keeps the existing PNK2 grammar and independent RFC 8878 frames.
+Temporal XOR can hide repeated gradients from Zstd. On an ordinary spatial
+beat with no resize, logical operations or subbeats, the recorder may use
+a full keyframe when the grid has at least 256 cells, a third foreground
+or background plane, and an encoded delta of at least two bytes per cell.
+The trial snapshot must fit within 125% of the delta before glyph compaction.
+These checkpoints use normal keyframe seek and glyph epoch semantics.
+
+By default a PNK2 block of at least 256 KiB with at least half its active
+records keyed uses Zstd level 18. Other sections retain level 12. Explicit
+levels still override both. The existing thread-local compressor and bounded
+window allow matches across snapshots inside the block. No seed or previous
+section is required for ordinary Zstd playback in fzstd.
+
+On the five SHA-verified real captures (aarch64, e086136 single run to
+three-run median), stored bytes fell from 1,081,951 to 1,041,882 and Zstd
+from 628,960 to 491,216, including 521,765 to 384,021 on the demoscene.
+Encode CPU went from 2,308.74 to 2,262.60 ms, decode from 21.97 to 24.17 ms,
+p99 seek from 393.74 to 215.25 µs and peak RSS from 22,024 to 25,048 KiB.
