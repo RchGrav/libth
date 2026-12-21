@@ -133,6 +133,7 @@ impl PinotVt {
             glyphs.remap_screen_from_epoch(self.alt_epoch, &mut self.alt);
             self.alt_epoch = glyphs.epoch;
         }
+        glyphs.screen_epochs = [self.primary_epoch, self.alt_epoch, self.snap_epoch];
     }
 
     pub(super) fn apply_private_mode(

@@ -174,7 +174,6 @@ pub fn compose_viewport(
     let mut r_wrapped = 0usize;
 
     let mut id = logical_head as usize;
-    let mut is_tail = true;
     while id > 0 {
         id -= 1;
         let Some(line) = logical.line_at(id) else {
@@ -183,7 +182,7 @@ pub fn compose_viewport(
         if line.truncated {
             continue;
         }
-        let clamp = if is_tail && !line.hard_newline {
+        let clamp = if id + 1 == logical_head as usize {
             Some(tail_bytes as usize)
         } else {
             None
@@ -192,7 +191,6 @@ pub fn compose_viewport(
         if is_tail {
             tail_line_wrap_count = rows.len();
             tail_line_ref = Some(line);
-            is_tail = false;
         }
         r_wrapped += rows.len();
         if collected.len() < need_rows {
@@ -334,13 +332,11 @@ pub fn capture_resize_anchor(
     }
     let mut seen = 0usize;
     let mut id = logical_head as usize;
-    let mut is_tail = true;
     while id > 0 {
         id -= 1;
         let Some(line) = logical.line_at(id) else { continue };
         if line.truncated { continue; }
-        let clamp = if is_tail && !line.hard_newline { Some(tail_bytes as usize) } else { None };
-        is_tail = false;
+        let clamp = if id + 1 == logical_head as usize { Some(tail_bytes as usize) } else { None };
         let rows = wrap_line(id as u64, line, w_play, clamp);
         if seen + rows.len() >= target_from_end {
             let idx = rows.len() - (target_from_end - seen);
@@ -362,13 +358,11 @@ pub fn resolve_scroll_for_anchor(
 ) -> usize {
     let mut from_end = 0usize;
     let mut id = logical_head as usize;
-    let mut is_tail = true;
     while id > 0 {
         id -= 1;
         let Some(line) = logical.line_at(id) else { continue };
         if line.truncated { continue; }
-        let clamp = if is_tail && !line.hard_newline { Some(tail_bytes as usize) } else { None };
-        is_tail = false;
+        let clamp = if id + 1 == logical_head as usize { Some(tail_bytes as usize) } else { None };
         let rows = wrap_line(id as u64, line, new_w_play, clamp);
         if id as u64 == anchor.0 {
             let hit = rows

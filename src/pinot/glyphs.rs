@@ -87,6 +87,7 @@ pub struct GlyphTable {
     pub epoch: u32,
     pending_additions: Vec<(u32, String)>,
     prev_epochs: Vec<(u32, Vec<String>)>,
+    pub(super) screen_epochs: [u32; 3],
 }
 
 impl Default for GlyphTable {
@@ -104,6 +105,7 @@ impl GlyphTable {
             epoch: 0,
             pending_additions: Vec::new(),
             prev_epochs: Vec::new(),
+            screen_epochs: [0; 3],
         }
     }
 
@@ -277,7 +279,11 @@ impl GlyphTable {
     fn record_prev_epoch(&mut self) {
         let old_texts: Vec<String> = self.entries.iter().map(|e| e.text.clone()).collect();
         if self.prev_epochs.len() >= MAX_PREV_EPOCHS {
-            self.prev_epochs.remove(0);
+            // Three VT surfaces can pin at most three of the 64 slots.
+            let oldest = self.prev_epochs.iter()
+                .position(|(epoch, _)| !self.screen_epochs.contains(epoch))
+                .expect("history exceeds the number of screen pins");
+            self.prev_epochs.remove(oldest);
         }
         self.prev_epochs.push((self.epoch, old_texts));
     }

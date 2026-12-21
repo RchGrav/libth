@@ -108,3 +108,51 @@ fn half_block_banner_survives_glyph_compaction_and_alt_screen() {
     );
     assert!(!p_text.contains("·▀▀·") && !p_logical.contains("·▀▀·"));
 }
+
+#[test]
+fn frozen_primary_survives_65_actual_alt_compactions() {
+    let mut rec = PinotRecorder::new(4, 20, Codec::Stored);
+    let mut vt = PinotVt::new(4, 20);
+    rec.commit_beat(0).unwrap();
+    vt.feed(&mut rec, "▄ banner".as_bytes());
+    let banner = dump_screen_text(vt.active_screen(), &rec.glyphs);
+    assert_eq!(banner.trim(), "▄ banner");
+    vt.feed(&mut rec, "\x1b[?1049h\x1b[H·".as_bytes());
+    let frozen_epoch = rec.glyphs.epoch;
+    for i in 1..=65 {
+        // Cold off-screen entries force each anchor to promote to a keyframe.
+        for ch in 'А'..='я' {
+            rec.glyphs.intern(&ch.to_string());
+        }
+        vt.feed(&mut rec, "\x1b[H·".as_bytes());
+        assert!(rec.commit_beat(i * 16).unwrap().is_keyframe());
+        assert_eq!(rec.glyphs.epoch, frozen_epoch + i as u32);
+        assert_eq!(dump_screen_text(&rec.spatial_curr.grid, &rec.glyphs).trim(), "·");
+    }
+    vt.feed(&mut rec, b"\x1b[?1049l");
+    assert_eq!(dump_screen_text(vt.active_screen(), &rec.glyphs), banner);
+}
+
+#[test]
+fn reverse_resize_restores_previous_glyph_dictionary_and_input_state() {
+    let mut rec = PinotRecorder::new(4, 20, Codec::Stored);
+    let mut vt = PinotVt::new(4, 20);
+    vt.feed(&mut rec, "\x1b[?1049h\x1b[?1000h▄".as_bytes());
+    rec.commit_beat(0).unwrap();
+    vt.on_resize(&mut rec, 5, 22);
+    vt.feed(&mut rec, "\x1b[?1000l\x1b[H··".as_bytes());
+    let resize = rec.commit_beat(1).unwrap();
+    let archive = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let mut fresh = PinotPlayer::from_archive(archive.clone());
+    fresh.seek_beat(0).unwrap();
+    let mut reverse = PinotPlayer::from_archive(archive);
+    reverse.seek_beat(1).unwrap();
+    assert_eq!(fresh.glyphs.snapshot().entries[0], "▄");
+    assert_eq!(reverse.glyphs.snapshot().entries[0], "·");
+    assert_ne!(fresh.mouse_mode, reverse.mouse_mode);
+    reverse.apply_backward(&resize).unwrap();
+    assert_eq!(dump_screen_text(&reverse.spatial.grid, &reverse.glyphs).trim(), "▄");
+    assert_eq!(reverse.glyphs.snapshot(), fresh.glyphs.snapshot());
+    assert_eq!(reverse.mouse_mode, fresh.mouse_mode);
+    assert_eq!(reverse.compose_native(), fresh.compose_native());
+}

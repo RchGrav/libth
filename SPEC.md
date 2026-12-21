@@ -268,3 +268,24 @@ three-run median), stored bytes fell from 1,081,951 to 1,041,882 and Zstd
 from 628,960 to 491,216, including 521,765 to 384,021 on the demoscene.
 Encode CPU went from 2,308.74 to 2,262.60 ms, decode from 21.97 to 24.17 ms,
 p99 seek from 393.74 to 215.25 µs and peak RSS from 22,024 to 25,048 KiB.
+
+### Amendment — Pinot playback across beats and glyph epochs
+
+- The selected beat's tail byte count limits logical line `logical_head - 1`
+  during composition and resize, even when the archived line later ends
+  with a hard newline. This prevents future text from appearing early.
+- Anchor grids already include spatial changes. Restore the latest cursor
+  and mouse mode through the selected beat separately so a direct seek
+  agrees with sequential playback without repeating XOR operations.
+- The 64 previous glyph tables retain any epoch used by the primary,
+  alternate or saved primary screen. Evict the oldest unreferenced table
+  because a reused glyph ID can otherwise change a frozen screen.
+- Reversing a resize keyframe seeks to the preceding beat to recover its
+  dictionary and input state together. A raw record applied without moving
+  the playhead may require scanning blocks for its unique resize undo offset.
+  Ordinary delta reversal is unchanged. No archive bytes or version change.
+- On the five locked captures, the local baseline and median of three
+  subsequent runs both produced 1,081,951 Stored and 628,960 Zstd bytes.
+  Encode/decode CPU changed from 2,304.66/22.69 to 2,338.47/22.79 ms and
+  seek p50/p99 from 25.38/391.70 to 26.25/386.45 µs. The benchmark does
+  not isolate reverse resize latency.

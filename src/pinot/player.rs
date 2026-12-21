@@ -164,8 +164,18 @@ impl PinotPlayer {
         if rec.is_anchor() {
             return Err(Error::InvalidArg);
         }
-        if rec.is_keyframe() && !rec.ops.iter().any(|o| matches!(o, BeatOp::SpatialResize { .. })) {
-            return Err(Error::InvalidArg);
+        if rec.is_keyframe() {
+            // Resize undo planes use the previous dictionary. Locate the barrier
+            // by its unique undo offset even when apply_forward left pos unchanged.
+            let resize = rec.ops.iter().find(|op| matches!(op, BeatOp::SpatialResize { .. }))
+                .ok_or(Error::InvalidArg)?;
+            let current = (self.pos.beat() / u64::from(BLOCK_BEATS)) as u32;
+            let block = self.archive.find_block(current).into_iter()
+                .chain(&self.archive.blocks)
+                .find(|block| block.get_beat(rec.beat_in_block).is_some_and(|r| r.ops.contains(resize)))
+                .ok_or(Error::Corrupt)?;
+            let beat = u64::from(block.block_index) * u64::from(BLOCK_BEATS) + u64::from(rec.beat_in_block);
+            return self.seek_beat(beat.checked_sub(1).ok_or(Error::Corrupt)?);
         }
         for op in rec.ops.iter().rev() {
             self.apply_op_backward(op)?;
@@ -288,7 +298,7 @@ impl PinotPlayer {
         self.apply_forward(kf_rec)?;
         if let Some((bp, beat, rec)) = anchor {
             let an = rec.anchor.as_ref().ok_or(Error::Corrupt)?;
-            self.replay_glyph_adds(blocks, kf_pos, kf_beat, bp, beat);
+            self.replay_anchor_state(blocks, kf_pos, kf_beat, bp, beat);
             self.apply_anchor(an)?;
             ops += 1;
             if reverse {
@@ -318,12 +328,16 @@ impl PinotPlayer {
         Ok(())
     }
 
-    fn replay_glyph_adds(&mut self, blocks: &[PinotBlock], kf_pos: usize, kf_beat: u64, end_pos: usize, end_beat: u64) {
+    fn replay_anchor_state(&mut self, blocks: &[PinotBlock], kf_pos: usize, kf_beat: u64, end_pos: usize, end_beat: u64) {
         for blk in &blocks[kf_pos..=end_pos] {
             let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
             for rec in &blk.records {
                 let abs = base + u64::from(rec.beat_in_block);
                 if abs <= kf_beat || abs > end_beat { continue; }
+                self.mouse_mode = rec.mouse_mode.unwrap_or(self.mouse_mode);
+                for op in &rec.ops {
+                    if let BeatOp::Cursor(c) = op { self.spatial.cursor = *c; }
+                }
                 for (id, text) in &rec.glyph_adds {
                     self.glyphs.apply_additions(*id, std::slice::from_ref(text));
                 }

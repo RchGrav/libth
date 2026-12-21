@@ -372,7 +372,13 @@ const thPinotRecording = inflate => {
     function wrapLine(lineId, line, wPlay, clampBytes) {
         const w = Math.max(1, wPlay);
         const raw = line.text || '';
-        const clamped = clampBytes !== undefined && !line.hardNl ? dec.decode(enc.encode(raw).subarray(0, clampBytes)) : raw;
+        let clamped = raw;
+        if (clampBytes !== undefined) {
+            const bytes = enc.encode(raw);
+            let end = Math.min(clampBytes, bytes.length);
+            while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+            if (end < bytes.length) clamped = dec.decode(bytes.subarray(0, end));
+        }
         if (!clamped.length) return [{ lineId, graphemeOff: 0, cells: [] }];
         const rows = [];
         let cur = [], col = 0, gOff = 0, rowStartG = 0;
@@ -400,6 +406,7 @@ const thPinotRecording = inflate => {
             this.lineOv = new Map();
             this.logicalHead = 0;
             this.tailBytes = 0;
+            this.mouseMode = 0;
             this.spH = 0; this.spFl = 0;
             this.grid = newGrid(0, this.arch.cols);
             this.cursor = { domain: 0, byteOffset: 0, row: 0, col: 0, flags: 1 };
@@ -443,6 +450,7 @@ const thPinotRecording = inflate => {
             }
         }
         applyRec(rec) {
+            this.mouseMode = rec.kf?.mm ?? rec.mouseMode ?? this.mouseMode;
             if (rec.glyphs) {
                 this.glyphs = ['', ...ASCII, ...rec.glyphs.entries];
                 this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
@@ -516,7 +524,10 @@ const thPinotRecording = inflate => {
             for (let i = 0; i < refs.length; i++) if (refs[i][1].anchor) aIdx = i;
             if (aIdx >= 0) {
                 for (let i = 0; i <= aIdx; i++) {
-                    for (const [id, txt] of refs[i][1].glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
+                    const rec = refs[i][1];
+                    this.mouseMode = rec.mouseMode ?? this.mouseMode;
+                    for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
+                    for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
                 }
                 const an = refs[aIdx][1].anchor;
                 this.unwindUndo(an.uo);
@@ -543,7 +554,7 @@ const thPinotRecording = inflate => {
             for (let id = 0; id < this.logicalHead; id++) {
                 const l = this.getLine(id);
                 if (!l || l.truncated) continue;
-                const clamp = id === this.logicalHead - 1 && !l.hardNl ? this.tailBytes : undefined;
+                const clamp = id === this.logicalHead - 1 ? this.tailBytes : undefined;
                 for (const wr of wrapLine(id, l, w, clamp)) allWrapped.push(wr);
             }
             const rWrapped = allWrapped.length;
@@ -597,7 +608,7 @@ const thPinotRecording = inflate => {
                 for (let id = 0; id < this.logicalHead; id++) {
                     const l = this.getLine(id);
                     if (!l || l.truncated) continue;
-                    const clamp = id === this.logicalHead - 1 && !l.hardNl ? this.tailBytes : undefined;
+                    const clamp = id === this.logicalHead - 1 ? this.tailBytes : undefined;
                     for (const wr of wrapLine(id, l, this.wPlay, clamp)) rebuilt.push(wr);
                 }
                 let hit = 0;
