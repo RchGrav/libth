@@ -271,6 +271,7 @@ function thMonitor(root, stage, frame, lens, resize) {
         if (e.target.closest('[data-hw]')) return;
         // Let zoomed/panned screen drags pan 2D via thLens; bezel drags still yaw/tilt.
         if (e.target.closest('[data-frame]') && (lens.isZoomedOrPanned?.() || e.shiftKey)) return;
+        e._thClaimed = true;
         drag = [e.clientX, yaw, e.clientY, tilt, body.offsetWidth*lens.scale, body.offsetHeight*lens.scale];
     });
     stage.addEventListener('pointermove', (e) => {

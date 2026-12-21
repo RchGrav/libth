@@ -3,7 +3,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     'use strict';
     const root = document.currentScript.parentElement;
     const $ = (sel) => root.querySelector(sel);
-    const stage = $('[data-stage]'), lens = thLens(root, stage, () => { if (source) draw(true); });
+    const stage = $('[data-stage]'), lens = thLens(root, stage, () => { if (source) drawCursor(0, draw(true)); });
     const frame = $('[data-frame]'), canvas = $('canvas');
     const cursor = $('[data-cursor]'), button = $('[data-playback]'), speed = $('[data-speed] select');
     const seek = $('[data-scrub]'), time = $('[data-time]'), status = $('[role=status]');

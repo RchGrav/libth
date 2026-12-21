@@ -108,12 +108,12 @@ function thLens(root, stage, onSettle) {
 
     if (port && port.addEventListener) {
         port.addEventListener('pointerdown', (e) => {
-            if (!e.isPrimary || e.button || root.dataset?.live || root.hasAttribute?.('data-search')) return;
+            if (e._thClaimed || !e.isPrimary || e.button || root.dataset?.live || root.hasAttribute?.('data-search')) return;
             if (isUiTarget(e.target)) return;
             if (!isZoomedOrPanned() && !e.shiftKey) return;
             const inFrame = Boolean(e.target?.closest?.('[data-frame]'));
             // Yield unshifted bezel/edge drags to monitor.js (CRT housing) and lcd.js (panel pivot/rig).
-            const hasHousing = Boolean(root.querySelector?.('[data-housing], [data-lcd-rig]'));
+            const hasHousing = Boolean(root.hasAttribute?.('data-housing') || root.hasAttribute?.('data-lcd-on'));
             if (hasHousing && !inFrame && !e.shiftKey && zoom <= 1e-3) return;
             panDrag = { id: e.pointerId, lx: e.clientX, ly: e.clientY, active: false };
         });

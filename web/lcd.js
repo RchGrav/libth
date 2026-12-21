@@ -310,6 +310,7 @@ function thLcd(root,stage,frame,source,lens,refresh) {
         center.dataset.hub='';
         center.style.cssText='position:absolute;left:50%;top:50%;pointer-events:none';
         const {x:cx,y:cy}=center.getBoundingClientRect();
+        e._thClaimed = true;
         drag={cx,cy,x:e.clientX-cx,y:e.clientY-cy,u,v,side:side<end,edge,start:{...state},id:e.pointerId};
         panel.setPointerCapture(e.pointerId);
     };
@@ -333,6 +334,7 @@ function thLcd(root,stage,frame,source,lens,refresh) {
     panel.onlostpointercapture=()=>drag=null;
     rig.onpointerdown=e=>{
         if(e.button||!e.isPrimary)return;
+        e._thClaimed = true;
         const y=e.clientY,h=state.height;
         rig.setPointerCapture(e.pointerId);
         rig.onpointermove=e=>manual({height:h+(y-e.clientY)/(dim.unit*lens.scale)});

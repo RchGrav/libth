@@ -7,11 +7,12 @@ const { thZoomedRatio, TH_MAX_BACKING_PX } = require('./canvas_draw.js');
 const { thBox } = require('./controls.js');
 
 const listeners = {};
+let captures = 0;
 const port = {
     style: {},
     getBoundingClientRect: () => ({ left: 0, top: 0, x: 0, y: 0, width: 1000, height: 600 }),
     addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
-    setPointerCapture() {},
+    setPointerCapture() { captures++; },
 };
 const stage = { parentElement: port, style: {} };
 const slider = { value: '0', setAttribute(k, v) { this[k] = v; } };
@@ -80,5 +81,17 @@ for (const fn of listeners.pointerdown || []) fn(mkEvt(400, 300));
 for (const fn of listeners.pointermove || []) fn(mkEvt(480, 240));
 for (const fn of listeners.pointerup || []) fn(mkEvt(480, 240, 0));
 assert(lens.x > 0 && lens.y < 0, `expected 2D drag pan, got ${lens.x},${lens.y}`);
+
+// Verify claimed bezel/edge/stand drags do not trigger pan or steal pointer capture while zoomed.
+const prevX = lens.x, prevY = lens.y, prevCaptures = captures;
+const claimedEvt = (clientX, clientY, buttons = 1) => ({
+    ...mkEvt(clientX, clientY, buttons), _thClaimed: true,
+});
+for (const fn of listeners.pointerdown || []) fn(claimedEvt(400, 300));
+for (const fn of listeners.pointermove || []) fn(claimedEvt(520, 420));
+for (const fn of listeners.pointerup || []) fn(claimedEvt(520, 420, 0));
+assert.strictEqual(lens.x, prevX, 'claimed drag must not pan X');
+assert.strictEqual(lens.y, prevY, 'claimed drag must not pan Y');
+assert.strictEqual(captures, prevCaptures, 'claimed drag must not steal pointer capture');
 
 console.log('check_lens: PASS');
