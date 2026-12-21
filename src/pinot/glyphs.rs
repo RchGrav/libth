@@ -83,6 +83,7 @@ const ASCII_TABLE: [&str; 95] = [
 pub struct GlyphTable {
     entries: Vec<GlyphEntry>,
     index: HashMap<String, u32>,
+    index_pending: bool,
     pub epoch: u32,
     pending_additions: Vec<(u32, String)>,
     prev_epochs: Vec<(u32, Vec<String>)>,
@@ -99,6 +100,7 @@ impl GlyphTable {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            index_pending: false,
             epoch: 0,
             pending_additions: Vec::new(),
             prev_epochs: Vec::new(),
@@ -138,6 +140,7 @@ impl GlyphTable {
             return u32::from(bytes[0] - 0x1f);
         }
         let clamped = clamp_utf8(text, MAX_GRAPHEME_BYTES);
+        self.ensure_index();
         if let Some(&id) = self.index.get(clamped) {
             if let Some(e) = self.entries.get_mut((id - GLYPH_FIRST_NON_ASCII) as usize) {
                 e.freq = e.freq.saturating_add(1);
@@ -185,18 +188,31 @@ impl GlyphTable {
     /// Replace current entries from a decoded epoch snapshot.
     pub fn restore_snapshot(&mut self, snap: &GlyphSnapshot) {
         self.epoch = snap.epoch;
-        self.entries.clear();
+        self.entries.truncate(snap.entries.len());
         self.index.clear();
+        self.index_pending = true;
         self.pending_additions.clear();
         self.prev_epochs.clear();
         for (i, text) in snap.entries.iter().enumerate() {
-            let id = GLYPH_FIRST_NON_ASCII + i as u32;
-            self.index.insert(text.clone(), id);
-            self.entries.push(GlyphEntry {
-                text: text.clone(),
-                freq: 1,
-                seniority: 1,
-            });
+            if let Some(entry) = self.entries.get_mut(i) {
+                entry.text.clone_from(text);
+                entry.freq = 1;
+                entry.seniority = 1;
+            } else {
+                self.entries.push(GlyphEntry { text: text.clone(), freq: 1, seniority: 1 });
+            }
+        }
+    }
+
+    // Spatial playback resolves IDs directly. Build the reverse map only
+    // when interning text or replacing a previously assigned ID.
+    fn ensure_index(&mut self) {
+        if self.index_pending {
+            self.index.reserve(self.entries.len());
+            for (i, e) in self.entries.iter().enumerate() {
+                self.index.insert(e.text.clone(), GLYPH_FIRST_NON_ASCII + i as u32);
+            }
+            self.index_pending = false;
         }
     }
 
@@ -211,8 +227,9 @@ impl GlyphTable {
                     freq: 1,
                     seniority: 0,
                 });
-                self.index.insert(text.clone(), id);
+                if !self.index_pending { self.index.insert(text.clone(), id); }
             } else if idx < self.entries.len() {
+                self.ensure_index();
                 let old = std::mem::replace(&mut self.entries[idx].text, text.clone());
                 self.index.remove(&old);
                 self.index.insert(text.clone(), id);
@@ -266,6 +283,7 @@ impl GlyphTable {
     }
 
     fn intern_no_boost(&mut self, text: &str) -> u32 {
+        self.ensure_index();
         if let Some(&id) = self.index.get(text) {
             return id;
         }
@@ -437,6 +455,7 @@ impl GlyphTable {
         self.record_prev_epoch();
         self.entries = new_entries;
         self.index = new_index;
+        self.index_pending = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.pending_additions.clear();
         self.snapshot()

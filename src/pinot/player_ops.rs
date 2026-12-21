@@ -2,11 +2,27 @@
 
 use super::block::BeatOp;
 use super::player::PinotPlayer;
-use super::rle::apply_spatial_xor;
 use super::undo::UndoEntry;
 use crate::{Error, Result};
 
 impl PinotPlayer {
+    /// Clone a base line only on its first edit. Invalid UTF-8 boundaries
+    /// must leave even the presence of an overlay unchanged.
+    pub(super) fn splice_line(&mut self, id: usize, prefix: usize, remove: usize, text: &str) -> Option<u32> {
+        let original = self.get_line(id).map_or("", |l| l.text.as_str());
+        let start = prefix.min(original.len());
+        let end = start.saturating_add(remove).min(original.len());
+        if !original.is_char_boundary(start) || !original.is_char_boundary(end) {
+            return None;
+        }
+        let line = self.line_overlay.entry(id).or_insert_with(|| {
+            self.archive.logical.lines.get(id).cloned().unwrap_or_default()
+        });
+        line.text.replace_range(start..end, text);
+        Some(line.text.len() as u32)
+    }
+
+
     pub(super) fn apply_op_forward(&mut self, op: &BeatOp) -> Result<()> {
         match op {
             BeatOp::LogicalAppend(lines) => {
@@ -20,13 +36,14 @@ impl PinotPlayer {
             BeatOp::LogicalExtend { utf8, spans, hard_newline } => {
                 if self.logical_head > 0 {
                     let id = (self.logical_head - 1) as usize;
-                    let mut line = self.get_line(id).cloned().unwrap_or_default();
+                    let line = self.line_overlay.entry(id).or_insert_with(|| {
+                        self.archive.logical.lines.get(id).cloned().unwrap_or_default()
+                    });
                     let base = line.text.len() as u32;
                     line.text.push_str(utf8);
                     line.append_spans(spans, base);
                     if *hard_newline { line.hard_newline = true; }
                     self.logical_tail_bytes = line.text.len() as u32;
-                    self.line_overlay.insert(id, line);
                 }
             }
             BeatOp::LogicalPatch { target_line_id, line, .. } => {
@@ -53,31 +70,27 @@ impl PinotPlayer {
                 self.logical_tail_bytes = self.logical_tail_bytes.saturating_add(*delta_bytes);
             }
             BeatOp::LogicalSplice { target_line_id, prefix, old_bytes, new_bytes, .. } => {
-                let id = *target_line_id as usize;
-                let mut line = self.get_line(id).cloned().unwrap_or_default();
-                let p = (*prefix as usize).min(line.text.len());
-                let end = p.saturating_add(old_bytes.len()).min(line.text.len());
-                if line.text.is_char_boundary(p) && line.text.is_char_boundary(end) {
-                    line.text.replace_range(p..end, new_bytes);
+                if let Some(len) = self.splice_line(
+                    *target_line_id as usize, *prefix as usize, old_bytes.len(), new_bytes,
+                ) {
                     if *target_line_id + 1 == self.logical_head {
-                        self.logical_tail_bytes = line.text.len() as u32;
+                        self.logical_tail_bytes = len;
                     }
-                    self.line_overlay.insert(id, line);
                 }
             }
             BeatOp::SpatialResize { new_w, new_h_spatial, new_term_rows, flags, kf_planes, .. } => {
                 self.spatial.resize_spatial(*new_w, *new_h_spatial, *new_term_rows, *flags);
                 if !kf_planes.is_empty() {
-                    apply_spatial_xor(&mut self.spatial.grid, kf_planes)?;
+                    self.planes.apply(&mut self.spatial.grid, kf_planes)?;
                 }
             }
             BeatOp::SpatialXor(payload) => {
-                apply_spatial_xor(&mut self.spatial.grid, payload)?;
+                self.planes.apply(&mut self.spatial.grid, payload)?;
             }
             BeatOp::SpatialRotate { top, bot, k, xor_payload } => {
                 self.spatial.grid.rotate_rows(*top, *bot, i32::from(*k));
                 if !xor_payload.is_empty() {
-                    apply_spatial_xor(&mut self.spatial.grid, xor_payload)?;
+                    self.planes.apply(&mut self.spatial.grid, xor_payload)?;
                 }
             }
             BeatOp::Cursor(c) => { self.spatial.cursor = *c; }
@@ -102,14 +115,15 @@ impl PinotPlayer {
             BeatOp::LogicalExtend { utf8, spans, hard_newline } => {
                 if self.logical_head > 0 {
                     let id = (self.logical_head - 1) as usize;
-                    let mut line = self.get_line(id).cloned().unwrap_or_default();
+                    let line = self.line_overlay.entry(id).or_insert_with(|| {
+                        self.archive.logical.lines.get(id).cloned().unwrap_or_default()
+                    });
                     let new_len = line.text.len().saturating_sub(utf8.len());
                     line.text.truncate(new_len);
                     let keep = line.spans.len().saturating_sub(spans.len());
                     line.spans.truncate(keep);
                     if *hard_newline { line.hard_newline = false; }
                     self.logical_tail_bytes = new_len as u32;
-                    self.line_overlay.insert(id, line);
                 }
             }
             BeatOp::LogicalPatch { target_line_id, prev_undo_off, .. } => {
@@ -143,16 +157,12 @@ impl PinotPlayer {
                 self.logical_tail_bytes = self.logical_tail_bytes.saturating_sub(*delta_bytes);
             }
             BeatOp::LogicalSplice { target_line_id, prefix, old_bytes, new_bytes, .. } => {
-                let id = *target_line_id as usize;
-                let mut line = self.get_line(id).cloned().unwrap_or_default();
-                let p = (*prefix as usize).min(line.text.len());
-                let end = p.saturating_add(new_bytes.len()).min(line.text.len());
-                if line.text.is_char_boundary(p) && line.text.is_char_boundary(end) {
-                    line.text.replace_range(p..end, old_bytes);
+                if let Some(len) = self.splice_line(
+                    *target_line_id as usize, *prefix as usize, new_bytes.len(), old_bytes,
+                ) {
                     if *target_line_id + 1 == self.logical_head {
-                        self.logical_tail_bytes = line.text.len() as u32;
+                        self.logical_tail_bytes = len;
                     }
-                    self.line_overlay.insert(id, line);
                 }
             }
             BeatOp::SpatialResize { prev_spatial_undo_off, .. } => {
@@ -162,15 +172,15 @@ impl PinotPlayer {
                 {
                     self.spatial.resize_spatial(old_w, old_h_spatial, old_term_rows, old_flags);
                     if !old_planes.is_empty() {
-                        apply_spatial_xor(&mut self.spatial.grid, &old_planes)?;
+                        self.planes.apply(&mut self.spatial.grid, &old_planes)?;
                     }
                 } else {
                     return Err(Error::Corrupt);
                 }
             }
-            BeatOp::SpatialXor(payload) => { apply_spatial_xor(&mut self.spatial.grid, payload)?; }
+            BeatOp::SpatialXor(payload) => { self.planes.apply(&mut self.spatial.grid, payload)?; }
             BeatOp::SpatialRotate { top, bot, k, xor_payload } => {
-                if !xor_payload.is_empty() { apply_spatial_xor(&mut self.spatial.grid, xor_payload)?; }
+                if !xor_payload.is_empty() { self.planes.apply(&mut self.spatial.grid, xor_payload)?; }
                 self.spatial.grid.rotate_rows(*top, *bot, -i32::from(*k));
             }
             BeatOp::Cursor(_) | BeatOp::SubBeat(_) | BeatOp::Mouse(_) => {}

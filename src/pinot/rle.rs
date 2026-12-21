@@ -305,34 +305,39 @@ pub fn encode_spatial_keyframe(grid: &Screen) -> Vec<u8> {
 
 /// Apply a planar XOR spatial payload to `grid` in place (symmetric forward & backward!).
 pub fn apply_spatial_xor(grid: &mut Screen, payload: &[u8]) -> Result<()> {
+    apply_planes(grid, payload, |dst, src| apply_plane_xor(dst, src).map(drop))
+}
+
+fn apply_planes(
+    grid: &mut Screen,
+    payload: &[u8],
+    mut apply: impl FnMut(&mut [u8], &[u8]) -> Result<()>,
+) -> Result<()> {
     if payload.is_empty() || grid.cells() == 0 {
         return Ok(());
     }
     let (mask, mut off) = get_varint(payload).ok_or(Error::Corrupt)?;
     let single = mask.count_ones() == 1;
-    for p in 0..MAX_PLANES {
-        for l in 0..NUM_LAYERS {
-            if (mask & plane_bit(l, p)) == 0 {
-                continue;
+    let mut remaining = mask & ((1 << (MAX_PLANES * NUM_LAYERS)) - 1);
+    while remaining != 0 {
+        let bit = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        let slice = if single {
+            let rem = &payload[off..];
+            off = payload.len();
+            rem
+        } else {
+            let (len, n) = get_varint(&payload[off..]).ok_or(Error::Corrupt)?;
+            off += n;
+            let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+            if off + len > payload.len() {
+                return Err(Error::Corrupt);
             }
-            let slice = if single {
-                let rem = &payload[off..];
-                off = payload.len();
-                rem
-            } else {
-                let (len, n) = get_varint(&payload[off..]).ok_or(Error::Corrupt)?;
-                off += n;
-                let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
-                if off + len > payload.len() {
-                    return Err(Error::Corrupt);
-                }
-                let sub = &payload[off..off + len];
-                off += len;
-                sub
-            };
-            let dst = grid.plane_mut(l, p);
-            apply_plane_xor(dst, slice)?;
-        }
+            let sub = &payload[off..off + len];
+            off += len;
+            sub
+        };
+        apply(grid.plane_mut(bit % NUM_LAYERS, bit / NUM_LAYERS), slice)?;
     }
     Ok(())
 }
@@ -354,5 +359,57 @@ fn plane_differs(pa: Option<&[u8]>, pb: Option<&[u8]>, lo: usize, hi: usize) -> 
             }
             false
         }
+    }
+}
+
+/// Reuse dense plane decodes across forward playback and random seeks.
+/// Sparse runs are cheaper to execute directly. Bound both data and metadata.
+#[derive(Default)]
+pub(super) struct PlaneCache {
+    entries: std::collections::HashMap<(usize, u64), CachedPlane>,
+    bytes: usize,
+}
+
+struct CachedPlane {
+    encoded: Box<[u8]>,
+    delta: Box<[u8]>,
+}
+
+impl PlaneCache {
+    pub(super) fn apply(&mut self, grid: &mut Screen, payload: &[u8]) -> Result<()> {
+        apply_planes(grid, payload, |dst, src| self.apply_one(dst, src))
+    }
+
+    fn apply_one(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        if src.len() < 256 || src.len() < dst.len() / 8 || src.len() + dst.len() > LIMIT {
+            return apply_plane_xor(dst, src).map(drop);
+        }
+        // A sample selects a candidate only. Verify all bytes and geometry
+        // since callers can replace records or replay unrelated live streams.
+        let mid = src.len() / 2;
+        let key = (src.len(), u64::from_le_bytes(src[mid..mid + 8].try_into().unwrap()));
+        let hit = self.entries.get(&key).filter(|p| {
+            p.delta.len() == dst.len() && &*p.encoded == src
+        });
+        let plane = if let Some(hit) = hit {
+            hit
+        } else {
+            let mut delta = vec![0; dst.len()];
+            apply_plane_xor(&mut delta, src)?;
+            let size = src.len() + dst.len();
+            if self.bytes + size > LIMIT || self.entries.len() >= 1024 {
+                self.entries.clear();
+                self.bytes = 0;
+            }
+            self.bytes += size;
+            let plane = CachedPlane { encoded: src.into(), delta: delta.into_boxed_slice() };
+            self.entries.insert(key, plane);
+            &self.entries[&key]
+        };
+        for (d, &b) in dst.iter_mut().zip(plane.delta.iter()) {
+            *d ^= b;
+        }
+        Ok(())
     }
 }

@@ -49,6 +49,19 @@ pub fn wrap_line<'a>(
     w_play: u16,
     clamp_bytes: Option<usize>,
 ) -> Vec<WrappedRow<'a>> {
+    let mut rows = Vec::new();
+    wrap_into(&mut rows, line_id, line, w_play, clamp_bytes);
+    rows
+}
+
+fn wrap_into<'a>(
+    out: &mut Vec<WrappedRow<'a>>,
+    line_id: u64,
+    line: &'a LineRecord,
+    w_play: u16,
+    clamp_bytes: Option<usize>,
+) {
+    out.clear();
     let w = usize::from(w_play.max(1));
     let limit = clamp_bytes.map_or(line.text.len(), |b| b.min(line.text.len()));
     let mut end = limit;
@@ -56,16 +69,11 @@ pub fn wrap_line<'a>(
         end -= 1;
     }
     let slice = &line.text[..end];
-    if slice.is_empty() {
-        return vec![WrappedRow {
-            line_id,
-            byte_start: 0,
-            byte_end: 0,
-            text: "",
-            spans: &line.spans,
-        }];
+    // UTF-8 byte length bounds display width, including wide characters.
+    if end <= w {
+        out.push(WrappedRow { line_id, byte_start: 0, byte_end: end, text: slice, spans: &line.spans });
+        return;
     }
-    let mut out = Vec::new();
     let mut row_start = 0usize;
     let mut col = 0usize;
     for (idx, ch) in slice.char_indices() {
@@ -93,7 +101,6 @@ pub fn wrap_line<'a>(
         text: &slice[row_start..end],
         spans: &line.spans,
     });
-    out
 }
 
 /// Compute `(wrapped_row_offset, col)` for a byte offset inside `line`.
@@ -162,7 +169,8 @@ pub fn compose_viewport(
     let mut tail_line_wrap_count = 0usize;
     let mut tail_line_ref: Option<&LineRecord> = None;
     let mut need_rows = h_logical + scroll_up;
-    let mut collected: Vec<WrappedRow<'_>> = Vec::new();
+    let mut collected = Vec::with_capacity(h_logical.min(128));
+    let mut rows = Vec::new();
     let mut r_wrapped = 0usize;
 
     let mut id = logical_head as usize;
@@ -180,7 +188,7 @@ pub fn compose_viewport(
         } else {
             None
         };
-        let rows = wrap_line(id as u64, line, w_play, clamp);
+        wrap_into(&mut rows, id as u64, line, w_play, clamp);
         if is_tail {
             tail_line_wrap_count = rows.len();
             tail_line_ref = Some(line);
@@ -189,7 +197,7 @@ pub fn compose_viewport(
         r_wrapped += rows.len();
         if collected.len() < need_rows {
             let take = rows.len().min(need_rows - collected.len());
-            for r in rows.into_iter().rev().take(take) {
+            for r in rows.drain(..).rev().take(take) {
                 collected.push(r);
             }
         } else if r_wrapped >= h_logical + scroll_up {
@@ -202,9 +210,8 @@ pub fn compose_viewport(
 
     // Drop the bottom-most `scroll_up` rows, then reverse to top-down order.
     let skip = scroll_up.min(collected.len());
-    let mut vis: Vec<WrappedRow<'_>> = collected.into_iter().skip(skip).take(h_logical).collect();
-    vis.reverse();
-    for (r_idx, wr) in vis.iter().enumerate() {
+    let vis = &collected[skip..];
+    for (r_idx, wr) in vis.iter().rev().enumerate() {
         render_wrapped_row(&mut out, r_idx as u16, wr, glyphs);
     }
 
@@ -286,11 +293,27 @@ fn render_wrapped_row(out: &mut Screen, row: u16, wr: &WrappedRow<'_>, glyphs: &
 fn blit_spatial(out: &mut Screen, src: &Screen, y_dst: u16, max_rows: u16, x_pan: u16) {
     let copy_r = max_rows.min(src.rows).min(out.rows.saturating_sub(y_dst));
     let copy_c = out.cols.min(src.cols.saturating_sub(x_pan));
-    for r in 0..copy_r {
-        for c in 0..copy_c {
-            let vals = src.get_cell(r, x_pan + c);
-            if vals.iter().any(|&v| v != 0) {
-                out.set_cell(y_dst + r, c, vals);
+    if copy_c == 0 || copy_r == 0 { return; }
+    // Spatial rows are disjoint from logical rows. Keep lazy plane allocation
+    // identical to set_cell, even when the crop excludes all nonzero bytes.
+    let width = usize::from(copy_c);
+    for (layer, data) in src.layers.iter().enumerate() {
+        for (plane, bytes) in data.planes.iter().enumerate() {
+            if src.cols == out.cols && x_pan == 0 {
+                let start = out.idx(y_dst, 0);
+                let len = width * usize::from(copy_r);
+                if bytes[..len].iter().any(|&b| b != 0) {
+                    out.plane_mut(layer, plane)[start..start + len].copy_from_slice(&bytes[..len]);
+                }
+            } else {
+                for r in 0..copy_r {
+                    let from = src.idx(r, x_pan);
+                    let row = &bytes[from..from + width];
+                    if row.iter().any(|&b| b != 0) {
+                        let start = out.idx(y_dst + r, 0);
+                        out.plane_mut(layer, plane)[start..start + width].copy_from_slice(row);
+                    }
+                }
             }
         }
     }

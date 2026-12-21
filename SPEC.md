@@ -229,3 +229,20 @@ and zstd from 33,367 to 20,652. Total stored bytes fell from 1,091,259
 to 852,325 and zstd from 631,219 to 600,076. Median encode CPU over three trials measured
 568.59 ms versus the 2,320.01 ms baseline and 2,465.25 ms at 56bd6db
 before the plane copy change. Decode measured 23.34 ms versus 22.78 ms.
+
+### 2026-12-21 — Pinot playback and seek costs (BM-8)
+
+`PinotPlayer::from_archive` initializes a private cache of dense XOR planes.
+A player retains up to 2 MiB of encoded and decoded plane bytes plus index
+metadata for up to 1,024 entries. Reuse requires an exact payload match and
+the same cell count. The cache avoids repeated RLE work during seeks.
+Playback defers glyph indexing until text lookup or replacement and copies
+visible plane ranges during composition. The archive format, rendered
+screen and C interface are unchanged.
+
+On the five locked Pi traces, one run at `e086136` versus the median of
+three optimized runs measured decode CPU at 22.86 → 11.35 ms, seek p50/p99
+at 24.50/387.91 → 10.50/131.25 µs and peak RSS at 22,024 → 23,500 KiB.
+For `run_demoscene_80x23`, seek p50/p99 went from 131.83/387.91 to
+26.83/131.25 µs. Stored and Zstd totals stayed at 1,081,951 and 628,960
+bytes respectively. Encode CPU measured 2,249.46 → 2,316.36 ms.
