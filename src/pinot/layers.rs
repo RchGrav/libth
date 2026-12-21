@@ -180,9 +180,9 @@ impl Screen {
     pub fn set_cell(&mut self, row: u16, col: u16, vals: [u32; NUM_LAYERS]) {
         let cells = self.cells();
         let i = self.idx(row, col);
-        for l in 0..NUM_LAYERS {
-            if vals[l] != 0 || !self.layers[l].planes.is_empty() {
-                self.layers[l].set(cells, i, vals[l]);
+        for (layer, &val) in self.layers.iter_mut().zip(&vals) {
+            if val != 0 || !layer.planes.is_empty() {
+                layer.set(cells, i, val);
             }
         }
     }
@@ -191,8 +191,8 @@ impl Screen {
         let cells = self.cells();
         let start = self.idx(row, c0);
         let end = self.idx(row, c1.min(self.cols));
-        for l in 0..NUM_LAYERS {
-            self.layers[l].fill_range(cells, start, end, vals[l]);
+        for (layer, &val) in self.layers.iter_mut().zip(&vals) {
+            layer.fill_range(cells, start, end, val);
         }
     }
 
