@@ -364,7 +364,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
             exit_code = reap_child(&child, Duration::from_millis(250));
             break;
         }
-        if core.beat_dirty && beat_deadline.is_none() && !core.vt.sync_held() {
+        if core.beat_dirty && beat_deadline.is_none() {
             let now = super::Tick::from_elapsed_ns(origin.elapsed().as_nanos() as u64);
             core.beat_seq = core.beat_seq.max(now.beat());
             beat_deadline = Some(origin + Duration::from_nanos((core.beat_seq + 1) * BEAT_NS));

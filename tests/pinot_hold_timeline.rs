@@ -129,3 +129,64 @@ fn native_and_browser_replay_two_barriers_and_return_to_a() {
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
 }
+
+#[cfg(unix)]
+#[test]
+fn holder_loop_arms_sync_watchdog_after_idle_with_quiet_client() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use th::pinot::block::BeatRecord;
+    use th::pinot::holder::{run_holder, HolderConfig, HolderReady};
+    use th::pinot::wire::{caps, encode_handshake, WireFrame};
+
+    let sock = std::env::temp_dir().join(format!("pinot_wd_{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let (tx, rx) = mpsc::channel::<HolderReady>();
+    let cfg = HolderConfig {
+        rows: 6,
+        cols: 32,
+        codec: Codec::Stored,
+        socket_path: Some(sock.clone()),
+        command: vec!["/bin/sh".into(), "-c".into(), r"sleep 0.25; printf '\033[?2026hWATCHDOG_OK'; sleep 1.6".into()],
+        ready_notify: Some(tx),
+        ..HolderConfig::default()
+    };
+    let h = std::thread::spawn(move || run_holder(&cfg, ()));
+    let _ready = rx.recv_timeout(Duration::from_secs(3)).expect("holder ready");
+
+    let mut st = UnixStream::connect(&sock).expect("connect");
+    st.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    st.write_all(&encode_handshake(caps::ROLE_CONTROL)).unwrap();
+
+    let t0 = Instant::now();
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut got_watchdog_frame_before_exit = false;
+    while t0.elapsed() < Duration::from_millis(1600) {
+        match st.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&tmp[..n]);
+                while let Ok(Some((frame, used))) = WireFrame::decode(&raw) {
+                    raw.drain(..used);
+                    if let WireFrame::Frame(fb) = frame {
+                        if let Ok((rec, _)) = BeatRecord::decode(&fb, 0) {
+                            if !rec.ops.is_empty() && t0.elapsed() >= Duration::from_millis(850) {
+                                got_watchdog_frame_before_exit = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+        if got_watchdog_frame_before_exit { break; }
+    }
+    drop(st);
+    let _ = h.join();
+    let _ = std::fs::remove_file(&sock);
+    assert!(got_watchdog_frame_before_exit, "unclosed ?2026h with quiet client must fire 16-beat watchdog before child exit");
+}
