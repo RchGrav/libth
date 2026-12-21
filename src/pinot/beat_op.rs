@@ -265,7 +265,7 @@ impl BeatOp {
                 let k = i16::try_from(k).map_err(|_| Error::Corrupt)?;
                 let (len, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
                 let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
-                if off + len > src.len() { return Err(Error::Corrupt); }
+                if len > src.len() - off { return Err(Error::Corrupt); }
                 let xor_payload = src[off..off + len].to_vec(); off += len;
                 Ok((Self::SpatialRotate { top, bot, k, xor_payload }, off))
             }

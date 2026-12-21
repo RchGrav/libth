@@ -7,6 +7,9 @@ use super::undo::UndoArena;
 use super::{Codec, MAGIC_ARCHIVE, MAGIC_INDEX, MAGIC_LOGICAL, MAGIC_UNDO};
 use crate::{Error, Result};
 
+/// PINOT002 header byte at offset 8. Version 3 adds SpatialRotate.
+pub const ARCHIVE_VERSION: u8 = 3;
+
 /// One `PNIX` footer index entry mapping `block_index` to file offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -53,7 +56,7 @@ impl PinotArchive {
     pub fn encode_with_level(&self, dict: &[u8], zstd_level: i32) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC_ARCHIVE);
-        out.push(2); // format version 2 (Quad-Stream Split-Plane)
+        out.push(ARCHIVE_VERSION);
         out.push(self.codec as u8);
         out.extend_from_slice(&self.initial_rows.to_le_bytes());
         out.extend_from_slice(&self.initial_cols.to_le_bytes());
@@ -125,7 +128,7 @@ impl PinotArchive {
         if src.len() < 50 || &src[..8] != MAGIC_ARCHIVE {
             return Err(Error::Corrupt);
         }
-        if src[8] != 2 {
+        if src[8] != ARCHIVE_VERSION {
             return Err(Error::Unsupported);
         }
         let codec = Codec::from_u8(src[9]).ok_or(Error::Corrupt)?;

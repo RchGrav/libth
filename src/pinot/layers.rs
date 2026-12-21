@@ -388,6 +388,25 @@ impl Screen {
         let copy_r = count.min(self.rows).min(src.rows.saturating_sub(src_start));
         let copy_c = self.cols.min(src.cols);
         self.clear();
+        // VT synchronization copies full-width rows on every active beat.
+        // Keep sparse high bytes and omit unused trailing planes as set_cell does.
+        if src.cols == self.cols {
+            let start = src.idx(src_start, 0);
+            let len = self.idx(copy_r, 0);
+            for (li, layer) in src.layers.iter().enumerate() {
+                for (pi, plane) in layer.planes.iter().enumerate() {
+                    let end = (start + len).min(plane.len());
+                    if start >= end {
+                        continue;
+                    }
+                    let bytes = &plane[start..end];
+                    if bytes.iter().any(|&b| b != 0) {
+                        self.plane_mut(li, pi)[..bytes.len()].copy_from_slice(bytes);
+                    }
+                }
+            }
+            return;
+        }
         for r in 0..copy_r {
             let sr = src_start + r;
             for c in 0..copy_c {

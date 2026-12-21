@@ -288,6 +288,8 @@ const thPinotRecording = inflate => {
             const [zz, n3] = readVar(b, off); off = n3;
             const k = Number((zz >> 1n) ^ -(zz & 1n));
             const [len, n4] = readVar(b, off); off = n4;
+            if (top > 65535n || bot > 65535n || zz > 65535n || len > BigInt(b.length - off))
+                throw new Error("invalid SpatialRotate");
             const payload = b.subarray(off, off + Number(len)); off += Number(len);
             return [{ op, top: Number(top), bot: Number(bot), k, payload }, off];
         }
@@ -342,6 +344,7 @@ const thPinotRecording = inflate => {
 
     function parseArchive(bytes) {
         if (dec.decode(bytes.subarray(0, 8)) !== 'PINOT002') throw new Error('not PINOT002');
+        if (bytes[8] !== 3) throw new Error('unsupported PINOT002 version');
         const rows = u16(bytes, 10), cols = u16(bytes, 12), totalBeats = u64(bytes, 14);
         const lgOff = u64(bytes, bytes.length - 28), unOff = u64(bytes, bytes.length - 20), idxOff = u64(bytes, bytes.length - 12);
         const lgRaw = decomp(bytes.subarray(lgOff + 13, lgOff + 13 + u32(bytes, lgOff + 9)), bytes[lgOff + 4]);

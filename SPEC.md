@@ -195,3 +195,37 @@ exit and matching saved recordings.
   `--stdio` (pre-handshaked `ROLE_CONTROL` stdin/stdout cord), `--spool-dir`,
   `--orphan-ttl <ms>`, optional `wake_fd` hook wakeup, `0600` Unix listener
   permissions before `HolderReady`, and exit-flush before socket unlink.
+
+### 2026-12-21 — Pinot inline redraws and reversible row rotation (BM-5)
+
+The eight-byte magic remains `PINOT002`. The archive version at offset 8
+is now **3** because older decoders cannot interpret opcode `0x15`.
+Rust and JavaScript readers reject every other version before reading
+sections. Format 6 and the live transport are unchanged.
+
+Inline cursor-up redraws starting at row zero use the full terminal height
+from entry through synchronization. Growing the region with each newly
+touched row previously forced repeated `SpatialResize` keyframes and PNUN
+snapshots. This sizing rule does not set the pinned-bottom flag. Unpinned
+regions starting below row zero still end at the last touched row.
+Equal-width synchronization copies contiguous plane slices, retaining
+implicit zeros and avoiding per-cell unpacking across the full height.
+
+On ordinary same-size delta beats, `SpatialRotate` (`0x15`) encodes
+`top`, `bot`, ZigZag `k` and residual byte length as unsigned varints,
+followed by that many bytes of `SpatialXor` payload. Row indices are u16
+and zero-based with `top < bot < grid.rows`. Rotate all planes together
+within the inclusive interval by signed i16 `k` modulo the interval height.
+Positive values move rows up, negative values move them down, and rows
+leaving one end wrap to the other. Then apply the residual XOR to the
+grid. An empty residual is a no-op. Reverse playback applies the XOR first
+and rotates by `-k`, so this operation needs no PNUN snapshot. The encoder
+keeps ordinary XOR unless rotation saves more than 24 payload bytes.
+
+On the five locked real traces (`pinot_real_target --json`, aarch64),
+compared with 05c88a7, agy stored bytes fell from 199,480 to 61,578
+(122,959 VT), PNK2 from 153,738 to 58,466, PNUN from 42,630 to zero
+and zstd from 33,367 to 20,652. Total stored bytes fell from 1,091,259
+to 852,325 and zstd from 631,219 to 600,076. Median encode CPU over three trials measured
+568.59 ms versus the 2,320.01 ms baseline and 2,465.25 ms at 56bd6db
+before the plane copy change. Decode measured 23.34 ms versus 22.78 ms.

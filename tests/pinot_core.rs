@@ -385,3 +385,35 @@ fn inline_top_zero_avoids_spatial_resize_and_emits_reversible_spatial_rotate() {
     pl.apply_backward(&b14).unwrap();
     assert_eq!(pl.spatial.grid, before, "SpatialRotate O(1) backward must restore exact prior grid");
 }
+
+#[test]
+fn pinot002_rejects_other_header_versions() {
+    let mut bytes = PinotArchive::new(24, 80, Codec::Stored).encode().unwrap();
+    assert_eq!(bytes[8], 3);
+    PinotArchive::decode(&bytes).unwrap();
+    for version in [2, 4] {
+        bytes[8] = version;
+        assert!(matches!(PinotArchive::decode(&bytes), Err(th::Error::Unsupported)));
+    }
+}
+
+#[test]
+fn spatial_rotate_rejects_truncated_and_overflowing_lengths() {
+    for len in [1, u64::MAX] {
+        let mut bytes = vec![0x15, 0, 3, 2];
+        th::pinot::put_varint(&mut bytes, len);
+        assert!(matches!(BeatOp::decode(&bytes), Err(th::Error::Corrupt)));
+    }
+}
+
+#[test]
+fn full_width_copy_preserves_sparse_planes_and_clears_unused_rows() {
+    let mut src = Screen::new(4, 5);
+    src.set_cell(0, 0, [0, 0x1000001, 0, 0, 0, 0]);
+    src.set_cell(2, 4, [0x100, 0, 0, 0x1000000, 0, 0]);
+    let mut dst = src.clone();
+    dst.copy_rows_from(&src, 1, 2);
+    let mut expected = Screen::new(4, 5);
+    expected.set_cell(1, 4, src.get_cell(2, 4));
+    assert_eq!(dst, expected);
+}

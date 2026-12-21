@@ -13,6 +13,12 @@ if (!path) {
     process.exit(0);
 }
 const bytes = fs.readFileSync(path);
+assert.strictEqual(bytes[8], 3);
+for (const version of [2, 4]) {
+    const invalid = Buffer.from(bytes);
+    invalid[8] = version;
+    assert.throws(() => new (thPinotRecording(fzstd.decompress))(invalid), /unsupported PINOT002 version/);
+}
 const rec = new (thPinotRecording(fzstd.decompress))(bytes);
 const expectText = process.argv[3] || '';
 const targetBeat = Number(process.argv[4] || 0);
