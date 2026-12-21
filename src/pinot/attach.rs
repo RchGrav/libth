@@ -8,6 +8,7 @@ use super::player::PinotPlayer;
 use super::pty_unix::{set_nonblocking, terminal_size};
 use super::render_ansi::render_view_ansi;
 use super::wire::{caps, encode_handshake, DnEvent, WireFrame};
+use super::wire_frag::WireReassembler;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -67,6 +68,7 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
 
     let mut player = PinotPlayer::from_archive(PinotArchive::new(24, 80, super::Codec::Stored));
     let mut rx = Vec::new();
+    let mut reasm = WireReassembler::new();
     let mut buf = [0u8; 8192];
     let mut exit_code = 0i32;
 
@@ -102,8 +104,7 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => break,
             }
-            while let Ok(Some((wf, used))) = WireFrame::decode(&rx) {
-                rx.drain(..used);
+            while let Ok(Some(wf)) = reasm.decode_next(&mut rx) {
                 match wf {
                     WireFrame::Welcome(w) => {
                         player = PinotPlayer::from_archive(PinotArchive::new(w.rows, w.cols, super::Codec::Stored));

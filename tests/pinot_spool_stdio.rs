@@ -229,3 +229,141 @@ fn synchronized_unix_attach_has_no_exit_unlink_race() {
             .contains("RACE_OK"));
     }
 }
+
+#[test]
+fn large_over_1mib_dn_spool_chunk_streams_and_reassembles_without_budget_exceeded() {
+    use th::pinot::layers::{spatial_flags, SpatialState, NUM_LAYERS};
+    use th::pinot::spool_replica::SpoolReplica;
+    use th::pinot::wire_frag::FRAG_HEADER_LEN;
+    use th::pinot::MAX_WIRE_PAYLOAD;
+
+    let base = std::env::temp_dir().join(format!("pinot_v2_big_spool_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // 512x512 6-plane grid = 1,572,864 raw cell-plane bytes (> MAX_WIRE_PAYLOAD).
+    let dim = 512u16;
+    let cells = usize::from(dim) * usize::from(dim);
+    let mut rec = PinotRecorder::new(dim, dim, Codec::Stored);
+    let mut sp = SpatialState::new(dim, dim);
+    sp.resize_spatial(dim, dim, dim, spatial_flags::ALT_SCREEN);
+    for (l, layer) in sp.grid.layers.iter_mut().enumerate().take(NUM_LAYERS) {
+        let mut plane = vec![0u8; cells];
+        for (i, b) in plane.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17) ^ (l * 41 + i / 13)) & 0xff) as u8;
+            if *b == 0 { *b = 7; }
+        }
+        layer.planes.push(plane);
+    }
+    rec.spatial_curr = sp;
+    rec.commit_beat(0).unwrap();
+    let arch = rec.finish();
+    assert!(!arch.blocks.is_empty());
+
+    let mut src_sp = SpoolDir::open_or_create(&base.join("src"), dim, dim, Codec::Stored).unwrap();
+    let ch = src_sp.append_seal(Some(&arch.blocks[0]), &arch.logical, &arch.undo).unwrap();
+    assert!(ch.data.len() > MAX_WIRE_PAYLOAD, "expected >1 MiB seal, got {}", ch.data.len());
+
+    let wire = WireFrame::SpoolChunk {
+        offset: ch.offset,
+        kind: ch.kind as u8,
+        data: ch.data.clone(),
+    };
+    let mut tid = 1u32;
+    let pkts = wire.encode_packets(&mut tid);
+    assert!(pkts.len() >= 2);
+    for p in &pkts {
+        assert!(p.len() <= MAX_WIRE_PAYLOAD + FRAG_HEADER_LEN + 16);
+    }
+
+    let mut replica = SpoolReplica::open(&base.join("dst"), dim, dim, Codec::Stored).unwrap();
+    let mut acks = Vec::new();
+    for p in &pkts {
+        acks.extend(replica.on_wire_bytes(p).unwrap());
+    }
+    assert_eq!(acks, vec![ch.offset]);
+    let reopened = replica.reopen_archive().unwrap();
+    assert_eq!(reopened.blocks.len(), 1);
+    assert_eq!(reopened.blocks[0].encode(), arch.blocks[0].encode());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn reconnect_discards_provisional_tail_and_resumes_idempotently_across_seals() {
+    use th::pinot::spool_replica::SpoolReplica;
+    use th::pinot::MAX_WIRE_PAYLOAD;
+
+    let base = std::env::temp_dir().join(format!("pinot_v2_reconn_spool_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // Authoritative holder produces 3 distinct sealed PNK2+PNLG+PNUN groups.
+    let mut rec = PinotRecorder::new(6, 40, Codec::Stored);
+    let mut vt = PinotVt::new(6, 40);
+    let mut src_sp = SpoolDir::open_or_create(&base.join("holder"), 6, 40, Codec::Stored).unwrap();
+
+    vt.feed(&mut rec, b"seal-one-alpha\r\n");
+    let b0 = rec.commit_beat(0).unwrap();
+    let s1 = src_sp.append_seal(Some(&rec.current_block().clone()), &rec.logical, &rec.undo).unwrap();
+
+    vt.feed(&mut rec, b"seal-two-beta\r\n");
+    let b1 = rec.commit_beat(1).unwrap();
+    let s2 = src_sp.append_seal(Some(&rec.current_block().clone()), &rec.logical, &rec.undo).unwrap();
+
+    vt.feed(&mut rec, b"seal-three-gamma\r\n");
+    let _b2 = rec.commit_beat(2).unwrap();
+    let s3 = src_sp.append_seal(Some(&rec.current_block().clone()), &rec.logical, &rec.undo).unwrap();
+
+    let mut tid = 1u32;
+    let mut replica = SpoolReplica::open(&base.join("dst"), 6, 40, Codec::Stored).unwrap();
+
+    // 1. Deliver seal 1 durably, then provisional live Frame b1 without seal 2.
+    let s1_wire = WireFrame::SpoolChunk { offset: s1.offset, kind: s1.kind as u8, data: s1.data.clone() };
+    assert_eq!(replica.on_wire_bytes(&s1_wire.encode()).unwrap(), vec![1]);
+    let mut prov_enc = Vec::new();
+    b1.encode(&mut prov_enc);
+    assert!(replica.on_wire_bytes(&WireFrame::Frame(prov_enc).encode()).unwrap().is_empty());
+    assert_eq!(replica.provisional_frame_count(), 1);
+
+    // Fault 1: disconnect mid-provisional-tail -> provisional tail discarded, watermark stays 1.
+    assert_eq!(replica.on_disconnect(), 1);
+    assert_eq!(replica.provisional_frame_count(), 0);
+    let _ = b0;
+
+    // Fault 2: disconnect mid-fragment on an oversized DN_FRAME + out-of-order seal 3 gap.
+    let big_prov = WireFrame::Frame(vec![0u8; MAX_WIRE_PAYLOAD + 4096]).encode_packets(&mut tid);
+    assert!(big_prov.len() >= 2);
+    assert!(replica.on_wire_bytes(&big_prov[0]).unwrap().is_empty());
+    assert!(replica.has_partial_fragment());
+    // Out-of-order seal 3 cannot advance ack.offset past missing seal 2!
+    let s3_wire = WireFrame::SpoolChunk { offset: s3.offset, kind: s3.kind as u8, data: s3.data.clone() };
+    // New frame after disconnect discards abandoned fragment cleanly:
+    assert_eq!(replica.on_disconnect(), 1);
+    assert!(!replica.has_partial_fragment());
+    assert!(replica.on_wire_bytes(&s3_wire.encode()).unwrap().is_empty());
+    assert_eq!(replica.staged_gap_count(), 1);
+    assert_eq!(replica.durable_watermark(), 1);
+    assert_eq!(replica.on_disconnect(), 1);
+    assert_eq!(replica.staged_gap_count(), 0);
+
+    // Fault 3: seal 2 persists durably at receiver, but ACK(2) is LOST in transit.
+    let s2_wire = WireFrame::SpoolChunk { offset: s2.offset, kind: s2.kind as u8, data: s2.data.clone() };
+    assert_eq!(replica.on_wire_bytes(&s2_wire.encode()).unwrap(), vec![2]);
+    assert_eq!(replica.durable_watermark(), 2);
+    // Holder still has confirmed_offset == 1 and replays seals 2 & 3 on reconnect.
+    assert_eq!(replica.on_disconnect(), 2);
+    assert_eq!(replica.on_wire_bytes(&s2_wire.encode()).unwrap(), vec![2]);
+    assert_eq!(replica.on_wire_bytes(&s3_wire.encode()).unwrap(), vec![3]);
+    assert_eq!(src_sp.ack_durable(3).unwrap(), 3);
+    assert_eq!(src_sp.unacked_count(), 0);
+
+    // Reopened archive matches authoritative holder timeline identically.
+    let expected = cat_archive(&rec.finish()).unwrap();
+    let reopened = replica.reopen_archive().unwrap();
+    let got = cat_archive(&reopened).unwrap();
+    assert_eq!(got, expected);
+    assert!(got.contains("seal-one-alpha"));
+    assert!(got.contains("seal-two-beta"));
+    assert!(got.contains("seal-three-gamma"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1,10 +1,13 @@
 //! Direct stdin/stdout `PNSTRM01` cord state and shared spool/reap helpers.
 
+use super::export::export_html;
 use super::holder::HolderCore;
 use super::hooks::HolderHooks;
+use super::input_encode::MouseDragState;
 use super::pty_unix::{set_nonblocking, PtyChild};
+use super::search_pinot::dump_screen_text;
 use super::spool::{SpoolChunk, SpoolDir};
-use super::wire::{caps, WireFrame};
+use super::wire::{caps, ExportFormat, WireFrame};
 use super::Codec;
 use std::io;
 use std::path::Path;
@@ -16,6 +19,8 @@ pub struct StdioCord {
     pub rx: Vec<u8>,
     pub tx: Vec<u8>,
     pub scroll_up: usize,
+    pub drag: MouseDragState,
+    pub next_frag_id: u32,
     pub detached: bool,
     pub closed: bool,
 }
@@ -30,6 +35,8 @@ impl StdioCord {
             rx: Vec::new(),
             tx: Vec::new(),
             scroll_up: 0,
+            drag: MouseDragState::default(),
+            next_frag_id: 1,
             detached: false,
             closed: false,
         })
@@ -40,7 +47,9 @@ impl StdioCord {
     }
 
     pub fn queue_frame(&mut self, frame: &WireFrame) {
-        self.tx.extend_from_slice(&frame.encode());
+        for pkt in frame.encode_packets(&mut self.next_frag_id) {
+            self.tx.extend_from_slice(&pkt);
+        }
     }
 
     pub fn read_ready(&mut self, buf: &mut [u8]) {
@@ -103,25 +112,60 @@ impl SpoolTracker {
         let sealed = core.rec.sealed_block_count();
         while self.last_sealed < sealed {
             if let Some(blk) = core.rec.sealed_block(self.last_sealed) {
-                if let Ok(ch) = self.dir.append_block(blk) { out.push(chunk_to_frame(ch)); }
+                if let Ok(ch) = self.dir.append_seal(Some(blk), &core.rec.logical, &core.rec.undo) {
+                    out.push(chunk_to_frame(ch));
+                    self.last_logical_len = core.rec.logical.len();
+                    self.last_undo_len = core.rec.undo.byte_len();
+                }
             }
             self.last_sealed += 1;
         }
-        if include_current && !core.rec.current_block().records.is_empty() {
-            if let Ok(ch) = self.dir.append_block(core.rec.current_block()) { out.push(chunk_to_frame(ch)); }
-        }
         let lg_len = core.rec.logical.len();
-        if lg_len > self.last_logical_len || (include_current && lg_len > 0) {
-            if let Ok(ch) = self.dir.append_logical(&core.rec.logical) { out.push(chunk_to_frame(ch)); }
-            self.last_logical_len = lg_len;
-        }
         let un_len = core.rec.undo.byte_len();
-        if un_len > self.last_undo_len || (include_current && un_len > 0) {
-            if let Ok(ch) = self.dir.append_undo(&core.rec.undo) { out.push(chunk_to_frame(ch)); }
-            self.last_undo_len = un_len;
+        let has_cur = include_current && !core.rec.current_block().records.is_empty();
+        let arenas_grew = lg_len > self.last_logical_len || un_len > self.last_undo_len;
+        if has_cur || arenas_grew || (include_current && (lg_len > 0 || un_len > 0)) {
+            let blk = has_cur.then_some(core.rec.current_block());
+            if let Ok(ch) = self.dir.append_seal(blk, &core.rec.logical, &core.rec.undo) {
+                out.push(chunk_to_frame(ch));
+                self.last_logical_len = lg_len;
+                self.last_undo_len = un_len;
+            }
         }
         out
     }
+}
+
+pub fn export_with_format<H: HolderHooks>(
+    core: &mut HolderCore<H>,
+    base: &Path,
+    fmt: ExportFormat,
+) -> io::Result<String> {
+    let arch = core.rec.finish();
+    let path = match fmt {
+        ExportFormat::Html => base.with_extension("html"),
+        ExportFormat::Raw => base.with_extension("pinot"),
+        ExportFormat::Log => base.with_extension("log"),
+    };
+    match fmt {
+        ExportFormat::Html => {
+            let html = export_html(&arch, &base.display().to_string())
+                .map_err(|e| io::Error::other(format!("export html: {e:?}")))?;
+            std::fs::write(&path, html)?;
+        }
+        ExportFormat::Raw => {
+            let bytes = arch
+                .encode()
+                .map_err(|e| io::Error::other(format!("export pinot: {e:?}")))?;
+            std::fs::write(&path, bytes)?;
+        }
+        ExportFormat::Log => {
+            let view = core.compose_current();
+            let text = dump_screen_text(&view.screen, &core.rec.glyphs);
+            std::fs::write(&path, text)?;
+        }
+    }
+    Ok(path.display().to_string())
 }
 
 pub fn chunk_to_frame(ch: SpoolChunk) -> WireFrame {

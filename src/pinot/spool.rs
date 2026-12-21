@@ -5,7 +5,7 @@ use super::archive::PinotArchive;
 use super::block::PinotBlock;
 use super::logical::LogicalArena;
 use super::undo::UndoArena;
-use super::Codec;
+use super::{get_varint, put_varint, Codec};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -18,6 +18,7 @@ pub enum SpoolKind {
     BlockPnk2 = 0,
     LogicalArena = 1,
     UndoArena = 2,
+    SealGroup = 3,
 }
 
 impl SpoolKind {
@@ -26,6 +27,7 @@ impl SpoolKind {
             0 => Some(Self::BlockPnk2),
             1 => Some(Self::LogicalArena),
             2 => Some(Self::UndoArena),
+            3 => Some(Self::SealGroup),
             _ => None,
         }
     }
@@ -147,6 +149,61 @@ impl SpoolDir {
         self.append_raw(SpoolKind::UndoArena, undo.encode())
     }
 
+    /// Persist an atomic `PNK2 + PNLG + PNUN` seal group as a single offset.
+    pub fn append_seal(
+        &mut self,
+        block: Option<&PinotBlock>,
+        logical: &LogicalArena,
+        undo: &UndoArena,
+    ) -> io::Result<SpoolChunk> {
+        self.append_raw(SpoolKind::SealGroup, encode_seal_group(block, logical, undo))
+    }
+
+    /// Validate that a received spool chunk decodes cleanly before publishing it.
+    pub fn validate_chunk(kind: SpoolKind, data: &[u8]) -> Result<()> {
+        match kind {
+            SpoolKind::BlockPnk2 => {
+                PinotBlock::decode(data)?;
+            }
+            SpoolKind::LogicalArena => {
+                LogicalArena::decode(data)?;
+            }
+            SpoolKind::UndoArena => {
+                UndoArena::decode(data)?;
+            }
+            SpoolKind::SealGroup => {
+                decode_seal_group(data)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Idempotently store a chunk and advance `confirmed` only across contiguous offsets.
+    /// Duplicates at `offset <= self.confirmed` return the current durable watermark without mutating disk.
+    pub fn store_contiguous(&mut self, offset: u64, kind: SpoolKind, data: &[u8]) -> io::Result<u64> {
+        if offset <= self.confirmed {
+            return Ok(self.confirmed);
+        }
+        if !self.entries.contains_key(&offset) {
+            write_atomic(&self.chunk_path(offset, kind), data)?;
+            self.entries.insert(offset, kind);
+        }
+        if offset >= self.next_offset {
+            self.next_offset = offset.saturating_add(1);
+        }
+        let prev = self.confirmed;
+        if self.confirmed == 0 && self.entries.len() == 1 {
+            self.confirmed = offset;
+        }
+        while self.entries.contains_key(&self.confirmed.saturating_add(1)) {
+            self.confirmed = self.confirmed.saturating_add(1);
+        }
+        if self.confirmed != prev {
+            write_atomic(&self.dir.join("ack.offset"), &self.confirmed.to_le_bytes())?;
+        }
+        Ok(self.confirmed)
+    }
+
     pub fn pending_since(&self, confirmed: u64) -> io::Result<Vec<SpoolChunk>> {
         let mut out = Vec::new();
         for (&offset, &kind) in self.entries.range(confirmed.saturating_add(1)..) {
@@ -191,6 +248,18 @@ impl SpoolDir {
                 SpoolKind::UndoArena => {
                     undo = UndoArena::decode(&data)?;
                 }
+                SpoolKind::SealGroup => {
+                    let (blk, lg, un) = decode_seal_group(&data)?;
+                    if let Some(b) = blk {
+                        blocks_by_idx.insert(b.block_index, b);
+                    }
+                    if let Some(l) = lg {
+                        logical = l;
+                    }
+                    if let Some(u) = un {
+                        undo = u;
+                    }
+                }
             }
         }
         let mut arch = PinotArchive::new(self.rows, self.cols, self.codec);
@@ -211,6 +280,76 @@ impl SpoolDir {
     fn chunk_path(&self, offset: u64, kind: SpoolKind) -> PathBuf {
         self.dir.join(format!("c_{offset:016x}_{}.bin", kind as u8))
     }
+}
+
+pub type DecodedSeal = (Option<PinotBlock>, Option<LogicalArena>, Option<UndoArena>);
+
+/// Encode an atomic `SealGroup` carrying optional `PNK2` block plus `PNLG` and `PNUN`.
+pub fn encode_seal_group(
+    block: Option<&PinotBlock>,
+    logical: &LogicalArena,
+    undo: &UndoArena,
+) -> Vec<u8> {
+    let mut flags = 0u8;
+    let blk_b = block.map(PinotBlock::encode);
+    if blk_b.is_some() { flags |= 1; }
+    let lg_b = logical.encode();
+    flags |= 2;
+    let un_b = undo.encode();
+    flags |= 4;
+    let mut out = Vec::with_capacity(
+        1 + blk_b.as_ref().map_or(0, |b| b.len() + 5) + lg_b.len() + un_b.len() + 10,
+    );
+    out.push(flags);
+    if let Some(b) = &blk_b {
+        put_varint(&mut out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+    put_varint(&mut out, lg_b.len() as u64);
+    out.extend_from_slice(&lg_b);
+    put_varint(&mut out, un_b.len() as u64);
+    out.extend_from_slice(&un_b);
+    out
+}
+
+/// Decode an atomic `SealGroup` payload written by [`encode_seal_group`].
+pub fn decode_seal_group(data: &[u8]) -> Result<DecodedSeal> {
+    let flags = *data.first().ok_or(Error::Corrupt)?;
+    if (flags & !0x07) != 0 {
+        return Err(Error::Corrupt);
+    }
+    let mut off = 1usize;
+    let mut take_slice = || -> Result<&[u8]> {
+        let (len, n) = get_varint(&data[off..]).ok_or(Error::Corrupt)?;
+        off = off.checked_add(n).ok_or(Error::Corrupt)?;
+        let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+        let end = off.checked_add(len).ok_or(Error::Corrupt)?;
+        if end > data.len() {
+            return Err(Error::Corrupt);
+        }
+        let s = &data[off..end];
+        off = end;
+        Ok(s)
+    };
+    let blk = if (flags & 1) != 0 {
+        Some(PinotBlock::decode(take_slice()?)?)
+    } else {
+        None
+    };
+    let lg = if (flags & 2) != 0 {
+        Some(LogicalArena::decode(take_slice()?)?)
+    } else {
+        None
+    };
+    let un = if (flags & 4) != 0 {
+        Some(UndoArena::decode(take_slice()?)?)
+    } else {
+        None
+    };
+    if off != data.len() {
+        return Err(Error::Corrupt);
+    }
+    Ok((blk, lg, un))
 }
 
 fn write_meta(path: &Path, rows: u16, cols: u16, codec: Codec) -> io::Result<()> {

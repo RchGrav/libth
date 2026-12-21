@@ -29,6 +29,7 @@ mod vt_csi;
 pub mod vt_modes;
 mod vt_sgr;
 pub mod wire;
+pub mod wire_frag;
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod attach;
@@ -40,6 +41,8 @@ mod holder_loop;
 pub mod pty_unix;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spool;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spool_replica;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod stdio_cord;
 #[cfg(all(unix, not(target_arch = "wasm32")))]

@@ -131,10 +131,60 @@ pub enum MouseRoute {
     RecordOnly,
 }
 
-/// Route an incoming 8-byte `UP_MOUSE` packet using the child's live modes and
-/// split-plane `(h_spatial, y_spatial)`. When `!modes.mouse_reporting()` (`gemini`,
-/// `agy`), mouse never leaks to PTY stdin.
+/// Owner of an active mouse press/drag gesture, preserved through release.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DragOwner {
+    #[default]
+    None = 0,
+    Child = 1,
+    Local = 2,
+}
+
+/// Per-client active drag state so press, motion, wheel, and release stay paired
+/// with the original owner even if child mouse modes change mid-drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseDragState {
+    owner: DragOwner,
+    button: u8,
+    child_sgr: bool,
+}
+
+impl MouseDragState {
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.owner, DragOwner::None)
+    }
+
+    #[inline]
+    pub const fn owner(&self) -> DragOwner {
+        self.owner
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Stateless convenience wrapper around [`route_mouse_stateful`].
 pub fn route_mouse(
+    modes: &VtModes,
+    h_spatial: u16,
+    y_spatial: u16,
+    scroll_up: usize,
+    ev: MouseEvent,
+) -> MouseRoute {
+    let mut drag = MouseDragState::default();
+    route_mouse_stateful(&mut drag, modes, h_spatial, y_spatial, scroll_up, ev)
+}
+
+/// Route an incoming 8-byte `UP_MOUSE` packet using the child's live modes,
+/// split-plane `(h_spatial, y_spatial)`, and active `drag` ownership.
+/// Setting `?1006h` alone (without `?1000h`/`?1002h`/`?1003h`) never enables
+/// reporting or steals wheel/selection. Active drags keep their owner through release.
+pub fn route_mouse_stateful(
+    drag: &mut MouseDragState,
     modes: &VtModes,
     h_spatial: u16,
     y_spatial: u16,
@@ -148,31 +198,107 @@ pub fn route_mouse(
     let bypass = (ev.mods & MOUSE_MOD_BYPASS_LOCAL_SCROLL) != 0;
     let shift = (ev.mods & MOUSE_MOD_SHIFT) != 0;
     let alt_active = modes.has(mode::ALT_SCREEN);
+    let reporting = modes.mouse_reporting();
 
-    if is_wheel && !alt_active && !bypass {
-        let in_logical = h_spatial == 0 || ev.row < y_spatial;
-        let force_local = shift || scroll_up > 0 || in_logical || !modes.mouse_reporting();
-        if force_local {
-            return match ev.kind {
-                MouseKind::WheelUp => MouseRoute::LocalScroll(3),
-                MouseKind::WheelDown => MouseRoute::LocalScroll(-3),
-                _ => MouseRoute::RecordOnly,
-            };
-        }
-    }
-
-    if !modes.mouse_reporting() {
-        return MouseRoute::RecordOnly;
-    }
-
-    if ev.kind == MouseKind::Move {
-        let dragging = ev.button != MouseButton::None;
-        let allow = modes.has(mode::MOUSE_1003) || (modes.has(mode::MOUSE_1002) && dragging);
-        if !allow {
+    if is_wheel {
+        if drag.owner == DragOwner::Local {
+            if !alt_active && !bypass {
+                return match ev.kind {
+                    MouseKind::WheelUp => MouseRoute::LocalScroll(3),
+                    MouseKind::WheelDown => MouseRoute::LocalScroll(-3),
+                    _ => MouseRoute::RecordOnly,
+                };
+            }
             return MouseRoute::RecordOnly;
         }
+        if !alt_active && !bypass {
+            let in_logical = h_spatial == 0 || ev.row < y_spatial;
+            let force_local = shift || scroll_up > 0 || in_logical || !reporting;
+            if force_local {
+                return match ev.kind {
+                    MouseKind::WheelUp => MouseRoute::LocalScroll(3),
+                    MouseKind::WheelDown => MouseRoute::LocalScroll(-3),
+                    _ => MouseRoute::RecordOnly,
+                };
+            }
+        }
+        if !reporting {
+            return MouseRoute::RecordOnly;
+        }
+        return encode_mouse_report(ev, shift, modes.has(mode::MOUSE_SGR_1006));
     }
 
+    match ev.kind {
+        MouseKind::Press => {
+            if !reporting {
+                *drag = MouseDragState {
+                    owner: DragOwner::Local,
+                    button: ev.button as u8,
+                    child_sgr: false,
+                };
+                return MouseRoute::RecordOnly;
+            }
+            let use_sgr = modes.has(mode::MOUSE_SGR_1006);
+            *drag = MouseDragState {
+                owner: DragOwner::Child,
+                button: ev.button as u8,
+                child_sgr: use_sgr,
+            };
+            encode_mouse_report(ev, shift, use_sgr)
+        }
+        MouseKind::Move => match drag.owner {
+            DragOwner::Local => MouseRoute::RecordOnly,
+            DragOwner::Child => {
+                if modes.has(mode::MOUSE_1003) || modes.has(mode::MOUSE_1002) {
+                    encode_mouse_report(ev, shift, modes.has(mode::MOUSE_SGR_1006))
+                } else {
+                    MouseRoute::RecordOnly
+                }
+            }
+            DragOwner::None => {
+                let dragging = ev.button != MouseButton::None;
+                let allow = reporting
+                    && (modes.has(mode::MOUSE_1003) || (modes.has(mode::MOUSE_1002) && dragging));
+                if allow {
+                    encode_mouse_report(ev, shift, modes.has(mode::MOUSE_SGR_1006))
+                } else {
+                    MouseRoute::RecordOnly
+                }
+            }
+        },
+        MouseKind::Release => match drag.owner {
+            DragOwner::Local => {
+                if ev.button as u8 == drag.button || ev.button == MouseButton::None {
+                    drag.reset();
+                }
+                MouseRoute::RecordOnly
+            }
+            DragOwner::Child => {
+                let use_sgr = if reporting {
+                    modes.has(mode::MOUSE_SGR_1006)
+                } else {
+                    drag.child_sgr
+                };
+                if ev.button as u8 == drag.button || ev.button == MouseButton::None {
+                    drag.reset();
+                }
+                encode_mouse_report(ev, shift, use_sgr)
+            }
+            DragOwner::None => {
+                if reporting {
+                    encode_mouse_report(ev, shift, modes.has(mode::MOUSE_SGR_1006))
+                } else {
+                    MouseRoute::RecordOnly
+                }
+            }
+        },
+        MouseKind::WheelUp | MouseKind::WheelDown | MouseKind::WheelLeft | MouseKind::WheelRight => {
+            unreachable!()
+        }
+    }
+}
+
+fn encode_mouse_report(ev: MouseEvent, shift: bool, use_sgr: bool) -> MouseRoute {
     let mut cb: u8 = match ev.kind {
         MouseKind::WheelUp => 64,
         MouseKind::WheelDown => 65,
@@ -197,7 +323,7 @@ pub fn route_mouse(
 
     let cx = ev.col.saturating_add(1);
     let cy = ev.row.saturating_add(1);
-    if modes.has(mode::MOUSE_SGR_1006) {
+    if use_sgr {
         let suffix = if ev.kind == MouseKind::Release { 'm' } else { 'M' };
         MouseRoute::ForwardPty(format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes())
     } else {

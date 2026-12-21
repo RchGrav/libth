@@ -4,6 +4,7 @@
 //! invalid/missing key) and upgrades `GET /ws?key=<k>` to binary RFC 6455 frames
 //! carrying `PNSTRM01` packets (`control_key` => `ROLE_CONTROL`, `watch_key` => `0`).
 
+use super::input_encode::MouseDragState;
 use super::pty_unix::set_nonblocking;
 use super::web_http::{
     http_ws_response, parse_http_upgrade, query_param, ws_decode_frame, ws_encode_binary, WebKeys,
@@ -20,6 +21,8 @@ pub struct WebClient {
     pub upgraded: bool,
     pub client_caps: u8,
     pub scroll_up: usize,
+    pub drag: MouseDragState,
+    pub next_frag_id: u32,
     pub detached: bool,
     pub closed: bool,
 }
@@ -27,7 +30,9 @@ pub struct WebClient {
 impl WebClient {
     pub fn queue_wire(&mut self, frame: &WireFrame) {
         if self.upgraded {
-            self.tx.extend_from_slice(&ws_encode_binary(&frame.encode()));
+            for pkt in frame.encode_packets(&mut self.next_frag_id) {
+                self.tx.extend_from_slice(&ws_encode_binary(&pkt));
+            }
         }
     }
 
@@ -99,6 +104,8 @@ impl WebServer {
                 upgraded: false,
                 client_caps: 0,
                 scroll_up: 0,
+                drag: MouseDragState::default(),
+                next_frag_id: 1,
                 detached: false,
                 closed: false,
             });
@@ -106,10 +113,17 @@ impl WebServer {
     }
 
     pub fn broadcast(&mut self, frame: &WireFrame, skip_detached: bool) {
-        let ws = ws_encode_binary(&frame.encode());
-        for c in &mut self.clients {
-            if c.upgraded && !(skip_detached && c.detached) {
-                c.tx.extend_from_slice(&ws);
+        let mut id = 1u32;
+        self.broadcast_packets(&frame.encode_packets(&mut id), skip_detached);
+    }
+
+    pub fn broadcast_packets(&mut self, packets: &[Vec<u8>], skip_detached: bool) {
+        for pkt in packets {
+            let ws = ws_encode_binary(pkt);
+            for c in &mut self.clients {
+                if c.upgraded && !(skip_detached && c.detached) {
+                    c.tx.extend_from_slice(&ws);
+                }
             }
         }
     }

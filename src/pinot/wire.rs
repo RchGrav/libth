@@ -23,6 +23,7 @@ pub mod tag {
     pub const DN_HISTORY: u8 = 0x04;
     pub const DN_EVENT: u8 = 0x05;
     pub const DN_SPOOL_CHUNK: u8 = 0x06;
+    pub const DN_FRAG: u8 = 0x07;
 
     pub const UP_TEXT: u8 = 0x20;
     pub const UP_KEY: u8 = 0x21;
@@ -190,6 +191,7 @@ pub enum WireFrame {
     CtrlLive,
     CtrlExport(ExportFormat),
     SpoolChunk { offset: u64, kind: u8, data: Vec<u8> },
+    Frag { orig_tag: u8, transfer_id: u32, total_len: u32, offset: u32, data: Vec<u8> },
     CtrlSpoolAck(u64),
     CtrlTombstoneReap(u8),
 }
@@ -210,51 +212,72 @@ impl WireFrame {
         )
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    pub(crate) fn encode_tag_payload(&self) -> (u8, Vec<u8>) {
         match self {
-            Self::Welcome(w) => push_env(&mut out, tag::DN_WELCOME, &w.encode()),
-            Self::Frame(b) => push_env(&mut out, tag::DN_FRAME, b),
-            Self::Dict(b) => push_env(&mut out, tag::DN_DICT, b),
-            Self::History(b) => push_env(&mut out, tag::DN_HISTORY, b),
-            Self::Event(e) => push_env(&mut out, tag::DN_EVENT, &e.encode()),
-            Self::UpText(b) => push_env(&mut out, tag::UP_TEXT, b),
+            Self::Welcome(w) => (tag::DN_WELCOME, w.encode().to_vec()),
+            Self::Frame(b) => (tag::DN_FRAME, b.clone()),
+            Self::Dict(b) => (tag::DN_DICT, b.clone()),
+            Self::History(b) => (tag::DN_HISTORY, b.clone()),
+            Self::Event(e) => (tag::DN_EVENT, e.encode()),
+            Self::UpText(b) => (tag::UP_TEXT, b.clone()),
             Self::UpKey { code, mods, kind } => {
                 let c = code.to_le_bytes();
-                push_env(&mut out, tag::UP_KEY, &[c[0], c[1], *mods, *kind as u8]);
+                (tag::UP_KEY, vec![c[0], c[1], *mods, *kind as u8])
             }
-            Self::UpPaste(b) => push_env(&mut out, tag::UP_PASTE, b),
-            Self::UpMouse(m) => push_env(&mut out, tag::UP_MOUSE, &m.encode()),
+            Self::UpPaste(b) => (tag::UP_PASTE, b.clone()),
+            Self::UpMouse(m) => (tag::UP_MOUSE, m.encode().to_vec()),
             Self::CtrlResize { rows, cols, xpx, ypx } => {
                 let mut p = [0u8; 8];
                 p[0..2].copy_from_slice(&rows.to_le_bytes());
                 p[2..4].copy_from_slice(&cols.to_le_bytes());
                 p[4..6].copy_from_slice(&xpx.to_le_bytes());
                 p[6..8].copy_from_slice(&ypx.to_le_bytes());
-                push_env(&mut out, tag::CTRL_RESIZE, &p);
+                (tag::CTRL_RESIZE, p.to_vec())
             }
-            Self::CtrlFocus(on) => push_env(&mut out, tag::CTRL_FOCUS, &[u8::from(*on)]),
-            Self::CtrlSignal(sig) => push_env(&mut out, tag::CTRL_SIGNAL, &[*sig]),
-            Self::CtrlSeek(tick) => push_env(&mut out, tag::CTRL_SEEK, &tick.to_le_bytes()),
+            Self::CtrlFocus(on) => (tag::CTRL_FOCUS, vec![u8::from(*on)]),
+            Self::CtrlSignal(sig) => (tag::CTRL_SIGNAL, vec![*sig]),
+            Self::CtrlSeek(tick) => (tag::CTRL_SEEK, tick.to_le_bytes().to_vec()),
             Self::CtrlHistory { before_line, count } => {
                 let mut p = [0u8; 10];
                 p[0..8].copy_from_slice(&before_line.to_le_bytes());
                 p[8..10].copy_from_slice(&count.to_le_bytes());
-                push_env(&mut out, tag::CTRL_HISTORY, &p);
+                (tag::CTRL_HISTORY, p.to_vec())
             }
-            Self::CtrlLive => push_env(&mut out, tag::CTRL_LIVE, &[]),
-            Self::CtrlExport(fmt) => push_env(&mut out, tag::CTRL_EXPORT, &[*fmt as u8]),
+            Self::CtrlLive => (tag::CTRL_LIVE, Vec::new()),
+            Self::CtrlExport(fmt) => (tag::CTRL_EXPORT, vec![*fmt as u8]),
             Self::SpoolChunk { offset, kind, data } => {
                 let mut p = Vec::with_capacity(9 + data.len());
                 p.extend_from_slice(&offset.to_le_bytes());
                 p.push(*kind);
                 p.extend_from_slice(data);
-                push_env(&mut out, tag::DN_SPOOL_CHUNK, &p);
+                (tag::DN_SPOOL_CHUNK, p)
             }
-            Self::CtrlSpoolAck(off) => push_env(&mut out, tag::CTRL_SPOOL_ACK, &off.to_le_bytes()),
-            Self::CtrlTombstoneReap(r) => push_env(&mut out, tag::CTRL_TOMBSTONE_REAP, &[*r]),
+            Self::Frag { orig_tag, transfer_id, total_len, offset, data } => {
+                let mut p = Vec::with_capacity(13 + data.len());
+                p.push(*orig_tag);
+                p.extend_from_slice(&transfer_id.to_le_bytes());
+                p.extend_from_slice(&total_len.to_le_bytes());
+                p.extend_from_slice(&offset.to_le_bytes());
+                p.extend_from_slice(data);
+                (tag::DN_FRAG, p)
+            }
+            Self::CtrlSpoolAck(off) => (tag::CTRL_SPOOL_ACK, off.to_le_bytes().to_vec()),
+            Self::CtrlTombstoneReap(r) => (tag::CTRL_TOMBSTONE_REAP, vec![*r]),
         }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (t, p) = self.encode_tag_payload();
+        push_env(&mut out, t, &p);
         out
+    }
+
+    /// Encode as a single standard `PNSTRM01` packet when payload `<= MAX_WIRE_PAYLOAD`,
+    /// or split into `DN_FRAG` packets each strictly `<= MAX_WIRE_PAYLOAD`.
+    pub fn encode_packets(&self, next_transfer_id: &mut u32) -> Vec<Vec<u8>> {
+        let (t, p) = self.encode_tag_payload();
+        super::wire_frag::encode_tag_packets(t, &p, next_transfer_id)
     }
 
     pub fn decode(src: &[u8]) -> Result<Option<(Self, usize)>> {
@@ -274,7 +297,11 @@ impl WireFrame {
         if end > src.len() {
             return Ok(None);
         }
-        let p = &src[start..end];
+        let frame = Self::decode_payload(t, &src[start..end])?;
+        Ok(Some((frame, end)))
+    }
+
+    pub(crate) fn decode_payload(t: u8, p: &[u8]) -> Result<Self> {
         let frame = match t {
             tag::DN_WELCOME => Self::Welcome(Welcome::decode(p)?),
             tag::DN_FRAME => Self::Frame(p.to_vec()),
@@ -317,11 +344,18 @@ impl WireFrame {
                 kind: p[8],
                 data: p[9..].to_vec(),
             },
+            tag::DN_FRAG if p.len() > 13 => Self::Frag {
+                orig_tag: p[0],
+                transfer_id: u32::from_le_bytes(p[1..5].try_into().unwrap()),
+                total_len: u32::from_le_bytes(p[5..9].try_into().unwrap()),
+                offset: u32::from_le_bytes(p[9..13].try_into().unwrap()),
+                data: p[13..].to_vec(),
+            },
             tag::CTRL_SPOOL_ACK if p.len() == 8 => Self::CtrlSpoolAck(u64::from_le_bytes(p.try_into().unwrap())),
             tag::CTRL_TOMBSTONE_REAP if p.len() == 1 => Self::CtrlTombstoneReap(p[0]),
             _ => return Err(Error::Corrupt),
         };
-        Ok(Some((frame, end)))
+        Ok(frame)
     }
 }
 

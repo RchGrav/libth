@@ -6,7 +6,7 @@ use super::block::{flags, BeatOp, BeatRecord, KeyframeHeader};
 use super::compose::compose_viewport;
 use super::glyphs::GlyphTable;
 use super::hooks::HolderHooks;
-use super::input_encode::{encode_focus, encode_key, encode_paste, route_mouse, MouseRoute};
+use super::input_encode::{encode_focus, encode_key, encode_paste, route_mouse_stateful, MouseDragState, MouseRoute};
 use super::layers::SpatialState;
 use super::logical::LogicalArena;
 use super::pty_ring::PtyInputRing;
@@ -72,6 +72,7 @@ pub struct HolderCore<H: HolderHooks = ()> {
     pub beat_seq: u64,
     pub beat_dirty: bool,
     pub sync_deadline: Option<Instant>,
+    default_drag: MouseDragState,
 }
 
 impl<H: HolderHooks> HolderCore<H> {
@@ -84,6 +85,7 @@ impl<H: HolderHooks> HolderCore<H> {
             beat_seq: 0,
             beat_dirty: false,
             sync_deadline: None,
+            default_drag: MouseDragState::default(),
         }
     }
 
@@ -133,6 +135,19 @@ impl<H: HolderHooks> HolderCore<H> {
         client_scroll_up: &mut usize,
         frame: WireFrame,
     ) -> ClientOutcome {
+        let mut drag = self.default_drag;
+        let out = self.handle_client_frame_with_drag(client_caps, client_scroll_up, &mut drag, frame);
+        self.default_drag = drag;
+        out
+    }
+
+    pub fn handle_client_frame_with_drag(
+        &mut self,
+        client_caps: u8,
+        client_scroll_up: &mut usize,
+        client_drag: &mut MouseDragState,
+        frame: WireFrame,
+    ) -> ClientOutcome {
         let mut out = ClientOutcome::default();
         if frame.requires_control() && (client_caps & caps::ROLE_CONTROL) == 0 {
             out.rejected_readonly = true;
@@ -164,7 +179,8 @@ impl<H: HolderHooks> HolderCore<H> {
             WireFrame::UpMouse(ev) => {
                 self.rec.push_mouse(ev);
                 self.beat_dirty = true;
-                match route_mouse(
+                match route_mouse_stateful(
+                    client_drag,
                     &self.vt.modes,
                     self.rec.spatial_curr.h_spatial,
                     self.current_y_spatial(),
@@ -215,7 +231,8 @@ impl<H: HolderHooks> HolderCore<H> {
             | WireFrame::Dict(_)
             | WireFrame::History(_)
             | WireFrame::Event(_)
-            | WireFrame::SpoolChunk { .. } => {}
+            | WireFrame::SpoolChunk { .. }
+            | WireFrame::Frag { .. } => {}
         }
         out
     }

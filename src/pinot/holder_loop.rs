@@ -1,15 +1,14 @@
 //! Event-driven Unix domain socket + zero-Tokio HTTP/WS `poll` loop for `pinotcord`.
 
-use super::export::export_html;
 use super::holder::{ClientOutcome, HolderConfig, HolderCore, HolderReady};
 use super::hooks::HolderHooks;
+use super::input_encode::MouseDragState;
 use super::player::PinotPlayer;
 use super::pty_unix::{set_nonblocking, PtyChild};
 use super::recorder::PinotRecorder;
-use super::search_pinot::dump_screen_text;
-use super::stdio_cord::{drain_wake_fd, reap_child, SpoolTracker, StdioCord};
+use super::stdio_cord::{drain_wake_fd, export_with_format, reap_child, SpoolTracker, StdioCord};
 use super::web_server::WebServer;
-use super::wire::{decode_handshake, DnEvent, ExportFormat, WireFrame};
+use super::wire::{decode_handshake, DnEvent, WireFrame};
 use super::BEAT_NS;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -22,13 +21,17 @@ struct UnixClient {
     tx: Vec<u8>,
     client_caps: Option<u8>,
     scroll_up: usize,
+    drag: MouseDragState,
+    next_frag_id: u32,
     detached: bool,
     closed: bool,
 }
 
 impl UnixClient {
     fn queue_frame(&mut self, f: &WireFrame) {
-        self.tx.extend_from_slice(&f.encode());
+        for pkt in f.encode_packets(&mut self.next_frag_id) {
+            self.tx.extend_from_slice(&pkt);
+        }
     }
 }
 
@@ -86,38 +89,6 @@ fn apply_outcome<H: HolderHooks>(
     reap
 }
 
-fn export_with_format<H: HolderHooks>(
-    core: &mut HolderCore<H>,
-    base: &std::path::Path,
-    fmt: ExportFormat,
-) -> io::Result<String> {
-    let arch = core.rec.finish();
-    let path = match fmt {
-        ExportFormat::Html => base.with_extension("html"),
-        ExportFormat::Raw => base.with_extension("pinot"),
-        ExportFormat::Log => base.with_extension("log"),
-    };
-    match fmt {
-        ExportFormat::Html => {
-            let html = export_html(&arch, &base.display().to_string())
-                .map_err(|e| io::Error::other(format!("export html: {e:?}")))?;
-            std::fs::write(&path, html)?;
-        }
-        ExportFormat::Raw => {
-            let bytes = arch
-                .encode()
-                .map_err(|e| io::Error::other(format!("export pinot: {e:?}")))?;
-            std::fs::write(&path, bytes)?;
-        }
-        ExportFormat::Log => {
-            let view = core.compose_current();
-            let text = dump_screen_text(&view.screen, &core.rec.glyphs);
-            std::fs::write(&path, text)?;
-        }
-    }
-    Ok(path.display().to_string())
-}
-
 /// Run the standalone event-driven Unix domain socket (+ optional `--stdio`,
 /// `--spool-dir`, `--orphan-ttl`, `--web`) PTY holder.
 pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i32, PinotRecorder)> {
@@ -173,6 +144,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
     let mut buf = [0u8; 8192];
     let mut exit_code = 0i32;
     let mut tombstoned = false;
+    let mut next_frag_id = 1u32;
 
     loop {
         if let Some(code) = child.try_wait() {
@@ -270,11 +242,11 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 Ok(Some(0)) => {}
                 Ok(Some(n)) => {
                     if let Some(bp) = core.on_pty_output(&buf[..n]) {
-                        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &WireFrame::Event(DnEvent::InputBackpressure(bp)), false);
+                        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::InputBackpressure(bp)), false);
                     }
                     if core.vt.modes.pending_bell {
                         core.vt.modes.pending_bell = false;
-                        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &WireFrame::Event(DnEvent::Bell), false);
+                        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::Bell), false);
                     }
                     if beat_deadline.is_none() {
                         beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
@@ -294,7 +266,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 let mut replies = Vec::new();
                 while let Ok(Some((frame, used))) = WireFrame::decode(&s.rx) {
                     s.rx.drain(..used);
-                    let res = core.handle_client_frame(s.caps(), &mut s.scroll_up, frame);
+                    let res = core.handle_client_frame_with_drag(s.caps(), &mut s.scroll_up, &mut s.drag, frame);
                     tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), res, &mut s.detached, &mut replies);
                 }
                 for rf in replies { s.queue_frame(&rf); }
@@ -308,7 +280,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 if let Some(l) = &listener {
                     while let Ok((stream, _)) = l.accept() {
                         let _ = set_nonblocking(stream.as_raw_fd());
-                        clients.push(UnixClient { stream, rx: Vec::new(), tx: Vec::new(), client_caps: None, scroll_up: 0, detached: false, closed: false });
+                        clients.push(UnixClient { stream, rx: Vec::new(), tx: Vec::new(), client_caps: None, scroll_up: 0, drag: MouseDragState::default(), next_frag_id: 1, detached: false, closed: false });
                     }
                 }
             }
@@ -353,7 +325,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                     let mut replies = Vec::new();
                     while let Ok(Some((frame, used))) = WireFrame::decode(&c.rx) {
                         c.rx.drain(..used);
-                        let res = core.handle_client_frame(cb, &mut c.scroll_up, frame);
+                        let res = core.handle_client_frame_with_drag(cb, &mut c.scroll_up, &mut c.drag, frame);
                         tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), res, &mut c.detached, &mut replies);
                     }
                     for rf in replies { c.queue_frame(&rf); }
@@ -377,8 +349,9 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 let mut replies = Vec::new();
                 let cb = w.clients[idx].client_caps;
                 for frame in incoming {
-                    let res = core.handle_client_frame(cb, &mut w.clients[idx].scroll_up, frame);
-                    tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), res, &mut w.clients[idx].detached, &mut replies);
+                    let wc = &mut w.clients[idx];
+                    let res = core.handle_client_frame_with_drag(cb, &mut wc.scroll_up, &mut wc.drag, frame);
+                    tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), res, &mut wc.detached, &mut replies);
                 }
                 for rf in replies { w.clients[idx].queue_wire(&rf); }
                 w.clients[idx].flush_tx();
@@ -395,11 +368,11 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
             if let Some(rec) = core.try_commit_beat() {
                 let mut enc = Vec::new();
                 rec.encode(&mut enc);
-                broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &WireFrame::Frame(enc), true);
+                broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Frame(enc), true);
             }
             if let Some(sp) = &mut spool {
                 for sf in sp.sync(&core, false) {
-                    broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &sf, false);
+                    broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &sf, false);
                 }
             }
             flush_hook_input(&mut core, &child);
@@ -410,7 +383,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
     if let Some(rec) = core.try_commit_beat() {
         let mut enc = Vec::new();
         rec.encode(&mut enc);
-        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &WireFrame::Frame(enc), true);
+        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Frame(enc), true);
     }
     if tombstoned {
         if let Some(sp) = &spool {
@@ -418,11 +391,11 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
         }
     } else if let Some(sp) = &mut spool {
         for sf in sp.sync(&core, true) {
-            broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &sf, false);
+            broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &sf, false);
         }
     }
     core.hooks.on_child_exit(exit_code);
-    broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &WireFrame::Event(DnEvent::ChildExit(exit_code)), false);
+    broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::ChildExit(exit_code)), false);
     flush_all_clients(&mut clients, web.as_mut(), stdio.as_mut(), Duration::from_millis(250));
     if let Some(path) = &cfg.socket_path {
         let _ = std::fs::remove_file(path);
@@ -437,19 +410,19 @@ fn flush_hook_input<H: HolderHooks>(core: &mut HolderCore<H>, child: &PtyChild) 
     core.input_ring.flush_with(|chunk| child.write_nonblocking(chunk));
 }
 
-fn broadcast(clients: &mut [UnixClient], web: Option<&mut WebServer>, stdio: Option<&mut StdioCord>, frame: &WireFrame, skip_detached: bool) {
-    let encoded = frame.encode();
+fn broadcast(clients: &mut [UnixClient], web: Option<&mut WebServer>, stdio: Option<&mut StdioCord>, next_frag_id: &mut u32, frame: &WireFrame, skip_detached: bool) {
+    let packets = frame.encode_packets(next_frag_id);
     for c in clients {
         if c.client_caps.is_some() && !(skip_detached && c.detached) {
-            c.tx.extend_from_slice(&encoded);
+            for pkt in &packets { c.tx.extend_from_slice(pkt); }
         }
     }
     if let Some(w) = web {
-        w.broadcast(frame, skip_detached);
+        w.broadcast_packets(&packets, skip_detached);
     }
     if let Some(s) = stdio {
         if !s.closed && !(skip_detached && s.detached) {
-            s.tx.extend_from_slice(&encoded);
+            for pkt in &packets { s.tx.extend_from_slice(pkt); }
             s.flush_tx();
         }
     }

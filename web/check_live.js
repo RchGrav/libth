@@ -33,12 +33,13 @@ function makeEl(tag) {
 }
 
 let rendered = 0, snapped = 0, mouseModeOn = false;
+const liveSource = { f: { rows: 24, cols: 80, active: 0, s: [[], []], extra: [0,0,0,0,0,0], mouseMode: 0 } };
 const inputs = [];
 const sandbox = {
     fzstd: { decompress: (b) => b },
     thStream: {
         createClient: () => ({
-            source: { f: { rows: 24, cols: 80, active: 0, s: [[], []], extra: [0,0,0,0,0,0] } },
+            source: liveSource,
             mouseReporting: () => mouseModeOn,
             feed: () => [],
         }),
@@ -102,16 +103,55 @@ frame.dispatch('wheel', { clientX: 105, clientY: 130, deltaY: -10, preventDefaul
 assert.strictEqual(prevented, false, 'wheel stolen while !mouseReporting()');
 assert.strictEqual(inputs.length, preCount, 'wheel leaked to PTY while !mouseReporting()');
 
-// When mouseReporting() IS active, UP_MOUSE encodes as exact 10B (0x30, 8, ... with subcellQ4).
-mouseModeOn = true;
+// When ?1006h ONLY is active (mouseMode = 0x08), reporting is still OFF: must NOT steal mousedown or wheel.
+liveSource.f.mouseMode = 0x08;
+mouseModeOn = true; // even if fallback flag were set, pinot mouseMode & 0x07 === 0 gates reporting
+let sgrPrevented = false;
+const sgrPre = inputs.length;
+frame.dispatch('wheel', { clientX: 105, clientY: 130, deltaY: -10, preventDefault: () => { sgrPrevented = true; }, stopImmediatePropagation: () => {} });
+frame.dispatch('mousedown', { clientX: 105, clientY: 130, button: 0, preventDefault: () => { sgrPrevented = true; } });
+assert.strictEqual(sgrPrevented, false, '?1006h-only must not steal wheel or mousedown');
+assert.strictEqual(inputs.length, sgrPre, '?1006h-only must not emit mouse packets');
+
+// Local selection drag retains ownership even if child enables ?1002h + ?1006h mid-drag.
+liveSource.f.mouseMode = 0x0a;
+liveSource.f.extra[5] = 2 << 3;
+sandbox.window.dispatch('mousemove', { clientX: 125, clientY: 130 });
+frame.dispatch('wheel', { clientX: 125, clientY: 130, deltaY: 10, preventDefault: () => { sgrPrevented = true; }, stopImmediatePropagation: () => {} });
+sandbox.window.dispatch('mouseup', { clientX: 125, clientY: 130, button: 0 });
+assert.strictEqual(sgrPrevented, false, 'local drag must keep wheel local when child enables mouse mid-drag');
+assert.strictEqual(inputs.length, sgrPre, 'local drag must not leak move/release to child');
+
+// When mouseReporting() IS active (?1000h | ?1006h = 0x09), UP_MOUSE encodes exact deployed wire layout:
+// [0x30, 8, kind(0=Move,1=Press,2=Release), button(0=L,1=M,2=R,3=None), mods, subcellQ4, col:u16LE, row:u16LE].
+liveSource.f.mouseMode = 0x09;
+liveSource.f.extra[5] = 1 << 3;
 frame.dispatch('mousedown', { clientX: 105, clientY: 130, button: 0, preventDefault: () => {} });
 const pkt = inputs[inputs.length - 1].pkt;
 assert.strictEqual(pkt.length, 10);
 assert.strictEqual(pkt[0], 0x30);
 assert.strictEqual(pkt[1], 8);
+assert.strictEqual(pkt[2], 1, 'Press kind must be 1');
+assert.strictEqual(pkt[3], 0, 'Left button must be 0');
 assert.strictEqual(pkt[5], pos.subcellQ4);
 assert.strictEqual(pkt[6], 10);
 assert.strictEqual(pkt[8], 6);
+
+// Child disables reporting mid-drag: paired Release MUST still be emitted!
+liveSource.f.mouseMode = 0x00;
+mouseModeOn = false;
+sandbox.window.dispatch('mouseup', { clientX: 125, clientY: 130, button: 0 });
+const rel = inputs[inputs.length - 1].pkt;
+assert.strictEqual(rel[2], 2, 'Release kind must be 2');
+assert.strictEqual(rel[3], 0, 'Left release button must be 0');
+
+// Free move encodes kind=0, button=3 (None).
+liveSource.f.mouseMode = 0x0c; // ?1003h | ?1006h
+liveSource.f.extra[5] = 2 << 3;
+sandbox.window.dispatch('mousemove', { clientX: 105, clientY: 130 });
+const mov = inputs[inputs.length - 1].pkt;
+assert.strictEqual(mov[2], 0, 'Move kind must be 0');
+assert.strictEqual(mov[3], 3, 'Unpressed Move button must be 3 (None)');
 
 session.detachLive();
 assert.strictEqual(session.isLive(), false);

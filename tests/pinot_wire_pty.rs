@@ -253,3 +253,159 @@ fn bootstrap_history_export_and_loopback_web_server() {
     ws.write_all(&out).unwrap();
     let _ = handle.join().unwrap().unwrap();
 }
+
+#[test]
+fn sgr_1006_only_does_not_enable_mouse_reporting_or_steal_wheel_or_clicks() {
+    use th::pinot::vt_modes::mouse_mode_reports;
+
+    let mut core = HolderCore::new(10, 40, Codec::Stored, ());
+    // ?1006h selects SGR encoding ONLY; without ?1000/?1002/?1003, reporting MUST stay OFF.
+    core.on_pty_output(b"\x1b[?1049h\x1b[?1006h");
+    assert!(core.vt.modes.has(mode::MOUSE_SGR_1006));
+    assert!(!core.vt.modes.mouse_reporting());
+    assert_eq!(core.rec.mouse_mode, 0x08);
+    assert!(!mouse_mode_reports(core.rec.mouse_mode));
+
+    let mut scroll_up = 0usize;
+    let wheel = MouseEvent {
+        kind: MouseKind::WheelUp,
+        button: MouseButton::None,
+        mods: MOUSE_MOD_BYPASS_LOCAL_SCROLL,
+        col: 4,
+        row: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        route_mouse(&core.vt.modes, 10, 0, 0, wheel),
+        MouseRoute::RecordOnly
+    );
+    core.handle_client_frame(caps::ROLE_CONTROL, &mut scroll_up, WireFrame::UpMouse(wheel));
+    let press = MouseEvent {
+        kind: MouseKind::Press,
+        button: MouseButton::Left,
+        col: 4,
+        row: 3,
+        ..Default::default()
+    };
+    let drag = MouseEvent {
+        kind: MouseKind::Move,
+        button: MouseButton::Left,
+        col: 6,
+        row: 3,
+        ..Default::default()
+    };
+    let release = MouseEvent {
+        kind: MouseKind::Release,
+        button: MouseButton::Left,
+        col: 6,
+        row: 3,
+        ..Default::default()
+    };
+    for ev in [press, drag, release] {
+        core.handle_client_frame(caps::ROLE_CONTROL, &mut scroll_up, WireFrame::UpMouse(ev));
+    }
+    assert!(core.input_ring.is_empty(), "?1006h-only must never forward mouse to PTY");
+}
+
+#[test]
+fn drag_ownership_preserved_through_release_across_mode_changes() {
+    use th::pinot::input_encode::{route_mouse_stateful, DragOwner, MouseDragState};
+
+    let mut core = HolderCore::new(10, 40, Codec::Stored, ());
+    let mut drag = MouseDragState::default();
+
+    // Case A: Local selection drag started with ?1006h-only keeps ownership even if child enables ?1002h/?1003h mid-drag.
+    core.on_pty_output(b"\x1b[?1006h");
+    let press = MouseEvent { kind: MouseKind::Press, button: MouseButton::Left, col: 2, row: 2, ..Default::default() };
+    let move_ev = MouseEvent { kind: MouseKind::Move, button: MouseButton::Left, col: 5, row: 2, ..Default::default() };
+    let wheel_ev = MouseEvent { kind: MouseKind::WheelDown, button: MouseButton::None, col: 5, row: 2, ..Default::default() };
+    let release = MouseEvent { kind: MouseKind::Release, button: MouseButton::Left, col: 5, row: 2, ..Default::default() };
+    assert_eq!(route_mouse_stateful(&mut drag, &core.vt.modes, 0, 10, 0, press), MouseRoute::RecordOnly);
+    assert_eq!(drag.owner(), DragOwner::Local);
+
+    core.on_pty_output(b"\x1b[?1002h\x1b[?1003h");
+    assert_eq!(route_mouse_stateful(&mut drag, &core.vt.modes, 0, 10, 0, move_ev), MouseRoute::RecordOnly);
+    assert_eq!(route_mouse_stateful(&mut drag, &core.vt.modes, 0, 10, 0, wheel_ev), MouseRoute::LocalScroll(-3));
+    assert_eq!(route_mouse_stateful(&mut drag, &core.vt.modes, 0, 10, 0, release), MouseRoute::RecordOnly);
+    assert!(!drag.is_active());
+
+    // After release, next press IS owned by child.
+    assert_eq!(
+        route_mouse_stateful(&mut drag, &core.vt.modes, 0, 10, 0, press),
+        MouseRoute::ForwardPty(b"\x1b[<0;3;3M".to_vec())
+    );
+    assert_eq!(drag.owner(), DragOwner::Child);
+
+    // Case B: Child disables mouse reporting mid-drag; paired release MUST still be delivered to child!
+    core.on_pty_output(b"\x1b[?1002l\x1b[?1003l");
+    assert!(!core.vt.modes.mouse_reporting());
+    assert_eq!(
+        route_mouse_stateful(&mut drag, &core.vt.modes, 0, 10, 0, release),
+        MouseRoute::ForwardPty(b"\x1b[<0;6;3m".to_vec())
+    );
+    assert!(!drag.is_active());
+
+    // Subsequent press is local again.
+    assert_eq!(route_mouse_stateful(&mut drag, &core.vt.modes, 0, 10, 0, press), MouseRoute::RecordOnly);
+    assert_eq!(drag.owner(), DragOwner::Local);
+}
+
+#[test]
+fn large_512x512_six_plane_dn_frame_chunks_and_reassembles_compatibly() {
+    use th::pinot::block::BeatRecord;
+    use th::pinot::glyphs::GlyphTable;
+    use th::pinot::layers::{spatial_flags, SpatialState, NUM_LAYERS};
+    use th::pinot::logical::LogicalArena;
+    use th::pinot::wire_frag::{WireReassembler, FRAG_HEADER_LEN};
+
+    // Standard <= 1 MiB frames encode byte-identically to legacy `WireFrame::encode`.
+    let mut tid = 1u32;
+    let small = WireFrame::UpText(b"hello".to_vec());
+    assert_eq!(small.encode_packets(&mut tid), vec![small.encode()]);
+
+    // Build a real 512x512 6-layer non-zero SpatialState (1,572,864 B > MAX_WIRE_PAYLOAD).
+    let dim = 512u16;
+    let cells = usize::from(dim) * usize::from(dim);
+    let mut spatial = SpatialState::new(dim, dim);
+    spatial.resize_spatial(dim, dim, dim, spatial_flags::ALT_SCREEN);
+    for (l, layer) in spatial.grid.layers.iter_mut().enumerate().take(NUM_LAYERS) {
+        let mut plane = vec![0u8; cells];
+        for (i, b) in plane.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (l * 53 + i / 17)) & 0xff) as u8;
+            if *b == 0 { *b = 1; }
+        }
+        layer.planes.push(plane);
+    }
+    let glyphs = GlyphTable::new();
+    let logical = LogicalArena::default();
+    let kf_bytes = HolderCore::<()>::build_frame_keyframe_bytes(&spatial, &glyphs, &logical, 0, 0, 0);
+    assert!(kf_bytes.len() > MAX_WIRE_PAYLOAD, "expected >1 MiB keyframe, got {}", kf_bytes.len());
+
+    let orig = WireFrame::Frame(kf_bytes.clone());
+    let pkts = orig.encode_packets(&mut tid);
+    assert!(pkts.len() >= 2, "expected multiple DN_FRAG packets");
+    for p in &pkts {
+        assert!(p.len() <= MAX_WIRE_PAYLOAD + FRAG_HEADER_LEN + 16);
+    }
+
+    // Interleave a DN_EVENT::Bell mid-transfer to confirm non-frag frames pass straight through.
+    let mut rx = pkts[0].clone();
+    rx.extend_from_slice(&WireFrame::Event(th::pinot::wire::DnEvent::Bell).encode());
+    for p in &pkts[1..] {
+        rx.extend_from_slice(p);
+    }
+    let mut reasm = WireReassembler::new();
+    let first = reasm.decode_next(&mut rx).unwrap().unwrap();
+    assert_eq!(first, WireFrame::Event(th::pinot::wire::DnEvent::Bell));
+    assert!(reasm.has_pending());
+    let second = reasm.decode_next(&mut rx).unwrap().unwrap();
+    assert!(!reasm.has_pending());
+    match second {
+        WireFrame::Frame(got) => {
+            assert_eq!(got, kf_bytes);
+            let (rec, _) = BeatRecord::decode(&got, 0).unwrap();
+            assert!(rec.is_keyframe());
+        }
+        other => panic!("expected reassembled Frame, got {other:?}"),
+    }
+}

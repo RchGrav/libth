@@ -17,6 +17,13 @@ pub mod mode {
     pub const ORIGIN: u16 = 1 << 12; // ?6
 }
 
+/// Return true only if a compact `rec.mouse_mode` byte requests tracking (`?1000`/`?1002`/`?1003`).
+/// `?1006` (bit 3, `0x08`) selects SGR coordinate encoding only and MUST NOT enable reporting alone.
+#[inline]
+pub const fn mouse_mode_reports(mouse_mode: u8) -> bool {
+    (mouse_mode & 0x07) != 0
+}
+
 /// Live terminal modes tracked by `PinotVt` and queried at input-encode time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VtModes {

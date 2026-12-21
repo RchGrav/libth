@@ -21,9 +21,10 @@ function thLive({root,frame,hooks,crt}, options, clear) {
     }
 
     function encodePinotUpMouse(kind, col, row, button, mods, subcellQ4) {
-        const k = kind === 'press' ? 0 : kind === 'release' ? 1 : (kind === 'move' || kind === 'drag') ? 2
+        const k = (kind === 'move' || kind === 'drag') ? 0 : kind === 'press' ? 1 : kind === 'release' ? 2
             : kind === 'wheelUp' ? 3 : kind === 'wheelDown' ? 4 : kind === 'wheelLeft' ? 5 : 6;
-        const b = button === 1 ? 2 : button === 2 ? 3 : (kind === 'move' ? 0 : 1);
+        const isWheelOrMove = kind === 'move' || kind === 'wheelUp' || kind === 'wheelDown' || kind === 'wheelLeft' || kind === 'wheelRight';
+        const b = isWheelOrMove ? 3 : button === 1 ? 1 : button === 2 ? 2 : 0;
         const m = (mods && mods.shiftKey ? 1 : 0) | (mods && mods.altKey ? 2 : 0) | (mods && mods.ctrlKey ? 4 : 0);
         return Uint8Array.of(0x30, 8, k, b, m, subcellQ4 & 0xff, col & 0xff, (col >>> 8) & 0xff, row & 0xff, (row >>> 8) & 0xff);
     }
@@ -57,6 +58,12 @@ function thLive({root,frame,hooks,crt}, options, clear) {
             else flush();
         }
         const held=new Set();
+        const localHeld=new Set();
+        function isMouseReporting() {
+            const mm = client.source && client.source.f && client.source.f.mouseMode;
+            if (opts.protocol === 'pinot' && typeof mm === 'number') return (mm & 0x07) !== 0;
+            return Boolean(client.mouseReporting());
+        }
         let last;
         let liveDetached = false;
         const disposers = [];
@@ -157,7 +164,10 @@ function thLive({root,frame,hooks,crt}, options, clear) {
         if (!opts.readonly && opts.captureMouse !== false) {
             listen(frame, 'mousedown', (e) => {
                 root.focus({preventScroll: true});
-                if (!opts.alwaysMouse && !client.mouseReporting()) return;
+                if (!opts.alwaysMouse && !isMouseReporting()) {
+                    localHeld.add(e.button);
+                    return;
+                }
                 const cell = cellFromPointer(e);
                 if (!cell) return;
                 e.preventDefault();
@@ -166,28 +176,37 @@ function thLive({root,frame,hooks,crt}, options, clear) {
                 sendMouse('press',cell.col,cell.row,e.button,e,cell.subcellQ4);
             });
             listen(window,'mousemove', e=>{
+                if (localHeld.size > 0) return;
                 const tracking=(client.source.f.extra?.[5]>>3)&3;
-                if (!opts.alwaysMouse && (!client.mouseReporting() || tracking < (held.size?1:2))) return;
+                if (held.size > 0) {
+                    if (!opts.alwaysMouse && tracking < 1) return;
+                } else if (!opts.alwaysMouse && (!isMouseReporting() || tracking < 2)) {
+                    return;
+                }
                 const cell=cellFromPointer(e);
                 if (!cell) return;
                 last=cell;
-                sendMouse(held.size?'drag':'move',cell.col,cell.row,held.values().next().value,e,cell.subcellQ4);
+                sendMouse(held.size?'drag':'move',cell.col,cell.row,held.size?held.values().next().value:3,e,cell.subcellQ4);
             });
             function release(btn,e) {
+                if (localHeld.delete(btn)) return;
                 if (!held.delete(btn)) return;
                 const cell=cellFromPointer(e)||last;
                 sendMouse('release',cell.col,cell.row,btn,e,cell.subcellQ4);
             }
             listen(window,'mouseup',e=>release(e.button,e));
-            listen(window,'blur',()=>{for(const btn of held) release(btn,{clientX:-1,clientY:-1});});
+            listen(window,'blur',()=>{
+                localHeld.clear();
+                for(const btn of held) release(btn,{clientX:-1,clientY:-1});
+            });
             listen(frame,'wheel',e=>{
-                if (!opts.alwaysMouse && !client.mouseReporting()) return;
+                if (localHeld.size > 0 || (!opts.alwaysMouse && !isMouseReporting())) return;
                 const cell=cellFromPointer(e);
                 if (!cell) return;
                 e.preventDefault();
                 e.stopImmediatePropagation();
-                if (e.deltaY) sendMouse(e.deltaY<0?'wheelUp':'wheelDown',cell.col,cell.row,0,e,cell.subcellQ4);
-                if (e.deltaX) sendMouse(e.deltaX<0?'wheelLeft':'wheelRight',cell.col,cell.row,0,e,cell.subcellQ4);
+                if (e.deltaY) sendMouse(e.deltaY<0?'wheelUp':'wheelDown',cell.col,cell.row,3,e,cell.subcellQ4);
+                if (e.deltaX) sendMouse(e.deltaX<0?'wheelLeft':'wheelRight',cell.col,cell.row,3,e,cell.subcellQ4);
             },{capture:true,passive:false});
         }
 
