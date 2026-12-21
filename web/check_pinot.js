@@ -7,9 +7,63 @@ const fs = require('fs');
 const fzstd = require('./fzstd.js');
 const thPinotRecording = require('./pinot_reader.js');
 
+// §13.3 240-byte Stored archive check: bold span on "HELLO" + hidden Logical cursor on "TAIL".
+function checkSpec133() {
+    const out = new Uint8Array(240);
+    const dv = new DataView(out.buffer);
+    const putStr = (off, s) => { for (let i = 0; i < s.length; i++) out[off + i] = s.charCodeAt(i); };
+    // Header (22 B)
+    putStr(0, 'PINOT002');
+    out[8] = 2; out[9] = 0;
+    dv.setUint16(10, 4, true); dv.setUint16(12, 20, true);
+    dv.setBigUint64(14, 1n, true);
+    // Block 0 wrapper (9 B @ 22) + PNK2 (100 B @ 31)
+    out[22] = 0; dv.setUint32(23, 100, true); dv.setUint32(27, 100, true);
+    putStr(31, 'PNK2');
+    dv.setUint32(35, 0, true); dv.setBigUint64(39, 0n, true);
+    dv.setUint16(47, 20, true); dv.setUint16(49, 0, true);
+    const recBytes = [0x01, 0x02, 0x04, 0x01, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x12, 0x00, 0x04];
+    out.set(recBytes, 51);
+    out.set([0x00, 0x14, 0x00], 68); // narrow dir: offset 20
+    out[71] = 0x01; // active bitmap bit 0
+    out[101] = 0x01; // keyframe bitmap bit 0
+    // PNLG (40 B @ 131)
+    const pnlg = [0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x17, 0x48, 0x45, 0x4c, 0x4c, 0x4f, 0x01, 0x00, 0x05, 0x10, 0x01, 0x10, 0x54, 0x41, 0x49, 0x4c];
+    putStr(131, 'PNLG');
+    out[135] = 0; dv.setUint32(136, pnlg.length, true); dv.setUint32(140, pnlg.length, true);
+    out.set(pnlg, 144);
+    // PNUN (13 B @ 171)
+    putStr(171, 'PNUN');
+    out[175] = 0; dv.setUint32(176, 0, true); dv.setUint32(180, 0, true);
+    // PNIX (28 B @ 184)
+    putStr(184, 'PNIX');
+    dv.setUint32(188, 1, true);
+    dv.setUint32(192, 0, true); dv.setBigUint64(196, 22n, true); dv.setBigUint64(204, 22n, true);
+    // Trailer (28 B @ 212)
+    dv.setBigUint64(212, 131n, true); dv.setBigUint64(220, 171n, true); dv.setBigUint64(228, 184n, true);
+    putStr(236, 'PNIX');
+
+    const r = new (thPinotRecording(fzstd.decompress))(out);
+    r.seekBeat(0);
+    const f = r.f;
+    const attrs = f.s[f.active][3];
+    for (let c = 0; c < 5; c++) assert.strictEqual(attrs[c], 1, `expected bold attr at col ${c}`);
+    assert.strictEqual(attrs[5], 0, 'expected unstyled col 5');
+    assert.strictEqual(f.flags, 0, 'hidden cursor flags===0 must be preserved');
+    assert.deepStrictEqual(f.cursor, [1, 4, 0], 'logical cursor must project to row 1 col 4 with flags 0');
+    // Verify wrap-projected logical cursor and wrap cache reuse on narrow viewport.
+    r.resizeViewport(3, 4);
+    assert.deepStrictEqual(r.f.cursor, [3, 1, 0], 'wrapped logical cursor must project to row 3 col 1');
+    const cached0 = r.wrapCache.get(0);
+    r.compose();
+    assert.strictEqual(r.wrapCache.get(0), cached0, 'wrapCache must reuse wrapped rows for unchanged (lineId, version, wPlay, clamp)');
+}
+
+checkSpec133();
+
 const path = process.argv[2];
 if (!path) {
-    console.log('check_pinot: skipped (no archive arg)');
+    console.log('check_pinot: PASS (spec 13.3)');
     process.exit(0);
 }
 const bytes = fs.readFileSync(path);

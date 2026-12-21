@@ -405,16 +405,58 @@ impl LogicalArena {
     }
 }
 
-/// Longest UTF-8 char-boundary common prefix/suffix splice when smaller than full line.
-pub(crate) fn compact_splice<'a>(orig: &'a str, curr: &'a str) -> Option<(usize, &'a str, &'a str)> {
-    let (ob, cb) = (orig.as_bytes(), curr.as_bytes());
+#[inline]
+fn varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Longest UTF-8 char-boundary common prefix/suffix splice when cheaper than
+/// `LOGICAL_PATCH` in exact PNK2 + PNUN wire bytes.
+pub(crate) fn compact_splice<'a>(
+    line_id: u64,
+    next_undo_off: u64,
+    orig: &'a LineRecord,
+    curr: &'a LineRecord,
+) -> Option<(usize, &'a str, &'a str)> {
+    let (ob, cb) = (orig.text.as_bytes(), curr.text.as_bytes());
     let min_len = ob.len().min(cb.len());
     let mut p = 0usize;
     while p < min_len && ob[p] == cb[p] { p += 1; }
-    while p > 0 && (!orig.is_char_boundary(p) || !curr.is_char_boundary(p)) { p -= 1; }
+    while p > 0 && (!orig.text.is_char_boundary(p) || !curr.text.is_char_boundary(p)) { p -= 1; }
     let mut s = 0usize;
     while s < (min_len - p) && ob[ob.len() - 1 - s] == cb[cb.len() - 1 - s] { s += 1; }
-    while s > 0 && (!orig.is_char_boundary(ob.len() - s) || !curr.is_char_boundary(cb.len() - s)) { s -= 1; }
-    let (old_mid, new_mid) = (&orig[p..ob.len() - s], &curr[p..cb.len() - s]);
-    (old_mid.len() + new_mid.len() + 6 < curr.len()).then_some((p, old_mid, new_mid))
+    while s > 0 && (!orig.text.is_char_boundary(ob.len() - s) || !curr.text.is_char_boundary(cb.len() - s)) { s -= 1; }
+    let (old_mid, new_mid) = (&orig.text[p..ob.len() - s], &curr.text[p..cb.len() - s]);
+
+    let id_v = varint_len(line_id);
+    let uo_v = varint_len(next_undo_off);
+    let p_v = varint_len(p as u64);
+    let old_v = varint_len(old_mid.len() as u64);
+    let new_v = varint_len(new_mid.len() as u64);
+    let splice_undo = 1 + id_v + p_v + old_v + old_mid.len() + new_v;
+    let splice_op = 1 + id_v + uo_v + p_v + old_v + old_mid.len() + new_v + new_mid.len();
+
+    let spans_len = if orig.spans.is_empty() {
+        0
+    } else {
+        let mut buf = Vec::new();
+        LineRecord::encode_spans(&orig.spans, &mut buf);
+        buf.len()
+    };
+    let compact_len = |tlen: usize| {
+        1 + if tlen >= usize::from(LINE_HEAD_LEN_ESC) {
+            varint_len((tlen - usize::from(LINE_HEAD_LEN_ESC)) as u64)
+        } else {
+            0
+        } + tlen + spans_len
+    };
+    let patch_undo = 1 + id_v + varint_len(u64::from(orig.version)) + varint_len(orig.prev_undo_off) + compact_len(ob.len());
+    let patch_op = 1 + id_v + uo_v + varint_len(u64::from(curr.version.saturating_add(1))) + compact_len(cb.len());
+
+    (splice_undo + splice_op < patch_undo + patch_op).then_some((p, old_mid, new_mid))
 }

@@ -295,8 +295,10 @@ impl Performer<'_> {
         if self.vt.spatial_top_row.is_none() {
             // Snapshot any existing logical lines above `new_top` cleanly and keep
             // the live screen region `[new_top ..= max_touched_row]` in SPATIAL_ARENA.
-            let lines_to_keep = usize::from(new_top).min(self.rec.logical.lines.len());
-            if self.rec.logical.lines.len() > lines_to_keep {
+            let len = self.rec.logical.lines.len();
+            let below = usize::from(self.rows().saturating_sub(new_top));
+            let lines_to_keep = usize::from(new_top).min(len).max(len.saturating_sub(below));
+            if len > lines_to_keep {
                 // Only truncate lines that were written purely in-place below `new_top`.
                 self.rec.logical_truncate(lines_to_keep as u64);
             }

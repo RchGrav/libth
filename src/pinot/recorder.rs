@@ -40,6 +40,8 @@ pub struct PinotRecorder {
     last_mouse_mode: u8,
     logical_gen: u64,
     undo_gen: u64,
+    initial_rows: u16,
+    initial_cols: u16,
     codec: Codec,
     blocks: Vec<PinotBlock>,
     cur_block: PinotBlock,
@@ -59,7 +61,7 @@ impl PinotRecorder {
             pending_patches: BTreeMap::new(), pending_truncate_old: None,
             pending_spatial_resize: None, pending_subbeats: Vec::new(),
             pending_resize_barrier: false, pending_alt_barrier: false,
-            last_mouse_mode: 0, logical_gen: 0, undo_gen: 0, codec,
+            last_mouse_mode: 0, logical_gen: 0, undo_gen: 0, initial_rows: rows, initial_cols: cols, codec,
             blocks: Vec::new(), cur_block: PinotBlock::new(0, cols, 0, 0), committed_any: false,
         }
     }
@@ -215,13 +217,26 @@ impl PinotRecorder {
                 ops.push(BeatOp::LogicalExtend { utf8, spans, hard_newline: curr.hard_newline });
                 continue;
             }
-            if orig.spans == curr.spans && curr.hard_newline == orig.hard_newline {
-                if let Some((p, old_mid, new_mid)) = super::logical::compact_splice(&orig.text, &curr.text) {
-                    let undo_off = self.undo.push(&UndoEntry::LogicalSplice { target_line_id: line_id, prefix: p as u32, old_bytes: old_mid.to_owned(), new_len: new_mid.len() as u32 });
+            if orig.spans == curr.spans && orig.hard_newline == curr.hard_newline {
+                let next_uo = self.undo.byte_len() + 1;
+                if let Some((p, old_mid, new_mid)) = super::logical::compact_splice(line_id, next_uo, &orig, curr) {
+                    let (old_bytes, new_bytes) = (old_mid.to_owned(), new_mid.to_owned());
+                    let undo_off = self.undo.push(&UndoEntry::LogicalSplice {
+                        target_line_id: line_id,
+                        prefix: p as u32,
+                        old_bytes: old_bytes.clone(),
+                        new_len: new_bytes.len() as u32,
+                    });
                     self.undo_gen = self.undo_gen.wrapping_add(1);
                     curr.version = curr.version.saturating_add(1);
                     curr.prev_undo_off = undo_off;
-                    ops.push(BeatOp::LogicalSplice { target_line_id: line_id, undo_off, prefix: p as u32, old_bytes: old_mid.to_owned(), new_bytes: new_mid.to_owned() });
+                    ops.push(BeatOp::LogicalSplice {
+                        target_line_id: line_id,
+                        undo_off,
+                        prefix: p as u32,
+                        old_bytes,
+                        new_bytes,
+                    });
                     continue;
                 }
             }
@@ -400,7 +415,7 @@ impl PinotRecorder {
                 ops.push(BeatOp::SpatialXor(spatial_delta));
             }
         }
-        if force_kf || cursor_moved {
+        if is_kf || cursor_moved {
             ops.push(BeatOp::Cursor(self.spatial_curr.cursor));
         }
         if !subbeats.is_empty() {
@@ -466,7 +481,7 @@ impl PinotRecorder {
     pub const fn codec(&self) -> Codec { self.codec }
 
     pub fn finish(&self) -> PinotArchive {
-        let mut archive = PinotArchive::new(self.spatial_curr.term_rows, self.spatial_curr.term_cols, self.codec);
+        let mut archive = PinotArchive::new(self.initial_rows, self.initial_cols, self.codec);
         archive.total_beats = self.beat.saturating_add(1);
         archive.blocks = self.blocks.clone();
         if !self.cur_block.records.is_empty() {

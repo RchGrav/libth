@@ -138,3 +138,44 @@ fn oversized_resize_is_ignored_and_unclosed_sync_releases_after_watchdog() {
     p.seek_beat(16).unwrap();
     assert!(dump_view(&mut p).contains("HELD TEXT"));
 }
+
+#[test]
+fn ed2_preserves_prior_console_scrollback_beyond_one_screen() {
+    let mut rec = PinotRecorder::new(6, 30, Codec::Stored);
+    let mut vt = PinotVt::new(6, 30);
+    for i in 0..12 {
+        vt.feed(&mut rec, format!("SCROLL LINE {i:02}\r\n").as_bytes());
+    }
+    rec.commit_beat(0);
+
+    // ED 2 (CSI 2 J) clears the live screen but must preserve the 6 scrolled-off lines.
+    vt.feed(&mut rec, b"\x1b[2J\x1b[1;1HAFTER ED2");
+    vt.release_clear_hold(&mut rec);
+    rec.commit_beat(1);
+
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let kept: Vec<&str> = arch
+        .logical
+        .lines
+        .iter()
+        .filter(|l| !l.truncated)
+        .map(|l| l.text.as_str())
+        .collect();
+    assert_eq!(kept.len(), 6, "ED 2 must preserve lines.len().saturating_sub(rows) prior scrollback, got {kept:?}");
+    assert_eq!(kept[0], "SCROLL LINE 00");
+    assert_eq!(kept[5], "SCROLL LINE 05");
+
+    let mut p = PinotPlayer::from_archive(arch);
+    p.seek_beat(1).unwrap();
+    assert!(dump_view(&mut p).contains("AFTER ED2"));
+    let scrolled = p.compose(30, 12);
+    let mut back = String::new();
+    for r in 0..scrolled.screen.rows {
+        for c in 0..scrolled.screen.cols {
+            let g = scrolled.screen.get_cell(r, c)[L_GLYPH];
+            back.push_str(if g == 0 { " " } else { p.glyphs.resolve(g) });
+        }
+        back.push('\n');
+    }
+    assert!(back.contains("SCROLL LINE 00") && back.contains("SCROLL LINE 05"), "scrollback missing:\n{back}");
+}

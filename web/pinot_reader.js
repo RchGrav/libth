@@ -368,32 +368,56 @@ const thPinotRecording = inflate => {
         return { rows, cols, totalBeats, blocks, logical, undoRaw };
     }
 
+    function utf8CharLen(cp) {
+        return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    }
+
     // Wrap a single LineRecord to `wPlay` columns with East Asian wide-grapheme padding.
     function wrapLine(lineId, line, wPlay, clampBytes) {
         const w = Math.max(1, wPlay);
         const raw = line.text || '';
         let clamped = raw;
-        if (clampBytes !== undefined) {
+        if (clampBytes !== undefined && !line.hardNl) {
             const bytes = enc.encode(raw);
             let end = Math.min(clampBytes, bytes.length);
             while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-            if (end < bytes.length) clamped = dec.decode(bytes.subarray(0, end));
+            clamped = dec.decode(bytes.subarray(0, end));
         }
-        if (!clamped.length) return [{ lineId, graphemeOff: 0, cells: [] }];
+        const spans = line.spans || [];
+        if (!clamped.length) return [{ lineId, graphemeOff: 0, byteStart: 0, cells: [], spans }];
         const rows = [];
-        let cur = [], col = 0, gOff = 0, rowStartG = 0;
+        let cur = [], col = 0, gOff = 0, rowStartG = 0, byteOff = 0, rowStartB = 0;
         for (const ch of clamped) {
-            const cw = charWidth(ch.codePointAt(0));
-            if (cw === 0) { gOff++; continue; }
+            const cp = ch.codePointAt(0);
+            const blen = utf8CharLen(cp);
+            const cw = charWidth(cp);
+            if (cw === 0) { gOff++; byteOff += blen; continue; }
             if (col > 0 && col + cw > w) {
-                rows.push({ lineId, graphemeOff: rowStartG, cells: cur });
-                cur = []; col = 0; rowStartG = gOff;
+                rows.push({ lineId, graphemeOff: rowStartG, byteStart: rowStartB, cells: cur, spans });
+                cur = []; col = 0; rowStartG = gOff; rowStartB = byteOff;
             }
-            cur.push({ ch, cw, gOff });
-            col += cw; gOff++;
+            cur.push({ ch, cw, gOff, byteOff });
+            col += cw; gOff++; byteOff += blen;
         }
-        rows.push({ lineId, graphemeOff: rowStartG, cells: cur });
+        rows.push({ lineId, graphemeOff: rowStartG, byteStart: rowStartB, cells: cur, spans });
         return rows;
+    }
+
+    function logicalCursorPos(line, byteOffset, wPlay) {
+        const w = Math.max(1, wPlay);
+        const raw = line.text || '';
+        let row = 0, col = 0, byteOff = 0;
+        for (const ch of raw) {
+            if (byteOff >= byteOffset) break;
+            const cp = ch.codePointAt(0);
+            byteOff += utf8CharLen(cp);
+            const cw = charWidth(cp);
+            if (cw === 0) continue;
+            if (col > 0 && col + cw > w) { row++; col = 0; }
+            col += cw;
+            if (col >= w) { row++; col = 0; }
+        }
+        return [row, Math.min(col, w - 1)];
     }
 
     return class PinotRecording {
@@ -404,6 +428,7 @@ const thPinotRecording = inflate => {
             this.hPlay = this.arch.rows;
             this.scrollUp = 0;
             this.lineOv = new Map();
+            this.wrapCache = new Map();
             this.logicalHead = 0;
             this.tailBytes = 0;
             this.mouseMode = 0;
@@ -425,6 +450,16 @@ const thPinotRecording = inflate => {
             return id;
         }
         getLine(id) { return this.lineOv.get(id) || this.arch.logical.lines[id]; }
+        wrapCached(id, line, wPlay, clamp) {
+            const ver = line.version || 0;
+            const hit = this.wrapCache.get(id);
+            if (hit && hit.line === line && hit.version === ver && hit.wPlay === wPlay && hit.clamp === clamp) {
+                return hit.rows;
+            }
+            const rows = wrapLine(id, line, wPlay, clamp);
+            this.wrapCache.set(id, { line, version: ver, wPlay, clamp, rows });
+            return rows;
+        }
         unwindUndo(minOff) {
             this.lineOv.clear();
             const entries = decodeUndoEntries(this.arch.undoRaw, minOff);
@@ -444,7 +479,7 @@ const thPinotRecording = inflate => {
                         merged.set(raw.subarray(0, e.prefix), 0);
                         merged.set(e.oldBytes, e.prefix);
                         merged.set(raw.subarray(e.prefix + e.newLen), e.prefix + e.oldBytes.length);
-                        this.lineOv.set(e.lineId, { ...cur, text: dec.decode(merged) });
+                        this.lineOv.set(e.lineId, { ...cur, version: Math.max(0, (cur.version || 0) - 1), text: dec.decode(merged) });
                     }
                 }
             }
@@ -469,8 +504,11 @@ const thPinotRecording = inflate => {
             for (const op of rec.ops) {
                 if (op.op === 0x01) for (const l of op.lines) { this.lineOv.set(this.logicalHead++, l); this.tailBytes = enc.encode(l.text).length; }
                 else if (op.op === 0x02 && this.logicalHead > 0) {
-                    const id = this.logicalHead - 1, l = { ...(this.getLine(id) || { text: '', spans: [], hardNl: false }) };
-                    l.text += op.text; if (op.hardNl) l.hardNl = true;
+                    const id = this.logicalHead - 1, prev = this.getLine(id) || { text: '', spans: [], hardNl: false, version: 0 };
+                    const base = enc.encode(prev.text).length;
+                    const spans = prev.spans ? prev.spans.slice() : [];
+                    for (const sp of op.spans || []) spans.push({ ...sp, offset: sp.offset + base });
+                    const l = { ...prev, version: (prev.version || 0) + 1, text: prev.text + op.text, spans, hardNl: prev.hardNl || op.hardNl };
                     this.lineOv.set(id, l); this.tailBytes = enc.encode(l.text).length;
                 } else if (op.op === 0x03) this.lineOv.set(op.lineId, op.line);
                 else if (op.op === 0x04) for (let id = op.newCount; id < op.oldCount; id++) { const b = this.getLine(id); if (b) this.lineOv.set(id, { ...b, truncated: true }); }
@@ -487,7 +525,7 @@ const thPinotRecording = inflate => {
                         merged.set(raw.subarray(0, op.prefix), 0);
                         merged.set(op.newBytes, op.prefix);
                         merged.set(raw.subarray(op.prefix + op.oldBytes.length), op.prefix + op.newBytes.length);
-                        this.lineOv.set(op.lineId, { ...cur, text: dec.decode(merged) });
+                        this.lineOv.set(op.lineId, { ...cur, version: (cur.version || 0) + 1, text: dec.decode(merged) });
                         if (op.lineId + 1 === this.logicalHead) this.tailBytes = merged.length;
                     }
                 }
@@ -544,28 +582,54 @@ const thPinotRecording = inflate => {
             const w = this.wPlay, h = this.hPlay, cells = w * h;
             const scr = Array.from({length: LAYERS}, () => new Uint32Array(cells));
             const alt = (this.spFl & 1) !== 0, pinned = (this.spFl & 2) !== 0;
+            const cFlags = this.cursor.flags !== undefined ? this.cursor.flags : 1;
             if (alt) {
                 this.blitSpatial(scr, 0, h, w);
-                this.f = { rows: h, cols: w, active: 0, row: this.cursor.row || 0, col: this.cursor.col || 0, flags: this.cursor.flags || 1, cursor: [this.cursor.row || 0, this.cursor.col || 0, this.cursor.flags || 1], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, this.spH) };
+                const cr = Math.min(Math.max(0, h - 1), this.cursor.row || 0);
+                const cc = Math.min(Math.max(0, w - 1), this.cursor.col || 0);
+                this.f = { rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, this.spH) };
                 return this.f;
             }
             const hLog = Math.max(0, h - this.spH);
             const allWrapped = [];
+            let tailLine = null, tailWrapCount = 0;
             for (let id = 0; id < this.logicalHead; id++) {
                 const l = this.getLine(id);
                 if (!l || l.truncated) continue;
                 const clamp = id === this.logicalHead - 1 ? this.tailBytes : undefined;
-                for (const wr of wrapLine(id, l, w, clamp)) allWrapped.push(wr);
+                const rows = this.wrapCached(id, l, w, clamp);
+                for (const wr of rows) allWrapped.push(wr);
+                tailLine = l;
+                tailWrapCount = rows.length;
             }
             const rWrapped = allWrapped.length;
             const endIdx = Math.max(0, rWrapped - this.scrollUp);
             const startIdx = Math.max(0, endIdx - hLog);
             for (let r = startIdx; r < endIdx; r++) {
                 const wr = allWrapped[r], rowBase = (r - startIdx) * w;
-                let col = 0;
+                const spans = wr.spans || [];
+                let si = 0, col = 0;
                 for (const c of wr.cells) {
                     if (col + c.cw > w) break;
-                    scr[0][rowBase + col] = c.ch === ' ' ? 0 : this.internGlyph(c.ch);
+                    while (si < spans.length && spans[si].offset + spans[si].byteLen <= c.byteOff) si++;
+                    const sp = si < spans.length && c.byteOff >= spans[si].offset && c.byteOff < spans[si].offset + spans[si].byteLen ? spans[si] : null;
+                    const fg = sp ? sp.fg : 0, bg = sp ? sp.bg : 0, attrs = sp ? sp.attrs : 0, ul = sp ? sp.ul : 0, link = sp ? sp.linkId : 0;
+                    const gid = (c.ch === ' ' && bg === 0 && attrs === 0 && link === 0) ? 0 : this.internGlyph(c.ch);
+                    const idx = rowBase + col;
+                    scr[0][idx] = gid;
+                    scr[1][idx] = fg;
+                    scr[2][idx] = bg;
+                    scr[3][idx] = c.cw === 2 ? (attrs | 0x0800) : attrs;
+                    scr[4][idx] = ul;
+                    scr[5][idx] = link;
+                    if (c.cw === 2 && col + 1 < w) {
+                        scr[0][idx + 1] = 0;
+                        scr[1][idx + 1] = fg;
+                        scr[2][idx + 1] = bg;
+                        scr[3][idx + 1] = attrs | 0x1000;
+                        scr[4][idx + 1] = ul;
+                        scr[5][idx + 1] = link;
+                    }
                     col += c.cw;
                 }
             }
@@ -575,7 +639,18 @@ const thPinotRecording = inflate => {
             if (visSp > 0 && ySp < h) this.blitSpatial(scr, ySp, visSp, w);
             this._wrapped = allWrapped;
             this._topRow = startIdx;
-            this.f = { rows: h, cols: w, active: 0, row: this.cursor.row || 0, col: this.cursor.col || 0, flags: this.cursor.flags || 1, cursor: [0, 0, this.cursor.flags || 1], s: [scr, scr], ySpatial: yBase, visibleSpatial: visSp, rWrapped };
+            let cr = 0, cc = 0;
+            if (this.cursor.domain === 1) {
+                cr = Math.min(Math.max(0, h - 1), ySp + (this.cursor.row || 0));
+                cc = Math.min(Math.max(0, w - 1), this.cursor.col || 0);
+            } else if (tailLine) {
+                const [lr, lc] = logicalCursorPos(tailLine, this.cursor.byteOffset || 0, w);
+                const visLen = endIdx - startIdx;
+                const tailStart = Math.max(0, visLen - tailWrapCount);
+                cr = Math.min(Math.max(0, h - 1), tailStart + lr);
+                cc = Math.min(Math.max(0, w - 1), lc);
+            }
+            this.f = { rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: yBase, visibleSpatial: visSp, rWrapped };
             return this.f;
         }
         blitSpatial(scr, yDst, maxRows, wPlay) {
@@ -609,7 +684,7 @@ const thPinotRecording = inflate => {
                     const l = this.getLine(id);
                     if (!l || l.truncated) continue;
                     const clamp = id === this.logicalHead - 1 ? this.tailBytes : undefined;
-                    for (const wr of wrapLine(id, l, this.wPlay, clamp)) rebuilt.push(wr);
+                    for (const wr of this.wrapCached(id, l, this.wPlay, clamp)) rebuilt.push(wr);
                 }
                 let hit = 0;
                 for (let i = 0; i < rebuilt.length; i++) {
