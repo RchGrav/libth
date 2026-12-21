@@ -391,6 +391,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
             break;
         }
         if beat_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            core.vt.release_clear_hold(&mut core.rec);
             if let Some(rec) = core.try_commit_beat() {
                 let mut enc = Vec::new();
                 rec.encode(&mut enc);

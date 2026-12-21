@@ -44,6 +44,14 @@ impl Perform for Performer<'_> {
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
         match (intermediates, byte) {
+            ([], b'c') => {
+                self.vt.begin_clear_hold(self.rec);
+                let (rows, cols) = (self.rows(), self.cols());
+                self.vt.cursor_row = 0;
+                self.vt.cursor_col = 0;
+                self.vt.wrap_next = false;
+                for rr in 0..rows { self.erase_row_range(rr, 0, cols); }
+            }
             ([], b'=') => self.vt.modes.set(mode::DECKPAM, true),
             ([], b'>') => self.vt.modes.set(mode::DECKPAM, false),
             ([], b'D') => self.line_feed(true),
@@ -177,10 +185,21 @@ impl Perform for Performer<'_> {
             (false, [], 'J') => {
                 let m = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
                 let (r, c, rows, cols) = (self.vt.cursor_row, self.vt.cursor_col, self.rows(), self.cols());
+                let replaces_all = m == 2 || (m == 0 && r == 0 && c == 0) || (m == 1 && r + 1 >= rows && c + 1 >= cols);
+                if replaces_all {
+                    self.vt.begin_clear_hold(self.rec);
+                    if self.pure_console() {
+                        self.enter_inline_spatial(0);
+                    }
+                }
                 match m {
                     0 => { self.erase_row_range(r, c, cols); for rr in (r + 1)..rows { self.erase_row_range(rr, 0, cols); } }
                     1 => { for rr in 0..r { self.erase_row_range(rr, 0, cols); } self.erase_row_range(r, 0, c.saturating_add(1)); }
-                    2 | 3 => { for rr in 0..rows { self.erase_row_range(rr, 0, cols); } }
+                    2 => { for rr in 0..rows { self.erase_row_range(rr, 0, cols); } }
+                    3 => {
+                        self.rec.logical_truncate(0);
+                        for rr in 0..rows { self.erase_row_range(rr, 0, cols); }
+                    }
                     _ => {}
                 }
             }

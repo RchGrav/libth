@@ -42,6 +42,10 @@ pub struct PinotVt {
     pub(super) tail_byte_col: usize,
     pub(super) tail_dirty_cr: bool,
     pub(super) kitty_stack: [Vec<u8>; 2],
+    pub clear_held: bool,
+    pub clear_drawn: bool,
+    clear_beats_held: u8,
+    pub(super) sync_beats_held: u8,
     pub query_replies: Vec<Vec<u8>>,
 }
 
@@ -70,6 +74,10 @@ impl PinotVt {
             tail_byte_col: 0,
             tail_dirty_cr: false,
             kitty_stack: [Vec::new(), Vec::new()],
+            clear_held: false,
+            clear_drawn: false,
+            clear_beats_held: 0,
+            sync_beats_held: 0,
             query_replies: Vec::new(),
         }
     }
@@ -89,7 +97,7 @@ impl PinotVt {
         let mut perf = Performer { vt: self, rec };
         parser.advance(&mut perf, bytes);
         self.parser = parser;
-        if !self.sync_held() {
+        if !self.hold_active() {
             self.flush_spatial_sync(rec);
         }
     }
@@ -99,6 +107,11 @@ impl PinotVt {
     }
 
     pub fn on_resize(&mut self, rec: &mut PinotRecorder, rows: u16, cols: u16) {
+        if rows == 0 || cols == 0 || rows > 1024 || cols > 1024
+            || usize::from(rows).saturating_mul(usize::from(cols)) > 262_144
+        {
+            return;
+        }
         self.primary = Screen::new(rows, cols);
         self.alt = Screen::new(rows, cols);
         self.prev_primary_snap = Screen::new(rows, cols);
@@ -124,6 +137,59 @@ impl PinotVt {
     #[inline]
     pub fn sync_held(&self) -> bool {
         self.modes.has(mode::SYNC_UPDATE)
+    }
+
+    #[inline]
+    pub fn hold_active(&self) -> bool {
+        self.sync_held() || self.clear_held
+    }
+
+    /// Stage a fake clear-screen hold so `clear + redraw` diffs against pre-clear state.
+    pub fn begin_clear_hold(&mut self, rec: &mut PinotRecorder) {
+        if self.sync_held() {
+            return;
+        }
+        if self.clear_held {
+            if !self.clear_drawn {
+                return;
+            }
+            self.release_clear_hold(rec);
+        }
+        self.clear_held = true;
+        self.clear_drawn = false;
+        self.clear_beats_held = 0;
+    }
+
+    pub fn release_clear_hold(&mut self, rec: &mut PinotRecorder) {
+        if !self.clear_held {
+            return;
+        }
+        self.clear_held = false;
+        self.clear_drawn = false;
+        self.clear_beats_held = 0;
+        self.flush_spatial_sync(rec);
+    }
+
+    /// Advance beat-level hold watchdogs; returns `true` when the caller may commit this beat.
+    pub fn on_beat_boundary(&mut self, rec: &mut PinotRecorder) -> bool {
+        if self.sync_held() {
+            self.sync_beats_held = self.sync_beats_held.saturating_add(1);
+            if self.sync_beats_held < 16 {
+                return false;
+            }
+            self.modes.set(mode::SYNC_UPDATE, false);
+            self.sync_beats_held = 0;
+            self.flush_spatial_sync(rec);
+            return true;
+        }
+        if self.clear_held {
+            self.clear_beats_held = self.clear_beats_held.saturating_add(1);
+            if !self.clear_drawn && self.clear_beats_held < 2 {
+                return false;
+            }
+            self.release_clear_hold(rec);
+        }
+        true
     }
 
     /// Reconcile `SPATIAL_ARENA`, inline `agy` FNV shift graduation, and cursor domain.
@@ -362,18 +428,22 @@ impl Performer<'_> {
         let c = self.vt.cursor_col;
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
-        let gid = if ch == ' ' && self.vt.pen.bg == 0 && self.vt.pen.attrs == 0 && self.vt.pen.link == 0 {
-            0
-        } else {
-            self.rec.glyphs.intern(s)
-        };
         let pen = self.vt.pen;
+        const VISIBLE_BLANK_ATTRS: u32 = attr::UNDERLINE | attr::REVERSE | attr::STRIKE;
+        let is_plain_blank = ch == ' ' && (pen.attrs & VISIBLE_BLANK_ATTRS) == 0 && pen.link == 0;
+        if self.vt.clear_held && (!is_plain_blank || pen.bg != 0) {
+            self.vt.clear_drawn = true;
+        }
         if w == 2 {
+            let gid = self.rec.glyphs.intern(s);
             self.vt.active_screen_mut().set_cell(r, c, pen.with_glyph(gid, attr::WIDE_LEAD));
             if c + 1 < cols {
                 self.vt.active_screen_mut().set_cell(r, c + 1, pen.with_glyph(0, attr::WIDE_TRAIL));
             }
+        } else if is_plain_blank {
+            self.vt.active_screen_mut().set_cell(r, c, pen.blank());
         } else {
+            let gid = self.rec.glyphs.intern(s);
             self.vt.active_screen_mut().set_cell(r, c, pen.with_glyph(gid, 0));
         }
         if self.vt.active == 0 && r > self.vt.max_touched_row {

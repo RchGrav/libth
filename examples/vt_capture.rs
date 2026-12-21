@@ -51,6 +51,7 @@ mod unix_capture {
         exit_seq: Vec<u8>,
         auto_trust: bool,
         allow_secrets: bool,
+        passthrough: bool,
         steps: Vec<(u64, Vec<u8>)>,
         command: Vec<String>,
     }
@@ -103,6 +104,7 @@ mod unix_capture {
             exit_seq: b"/exit\r".to_vec(),
             auto_trust: false,
             allow_secrets: false,
+            passthrough: false,
             steps: Vec::new(),
             command: Vec::new(),
         };
@@ -135,6 +137,7 @@ mod unix_capture {
                 "--exit-seq" => { o.exit_seq = unescape_keys(&need(i, a)?); i += 2; }
                 "--auto-trust" => { o.auto_trust = true; i += 1; }
                 "--allow-secrets" => { o.allow_secrets = true; i += 1; }
+                "--passthrough" => { o.passthrough = true; i += 1; }
                 "--step" => {
                     let v = need(i, a)?;
                     let (ms_s, seq_s) = v.split_once(':').ok_or("--step expects ms:keys")?;
@@ -204,6 +207,35 @@ mod unix_capture {
         Ok(())
     }
 
+    struct RawTermGuard(libc::termios);
+
+    impl RawTermGuard {
+        fn enter() -> Option<Self> {
+            unsafe {
+                if libc::isatty(libc::STDIN_FILENO) != 1 { return None; }
+                let mut orig: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(libc::STDIN_FILENO, &mut orig) != 0 { return None; }
+                let mut raw = orig;
+                libc::cfmakeraw(&mut raw);
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 { return None; }
+                Some(Self(orig))
+            }
+        }
+    }
+
+    impl Drop for RawTermGuard {
+        fn drop(&mut self) {
+            unsafe { let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0); }
+        }
+    }
+
+    fn write_stdout_all(mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = unsafe { libc::write(libc::STDOUT_FILENO, data.as_ptr().cast(), data.len()) };
+            if n > 0 { data = &data[n as usize..]; } else { break; }
+        }
+    }
+
     fn rolling_contains(window: &VecDeque<u8>, needle: &[u8]) -> bool {
         if needle.is_empty() || window.len() < needle.len() {
             return false;
@@ -241,6 +273,7 @@ mod unix_capture {
         env::set_var("LINES", o.rows.to_string());
         env::set_var("COLUMNS", o.cols.to_string());
 
+        let mut _raw_guard = if o.passthrough { RawTermGuard::enter() } else { None };
         let pty = PtyChild::spawn(&o.command, o.rows, o.cols).map_err(|e| format!("spawn pty: {e}"))?;
         let mut writer = RawBeatWriter::new(o.rows, o.cols);
         let mut shadow_vt = PinotVt::new(o.rows, o.cols);
@@ -276,12 +309,32 @@ mod unix_capture {
                 next_beat_ns += BEAT_NS;
             }
             let wait_ms = ((next_beat_ns.saturating_sub(now_ns)) / 1_000_000).clamp(1, 63) as i32;
-            let mut pfd = libc::pollfd {
-                fd: pty.master,
-                events: libc::POLLIN | if input_ring.needs_pollout() { libc::POLLOUT } else { 0 },
-                revents: 0,
-            };
-            let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            let mut pfds = [
+                libc::pollfd {
+                    fd: pty.master,
+                    events: libc::POLLIN | if input_ring.needs_pollout() { libc::POLLOUT } else { 0 },
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if o.passthrough { libc::STDIN_FILENO } else { -1 },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if o.passthrough { 2 } else { 1 };
+            let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, wait_ms) };
+            let pfd = pfds[0];
+            if o.passthrough && (pfds[1].revents & libc::POLLIN) != 0 {
+                let mut ibuf = [0u8; 4096];
+                let rn = unsafe { libc::read(libc::STDIN_FILENO, ibuf.as_mut_ptr().cast(), ibuf.len()) };
+                if rn > 0 {
+                    let elapsed_ns = t0.elapsed().as_nanos() as u64;
+                    let sub = cur_sub(elapsed_ns, next_beat_ns);
+                    let slice = &ibuf[..rn as usize];
+                    writer.write_input(sub, slice);
+                    input_ring.push(slice);
+                }
+            }
 
             if (pfd.revents & libc::POLLOUT) != 0 && input_ring.needs_pollout() {
                 let s = input_ring.front_slice();
@@ -303,10 +356,14 @@ mod unix_capture {
                             let sub = cur_sub(elapsed_ns, next_beat_ns);
                             let chunk = &buf[..n];
                             writer.write_vt_out(sub, chunk);
-                            shadow_vt.feed(&mut shadow_rec, chunk);
-                            for reply in shadow_vt.take_query_replies() {
-                                writer.write_input(sub, &reply);
-                                input_ring.push(&reply);
+                            if o.passthrough {
+                                write_stdout_all(chunk);
+                            } else {
+                                shadow_vt.feed(&mut shadow_rec, chunk);
+                                for reply in shadow_vt.take_query_replies() {
+                                    writer.write_input(sub, &reply);
+                                    input_ring.push(&reply);
+                                }
                             }
                             if n > 24 || chunk.iter().any(|&c| c >= 0x20) {
                                 last_meaningful = Instant::now();
@@ -388,6 +445,7 @@ mod unix_capture {
                 while let Ok(Some(n)) = pty.read_nonblocking(&mut buf) {
                     if n == 0 { break; }
                     writer.write_vt_out(sub, &buf[..n]);
+                    if o.passthrough { write_stdout_all(&buf[..n]); }
                 }
                 eof = true;
             }

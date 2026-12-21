@@ -196,7 +196,8 @@ impl PinotVt {
             2004 => self.modes.set(mode::BRACKETED_PASTE, on),
             2026 => {
                 self.modes.set(mode::SYNC_UPDATE, on);
-                if !on {
+                self.sync_beats_held = 0;
+                if !on && !self.hold_active() {
                     self.flush_spatial_sync(rec);
                 }
             }
