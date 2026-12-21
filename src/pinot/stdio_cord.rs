@@ -84,18 +84,27 @@ impl StdioCord {
     }
 }
 
-/// Manages incremental `PNK2` + `PNLG` + `PNUN` spooling alongside `HolderCore`.
+/// Manages incremental dirty-generation `SealGroup` spooling alongside `HolderCore`.
 pub struct SpoolTracker {
     pub dir: SpoolDir,
     last_sealed: usize,
-    last_logical_len: usize,
-    last_undo_len: u64,
+    last_logical_gen: u64,
+    last_undo_gen: u64,
+    last_cur_records: usize,
+    last_cur_block_idx: u32,
 }
 
 impl SpoolTracker {
     pub fn open(path: &Path, rows: u16, cols: u16, codec: Codec) -> io::Result<Self> {
         let dir = SpoolDir::open_or_create(path, rows, cols, codec)?;
-        Ok(Self { dir, last_sealed: 0, last_logical_len: 0, last_undo_len: 0 })
+        Ok(Self {
+            dir,
+            last_sealed: 0,
+            last_logical_gen: 0,
+            last_undo_gen: 0,
+            last_cur_records: 0,
+            last_cur_block_idx: 0,
+        })
     }
 
     pub fn pending_frames(&self) -> Vec<WireFrame> {
@@ -110,29 +119,56 @@ impl SpoolTracker {
     pub fn sync<H: HolderHooks>(&mut self, core: &HolderCore<H>, include_current: bool) -> Vec<WireFrame> {
         let mut out = Vec::new();
         let sealed = core.rec.sealed_block_count();
+        let cur_lg = core.rec.logical_generation();
+        let cur_un = core.rec.undo_generation();
+        let cur_blk = core.rec.current_block();
+        let cur_recs = cur_blk.records.len();
+
         while self.last_sealed < sealed {
             if let Some(blk) = core.rec.sealed_block(self.last_sealed) {
-                if let Ok(ch) = self.dir.append_seal(Some(blk), &core.rec.logical, &core.rec.undo) {
-                    out.push(chunk_to_frame(ch));
-                    self.last_logical_len = core.rec.logical.len();
-                    self.last_undo_len = core.rec.undo.byte_len();
+                match self.dir.append_seal(Some(blk), &core.rec.logical, &core.rec.undo) {
+                    Ok(ch) => {
+                        out.push(chunk_to_frame(ch));
+                        self.last_logical_gen = cur_lg;
+                        self.last_undo_gen = cur_un;
+                        self.last_sealed += 1;
+                    }
+                    Err(_) => return out,
                 }
+            } else {
+                self.last_sealed += 1;
             }
-            self.last_sealed += 1;
         }
-        let lg_len = core.rec.logical.len();
-        let un_len = core.rec.undo.byte_len();
-        let has_cur = include_current && !core.rec.current_block().records.is_empty();
-        let arenas_grew = lg_len > self.last_logical_len || un_len > self.last_undo_len;
-        if has_cur || arenas_grew || (include_current && (lg_len > 0 || un_len > 0)) {
-            let blk = has_cur.then_some(core.rec.current_block());
+
+        let arenas_dirty = cur_lg != self.last_logical_gen || cur_un != self.last_undo_gen;
+        let cur_changed = cur_blk.block_index != self.last_cur_block_idx || cur_recs > self.last_cur_records;
+        let has_cur = include_current && cur_recs > 0 && (cur_changed || arenas_dirty);
+        if has_cur || arenas_dirty {
+            let blk = (include_current && cur_recs > 0).then_some(cur_blk);
             if let Ok(ch) = self.dir.append_seal(blk, &core.rec.logical, &core.rec.undo) {
                 out.push(chunk_to_frame(ch));
-                self.last_logical_len = lg_len;
-                self.last_undo_len = un_len;
+                self.last_logical_gen = cur_lg;
+                self.last_undo_gen = cur_un;
+                if blk.is_some() {
+                    self.last_cur_block_idx = cur_blk.block_index;
+                    self.last_cur_records = cur_recs;
+                }
             }
         }
         out
+    }
+}
+
+/// Drain any remaining buffered bytes from the child PTY master after child exit.
+pub fn drain_pty_final<H: HolderHooks>(child: &PtyChild, core: &mut HolderCore<H>) {
+    let mut tmp = [0u8; 8192];
+    for _ in 0..256 {
+        match child.read_nonblocking(&mut tmp) {
+            Ok(Some(n)) if n > 0 => {
+                core.on_pty_output(&tmp[..n]);
+            }
+            _ => break,
+        }
     }
 }
 

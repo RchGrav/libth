@@ -1,6 +1,7 @@
 //! Pure-logic `HolderCore`, `HolderConfig`, and `ClientOutcome` for `pinotcord` v2.0.
 
 pub use super::holder_loop::run_holder;
+pub use super::stdio_cord::{drain_pty_final, SpoolTracker};
 
 use super::block::{flags, BeatOp, BeatRecord, KeyframeHeader};
 use super::compose::compose_viewport;
@@ -71,6 +72,8 @@ pub struct HolderCore<H: HolderHooks = ()> {
     pub hooks: H,
     pub beat_seq: u64,
     pub beat_dirty: bool,
+    pub start_time: Instant,
+    has_committed: bool,
     pub sync_deadline: Option<Instant>,
     default_drag: MouseDragState,
 }
@@ -84,6 +87,8 @@ impl<H: HolderHooks> HolderCore<H> {
             hooks,
             beat_seq: 0,
             beat_dirty: false,
+            start_time: Instant::now(),
+            has_committed: false,
             sync_deadline: None,
             default_drag: MouseDragState::default(),
         }
@@ -96,7 +101,7 @@ impl<H: HolderHooks> HolderCore<H> {
         self.beat_dirty = true;
         let mut bp = None;
         for reply in self.vt.take_query_replies() {
-            let (_, w) = self.input_ring.push(&reply);
+            let (_, w) = self.input_ring.enqueue(&reply);
             if w.is_some() { bp = w; }
         }
         bp
@@ -156,7 +161,7 @@ impl<H: HolderHooks> HolderCore<H> {
         match frame {
             WireFrame::UpText(bytes) => {
                 self.hooks.on_user_input(&bytes);
-                let (_, bp) = self.input_ring.push(&bytes);
+                let (_, bp) = self.input_ring.enqueue(&bytes);
                 out.backpressure = bp;
                 *client_scroll_up = 0;
             }
@@ -164,7 +169,7 @@ impl<H: HolderHooks> HolderCore<H> {
                 let seq = encode_key(&self.vt.modes, code, mods, kind);
                 if !seq.is_empty() {
                     self.hooks.on_user_input(&seq);
-                    let (_, bp) = self.input_ring.push(&seq);
+                    let (_, bp) = self.input_ring.enqueue(&seq);
                     out.backpressure = bp;
                 }
                 *client_scroll_up = 0;
@@ -172,7 +177,7 @@ impl<H: HolderHooks> HolderCore<H> {
             WireFrame::UpPaste(raw) => {
                 let seq = encode_paste(&self.vt.modes, &raw);
                 self.hooks.on_user_input(&seq);
-                let (_, bp) = self.input_ring.push(&seq);
+                let (_, bp) = self.input_ring.enqueue(&seq);
                 out.backpressure = bp;
                 *client_scroll_up = 0;
             }
@@ -196,14 +201,14 @@ impl<H: HolderHooks> HolderCore<H> {
                         out.local_scroll = Some(*client_scroll_up);
                     }
                     MouseRoute::ForwardPty(seq) => {
-                        let (_, bp) = self.input_ring.push(&seq);
+                        let (_, bp) = self.input_ring.enqueue(&seq);
                         out.backpressure = bp;
                     }
                     MouseRoute::RecordOnly => {}
                 }
             }
             WireFrame::CtrlResize { rows, cols, xpx, ypx } => {
-                if rows > 0 && cols > 0 {
+                if super::valid_terminal_size(rows, cols) {
                     self.vt.on_resize(&mut self.rec, rows, cols);
                     self.beat_dirty = true;
                     out.resize = Some((rows, cols, xpx, ypx));
@@ -212,7 +217,7 @@ impl<H: HolderHooks> HolderCore<H> {
             WireFrame::CtrlFocus(focused) => {
                 let seq = encode_focus(&self.vt.modes, focused);
                 if !seq.is_empty() {
-                    let (_, bp) = self.input_ring.push(&seq);
+                    let (_, bp) = self.input_ring.enqueue(&seq);
                     out.backpressure = bp;
                 }
             }
@@ -330,12 +335,28 @@ impl<H: HolderHooks> HolderCore<H> {
     }
 
     pub fn try_commit_beat(&mut self) -> Option<BeatRecord> {
+        let elapsed_ns = self.start_time.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.try_commit_beat_at(elapsed_ns)
+    }
+
+    /// Commit any dirty beat at wall-clock `elapsed_ns`, advancing monotonically
+    /// (`>= prev + 1`) without emitting empty filler records across idle gaps.
+    pub fn try_commit_beat_at(&mut self, elapsed_ns: u64) -> Option<BeatRecord> {
         if !self.beat_dirty || self.vt.sync_held() {
             return None;
         }
-        let rec = self.rec.commit_beat(self.beat_seq);
-        self.beat_seq = self.beat_seq.saturating_add(1);
+        let wall_beat = elapsed_ns / super::BEAT_NS;
+        let target_beat = if self.has_committed {
+            wall_beat.max(self.beat_seq)
+        } else {
+            wall_beat
+        };
+        let rec = self.rec.commit_beat(target_beat);
         self.beat_dirty = false;
+        if rec.is_some() {
+            self.has_committed = true;
+            self.beat_seq = target_beat.saturating_add(1);
+        }
         rec
     }
 }

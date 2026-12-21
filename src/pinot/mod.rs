@@ -11,6 +11,7 @@ pub mod glyphs;
 pub mod hooks;
 pub mod input_encode;
 pub mod layers;
+pub mod live_seek;
 pub mod logical;
 mod logical_span;
 pub mod mouse;
@@ -81,6 +82,15 @@ pub const ANCHOR_INTERVAL: u16 = 16;
 pub const BITMAP_BYTES: usize = 30;
 /// Maximum allowed wire packet payload size (1 MiB).
 pub const MAX_WIRE_PAYLOAD: usize = 1024 * 1024;
+/// Bounds guard shared by `PinotVt::on_resize` and `HolderCore` `CTRL_RESIZE`.
+#[inline]
+pub const fn valid_terminal_size(rows: u16, cols: u16) -> bool {
+    rows > 0
+        && cols > 0
+        && rows <= 1024
+        && cols <= 1024
+        && (rows as usize) * (cols as usize) <= 262_144
+}
 /// Default promotion threshold: promote Anchor A to Full K when diff >= 90%.
 pub const ANCHOR_PROMOTE_NUM: usize = 90;
 pub const ANCHOR_PROMOTE_DEN: usize = 100;

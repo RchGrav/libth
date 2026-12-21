@@ -114,9 +114,7 @@ impl PinotVt {
     }
 
     pub fn on_resize(&mut self, rec: &mut PinotRecorder, rows: u16, cols: u16) {
-        if rows == 0 || cols == 0 || rows > 1024 || cols > 1024
-            || usize::from(rows).saturating_mul(usize::from(cols)) > 262_144
-        {
+        if !super::valid_terminal_size(rows, cols) {
             return;
         }
         self.primary = Screen::new(rows, cols);

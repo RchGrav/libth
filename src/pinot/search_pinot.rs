@@ -78,23 +78,31 @@ pub fn search_archive(archive: &PinotArchive, query: &str) -> Result<Vec<SearchH
         }
     }
     let mut player = PinotPlayer::from_archive(archive.clone());
+    let mut prev_matches: std::collections::HashSet<String> = std::collections::HashSet::new();
     for blk in &archive.blocks {
         let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
         for rec in &blk.records {
             let abs = base + u64::from(rec.beat_in_block);
             player.apply_forward(rec)?;
             if player.spatial.h_spatial == 0 {
+                prev_matches.clear();
                 continue;
             }
             let text = dump_screen_text(&player.spatial.grid, &player.glyphs);
+            let mut cur_matches = std::collections::HashSet::new();
             for line in text.lines() {
-                if !line.is_empty()
-                    && line.to_ascii_lowercase().contains(&needle)
-                    && !hits.iter().any(|h| h.source == "spatial" && h.line == line)
-                {
-                    hits.push(SearchHit { source: "spatial", beat_or_row: abs, line: line.to_owned() });
+                if !line.is_empty() && line.to_ascii_lowercase().contains(&needle) {
+                    if !prev_matches.contains(line) && !cur_matches.contains(line) {
+                        hits.push(SearchHit {
+                            source: "spatial",
+                            beat_or_row: abs,
+                            line: line.to_owned(),
+                        });
+                    }
+                    cur_matches.insert(line.to_owned());
                 }
             }
+            prev_matches = cur_matches;
         }
     }
     Ok(hits)

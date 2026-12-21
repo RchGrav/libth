@@ -38,6 +38,8 @@ pub struct PinotRecorder {
     pending_resize_barrier: bool,
     pending_alt_barrier: bool,
     last_mouse_mode: u8,
+    logical_gen: u64,
+    undo_gen: u64,
     codec: Codec,
     blocks: Vec<PinotBlock>,
     cur_block: PinotBlock,
@@ -48,32 +50,17 @@ impl PinotRecorder {
     pub fn new(rows: u16, cols: u16, codec: Codec) -> Self {
         let initial = SpatialState::new(rows, cols);
         Self {
-            logical: LogicalArena::default(),
-            undo: UndoArena::new(),
-            spatial_prev: initial.clone(),
-            spatial_curr: initial.clone(),
-            spatial_sub_prev: initial.clone(),
-            spatial_kf: initial,
-            glyphs: GlyphTable::new(),
-            mouse: MouseCoalescer::default(),
-            mouse_mode: 0,
-            beat: 0,
-            dirty_row_min: None,
-            dirty_row_max: None,
-            committed_logical_len: 0,
-            committed_tail_bytes: 0,
-            committed_tail_hard_nl: true,
-            pending_patches: BTreeMap::new(),
-            pending_truncate_old: None,
-            pending_spatial_resize: None,
-            pending_subbeats: Vec::new(),
-            pending_resize_barrier: false,
-            pending_alt_barrier: false,
-            last_mouse_mode: 0,
-            codec,
-            blocks: Vec::new(),
-            cur_block: PinotBlock::new(0, cols, 0, 0),
-            committed_any: false,
+            logical: LogicalArena::default(), undo: UndoArena::new(),
+            spatial_prev: initial.clone(), spatial_curr: initial.clone(),
+            spatial_sub_prev: initial.clone(), spatial_kf: initial,
+            glyphs: GlyphTable::new(), mouse: MouseCoalescer::default(),
+            mouse_mode: 0, beat: 0, dirty_row_min: None, dirty_row_max: None,
+            committed_logical_len: 0, committed_tail_bytes: 0, committed_tail_hard_nl: true,
+            pending_patches: BTreeMap::new(), pending_truncate_old: None,
+            pending_spatial_resize: None, pending_subbeats: Vec::new(),
+            pending_resize_barrier: false, pending_alt_barrier: false,
+            last_mouse_mode: 0, logical_gen: 0, undo_gen: 0, codec,
+            blocks: Vec::new(), cur_block: PinotBlock::new(0, cols, 0, 0), committed_any: false,
         }
     }
 
@@ -89,6 +76,7 @@ impl PinotRecorder {
 
     /// Append a new unwrapped `LineRecord` to `LOGICAL_ARENA`.
     pub fn logical_append(&mut self, line: LineRecord) -> u64 {
+        self.logical_gen = self.logical_gen.wrapping_add(1);
         self.logical.append(line)
     }
 
@@ -110,6 +98,7 @@ impl PinotRecorder {
             *slot = new_line;
             slot.version = ver;
             slot.prev_undo_off = prev_u;
+            self.logical_gen = self.logical_gen.wrapping_add(1);
         }
     }
 
@@ -120,13 +109,13 @@ impl PinotRecorder {
             l.push_styled(text, style);
             l.hard_newline = hard_newline;
             self.logical.append(l);
+            self.logical_gen = self.logical_gen.wrapping_add(1);
             return;
         }
         if let Some(tail) = self.logical.lines.last_mut() {
             tail.push_styled(text, style);
-            if hard_newline {
-                tail.hard_newline = true;
-            }
+            if hard_newline { tail.hard_newline = true; }
+            self.logical_gen = self.logical_gen.wrapping_add(1);
         }
     }
 
@@ -134,6 +123,7 @@ impl PinotRecorder {
     pub fn logical_truncate(&mut self, new_count: u64) {
         if new_count < self.committed_logical_len && self.pending_truncate_old.is_none() { self.pending_truncate_old = Some(self.committed_logical_len); }
         self.logical.truncate_from(new_count);
+        self.logical_gen = self.logical_gen.wrapping_add(1);
     }
 
     /// Resize or mode-switch `SPATIAL_ARENA`, saving pre-beat snapshot once for `O(1)` reverse.
@@ -225,32 +215,18 @@ impl PinotRecorder {
                 ops.push(BeatOp::LogicalExtend { utf8, spans, hard_newline: curr.hard_newline });
                 continue;
             }
-            if orig.spans == curr.spans && orig.hard_newline == curr.hard_newline {
-                if let Some((p, old_mid, new_mid)) = compact_splice(&orig.text, &curr.text) {
-                    let undo_off = self.undo.push(&UndoEntry::LogicalSplice {
-                        target_line_id: line_id,
-                        prefix: p as u32,
-                        old_bytes: old_mid.to_owned(),
-                        new_len: new_mid.len() as u32,
-                    });
+            if orig.spans == curr.spans && curr.hard_newline == orig.hard_newline {
+                if let Some((p, old_mid, new_mid)) = super::logical::compact_splice(&orig.text, &curr.text) {
+                    let undo_off = self.undo.push(&UndoEntry::LogicalSplice { target_line_id: line_id, prefix: p as u32, old_bytes: old_mid.to_owned(), new_len: new_mid.len() as u32 });
+                    self.undo_gen = self.undo_gen.wrapping_add(1);
                     curr.version = curr.version.saturating_add(1);
                     curr.prev_undo_off = undo_off;
-                    ops.push(BeatOp::LogicalSplice {
-                        target_line_id: line_id,
-                        undo_off,
-                        prefix: p as u32,
-                        old_bytes: old_mid.to_owned(),
-                        new_bytes: new_mid.to_owned(),
-                    });
+                    ops.push(BeatOp::LogicalSplice { target_line_id: line_id, undo_off, prefix: p as u32, old_bytes: old_mid.to_owned(), new_bytes: new_mid.to_owned() });
                     continue;
                 }
             }
-            let prev_undo = self.undo.push(&UndoEntry::LogicalPatch {
-                target_line_id: line_id,
-                old_version: orig.version,
-                prev_undo_off: orig.prev_undo_off,
-                old_line: orig,
-            });
+            let prev_undo = self.undo.push(&UndoEntry::LogicalPatch { target_line_id: line_id, old_version: orig.version, prev_undo_off: orig.prev_undo_off, old_line: orig });
+            self.undo_gen = self.undo_gen.wrapping_add(1);
             curr.version = curr.version.saturating_add(1);
             curr.prev_undo_off = prev_undo;
             ops.push(BeatOp::LogicalPatch {
@@ -293,6 +269,7 @@ impl PinotRecorder {
             let new_count = self.logical.lines.iter().take_while(|l| !l.truncated).count() as u64;
             if new_count < old_count {
                 let undo_off = self.undo.push(&UndoEntry::LogicalTruncate { old_head: old_count, new_head: new_count });
+                self.undo_gen = self.undo_gen.wrapping_add(1);
                 ops.push(BeatOp::LogicalTruncate { old_count, new_count, undo_off });
             }
         }
@@ -331,7 +308,7 @@ impl PinotRecorder {
         if self.pending_resize_barrier { rec_flags |= flags::IS_RESIZE_BARRIER; }
         if self.pending_alt_barrier { rec_flags |= flags::IS_ALT_BARRIER; }
 
-        let resize_undo_off = pending_resize.as_ref().map(|e| self.undo.push(e));
+        let resize_undo_off = pending_resize.as_ref().map(|e| { self.undo_gen = self.undo_gen.wrapping_add(1); self.undo.push(e) });
         let undo_watermark = self.undo.byte_len() + 1;
         let tail_bytes = self.current_tail_bytes();
         let mut keyframe = None;
@@ -476,7 +453,11 @@ impl PinotRecorder {
 
     pub fn sealed_block_count(&self) -> usize { self.blocks.len() }
     pub fn sealed_block(&self, idx: usize) -> Option<&PinotBlock> { self.blocks.get(idx) }
+    pub fn sealed_blocks(&self) -> &[PinotBlock] { &self.blocks }
     pub fn current_block(&self) -> &PinotBlock { &self.cur_block }
+    pub const fn logical_generation(&self) -> u64 { self.logical_gen }
+    pub const fn undo_generation(&self) -> u64 { self.undo_gen }
+    pub const fn codec(&self) -> Codec { self.codec }
 
     pub fn finish(&self) -> PinotArchive {
         let mut archive = PinotArchive::new(self.spatial_curr.term_rows, self.spatial_curr.term_cols, self.codec);
@@ -489,8 +470,4 @@ impl PinotRecorder {
         archive.undo = self.undo.clone();
         archive
     }
-}
-
-fn compact_splice<'a>(orig: &'a str, curr: &'a str) -> Option<(usize, &'a str, &'a str)> {
-    super::logical::compact_splice(orig, curr)
 }

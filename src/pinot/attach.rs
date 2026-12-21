@@ -69,6 +69,7 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
     let mut player = PinotPlayer::from_archive(PinotArchive::new(24, 80, super::Codec::Stored));
     let mut rx = Vec::new();
     let mut reasm = WireReassembler::new();
+    let mut stdin_parser = StdinSplitParser::default();
     let mut buf = [0u8; 8192];
     let mut exit_code = 0i32;
 
@@ -90,12 +91,19 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
                 revents: 0,
             });
         }
-        let pr = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let timeout_ms: libc::c_int = if stdin_parser.has_pending() { 25 } else { -1 };
+        let pr = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if pr < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
+        }
+        if pr == 0 {
+            if let Some(StdinEvent::Text(txt)) = stdin_parser.flush_pending() {
+                let _ = stream.write_all(&WireFrame::UpText(txt).encode());
+            }
+            continue;
         }
         if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             match stream.read(&mut buf) {
@@ -152,14 +160,16 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
             match io::stdin().read(&mut in_buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let slice = &in_buf[..n];
-                    if slice.contains(&0x1d) {
-                        break;
-                    }
-                    if let Some(ev) = parse_sgr_mouse(slice) {
-                        let _ = stream.write_all(&WireFrame::UpMouse(ev).encode());
-                    } else {
-                        let _ = stream.write_all(&WireFrame::UpText(slice.to_vec()).encode());
+                    for ev in stdin_parser.feed(&in_buf[..n]) {
+                        match ev {
+                            StdinEvent::Detach => return Ok(exit_code),
+                            StdinEvent::Mouse(mev) => {
+                                let _ = stream.write_all(&WireFrame::UpMouse(mev).encode());
+                            }
+                            StdinEvent::Text(txt) => {
+                                let _ = stream.write_all(&WireFrame::UpText(txt).encode());
+                            }
+                        }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -168,6 +178,94 @@ pub fn run_attach(sock: &str, readonly: bool, headless: bool) -> Result<i32, Str
         }
     }
     Ok(exit_code)
+}
+
+/// Decoded item emitted by [`StdinSplitParser`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StdinEvent {
+    Text(Vec<u8>),
+    Mouse(MouseEvent),
+    Detach,
+}
+
+/// Streaming splitter separating interleaved/fragmented SGR mouse reports
+/// (`ESC [ < ... M/m`), Ctrl-] detach (`0x1d`), and raw text/keys.
+#[derive(Default)]
+pub struct StdinSplitParser {
+    buf: Vec<u8>,
+}
+
+impl StdinSplitParser {
+    pub fn has_pending(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
+    pub fn flush_pending(&mut self) -> Option<StdinEvent> {
+        if self.buf.is_empty() {
+            None
+        } else {
+            Some(StdinEvent::Text(std::mem::take(&mut self.buf)))
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<StdinEvent> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while !self.buf.is_empty() {
+            if self.buf[0] == 0x1d {
+                self.buf.remove(0);
+                out.push(StdinEvent::Detach);
+                continue;
+            }
+            if self.buf[0] == 0x1b {
+                if self.buf.len() == 1 || (self.buf.len() == 2 && self.buf[1] == b'[') {
+                    // Could be start of a split SGR mouse sequence.
+                    break;
+                }
+                if self.buf.starts_with(b"\x1b[<") {
+                    let scan_end = self.buf.len().min(32);
+                    let mut term = None;
+                    let mut valid_prefix = true;
+                    for (idx, &b) in self.buf.iter().enumerate().take(scan_end).skip(3) {
+                        if b == b'M' || b == b'm' {
+                            term = Some(idx);
+                            break;
+                        }
+                        if !(b.is_ascii_digit() || b == b';') {
+                            valid_prefix = false;
+                            break;
+                        }
+                    }
+                    if let Some(end) = term {
+                        if let Some(ev) = parse_sgr_mouse(&self.buf[..=end]) {
+                            self.buf.drain(..=end);
+                            out.push(StdinEvent::Mouse(ev));
+                            continue;
+                        }
+                        let bad: Vec<u8> = self.buf.drain(..=end).collect();
+                        out.push(StdinEvent::Text(bad));
+                        continue;
+                    }
+                    if valid_prefix && self.buf.len() < 32 {
+                        break;
+                    }
+                }
+                let next = self.buf[1..]
+                    .iter()
+                    .position(|&b| b == 0x1b || b == 0x1d)
+                    .map_or(self.buf.len(), |i| i + 1);
+                out.push(StdinEvent::Text(self.buf.drain(..next).collect()));
+                continue;
+            }
+            let next = self
+                .buf
+                .iter()
+                .position(|&b| b == 0x1b || b == 0x1d)
+                .unwrap_or(self.buf.len());
+            out.push(StdinEvent::Text(self.buf.drain(..next).collect()));
+        }
+        out
+    }
 }
 
 fn parse_sgr_mouse(bytes: &[u8]) -> Option<MouseEvent> {

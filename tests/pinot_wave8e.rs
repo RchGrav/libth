@@ -1,0 +1,334 @@
+//! Wave 8E regression & resource tests (`libth_gaps_and_opportunities.md`):
+//! G5 overflow paste draining, G6 varint & streaming SGR parser, G7 wall-clock
+//! idle beats, G19 held MP4 frames & distinct spatial search hits, G10 final PTY
+//! drain on exit 7, G12 dirty-gen seal-coalesced spooling, Res #1 final-snapshot
+//! assembly, Res #3 zero-clone live `CTRL_SEEK` w/ sub-ticks, and G16 resize bounds.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use th::pinot::archive::PinotArchive;
+use th::pinot::attach::{StdinEvent, StdinSplitParser};
+use th::pinot::block::BeatRecord;
+use th::pinot::color::encode_indexed;
+use th::pinot::export::write_mp4_frames;
+use th::pinot::holder::{run_holder, HolderConfig, HolderCore, HolderReady, SpoolTracker};
+use th::pinot::live_seek::seek_recorder_tick;
+use th::pinot::logical::{LineRecord, StyleSpan};
+use th::pinot::mouse::{MouseButton, MouseKind};
+use th::pinot::player::PinotPlayer;
+use th::pinot::recorder::PinotRecorder;
+use th::pinot::search_pinot::{cat_archive, search_archive};
+use th::pinot::spool::SpoolDir;
+use th::pinot::vt::PinotVt;
+use th::pinot::web_server::render_live_player_html;
+use th::pinot::wire::{caps, encode_handshake, DnEvent, WireFrame};
+use th::pinot::{Codec, Tick};
+
+#[test]
+fn paste_65536_bytes_bracketed_drains_all_65548_bytes_over_partial_pollout() {
+    let mut core = HolderCore::new(24, 80, Codec::Stored, ());
+    core.on_pty_output(b"\x1b[?2004h");
+
+    let payload: Vec<u8> = (0..65_536).map(|i| b'a' + (i % 26) as u8).collect();
+    let mut scroll_up = 0usize;
+    let out = core.handle_client_frame(caps::ROLE_CONTROL, &mut scroll_up, WireFrame::UpPaste(payload.clone()));
+    assert!(out.backpressure.is_some(), "expected backpressure warning above 64 KiB");
+    assert_eq!(core.input_ring.total_pending(), 65_548);
+
+    let mut received = Vec::with_capacity(65_548);
+    let mut stalls = 0usize;
+    while !core.input_ring.is_empty() {
+        let wrote = core.input_ring.flush_with(|chunk| {
+            let take = chunk.len().min(4096);
+            received.extend_from_slice(&chunk[..take]);
+            take as isize
+        });
+        assert!(wrote > 0);
+        stalls += 1;
+    }
+    assert!(stalls >= 16);
+    assert_eq!(received.len(), 65_548);
+    assert!(received.starts_with(b"\x1b[200~"));
+    assert!(received.ends_with(b"\x1b[201~"));
+    assert_eq!(&received[6..65_542], payload.as_slice());
+}
+
+#[test]
+fn web_server_inline_html_encodes_127_and_128_byte_up_text_varint() {
+    let html = render_live_player_html("k", true);
+    let start = html.find("function upText(s){").expect("missing upText helper");
+    let end = html[start..].find("document.getElementById").unwrap() + start;
+    let helper = &html[start..end];
+    let script = format!(
+        "{helper}\n\
+const a=upText('x'.repeat(127)), b=upText('y'.repeat(128));\n\
+console.log(JSON.stringify({{a:[a[0],a[1],a.length], b:[b[0],b[1],b[2],b.length]}}));"
+    );
+    let out = std::process::Command::new("node")
+        .args(["-e", &script])
+        .output()
+        .expect("node required to verify inline JS upText");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let txt = String::from_utf8(out.stdout).unwrap();
+    assert!(txt.contains("\"a\":[32,127,129]"), "127B varint mismatch: {txt}");
+    assert!(txt.contains("\"b\":[32,128,1,131]"), "128B varint mismatch: {txt}");
+}
+
+#[test]
+fn attach_stdin_split_parser_handles_split_sgr_combined_reports_and_text() {
+    let mut p = StdinSplitParser::default();
+    assert!(p.feed(b"\x1b[<0;11").is_empty());
+    assert!(p.has_pending());
+    let evs = p.feed(b";7M\x1b[<0;11;7mhello");
+    assert!(!p.has_pending());
+    assert_eq!(evs.len(), 3);
+    match &evs[0] {
+        StdinEvent::Mouse(m) => {
+            assert_eq!(m.kind, MouseKind::Press);
+            assert_eq!(m.button, MouseButton::Left);
+            assert_eq!((m.col, m.row), (10, 6));
+        }
+        other => panic!("expected mouse press, got {other:?}"),
+    }
+    match &evs[1] {
+        StdinEvent::Mouse(m) => assert_eq!(m.kind, MouseKind::Release),
+        other => panic!("expected mouse release, got {other:?}"),
+    }
+    assert_eq!(evs[2], StdinEvent::Text(b"hello".to_vec()));
+
+    // Non-SGR CSI passes through immediately without stalling.
+    assert_eq!(p.feed(b"\x1b[A"), vec![StdinEvent::Text(b"\x1b[A".to_vec())]);
+    // Bare ESC buffers until timeout flush.
+    assert!(p.feed(b"\x1b").is_empty());
+    assert_eq!(p.flush_pending(), Some(StdinEvent::Text(b"\x1b".to_vec())));
+    // Ctrl-] detaches cleanly.
+    assert_eq!(p.feed(b"ok\x1d"), vec![StdinEvent::Text(b"ok".to_vec()), StdinEvent::Detach]);
+}
+
+#[test]
+fn wall_clock_elapsed_beats_preserve_60s_gap_and_mp4_holds_frames() {
+    let mut core = HolderCore::new(6, 20, Codec::Stored, ());
+    core.on_pty_output(b"tick0\r\n");
+    let r0 = core.try_commit_beat_at(0).expect("beat 0");
+    assert_eq!(r0.beat_in_block, 0);
+
+    core.on_pty_output(b"tick960\r\n");
+    let r1 = core.try_commit_beat_at(60_000_000_000).expect("beat 960");
+    assert_eq!(core.beat_seq, 961);
+    assert_eq!(r1.beat_in_block, 0); // 960 % 240
+
+    let arch = core.rec.finish();
+    assert_eq!(arch.total_beats, 961);
+    let active_records: usize = arch.blocks.iter().map(|b| b.records.len()).sum();
+    assert_eq!(active_records, 2, "must emit 0 empty filler records across 60s silence");
+
+    struct FrameSink {
+        frame_bytes: usize,
+        buf: Vec<u8>,
+        first: Option<Vec<u8>>,
+        count: u64,
+    }
+    impl Write for FrameSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            while self.buf.len() >= self.frame_bytes {
+                let f: Vec<u8> = self.buf.drain(..self.frame_bytes).collect();
+                if self.first.is_none() {
+                    self.first = Some(f);
+                }
+                self.count += 1;
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let (w, h) = th::pinot::raster::frame_pixel_size(6, 20);
+    let mut sink = FrameSink { frame_bytes: (w * h * 3) as usize, buf: Vec::new(), first: None, count: 0 };
+    let written = write_mp4_frames(&arch, &mut sink).unwrap();
+    assert_eq!(written, 961);
+    assert_eq!(sink.count, 961);
+}
+
+#[test]
+fn search_pinot_reports_recurring_spatial_hits_at_distinct_beats() {
+    let mut rec = PinotRecorder::new(6, 30, Codec::Stored);
+    let mut vt = PinotVt::new(6, 30);
+    vt.feed(&mut rec, b"\x1b[?1049h\x1b[1;1HALERT");
+    rec.commit_beat(0).unwrap();
+    // Held unchanged at beat 1 (forced via cursor move only) -> deduplicated.
+    vt.feed(&mut rec, b"\x1b[2;1H");
+    rec.commit_beat(1).unwrap();
+    // Disappears at beat 2.
+    vt.feed(&mut rec, b"\x1b[2J\x1b[1;1Hclear");
+    vt.release_clear_hold(&mut rec);
+    rec.commit_beat(2).unwrap();
+    // Reappears at beat 5 -> MUST emit second distinct spatial hit at beat 5!
+    vt.feed(&mut rec, b"\x1b[1;1HALERT");
+    rec.commit_beat(5).unwrap();
+
+    let hits = search_archive(&rec.finish(), "alert").unwrap();
+    let beats: Vec<u64> = hits.iter().filter(|h| h.source == "spatial").map(|h| h.beat_or_row).collect();
+    assert_eq!(beats, vec![0, 5]);
+}
+
+#[test]
+fn holder_drains_final_pty_output_on_immediate_exit_7() {
+    let base = std::env::temp_dir().join(format!("pinot_w8e_exit7_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let sock = base.join("h.sock");
+    let spool = base.join("spool");
+    let gate = base.join("go");
+    let (tx, rx) = mpsc::channel::<HolderReady>();
+    let cfg = HolderConfig {
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("while [ ! -f '{}' ]; do :; done; printf 'FINAL\\n'; exit 7", gate.display()),
+        ],
+        rows: 10,
+        cols: 40,
+        socket_path: Some(sock.clone()),
+        spool_dir: Some(spool.clone()),
+        ready_notify: Some(tx),
+        codec: Codec::Stored,
+        ..HolderConfig::default()
+    };
+    let handle = std::thread::spawn(move || run_holder(&cfg, ()));
+    let _ready = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let mut s = UnixStream::connect(&sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(&encode_handshake(caps::ROLE_CONTROL)).unwrap();
+    let mut rx_buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut exit_code = None;
+    let mut released = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while exit_code.is_none() && Instant::now() < deadline {
+        match s.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                rx_buf.extend_from_slice(&tmp[..n]);
+                while let Ok(Some((f, used))) = WireFrame::decode(&rx_buf) {
+                    rx_buf.drain(..used);
+                    if matches!(f, WireFrame::Welcome(_)) && !released {
+                        std::fs::write(&gate, b"1").unwrap();
+                        released = true;
+                    }
+                    if let WireFrame::Event(DnEvent::ChildExit(c)) = f {
+                        exit_code = Some(c);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let (code, rec) = handle.join().unwrap().unwrap();
+    assert_eq!(code, 7);
+    assert_eq!(exit_code, Some(7));
+    let arch_txt = cat_archive(&PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap()).unwrap();
+    assert!(arch_txt.contains("FINAL"), "finished archive missing FINAL: {arch_txt:?}");
+    let sp = SpoolDir::open_or_create(&spool, 10, 40, Codec::Stored).unwrap();
+    let sp_txt = cat_archive(&sp.assemble_archive().unwrap()).unwrap();
+    assert!(sp_txt.contains("FINAL"), "spool archive missing FINAL: {sp_txt:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn dirty_gen_spool_captures_same_line_span_edits_and_skips_dup_final_snapshot() {
+    let base = std::env::temp_dir().join(format!("pinot_w8e_gen_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    let mut core = HolderCore::new(6, 40, Codec::Stored, ());
+    let mut tr = SpoolTracker::open(&base, 6, 40, Codec::Stored).unwrap();
+
+    core.rec.logical_append(LineRecord::plain("prompt> ", false));
+    let g1 = core.rec.logical_generation();
+    core.rec.commit_beat(0);
+    assert_eq!(tr.sync(&core, true).len(), 1);
+
+    // Same line count (1), span-only edit (no text length change).
+    let mut styled = LineRecord::plain("prompt> ", false);
+    styled.spans.push(StyleSpan {
+        offset: 0,
+        byte_len: 8,
+        fg: encode_indexed(2),
+        bg: 0,
+        attrs: 1,
+        ul_color: 0,
+        link_id: 0,
+    });
+    core.rec.logical_patch(0, styled);
+    assert_ne!(core.rec.logical_generation(), g1);
+    assert_eq!(core.rec.logical.len(), 1);
+    core.rec.commit_beat(1);
+    assert_eq!(tr.sync(&core, true).len(), 1);
+
+    // Unchanged final sync emits ZERO duplicate snapshots.
+    assert!(tr.sync(&core, true).is_empty());
+
+    let reopened = tr.dir.assemble_archive().unwrap();
+    assert_eq!(reopened.logical.lines.len(), 1);
+    assert_eq!(reopened.logical.lines[0].spans.len(), 1);
+    assert_eq!(reopened.logical.lines[0].spans[0].attrs, 1);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn zero_clone_live_seek_matches_player_and_applies_subticks() {
+    let mut rec = PinotRecorder::new(6, 20, Codec::Stored);
+    let mut vt = PinotVt::new(6, 20);
+    vt.feed(&mut rec, b"\x1b[?1049h\x1b[1;1HA");
+    rec.commit_beat(0).unwrap();
+
+    vt.feed(&mut rec, b"\x1b[1;1HB");
+    assert!(rec.capture_subbeat(16).is_some());
+    vt.feed(&mut rec, b"\x1b[1;1HC");
+    assert!(rec.capture_subbeat(48).is_some());
+    rec.commit_beat(1).unwrap();
+
+    let cell_char = |sf: th::pinot::live_seek::LiveSeekFrame| -> String {
+        let (r, _) = BeatRecord::decode(&sf.frame_bytes, 0).unwrap();
+        let mut p = PinotPlayer::from_archive(PinotArchive::new(6, 20, Codec::Stored));
+        p.apply_forward(&r).unwrap();
+        let g = p.spatial.grid.get_cell(0, 0)[0];
+        p.glyphs.resolve(g).to_owned()
+    };
+
+    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(0, 0)).unwrap()), "A");
+    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 0)).unwrap()), "C");
+    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 16)).unwrap()), "B");
+    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 48)).unwrap()), "C");
+}
+
+#[test]
+fn holder_rejects_oversized_resize_matching_vt_bounds() {
+    let mut core = HolderCore::new(24, 80, Codec::Stored, ());
+    let mut scroll = 0usize;
+    let bad1 = core.handle_client_frame(
+        caps::ROLE_CONTROL,
+        &mut scroll,
+        WireFrame::CtrlResize { rows: 1025, cols: 80, xpx: 0, ypx: 0 },
+    );
+    assert!(bad1.resize.is_none());
+    assert!(!core.beat_dirty);
+
+    let bad2 = core.handle_client_frame(
+        caps::ROLE_CONTROL,
+        &mut scroll,
+        WireFrame::CtrlResize { rows: 600, cols: 600, xpx: 0, ypx: 0 },
+    );
+    assert!(bad2.resize.is_none());
+    assert!(!core.beat_dirty);
+
+    let ok = core.handle_client_frame(
+        caps::ROLE_CONTROL,
+        &mut scroll,
+        WireFrame::CtrlResize { rows: 512, cols: 512, xpx: 0, ypx: 0 },
+    );
+    assert_eq!(ok.resize, Some((512, 512, 0, 0)));
+    assert!(core.beat_dirty);
+}

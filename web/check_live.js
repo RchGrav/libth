@@ -128,14 +128,11 @@ liveSource.f.mouseMode = 0x09;
 liveSource.f.extra[5] = 1 << 3;
 frame.dispatch('mousedown', { clientX: 105, clientY: 130, button: 0, preventDefault: () => {} });
 const pkt = inputs[inputs.length - 1].pkt;
-assert.strictEqual(pkt.length, 10);
-assert.strictEqual(pkt[0], 0x30);
-assert.strictEqual(pkt[1], 8);
-assert.strictEqual(pkt[2], 1, 'Press kind must be 1');
-assert.strictEqual(pkt[3], 0, 'Left button must be 0');
-assert.strictEqual(pkt[5], pos.subcellQ4);
-assert.strictEqual(pkt[6], 10);
-assert.strictEqual(pkt[8], 6);
+assert.deepStrictEqual(
+    Array.from(pkt),
+    [0x30, 0x08, 0x01, 0x00, 0x00, 0x88, 0x0a, 0x00, 0x06, 0x00],
+    'exact left-press UP_MOUSE vector mismatch'
+);
 
 // Child disables reporting mid-drag: paired Release MUST still be emitted!
 liveSource.f.mouseMode = 0x00;
@@ -152,6 +149,65 @@ sandbox.window.dispatch('mousemove', { clientX: 105, clientY: 130 });
 const mov = inputs[inputs.length - 1].pkt;
 assert.strictEqual(mov[2], 0, 'Move kind must be 0');
 assert.strictEqual(mov[3], 3, 'Unpressed Move button must be 3 (None)');
+
+// Asymmetric subcell Q4 (high nibble = X, low nibble = Y), middle/right buttons, drag, and 4 wheel directions.
+liveSource.f.mouseMode = 0x0a; // ?1002h | ?1006h
+liveSource.f.extra[5] = 1 << 3;
+frame.dispatch('mousedown', { clientX: 109, clientY: 122, button: 1, preventDefault: () => {} });
+const midPress = Array.from(inputs[inputs.length - 1].pkt);
+assert.strictEqual(midPress[2], 1, 'Middle press kind');
+assert.strictEqual(midPress[3], 1, 'Middle button');
+assert.strictEqual(midPress[5], 0xe1, 'Asymmetric Q4 must pack fx=14 high, fy=1 low');
+sandbox.window.dispatch('mousemove', { clientX: 119, clientY: 122 });
+const dragPkt = Array.from(inputs[inputs.length - 1].pkt);
+assert.strictEqual(dragPkt[2], 0, 'Drag kind must be 0 (Move)');
+assert.strictEqual(dragPkt[3], 1, 'Drag must carry held middle button=1');
+sandbox.window.dispatch('mouseup', { clientX: 119, clientY: 122, button: 1 });
+assert.strictEqual(inputs[inputs.length - 1].pkt[2], 2, 'Middle release kind');
+assert.strictEqual(inputs[inputs.length - 1].pkt[3], 1, 'Middle release button');
+
+frame.dispatch('mousedown', { clientX: 105, clientY: 130, button: 2, preventDefault: () => {} });
+assert.strictEqual(inputs[inputs.length - 1].pkt[2], 1, 'Right press kind');
+assert.strictEqual(inputs[inputs.length - 1].pkt[3], 2, 'Right button');
+sandbox.window.dispatch('mouseup', { clientX: 105, clientY: 130, button: 2 });
+assert.strictEqual(inputs[inputs.length - 1].pkt[2], 2, 'Right release kind');
+assert.strictEqual(inputs[inputs.length - 1].pkt[3], 2, 'Right release button');
+
+const wheels = [
+    [{ deltaY: -10 }, 3],
+    [{ deltaY: 10 }, 4],
+    [{ deltaX: -10 }, 5],
+    [{ deltaX: 10 }, 6],
+];
+for (const [ev, wantKind] of wheels) {
+    frame.dispatch('wheel', { clientX: 105, clientY: 130, ...ev, preventDefault: () => {}, stopImmediatePropagation: () => {} });
+    const wp = inputs[inputs.length - 1].pkt;
+    assert.strictEqual(wp[2], wantKind, `wheel kind ${wantKind}`);
+    assert.strictEqual(wp[3], 3, 'wheel button must be 3 (None)');
+}
+
+// Coordinates > 255 encode as little-endian u16 (col=300=0x012c, row=270=0x010e).
+const wideRoot = makeEl('div');
+const wideFrame = makeEl('div');
+wideFrame.getBoundingClientRect = () => ({ left: 0, top: 0, width: 4000, height: 3000 });
+const wideSource = { f: { rows: 300, cols: 400, active: 0, s: [[], []], extra: [0,0,0,0,0,0], mouseMode: 0x09 } };
+const wideInputs = [];
+sandbox.thStream.createClient = () => ({ source: wideSource, mouseReporting: () => true, feed: () => [] });
+const wideSession = sandbox.thLive(
+    {
+        root: wideRoot, frame: wideFrame, crt: { on: false },
+        hooks: { currentFrame: () => ({ rows: 300, cols: 400 }), setLiveSource: () => {}, renderLive: () => {} },
+    },
+    { protocol: 'pinot', onInput: (p) => wideInputs.push(p) },
+    () => {}
+);
+wideFrame.dispatch('mousedown', { clientX: 3005, clientY: 2705, button: 0, preventDefault: () => {} });
+assert.deepStrictEqual(
+    Array.from(wideInputs[wideInputs.length - 1].slice(6, 10)),
+    [0x2c, 0x01, 0x0e, 0x01],
+    'col/row > 255 must encode as LE u16'
+);
+wideSession.detach();
 
 session.detachLive();
 assert.strictEqual(session.isLive(), false);

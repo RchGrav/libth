@@ -3,13 +3,13 @@
 use super::holder::{ClientOutcome, HolderConfig, HolderCore, HolderReady};
 use super::hooks::HolderHooks;
 use super::input_encode::MouseDragState;
-use super::player::PinotPlayer;
+use super::live_seek::seek_recorder_tick;
 use super::pty_unix::{set_nonblocking, PtyChild};
 use super::recorder::PinotRecorder;
-use super::stdio_cord::{drain_wake_fd, export_with_format, reap_child, SpoolTracker, StdioCord};
+use super::stdio_cord::{drain_pty_final, drain_wake_fd, export_with_format, reap_child, SpoolTracker, StdioCord};
 use super::web_server::WebServer;
 use super::wire::{decode_handshake, DnEvent, WireFrame};
-use super::BEAT_NS;
+use super::{Tick, BEAT_NS};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -58,15 +58,9 @@ fn apply_outcome<H: HolderHooks>(
     let reap = res.tombstone_reap.is_some();
     if let Some(tick) = res.seek {
         *detached = true;
-        let archive = core.rec.finish();
-        let mut pl = PinotPlayer::from_archive(archive);
-        if pl.seek_beat(tick >> 6).is_ok() {
-            let mut dict_bytes = Vec::new();
-            pl.glyphs.snapshot().encode(&mut dict_bytes);
-            out_frames.push(WireFrame::Dict(dict_bytes));
-            out_frames.push(WireFrame::Frame(HolderCore::<H>::build_frame_keyframe_bytes(
-                &pl.spatial, &pl.glyphs, &pl.archive.logical, pl.logical_head, pl.logical_tail_bytes, pl.mouse_mode,
-            )));
+        if let Ok(sf) = seek_recorder_tick(&core.rec, Tick(tick)) {
+            out_frames.push(WireFrame::Dict(sf.dict_bytes));
+            out_frames.push(WireFrame::Frame(sf.frame_bytes));
         }
     }
     if res.live {
@@ -272,6 +266,9 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 for rf in replies { s.queue_frame(&rf); }
                 s.flush_tx();
                 flush_hook_input(&mut core, &child);
+                if core.beat_dirty && beat_deadline.is_none() {
+                    beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
+                }
             }
         }
 
@@ -330,6 +327,9 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                     }
                     for rf in replies { c.queue_frame(&rf); }
                     flush_hook_input(&mut core, &child);
+                    if core.beat_dirty && beat_deadline.is_none() {
+                        beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
+                    }
                 }
             }
         }
@@ -355,6 +355,9 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 }
                 for rf in replies { w.clients[idx].queue_wire(&rf); }
                 w.clients[idx].flush_tx();
+                if core.beat_dirty && beat_deadline.is_none() {
+                    beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
+                }
             }
             w.clients.retain(|c| !c.closed);
         }
@@ -365,7 +368,9 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
         }
         if beat_deadline.is_some_and(|dl| Instant::now() >= dl) {
             core.vt.release_clear_hold(&mut core.rec);
-            if let Some(rec) = core.try_commit_beat() {
+            drain_pty_final(&child, &mut core);
+    core.vt.release_clear_hold(&mut core.rec);
+    if let Some(rec) = core.try_commit_beat() {
                 let mut enc = Vec::new();
                 rec.encode(&mut enc);
                 broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Frame(enc), true);
@@ -380,6 +385,8 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
         }
     }
 
+    drain_pty_final(&child, &mut core);
+    core.vt.release_clear_hold(&mut core.rec);
     if let Some(rec) = core.try_commit_beat() {
         let mut enc = Vec::new();
         rec.encode(&mut enc);
@@ -405,7 +412,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
 
 fn flush_hook_input<H: HolderHooks>(core: &mut HolderCore<H>, child: &PtyChild) {
     while let Some(queued) = core.hooks.poll_queued_input() {
-        let _ = core.input_ring.push(&queued);
+        let _ = core.input_ring.enqueue(&queued);
     }
     core.input_ring.flush_with(|chunk| child.write_nonblocking(chunk));
 }

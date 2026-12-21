@@ -230,38 +230,77 @@ impl SpoolDir {
         Ok(pruned)
     }
 
-    /// Assemble all persisted `PNK2` blocks and latest `PNLG`/`PNUN` arenas into `PINOT002`.
+    /// Assemble all persisted `PNK2` blocks and decode ONLY the final complete
+    /// `PNLG` and `PNUN` snapshots once (skipping superseded snapshots).
     pub fn assemble_archive(&self) -> Result<PinotArchive> {
-        let mut blocks_by_idx: BTreeMap<u32, PinotBlock> = BTreeMap::new();
+        let mut logical_src: Option<(u64, SpoolKind)> = None;
+        let mut undo_src: Option<(u64, SpoolKind)> = None;
+        for (&offset, &kind) in self.entries.iter().rev() {
+            if logical_src.is_some() && undo_src.is_some() {
+                break;
+            }
+            match kind {
+                SpoolKind::LogicalArena if logical_src.is_none() => logical_src = Some((offset, kind)),
+                SpoolKind::UndoArena if undo_src.is_none() => undo_src = Some((offset, kind)),
+                SpoolKind::SealGroup if logical_src.is_none() || undo_src.is_none() => {
+                    let flags = fs::read(self.chunk_path(offset, kind))
+                        .ok()
+                        .and_then(|b| b.first().copied())
+                        .unwrap_or(0);
+                    if logical_src.is_none() && (flags & 2) != 0 {
+                        logical_src = Some((offset, kind));
+                    }
+                    if undo_src.is_none() && (flags & 4) != 0 {
+                        undo_src = Some((offset, kind));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut logical = LogicalArena::default();
         let mut undo = UndoArena::new();
-        for (&offset, &kind) in &self.entries {
-            let data = fs::read(self.chunk_path(offset, kind)).map_err(|_| Error::Io)?;
-            match kind {
-                SpoolKind::BlockPnk2 => {
-                    let blk = PinotBlock::decode(&data)?;
-                    blocks_by_idx.insert(blk.block_index, blk);
-                }
-                SpoolKind::LogicalArena => {
-                    logical = LogicalArena::decode(&data)?;
-                }
-                SpoolKind::UndoArena => {
-                    undo = UndoArena::decode(&data)?;
-                }
-                SpoolKind::SealGroup => {
-                    let (blk, lg, un) = decode_seal_group(&data)?;
-                    if let Some(b) = blk {
-                        blocks_by_idx.insert(b.block_index, b);
-                    }
-                    if let Some(l) = lg {
-                        logical = l;
-                    }
-                    if let Some(u) = un {
-                        undo = u;
-                    }
+        if let Some((off, kind)) = logical_src {
+            let data = fs::read(self.chunk_path(off, kind)).map_err(|_| Error::Io)?;
+            if kind == SpoolKind::LogicalArena {
+                logical = LogicalArena::decode(&data)?;
+            } else {
+                let (_, lg, un) = decode_seal_group(&data)?;
+                if let Some(l) = lg { logical = l; }
+                if undo_src == Some((off, kind)) {
+                    if let Some(u) = un { undo = u; }
                 }
             }
         }
+        if let Some((off, kind)) = undo_src {
+            if undo_src != logical_src {
+                let data = fs::read(self.chunk_path(off, kind)).map_err(|_| Error::Io)?;
+                if kind == SpoolKind::UndoArena {
+                    undo = UndoArena::decode(&data)?;
+                } else if let Some(u) = decode_seal_group(&data)?.2 {
+                    undo = u;
+                }
+            }
+        }
+
+        let mut blocks_by_idx: BTreeMap<u32, PinotBlock> = BTreeMap::new();
+        for (&offset, &kind) in &self.entries {
+            match kind {
+                SpoolKind::BlockPnk2 => {
+                    let data = fs::read(self.chunk_path(offset, kind)).map_err(|_| Error::Io)?;
+                    let blk = PinotBlock::decode(&data)?;
+                    blocks_by_idx.insert(blk.block_index, blk);
+                }
+                SpoolKind::SealGroup => {
+                    let data = fs::read(self.chunk_path(offset, kind)).map_err(|_| Error::Io)?;
+                    if let Some(blk) = decode_seal_block_only(&data)? {
+                        blocks_by_idx.insert(blk.block_index, blk);
+                    }
+                }
+                SpoolKind::LogicalArena | SpoolKind::UndoArena => {}
+            }
+        }
+
         let mut arch = PinotArchive::new(self.rows, self.cols, self.codec);
         let mut max_beat = 0u64;
         for blk in blocks_by_idx.into_values() {
@@ -310,6 +349,25 @@ pub fn encode_seal_group(
     put_varint(&mut out, un_b.len() as u64);
     out.extend_from_slice(&un_b);
     out
+}
+
+/// Decode only the optional `PNK2` block from a `SealGroup`, skipping `PNLG`/`PNUN`.
+pub fn decode_seal_block_only(data: &[u8]) -> Result<Option<PinotBlock>> {
+    let flags = *data.first().ok_or(Error::Corrupt)?;
+    if (flags & !0x07) != 0 {
+        return Err(Error::Corrupt);
+    }
+    if (flags & 1) == 0 {
+        return Ok(None);
+    }
+    let (len, n) = get_varint(&data[1..]).ok_or(Error::Corrupt)?;
+    let start = 1usize.checked_add(n).ok_or(Error::Corrupt)?;
+    let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+    let end = start.checked_add(len).ok_or(Error::Corrupt)?;
+    if end > data.len() {
+        return Err(Error::Corrupt);
+    }
+    Ok(Some(PinotBlock::decode(&data[start..end])?))
 }
 
 /// Decode an atomic `SealGroup` payload written by [`encode_seal_group`].

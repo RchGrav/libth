@@ -106,12 +106,44 @@ pub fn export_mp4_command(out_path: &str, width: u32, height: u32, fps: u32) -> 
     ]
 }
 
+/// Stream RGB24 frames for every beat `0..archive.total_beats`, repeating the
+/// last rendered frame across silent beat gaps so playback duration matches wall time.
+pub fn write_mp4_frames<W: std::io::Write>(
+    archive: &PinotArchive,
+    mut w: W,
+) -> std::result::Result<u64, String> {
+    use super::player::PinotPlayer;
+    use super::raster::rasterize_rgb24;
+
+    let mut player = PinotPlayer::from_archive(archive.clone());
+    let mut last_rgb = rasterize_rgb24(&player.compose_native(), &player.glyphs).2;
+    let mut next_beat = 0u64;
+    for blk in &archive.blocks {
+        let base = u64::from(blk.block_index) * u64::from(super::BLOCK_BEATS);
+        for rec in &blk.records {
+            let abs = base + u64::from(rec.beat_in_block);
+            while next_beat < abs {
+                w.write_all(&last_rgb).map_err(|e| format!("ffmpeg pipe error: {e}"))?;
+                next_beat += 1;
+            }
+            player.apply_forward(rec).map_err(|e| format!("decode error: {e:?}"))?;
+            let view = player.compose_native();
+            last_rgb = rasterize_rgb24(&view, &player.glyphs).2;
+            w.write_all(&last_rgb).map_err(|e| format!("ffmpeg pipe error: {e}"))?;
+            next_beat = abs.saturating_add(1);
+        }
+    }
+    while next_beat < archive.total_beats {
+        w.write_all(&last_rgb).map_err(|e| format!("ffmpeg pipe error: {e}"))?;
+        next_beat += 1;
+    }
+    Ok(next_beat)
+}
+
 /// Rasterize every beat in `archive` and pipe RGB24 frames into `ffmpeg`.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub fn export_mp4(archive: &PinotArchive, out_path: &std::path::Path) -> std::result::Result<(), String> {
-    use super::player::PinotPlayer;
-    use super::raster::{frame_pixel_size, rasterize_rgb24};
-    use std::io::Write as _;
+    use super::raster::frame_pixel_size;
     use std::process::{Command, Stdio};
 
     let (w, h) = frame_pixel_size(archive.initial_rows, archive.initial_cols);
@@ -124,16 +156,7 @@ pub fn export_mp4(archive: &PinotArchive, out_path: &std::path::Path) -> std::re
         .spawn()
         .map_err(|e| format!("failed to launch ffmpeg (is ffmpeg installed?): {e}"))?;
     let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
-
-    let mut player = PinotPlayer::from_archive(archive.clone());
-    for blk in &archive.blocks {
-        for rec in &blk.records {
-            player.apply_forward(rec).map_err(|e| format!("decode error: {e:?}"))?;
-            let view = player.compose_native();
-            let (_, _, rgb) = rasterize_rgb24(&view, &player.glyphs);
-            stdin.write_all(&rgb).map_err(|e| format!("ffmpeg pipe error: {e}"))?;
-        }
-    }
+    write_mp4_frames(archive, &mut stdin)?;
     drop(stdin);
     let out = child.wait_with_output().map_err(|e| format!("ffmpeg wait failed: {e}"))?;
     if !out.status.success() {

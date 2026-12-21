@@ -254,6 +254,11 @@ fn http_response(code: u16, reason: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Render the embedded live WebGL player HTML page (exposed for wire-framing tests).
+pub fn render_live_player_html(key: &str, is_control: bool) -> String {
+    live_player_html(key, is_control)
+}
+
 fn live_player_html(key: &str, is_control: bool) -> String {
     let mode_label = if is_control { "CONTROL" } else { "WATCH" };
     let esc_key = key.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
@@ -270,9 +275,10 @@ header{{display:flex;gap:12px;align-items:center;padding:6px 12px;background:#11
 ws.binaryType='arraybuffer';const st=document.getElementById('st'),ime=document.getElementById('ime');\
 ws.onopen=()=>{{st.textContent='connected ({mode_label})';}};\
 ws.onclose=()=>{{st.textContent='closed';}};\
+function upText(s){{const b=new TextEncoder().encode(s);const h=[0x20];let n=b.length;while(n>=128){{h.push((n&0x7f)|0x80);n>>>=7;}}h.push(n);const p=new Uint8Array(h.length+b.length);p.set(h,0);p.set(b,h.length);return p;}}\
 document.getElementById('live').onclick=()=>{{if(ws.readyState===1)ws.send(new Uint8Array([0x45,0x00]));}};\
-if({}){{document.addEventListener('keydown',e=>{{if(e.key.length===1&&!e.ctrlKey&&!e.metaKey&&ws.readyState===1){{const b=new TextEncoder().encode(e.key);const p=new Uint8Array(2+b.length);p[0]=0x20;p[1]=b.length;p.set(b,2);ws.send(p);}}}});\
-ime.addEventListener('compositionend',e=>{{if(e.data&&ws.readyState===1){{const b=new TextEncoder().encode(e.data);const p=new Uint8Array(2+b.length);p[0]=0x20;p[1]=b.length;p.set(b,2);ws.send(p);ime.value='';}}}});}}</script></body></html>\n",
+if({}){{document.addEventListener('keydown',e=>{{if(e.key.length===1&&!e.ctrlKey&&!e.metaKey&&ws.readyState===1){{ws.send(upText(e.key));}}}});\
+ime.addEventListener('compositionend',e=>{{if(e.data&&ws.readyState===1){{ws.send(upText(e.data));ime.value='';}}}});}}</script></body></html>\n",
         if is_control { "true" } else { "false" }
     )
 }
