@@ -142,7 +142,7 @@ impl PinotArchive {
         if src.len() < 50 || &src[..8] != MAGIC_ARCHIVE {
             return Err(Error::Corrupt);
         }
-        if src[8] != ARCHIVE_VERSION {
+        if src[8] != 2 && src[8] != ARCHIVE_VERSION {
             return Err(Error::Unsupported);
         }
         let codec = Codec::from_u8(src[9]).ok_or(Error::Corrupt)?;

@@ -188,7 +188,7 @@ pub fn compose_viewport(
             None
         };
         wrap_into(&mut rows, id as u64, line, w_play, clamp);
-        if is_tail {
+        if id + 1 == logical_head as usize {
             tail_line_wrap_count = rows.len();
             tail_line_ref = Some(line);
         }

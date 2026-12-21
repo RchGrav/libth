@@ -293,6 +293,7 @@ pub fn detect_spatial_rotate(
     } else {
         None
     }
+}
 
 /// Dense temporal XOR can destroy the repeated gradients in TrueColor frames.
 /// Only pay for a trial snapshot above two encoded bytes per cell. Allow

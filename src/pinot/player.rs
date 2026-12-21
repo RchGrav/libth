@@ -298,13 +298,14 @@ impl PinotPlayer {
         self.apply_forward(kf_rec)?;
         if let Some((bp, beat, rec)) = anchor {
             let an = rec.anchor.as_ref().ok_or(Error::Corrupt)?;
-            self.replay_anchor_state(blocks, kf_pos, kf_beat, bp, beat);
+            let (st_pos, st_beat) = if reverse { (tpos, target_beat) } else { (bp, beat) };
+            self.replay_anchor_state(blocks, kf_pos, kf_beat, st_pos, st_beat, bp, beat);
             self.apply_anchor(an)?;
             ops += 1;
             if reverse {
                 self.planes.apply(&mut self.spatial.grid, &an.anchor_prev_spatial)?;
                 for op in rec.ops.iter().rev() {
-                    if !matches!(op, BeatOp::SpatialXor(_)) {
+                    if !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. }) {
                         self.apply_op_backward(op)?;
                     }
                 }
@@ -328,15 +329,17 @@ impl PinotPlayer {
         Ok(())
     }
 
-    fn replay_anchor_state(&mut self, blocks: &[PinotBlock], kf_pos: usize, kf_beat: u64, end_pos: usize, end_beat: u64) {
-        for blk in &blocks[kf_pos..=end_pos] {
+    fn replay_anchor_state(&mut self, blocks: &[PinotBlock], kf_pos: usize, kf_beat: u64, state_pos: usize, state_beat: u64, glyph_pos: usize, glyph_beat: u64) {
+        for (idx, blk) in blocks.iter().enumerate().take(glyph_pos + 1).skip(kf_pos) {
             let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
             for rec in &blk.records {
                 let abs = base + u64::from(rec.beat_in_block);
-                if abs <= kf_beat || abs > end_beat { continue; }
-                self.mouse_mode = rec.mouse_mode.unwrap_or(self.mouse_mode);
-                for op in &rec.ops {
-                    if let BeatOp::Cursor(c) = op { self.spatial.cursor = *c; }
+                if abs <= kf_beat || abs > glyph_beat { continue; }
+                if idx <= state_pos && abs <= state_beat {
+                    self.mouse_mode = rec.mouse_mode.unwrap_or(self.mouse_mode);
+                    for op in &rec.ops {
+                        if let BeatOp::Cursor(c) = op { self.spatial.cursor = *c; }
+                    }
                 }
                 for (id, text) in &rec.glyph_adds {
                     self.glyphs.apply_additions(*id, std::slice::from_ref(text));

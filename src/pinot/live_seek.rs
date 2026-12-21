@@ -105,13 +105,13 @@ impl<'a> LiveCursor<'a> {
         if let Some(an) = &rec.anchor {
             if !defer_spatial_xor
                 && !an.anchor_prev_spatial.is_empty()
-                && !rec.ops.iter().any(|o| matches!(o, BeatOp::SpatialXor(_)))
+                && !rec.ops.iter().any(|o| matches!(o, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. }))
             {
                 apply_spatial_xor(&mut self.spatial.grid, &an.anchor_prev_spatial)?;
             }
         }
         for op in &rec.ops {
-            if defer_spatial_xor && matches!(op, BeatOp::SpatialXor(_)) {
+            if defer_spatial_xor && matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. }) {
                 continue;
             }
             self.apply_op(op)?;
@@ -183,6 +183,12 @@ impl<'a> LiveCursor<'a> {
                 }
             }
             BeatOp::SpatialXor(payload) => apply_spatial_xor(&mut self.spatial.grid, payload)?,
+            BeatOp::SpatialRotate { top, bot, k, xor_payload } => {
+                self.spatial.grid.rotate_rows(*top, *bot, i32::from(*k));
+                if !xor_payload.is_empty() {
+                    apply_spatial_xor(&mut self.spatial.grid, xor_payload)?;
+                }
+            }
             BeatOp::Cursor(c) => self.spatial.cursor = *c,
             BeatOp::SubBeat(_) | BeatOp::Mouse(_) => {}
         }
