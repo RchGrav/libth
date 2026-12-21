@@ -147,6 +147,7 @@ impl PinotVt {
                     self.active = 1;
                     self.modes.set(mode::ALT_SCREEN, true);
                     self.alt.clear();
+                    self.alt_epoch = rec.glyphs.epoch;
                     self.scroll_top = 0;
                     self.scroll_bot = rows.saturating_sub(1);
                     rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, true);
@@ -171,6 +172,7 @@ impl PinotVt {
                         None => (0, 0),
                     };
                     rec.resize_spatial(cols, h_sp, rows, fl, true);
+                    self.sync_glyph_epoch(&mut rec.glyphs);
                     if let Some(t) = top {
                         rec.sync_spatial_from(&self.primary, t, h_sp);
                     }

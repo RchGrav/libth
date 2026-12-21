@@ -11,6 +11,7 @@ pub const GLYPH_SENIOR_END: u32 = 128; // exclusive: 96..=127 (32 prime 7-bit sl
 pub const GLYPH_BYTE_END: u32 = 256; // exclusive: 96..=255 fits in Plane 0
 pub const MAX_GRAPHEME_BYTES: usize = 4096;
 pub const HOT_MIN_FREQ: u16 = 2;
+const MAX_PREV_EPOCHS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlyphEntry {
@@ -84,6 +85,7 @@ pub struct GlyphTable {
     index: HashMap<String, u32>,
     pub epoch: u32,
     pending_additions: Vec<(u32, String)>,
+    prev_epochs: Vec<(u32, Vec<String>)>,
 }
 
 impl Default for GlyphTable {
@@ -99,6 +101,7 @@ impl GlyphTable {
             index: HashMap::new(),
             epoch: 0,
             pending_additions: Vec::new(),
+            prev_epochs: Vec::new(),
         }
     }
 
@@ -185,6 +188,7 @@ impl GlyphTable {
         self.entries.clear();
         self.index.clear();
         self.pending_additions.clear();
+        self.prev_epochs.clear();
         for (i, text) in snap.entries.iter().enumerate() {
             let id = GLYPH_FIRST_NON_ASCII + i as u32;
             self.index.insert(text.clone(), id);
@@ -253,6 +257,72 @@ impl GlyphTable {
         kept < count
     }
 
+    fn record_prev_epoch(&mut self) {
+        let old_texts: Vec<String> = self.entries.iter().map(|e| e.text.clone()).collect();
+        if self.prev_epochs.len() >= MAX_PREV_EPOCHS {
+            self.prev_epochs.remove(0);
+        }
+        self.prev_epochs.push((self.epoch, old_texts));
+    }
+
+    fn intern_no_boost(&mut self, text: &str) -> u32 {
+        if let Some(&id) = self.index.get(text) {
+            return id;
+        }
+        let id = self.next_id();
+        let owned = text.to_owned();
+        self.entries.push(GlyphEntry {
+            text: owned.clone(),
+            freq: 1,
+            seniority: 0,
+        });
+        self.index.insert(owned.clone(), id);
+        self.pending_additions.push((id, owned));
+        id
+    }
+
+    /// Remap a `Screen`'s `L_GLYPH` plane from `from_epoch` into `self.epoch`.
+    pub fn remap_screen_from_epoch(&mut self, from_epoch: u32, screen: &mut Screen) {
+        if from_epoch == self.epoch || screen.layers[L_GLYPH].planes.is_empty() {
+            return;
+        }
+        let old_entries = self
+            .prev_epochs
+            .iter()
+            .find(|(ep, _)| *ep == from_epoch)
+            .map(|(_, entries)| entries.clone());
+        let cells = screen.cells();
+        if let Some(old) = old_entries {
+            let mut cache = vec![u32::MAX; old.len()];
+            for cell in 0..cells {
+                let id = screen.layers[L_GLYPH].get(cell);
+                if id >= GLYPH_FIRST_NON_ASCII {
+                    let old_idx = (id - GLYPH_FIRST_NON_ASCII) as usize;
+                    let mapped = if old_idx < old.len() {
+                        if cache[old_idx] == u32::MAX {
+                            cache[old_idx] = self.intern_no_boost(&old[old_idx]);
+                        }
+                        cache[old_idx]
+                    } else {
+                        0
+                    };
+                    if mapped != id {
+                        screen.layers[L_GLYPH].set(cells, cell, mapped);
+                    }
+                }
+            }
+        } else {
+            let max_valid = self.next_id();
+            for cell in 0..cells {
+                let id = screen.layers[L_GLYPH].get(cell);
+                if id >= max_valid {
+                    screen.layers[L_GLYPH].set(cells, cell, 0);
+                }
+            }
+        }
+        screen.layers[L_GLYPH].reclaim_zero_planes();
+    }
+
     /// Full-Keyframe compaction (Section 3.2):
     /// 1. Age all `freq >>= 1`, count live presence across `screens[0..2]`.
     /// 2. Evict absent zero-freq glyphs; when `next_id >= 128`, aggressively
@@ -263,6 +333,7 @@ impl GlyphTable {
     pub fn compact_on_keyframe(&mut self, screens: &mut [Screen]) -> GlyphSnapshot {
         let count = self.entries.len();
         if count == 0 {
+            self.record_prev_epoch();
             self.epoch = self.epoch.wrapping_add(1);
             self.pending_additions.clear();
             return self.snapshot();
@@ -363,6 +434,7 @@ impl GlyphTable {
             screen.layers[L_GLYPH].reclaim_zero_planes();
         }
 
+        self.record_prev_epoch();
         self.entries = new_entries;
         self.index = new_index;
         self.epoch = self.epoch.wrapping_add(1);
