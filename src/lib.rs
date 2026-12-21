@@ -18,6 +18,7 @@ pub mod ffi_html;
 pub mod ffi_rec;
 pub mod gop;
 pub mod io;
+pub mod pinot;
 pub mod reader;
 pub mod rec;
 pub mod run;

@@ -41,11 +41,68 @@ function thLive({root,frame,hooks,crt}, options, clear) {
         }
         const held=new Set();
         let last;
+        let liveDetached = false;
         const disposers = [];
         const listen = (el, ev, fn, cfg) => {
             el.addEventListener(ev, fn, cfg);
             disposers.push(() => el.removeEventListener(ev, fn, cfg));
         };
+
+        // Hidden <textarea> bridge for mobile soft keyboards & IME composition.
+        let ime = null;
+        if (!opts.readonly && opts.captureKeyboard !== false && typeof document !== 'undefined' && document.createElement) {
+            ime = document.createElement('textarea');
+            ime.setAttribute('aria-label', 'Terminal input');
+            ime.setAttribute('autocapitalize', 'off');
+            ime.setAttribute('autocomplete', 'off');
+            ime.setAttribute('spellcheck', 'false');
+            ime.dataset.pinotIme = '1';
+            ime.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+            if (root && root.appendChild) {
+                root.appendChild(ime);
+                disposers.push(() => ime.remove());
+            }
+            listen(ime, 'compositionend', (e) => {
+                if (e.data) {
+                    flush();
+                    snapLive();
+                    emit(thStream.encodeRawInput(e.data), {type: 'text', text: e.data});
+                }
+                ime.value = '';
+            });
+            listen(ime, 'input', (e) => {
+                if (e.isComposing || !ime.value) return;
+                const txt = ime.value;
+                ime.value = '';
+                flush();
+                snapLive();
+                emit(thStream.encodeRawInput(txt), {type: 'text', text: txt});
+            });
+        }
+
+        // ● LIVE playhead split: scrubbing backward detaches the camera while
+        // live deltas keep recording; typing or clicking ● LIVE snaps back.
+        let liveBtn = null;
+        function updateLiveBadge() {
+            if (!liveBtn) return;
+            liveBtn.dataset.liveState = liveDetached ? 'history' : 'live';
+            liveBtn.textContent = liveDetached ? '○ HISTORY · Go LIVE' : '● LIVE';
+        }
+        function snapLive() {
+            if (!liveDetached) return;
+            liveDetached = false;
+            updateLiveBadge();
+            if (typeof opts.onLiveSnap === 'function') opts.onLiveSnap();
+        }
+        if (opts.showLiveButton !== false && typeof document !== 'undefined' && document.createElement && root && root.appendChild) {
+            liveBtn = document.createElement('button');
+            liveBtn.type = 'button';
+            liveBtn.dataset.pinotLive = '1';
+            updateLiveBadge();
+            listen(liveBtn, 'click', () => snapLive());
+            root.appendChild(liveBtn);
+            disposers.push(() => liveBtn.remove());
+        }
 
         hooks.setLiveSource(client.source);
         if (opts.sendHello !== false) {
@@ -119,16 +176,24 @@ function thLive({root,frame,hooks,crt}, options, clear) {
 
         streamSession = {
             client,
+            ime,
+            liveButton: liveBtn,
+            isLive: () => !liveDetached,
+            detachLive() {
+                liveDetached = true;
+                updateLiveBadge();
+            },
+            snapLive,
             feed(bytes) {
                 const evs = client.feed(bytes);
-                hooks.renderLive(client.source);
+                if (!liveDetached) hooks.renderLive(client.source);
                 return evs;
             },
-            sendKey: (key, mods) => emit(thStream.encodeKeyInput(key, mods), {type: 'key', key}),
+            sendKey: (key, mods) => { snapLive(); emit(thStream.encodeKeyInput(key, mods), {type: 'key', key}); },
             sendMouse,
-            sendPaste: (text) => emit(thStream.encodePasteInput(text), {type: 'paste'}),
+            sendPaste: (text) => { snapLive(); emit(thStream.encodePasteInput(text), {type: 'paste'}); },
             sendResize: (rows, cols) => emit(thStream.encodeResizeInput(rows, cols), {type: 'resize', rows, cols}),
-            sendRaw: (raw) => emit(thStream.encodeRawInput(raw), {type: 'raw'}),
+            sendRaw: (raw) => { snapLive(); emit(thStream.encodeRawInput(raw), {type: 'raw'}); },
             detach() {
                 flush();
                 for (const fn of disposers) fn();

@@ -1,0 +1,173 @@
+//! SGR attribute & extended color parser for `PinotVt`.
+
+use super::color::{attr, encode_indexed, encode_rgb};
+use super::layers::NUM_LAYERS;
+use super::recorder::PinotRecorder;
+use super::vt::PinotVt;
+use super::vt_modes::mode;
+use vte::Params;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Pen {
+    pub fg: u32,
+    pub bg: u32,
+    pub attrs: u32,
+    pub ul_color: u32,
+    pub link: u32,
+}
+
+impl Pen {
+    #[inline]
+    pub fn blank(self) -> [u32; NUM_LAYERS] {
+        [0, 0, self.bg, 0, 0, 0]
+    }
+
+    #[inline]
+    pub fn with_glyph(self, gid: u32, extra_attr: u32) -> [u32; NUM_LAYERS] {
+        [gid, self.fg, self.bg, self.attrs | extra_attr, self.ul_color, self.link]
+    }
+}
+
+pub(super) fn apply_sgr(pen: &mut Pen, params: &Params) {
+    if params.is_empty() {
+        *pen = Pen::default();
+        return;
+    }
+    let mut iter = params.iter();
+    while let Some(sub) = iter.next() {
+        let code = sub.first().copied().unwrap_or(0);
+        match code {
+            0 => *pen = Pen::default(),
+            1 => pen.attrs |= attr::BOLD,
+            2 => pen.attrs |= attr::DIM,
+            3 => pen.attrs |= attr::ITALIC,
+            4 => {
+                pen.attrs &= !attr::UL_STYLE_MASK;
+                let style = sub.get(1).copied().unwrap_or(1);
+                if style == 0 {
+                    pen.attrs &= !attr::UNDERLINE;
+                } else {
+                    pen.attrs |= attr::UNDERLINE;
+                    pen.attrs |= match style {
+                        2 => attr::UL_DOUBLE,
+                        3 => attr::UL_CURLY,
+                        4 => attr::UL_DOTTED,
+                        5 => attr::UL_DASHED,
+                        _ => attr::UL_SINGLE,
+                    };
+                }
+            }
+            5 | 6 => pen.attrs |= attr::BLINK,
+            7 => pen.attrs |= attr::REVERSE,
+            8 => pen.attrs |= attr::HIDDEN,
+            9 => pen.attrs |= attr::STRIKE,
+            22 => pen.attrs &= !(attr::BOLD | attr::DIM),
+            23 => pen.attrs &= !attr::ITALIC,
+            24 => pen.attrs &= !(attr::UNDERLINE | attr::UL_STYLE_MASK),
+            25 => pen.attrs &= !attr::BLINK,
+            27 => pen.attrs &= !attr::REVERSE,
+            28 => pen.attrs &= !attr::HIDDEN,
+            29 => pen.attrs &= !attr::STRIKE,
+            30..=37 => pen.fg = encode_indexed((code - 30) as u8),
+            38 => pen.fg = parse_ext_color(sub, &mut iter).unwrap_or(pen.fg),
+            39 => pen.fg = 0,
+            40..=47 => pen.bg = encode_indexed((code - 40) as u8),
+            48 => pen.bg = parse_ext_color(sub, &mut iter).unwrap_or(pen.bg),
+            49 => pen.bg = 0,
+            58 => pen.ul_color = parse_ext_color(sub, &mut iter).unwrap_or(pen.ul_color),
+            59 => pen.ul_color = 0,
+            90..=97 => pen.fg = encode_indexed((code - 90 + 8) as u8),
+            100..=107 => pen.bg = encode_indexed((code - 100 + 8) as u8),
+            _ => {}
+        }
+    }
+}
+
+fn parse_ext_color<'a>(sub: &[u16], iter: &mut impl Iterator<Item = &'a [u16]>) -> Option<u32> {
+    if sub.len() >= 3 && sub[1] == 5 {
+        return Some(encode_indexed((sub[2] & 0xff) as u8));
+    }
+    if sub.len() >= 5 && sub[1] == 2 {
+        let base = if sub.len() >= 6 { 3 } else { 2 };
+        return Some(encode_rgb(sub[base] as u8, sub[base + 1] as u8, sub[base + 2] as u8));
+    }
+    let kind = iter.next()?.first().copied()?;
+    match kind {
+        5 => Some(encode_indexed((iter.next()?.first().copied()? & 0xff) as u8)),
+        2 => {
+            let r = iter.next()?.first().copied()? as u8;
+            let g = iter.next()?.first().copied()? as u8;
+            let b = iter.next()?.first().copied()? as u8;
+            Some(encode_rgb(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+impl PinotVt {
+    pub(super) fn apply_private_mode(
+        &mut self,
+        rec: &mut PinotRecorder,
+        param: u16,
+        on: bool,
+        rows: u16,
+        cols: u16,
+    ) {
+        match param {
+            1 => self.modes.set(mode::DECCKM, on),
+            6 => {
+                self.modes.set(mode::ORIGIN, on);
+                rec.b_curr.cursor_row = if on { self.scroll_top } else { 0 };
+                rec.b_curr.cursor_col = 0;
+            }
+            7 => self.modes.set(mode::AUTOWRAP, on),
+            25 => {
+                if on {
+                    rec.b_curr.cursor_flags |= 1;
+                } else {
+                    rec.b_curr.cursor_flags &= !1;
+                }
+            }
+            47 | 1047 | 1049 => {
+                if param == 1049 && on {
+                    let s = usize::from(rec.b_curr.active & 1);
+                    self.saved[s] = (rec.b_curr.cursor_row, rec.b_curr.cursor_col, self.pen);
+                }
+                self.modes.set(mode::ALT_SCREEN, on);
+                rec.set_alt_screen(on);
+                if on {
+                    rec.b_curr.current_mut().clear();
+                } else if param == 1049 {
+                    let s = usize::from(rec.b_curr.active & 1);
+                    let (r, c, p) = self.saved[s];
+                    rec.b_curr.cursor_row = r.min(rows.saturating_sub(1));
+                    rec.b_curr.cursor_col = c.min(cols.saturating_sub(1));
+                    self.pen = p;
+                }
+                self.scroll_top = 0;
+                self.scroll_bot = rows.saturating_sub(1);
+                self.inline_cut_row = None;
+            }
+            1000 => {
+                self.modes.set(mode::MOUSE_1000, on);
+                rec.mouse_mode = self.modes.mouse_mode_byte();
+            }
+            1002 => {
+                self.modes.set(mode::MOUSE_1002, on);
+                rec.mouse_mode = self.modes.mouse_mode_byte();
+            }
+            1003 => {
+                self.modes.set(mode::MOUSE_1003, on);
+                rec.mouse_mode = self.modes.mouse_mode_byte();
+            }
+            1004 => self.modes.set(mode::FOCUS_1004, on),
+            1006 => {
+                self.modes.set(mode::MOUSE_SGR_1006, on);
+                rec.mouse_mode = self.modes.mouse_mode_byte();
+            }
+            2004 => self.modes.set(mode::BRACKETED_PASTE, on),
+            2026 => self.modes.set(mode::SYNC_UPDATE, on),
+            _ => {}
+        }
+    }
+}

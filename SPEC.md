@@ -143,3 +143,30 @@ exit and matching saved recordings.
   `th_play_export_html*` symbols, which return `Error::Unsupported` (`-4`).
   Slim recorder-only builds (`log-filter` and `player` disabled) keep full
   Format 6 capture, replay, and two-way stream compatibility.
+
+### 2026-12-21 — Pinot (`PINOT001` / `PNK1` / `PNSTRM01`) and standalone `pinotcord`
+
+- Added `th::pinot` and standalone `[[bin]] pinotcord` implementing the Pinot
+  engine alongside the existing Format 6 (`th_rec_*`) C ABI without changing
+  `FILE_VERSION` or breaking Format 6 tests/exports.
+- Implements: 16 Hz fixed-point clock (`(beat << 6) | sub_tick`, `1/128x..=1024x`),
+  6 lazy byte-plane layers, `<= 255` palette (folding xterm `255` `#eeeeee` -> `254`)
+  with lazy 24-bit TrueColor (`256 + rgb`), aged-frequency seniority glyph table
+  with `< 128` downward compaction and Plane 1 reclamation, drain-before-diff
+  100%-dense 8-bit forward-jump/literal/repeat bytecode (`200` zeros = `[0x7F, 0x48]`),
+  Hybrid-Composer (`footer_rows = N`) split-zone scrolling & reversible `Unshift`,
+  2-tier radix-16 seek (`1 K + 1 A + <= 8` beat XORs with `90%` promotion and
+  optional `HAS_ANCHOR_PREV` delta for backward seeking from `A_next`),
+  trajectory-inversion corridor-Bézier mouse, `PNSTRM01` bidirectional PTY wire
+  protocol (9 B handshake, `0x01..=0x05`, `0x20..=0x22`, 8 B `0x30`, `0x40..=0x46`),
+  bounded 64 KiB `POLLOUT` input ring, zero-RTT local VT query responder,
+  pure-`std` HTTP/1.1 + RFC 6455 WebSocket helpers, `HolderHooks` trait,
+  `.html`/`.mp4`/`PINBIN01` exports, and hidden `<textarea>` IME + `● LIVE`
+  playhead split in `web/live.js`.
+- Standalone release binary (`target/release/pinotcord`, `arm64` macOS):
+  **669,872 bytes** (654.2 KiB).
+- Measured `examples/pinot_bench.rs` (40×120):
+  - `idle_blink_64beats`: PTY 385 B -> stored 197 B -> Zstd 148 B (2.60×)
+  - `scroll_200_lines`: PTY 6,890 B -> stored 22,839 B -> Zstd 3,515 B (1.96×)
+  - `fake_damage_100beats`: PTY 11,495 B -> stored 1,104 B -> Zstd 411 B (27.97×)
+  - `hybrid_composer_60b`: PTY 3,345 B -> stored 5,166 B -> Zstd 858 B (3.90×)
