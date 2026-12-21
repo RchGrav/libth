@@ -10,8 +10,14 @@ function thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio) {
         boxW = cols * height * cellRatio;
         boxH = rows * height;
     }
-    const pw = Math.max(1, Math.round(boxW * ratio)),
+    let pw = Math.max(1, Math.round(boxW * ratio)),
         ph = Math.max(1, Math.round(boxH * ratio));
+    const cap = 4096;
+    if (pw > cap || ph > cap) {
+        const k = cap / Math.max(pw, ph);
+        pw = Math.max(1, Math.round(pw * k));
+        ph = Math.max(1, Math.round(ph * k));
+    }
     let contentW = pw,
         contentH = ph;
     if (fixed) {
@@ -71,7 +77,7 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
         view.value = display?'lcd':on ? auto?'auto':monitor.view : 'terminal';
         angle.hidden = !visible || (!display && !ctl.hasMonitorBody());
         group.hidden = !visible || !on;
-        $('[data-fit-toggle]').hidden = angle.hidden;
+        $('[data-fit-toggle]').hidden = !visible && !root.querySelector('[data-playback]') ? true : false;
         open.hidden = $('[data-th-jog]').hidden && $('[data-size]').hidden && group.hidden && !display && root.querySelector('[data-mouse]')?.parentElement.hidden!==false;
     }
     let ratio=1;
@@ -174,39 +180,4 @@ function thNoSearch() {
     };
 }
 
-// A single optical zoom for all views. The point under the wheel stays
-// fixed. Offsets are fractions of the viewport so resizing preserves focus.
-function thLens(root,stage) {
-    const slider=root.querySelector('[data-zoom]'), key=root.querySelector('[data-fit-toggle]');
-    let zoom=0,x=0,y=0,anim;
-    function set(z,duration,e){
-        if(!Number.isFinite(z)) return;
-        cancelAnimationFrame(anim);
-        z=Math.max(-1,Math.min(2,z));
-        const start=performance.now(),a=zoom,u=x,v=y;
-        const box=stage.parentElement.getBoundingClientRect();
-        const dx=e?(e.clientX-box.left)/box.width-.5:0,dy=e?(e.clientY-box.top)/box.height-.5:0;
-        function step(now){
-            let t=duration>0&&!matchMedia('(prefers-reduced-motion: reduce)').matches?
-                Math.min(1,Math.max(0,(now-start)/(1000*duration))):1;
-            if(t<1) anim=requestAnimationFrame(step);
-            t=t*t*(3-2*t);
-            zoom=t===1?z:a+(z-a)*t;
-            const k=2**(zoom-a);
-            x=e?dx+(u-dx)*k:u*(1-t);
-            y=e?dy+(v-dy)*k:v*(1-t);
-            stage.style.transform=`translate(${100*x}%,${100*y}%) scale(${2**zoom})`;
-            slider.value=zoom;
-            slider.setAttribute('aria-valuetext',(2**zoom).toFixed(2)+'×');
-            key.title=zoom||x||y?'Reset zoom':'Zoom in';
-            key.setAttribute('aria-label',key.title);
-        }
-        step(start);
-    }
-    slider.oninput=()=>{
-        const b=stage.parentElement.getBoundingClientRect();
-        set(+slider.value,0,{clientX:b.x+b.width/2,clientY:b.y+b.height/2});
-    };
-    key.onclick=()=>set(zoom||x||y?0:1,.3);
-    return {set,get zoom(){return zoom;},get scale(){return 2**zoom;}};
-}
+if (typeof module !== 'undefined') module.exports = { thBox };

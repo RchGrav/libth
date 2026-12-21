@@ -269,6 +269,8 @@ function thMonitor(root, stage, frame, lens, resize) {
         if (root.dataset.live || !model || e.button || root.hasAttribute('data-search') || !body.contains(e.target))
             return;
         if (e.target.closest('[data-hw]')) return;
+        // Let zoomed/panned screen drags pan 2D via thLens; bezel drags still yaw/tilt.
+        if (e.target.closest('[data-frame]') && (lens.isZoomedOrPanned?.() || e.shiftKey)) return;
         drag = [e.clientX, yaw, e.clientY, tilt, body.offsetWidth*lens.scale, body.offsetHeight*lens.scale];
     });
     stage.addEventListener('pointermove', (e) => {

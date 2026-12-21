@@ -3,7 +3,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     'use strict';
     const root = document.currentScript.parentElement;
     const $ = (sel) => root.querySelector(sel);
-    const stage = $('[data-stage]'), lens=thLens(root,stage);
+    const stage = $('[data-stage]'), lens = thLens(root, stage, () => { if (source) draw(true); });
     const frame = $('[data-frame]'), canvas = $('canvas');
     const cursor = $('[data-cursor]'), button = $('[data-playback]'), speed = $('[data-speed] select');
     const seek = $('[data-scrub]'), time = $('[data-time]'), status = $('[role=status]');
@@ -77,7 +77,6 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     const fonts=thFonts;
     ctx.font = '100px ' + fonts;
     const cellRatio = ctx.measureText('M').width / 120;
-    const fill = (x0, y0, x1, y1) => ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
     const drawShape = thShapes(ctx);
     const colorEmoji = /\p{Emoji_Presentation}|\uFE0F/u;
 
@@ -96,88 +95,20 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     function draw(everything) {
         const f = source && source.f;
         if (!f) return;
-        const {cols, rows} = f, layers = f.s[f.active], glyphs = source.glyphs;
         const aspect = crtCtl ? crtCtl.getAspect() : '4:3', crtOn = Boolean(crt && crt.on);
-        const ratio = window.devicePixelRatio || 1;
-        const maxCellH = recording?.history?.terminal() ? cellHeight() : Infinity;
-        const box = thBox(bounds(), cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio);
-        if (!box) return;
-        const {boxW, boxH, pw: pixelsWide, ph: pixelsHigh, padX, padY, contentW, contentH} = box;
         if (crt) crt.setExternalHousing(crtCtl.hasMonitorBody());
-        frame.style.width = boxW + 'px';
-        frame.style.height = boxH + 'px';
-        padBounds = [padX / pixelsWide, padY / pixelsHigh, contentW / pixelsWide, contentH / pixelsHigh];
-        const layoutKey = `${pixelsWide}:${pixelsHigh}:${padX}:${padY}:${contentW}:${contentH}`;
-
-        let all = everything === true || source.all || shown !== f || layoutKey !== lastLayoutKey;
-        lastLayoutKey = layoutKey;
-        if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
-            canvas.width = pixelsWide;
-            canvas.height = pixelsHigh;
-            all = true;
-        }
-        shown = f;
-        const edgeX = (c) => padX + Math.round(c * contentW / cols);
-        const edgeY = (r) => padY + Math.round(r * contentH / rows);
-        const line = Math.max(1, Math.round(contentH / rows / 16));
-        const fontSize = contentH / rows / 1.2;
-        const squeeze = (contentW / cols) < fontSize * cellRatio * 0.98;
-        let dirty = all;
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        if (all && (padX > 0 || padY > 0 || contentW < pixelsWide || contentH < pixelsHigh)) {
-            ctx.globalAlpha = 1; ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, pixelsWide, pixelsHigh);
-        }
-        ctx.textBaseline = 'middle';
-        ctx.textAlign = 'center';
-        let font = '';
-        for (let row = 0; row < rows; row++) {
-            if (!all && !source.rows[row]) continue;
-            dirty = true;
-            source.rows[row] = 0;
-            const y = edgeY(row), h = edgeY(row + 1) - y, first = row * cols;
-            ctx.globalAlpha = 1;
-            ctx.fillStyle = background;
-            ctx.fillRect(padX, y, contentW, h);
-            for (let column = 0; column < cols;) {
-                const i = first + column, reverse = layers[3][i] & 16;
-                const bg = reverse ? color(layers[1][i], foreground) : color(layers[2][i], background);
-                let end = column + 1;
-                while (end < cols && layers[2][first + end] === layers[2][i] &&
-                    layers[1][first + end] === layers[1][i] && (layers[3][first + end] & 16) === reverse) end++;
-                if (bg !== background) { ctx.fillStyle = bg; fill(edgeX(column), y, edgeX(end), y + h); }
-                column = end;
-            }
-            for (let column = 0; column < cols; column++) {
-                const i = first + column, attr = layers[3][i], flags = attr & 255, underline = attr >> 8 & 7;
-                const text = glyphs[layers[0][i]];
-                if (flags & 32 || (!text && !underline && !(flags & 192))) continue;
-                const columns = Math.min(attr >> 12 & 3 || 1, cols - column);
-                const x = edgeX(column), w = edgeX(column + columns) - x;
-                const fg = flags & 16 ? color(layers[2][i], background) : color(layers[1][i], foreground);
-                ctx.fillStyle = fg;
-                ctx.globalAlpha = flags & 2 ? 0.6 : 1;
-                if (text && text !== ' ' && !drawShape(text, x, y, w, h, line)) {
-                    const next = `${flags & 4 ? 'italic ' : ''}${flags & 1 ? 'bold ' : ''}${fontSize}px ${fonts}`;
-                    if (next !== font) ctx.font = font = next;
-                    if (!squeeze && text.length === 1 && text < '\x7f') ctx.fillText(text, x + w / 2, y + h / 2);
-                    else {
-                        if (colorEmoji.test(text)) ctx.fillStyle = foreground;
-                        ctx.fillText(text, x + w / 2, y + h / 2, w);
-                        ctx.fillStyle = fg;
-                    }
-                }
-                if (underline) {
-                    if (layers[4][i]) ctx.fillStyle = color(layers[4][i], foreground);
-                    ctx.fillRect(x, y + h - 2 * line, w, line);
-                    ctx.fillStyle = fg;
-                }
-                if (flags & 64) ctx.fillRect(x, y + Math.round(h / 2), w, line);
-                if (flags & 128) ctx.fillRect(x, y + line, w, line);
-            }
-        }
-        ctx.globalAlpha = 1;
-        source.all = false;
-        return dirty;
+        const res = thDrawCanvas({
+            ctx, canvas, frame, source, bounds: bounds(), cols: f.cols, rows: f.rows,
+            cellRatio, maxCellH: recording?.history?.terminal() ? cellHeight() : Infinity,
+            crtOn, aspect, baseRatio: window.devicePixelRatio || 1, scale: lens.scale,
+            background, foreground, color, fonts, drawShape, colorEmoji,
+            everything, shown, lastLayoutKey,
+        });
+        if (!res) return false;
+        padBounds = res.padBounds;
+        lastLayoutKey = res.layoutKey;
+        shown = res.shown;
+        return res.dirty;
     }
     function drawCursor(dtSec, dirty) {
         if (!source || !source.f) return;
@@ -435,6 +366,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (liveSource || (event.target !== root && event.target !== document.body)) return;
         const step = {ArrowLeft: -0.0625, ArrowRight: 0.0625}[event.key];
         if (event.key === ' ') button.click();
+        else if (event.key === '0') lens.set(0, 0.28);
         else if (step) {
             search.resume();
             stop();

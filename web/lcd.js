@@ -304,6 +304,8 @@ function thLcd(root,stage,frame,source,lens,refresh) {
         if(!e.isPrimary||e.button||e.target.closest('[data-hw]')||root.hasAttribute('data-search')||root.dataset.live) return;
         const [u,v]=local(e),side=Math.min(u,1-u),end=Math.min(v,1-v);
         const edge=Math.min(side,end)<.1;
+        // Yield zoomed/panned interior drags to thLens 2D pan; edges keep pivot/angle/tilt.
+        if(!edge && (lens.isZoomedOrPanned?.() || e.shiftKey)) return;
         const center=frame.querySelector('[data-hub]')||frame.appendChild(document.createElement('i'));
         center.dataset.hub='';
         center.style.cssText='position:absolute;left:50%;top:50%;pointer-events:none';
