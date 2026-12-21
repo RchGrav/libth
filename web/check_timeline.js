@@ -5,7 +5,19 @@ const Reader = require('./pinot_reader.js')(require('./fzstd.js').decompress);
 const [, , scenario, hex] = process.argv;
 const bytes = Buffer.from(hex, 'hex');
 const direct = new Reader(bytes);
-if (scenario === 'unicode') {
+if (scenario === 'changing') {
+    for (const [beat, col] of [[16, 9], [15, 5]]) {
+        const sequential = new Reader(bytes);
+        const records = sequential.arch.blocks[0].map;
+        sequential.applyRec(records.get(1));
+        if (beat === 16) sequential.applyRec(records.get(16));
+        sequential.compose();
+        direct.seekBeat(beat);
+        assert.strictEqual(direct.f.col, col);
+        assert.strictEqual(direct.mouseMode, beat === 16 ? 0 : records.get(1).mouseMode);
+        assert.deepStrictEqual(direct.f, sequential.f);
+    }
+} else if (scenario === 'unicode') {
     for (const [beat, expected] of [[0, ''], [1, '界'], [2, '界AB'], [0, '']]) {
         direct.seekBeat(beat);
         assert.strictEqual(direct.tailBytes, Buffer.byteLength(expected));

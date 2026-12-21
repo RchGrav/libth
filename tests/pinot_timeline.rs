@@ -5,7 +5,9 @@ use th::pinot::{
     block::{BeatRecord, PinotBlock},
     logical::LineRecord,
     player::PinotPlayer,
+    recorder::PinotRecorder,
     search_pinot::dump_screen_text,
+    vt::PinotVt,
     Codec,
 };
 
@@ -32,13 +34,17 @@ fn fixture(height: u16, records: &[(u16, &str)], line: Option<LineRecord>) -> Pi
 fn roundtrip(archive: PinotArchive, size: usize, case: &str) -> PinotPlayer {
     let bytes = archive.encode().unwrap();
     assert_eq!(bytes.len(), size);
+    check_browser(&bytes, case);
+    PinotPlayer::from_archive(PinotArchive::decode(&bytes).unwrap())
+}
+
+fn check_browser(bytes: &[u8], case: &str) {
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     assert!(Command::new("node")
         .args(["web/check_timeline.js", case, &hex])
         .status()
         .unwrap()
         .success());
-    PinotPlayer::from_archive(PinotArchive::decode(&bytes).unwrap())
 }
 
 #[test]
@@ -140,5 +146,39 @@ fn empty_and_multibyte_prefixes_survive_reflow() {
             let text = dump_screen_text(&view.screen, &pl.glyphs);
             assert_eq!(text.split_whitespace().collect::<String>(), expected);
         }
+    }
+}
+
+#[test]
+fn changing_anchor_applies_grid_once_and_keeps_input_state_local_to_each_beat() {
+    let mut recorder = PinotRecorder::new(4, 20, Codec::Stored);
+    let mut vt = PinotVt::new(4, 20);
+    vt.feed(
+        &mut recorder,
+        b"\x1b[?1049habcdefghijklmnopqr\r\nABCDEFGHIJKLMNOPQR",
+    );
+    recorder.commit_beat(0).unwrap();
+    vt.feed(&mut recorder, b"\x1b[?1000h\x1b[1;6H");
+    let mode = recorder.commit_beat(1).unwrap().mouse_mode.unwrap();
+    assert_ne!(mode, 0);
+    vt.feed(&mut recorder, b"\x1b[?1000l\x1b[1;9HX");
+    let anchor = recorder.commit_beat(16).unwrap().anchor.unwrap();
+    assert!(!anchor.anchor_prev_spatial.is_empty());
+    assert!(!anchor.diff_from_kf.is_empty());
+
+    let bytes = recorder.finish().encode().unwrap();
+    check_browser(&bytes, "changing");
+    let mut direct = PinotPlayer::from_archive(PinotArchive::decode(&bytes).unwrap());
+    for (beat, col, mouse) in [(16, 9, 0), (15, 5, mode)] {
+        let mut seq = PinotPlayer::from_archive(direct.archive.clone());
+        for rec in &direct.archive.blocks[0].records {
+            if u64::from(rec.beat_in_block) <= beat {
+                seq.apply_forward(rec).unwrap();
+            }
+        }
+        direct.seek_beat(beat).unwrap();
+        assert_eq!(direct.compose_native().cursor_col, col);
+        assert_eq!(direct.mouse_mode, mouse);
+        assert_eq!(direct.compose_native(), seq.compose_native());
     }
 }
