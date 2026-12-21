@@ -258,7 +258,8 @@ impl PinotRecorder {
             let tail = &self.logical.lines[tid];
             let already_handled = ops.iter().any(|o| match o {
                 BeatOp::LogicalExtend { .. } => true,
-                BeatOp::LogicalPatch { target_line_id, .. } => *target_line_id == tid as u64,
+                BeatOp::LogicalPatch { target_line_id, .. }
+                | BeatOp::LogicalSplice { target_line_id, .. } => *target_line_id == tid as u64,
                 _ => false,
             });
             if !already_handled && (tail.text.len() as u32 > self.committed_tail_bytes || tail.hard_newline) {

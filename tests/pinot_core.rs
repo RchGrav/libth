@@ -516,3 +516,29 @@ fn compose_clipped_wrapped_tail_logical_cursor() {
     assert_eq!(v_up.screen.get_cell(0, 0)[L_GLYPH], (b'A' - 0x1f) as u32);
     assert_eq!(v_up.screen.get_cell(1, 0)[L_GLYPH], (b'I' - 0x1f) as u32);
 }
+
+#[test]
+fn open_tail_growing_splice_does_not_also_extend() {
+    for replacement in ["abé", "abXY"] {
+        let mut rec = PinotRecorder::new(4, 80, Codec::Stored);
+        let id = rec.logical_append(LineRecord::plain("abc", false));
+        rec.commit_beat(0).unwrap();
+        rec.logical_patch(id, LineRecord::plain(replacement, false));
+        let b1 = rec.commit_beat(1).unwrap();
+
+        let splice_count = b1.ops.iter().filter(|o| matches!(o, BeatOp::LogicalSplice { target_line_id, .. } if *target_line_id == id)).count();
+        let extend_count = b1.ops.iter().filter(|o| matches!(o, BeatOp::LogicalExtend { .. })).count();
+        assert_eq!(splice_count, 1, "expected single LogicalSplice for {replacement:?}, got ops: {:?}", b1.ops);
+        assert_eq!(extend_count, 0, "open-tail LogicalSplice must not also emit LogicalExtend for {replacement:?}");
+
+        let raw = rec.finish().encode().unwrap();
+        let arch = PinotArchive::decode(&raw).unwrap();
+        let mut pl = PinotPlayer::from_archive(arch);
+        pl.seek_beat(1).unwrap();
+        assert_eq!(pl.get_line(id as usize).unwrap().text, replacement);
+        assert_eq!(pl.logical_tail_bytes, replacement.len() as u32);
+        pl.seek_beat(0).unwrap();
+        assert_eq!(pl.get_line(id as usize).unwrap().text, "abc");
+        assert_eq!(pl.logical_tail_bytes, 3);
+    }
+}
