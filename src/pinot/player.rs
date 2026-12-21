@@ -183,17 +183,27 @@ impl PinotPlayer {
         Ok(())
     }
 
+    fn seek_before_first(&mut self, beat: u64) {
+        self.pos = Tick::from_beat(beat);
+        self.logical_head = 0;
+        self.logical_tail_bytes = 0;
+        self.line_overlay.clear();
+        self.spatial = SpatialState::new(self.archive.initial_rows, self.archive.initial_cols);
+        self.mouse_mode = 0;
+        self.glyphs = GlyphTable::new();
+        self.last_seek_ops = 0;
+        self.last_seek_blocks = 0;
+    }
+
     /// Reconstruct `target_beat` via `O(log blocks)` `PNIX` + bitmap jump (`<= 10` ops, `<= 2` blocks).
     pub fn seek_beat(&mut self, target_beat: u64) -> Result<()> {
-        if self.archive.blocks.is_empty() {
-            return Ok(());
-        }
         let target_blk_idx = (target_beat / u64::from(BLOCK_BEATS)) as u32;
         let target_in = (target_beat % u64::from(BLOCK_BEATS)) as u16;
         let Some(tpos) = self.archive.find_block_pos(target_blk_idx).or_else(|| {
             let p = self.archive.blocks.partition_point(|b| b.block_index < target_blk_idx);
             p.checked_sub(1)
         }) else {
+            self.seek_before_first(target_beat);
             return Ok(());
         };
 
@@ -209,8 +219,7 @@ impl PinotPlayer {
                             .ok_or(Error::Corrupt)?
                     }
                     None => {
-                        self.pos = Tick::from_beat(target_beat);
-                        self.last_seek_ops = 0;
+                        self.seek_before_first(target_beat);
                         self.last_seek_blocks = 1;
                         return Ok(());
                     }

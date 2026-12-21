@@ -289,3 +289,52 @@ p99 seek from 393.74 to 215.25 µs and peak RSS from 22,024 to 25,048 KiB.
   Encode/decode CPU changed from 2,304.66/22.69 to 2,338.47/22.79 ms and
   seek p50/p99 from 25.38/391.70 to 26.25/386.45 µs. The benchmark does
   not isolate reverse resize latency.
+
+## Amendment BM-9 — PINOT002 console appends and sparse time
+
+Use the existing PINOT002 layout. Group adjacent new lines within one beat
+into one LOGICAL_ADVANCE(count), carrying the byte length of an open last
+line. Keep a preceding LOGICAL_TAIL_ADVANCE for growth of the previous
+tail. A forward-only keyframe already gives the resulting head, tail and
+mouse mode. Retain advances needed to reverse a resize. Live frames still
+carry the text. Archive blocks reference PNLG so the recorder need not keep
+a second copy of each append. Clamp replay to the tail length at the
+playhead even if the finished PNLG line has a hard break.
+
+Compute ticks from the origin as floor(elapsed_ns × 1024 / 1,000,000,000)
+with a widened product. A silent boundary can defer a scheduled anchor to
+the next change. It emits no record and starts no block. Seek by sparse
+block predecessor and retain the requested playhead during gaps. An hour
+of silence between two writes leaves two active beats and two blocks.
+
+### scroll_200_lines byte accounting
+
+The benchmark supplies 6,490 text bytes and 400 CR/LF bytes on 200
+distinct beats. Preserving their individual times requires 200 records.
+Stored measurements from the 40 × 120 benchmark follow.
+
+| Serialized component | e086136 bytes | BM-9 bytes |
+| --- | ---: | ---: |
+| File header and block codec/lengths | 22 + 9 | 22 + 9 |
+| PNK2 header, offset width and offsets, bitmaps | 20 + 401 + 60 | 20 + 401 + 60 |
+| Record flags and operation counts | 400 | 400 |
+| Keyframe fields including glyph snapshot and mouse mode | 16 | 15 |
+| Twelve anchor headers | 125 | 125 |
+| LOGICAL_ADVANCE operations | 400 | 398 |
+| Initial cursor operation | 3 | 3 |
+| Spatial payload | 0 | 0 |
+| PNLG envelope, arena metadata and sparse directory | 13 + 25 | 13 + 25 |
+| PNLG line headers and text | 200 + 6,490 | 200 + 6,490 |
+| PNUN envelope and undo payload | 13 + 0 | 13 + 0 |
+| PNIX index and trailer | 28 + 28 | 28 + 28 |
+| **Total Stored** | **8,253** | **8,250** |
+
+PNK2 alone drops from 1,425 to 1,422 bytes. The baseline already had
+zero per-line cursor, undo and spatial cost. The first keyframe saves
+one duplicate mouse-mode byte and one two-byte advance.
+
+On the five locked captures (9,480,667 VT bytes), single runs of
+`pinot_real_target --json` on e086136 and BM-9 measured 1,081,951 →
+1,075,428 Stored bytes and 628,960 → 626,696 Zstd bytes. Encode CPU was
+2,316.34 → 2,309.16 ms, decode CPU 22.72 → 22.79 ms and seek p50/p99
+26.25/389.08 → 25.37/385.00 µs. Timing differences include run noise.

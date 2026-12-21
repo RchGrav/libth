@@ -100,6 +100,11 @@ pub const ANCHOR_PROMOTE_DEN: usize = 100;
 pub struct Tick(pub u64);
 
 impl Tick {
+    /// Quantize absolute elapsed time once, including silence between writes.
+    pub const fn from_elapsed_ns(ns: u64) -> Self {
+        Self(((ns as u128 * 1024) / 1_000_000_000) as u64)
+    }
+
     #[inline]
     pub const fn new(beat: u64, sub: u8) -> Self {
         Self((beat << 6) | ((sub as u64) & SUB_TICK_MASK))

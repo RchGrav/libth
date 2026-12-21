@@ -377,7 +377,7 @@ const thPinotRecording = inflate => {
         const w = Math.max(1, wPlay);
         const raw = line.text || '';
         let clamped = raw;
-        if (clampBytes !== undefined && !line.hardNl) {
+        if (clampBytes !== undefined) {
             const bytes = enc.encode(raw);
             let end = Math.min(clampBytes, bytes.length);
             while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
@@ -427,6 +427,12 @@ const thPinotRecording = inflate => {
             this.wPlay = this.arch.cols;
             this.hPlay = this.arch.rows;
             this.scrollUp = 0;
+            this.resetPicture();
+            this.f = { rows: this.hPlay, cols: this.wPlay, active: 0, cursor: [0, 0, 1], s: [[], []], ySpatial: 0, visibleSpatial: 0 };
+            this.all = true;
+            this.show(0);
+        }
+        resetPicture() {
             this.lineOv = new Map();
             this.wrapCache = new Map();
             this.logicalHead = 0;
@@ -437,9 +443,6 @@ const thPinotRecording = inflate => {
             this.cursor = { domain: 0, byteOffset: 0, row: 0, col: 0, flags: 1 };
             this.glyphs = ['', ...ASCII];
             this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
-            this.f = { rows: this.hPlay, cols: this.wPlay, active: 0, cursor: [0, 0, 1], s: [[], []], ySpatial: 0, visibleSpatial: 0 };
-            this.all = true;
-            this.show(0);
         }
         internGlyph(ch) {
             let id = this.glyphIdx.get(ch);
@@ -510,7 +513,10 @@ const thPinotRecording = inflate => {
                     for (const sp of op.spans || []) spans.push({ ...sp, offset: sp.offset + base });
                     const l = { ...prev, version: (prev.version || 0) + 1, text: prev.text + op.text, spans, hardNl: prev.hardNl || op.hardNl };
                     this.lineOv.set(id, l); this.tailBytes = enc.encode(l.text).length;
-                } else if (op.op === 0x03) this.lineOv.set(op.lineId, op.line);
+                } else if (op.op === 0x03) {
+                    this.lineOv.set(op.lineId, op.line);
+                    if (op.lineId + 1 === this.logicalHead) this.tailBytes = enc.encode(op.line.text).length;
+                }
                 else if (op.op === 0x04) for (let id = op.newCount; id < op.oldCount; id++) { const b = this.getLine(id); if (b) this.lineOv.set(id, { ...b, truncated: true }); }
                 else if (op.op === 0x05) {
                     this.logicalHead += op.count;
@@ -539,12 +545,18 @@ const thPinotRecording = inflate => {
             const blocks = this.arch.blocks;
             if (!blocks.length) { this.compose(); return; }
             const tBlk = Math.floor(target / BLOCK_BEATS), tIn = target % BLOCK_BEATS;
-            let tPos = -1;
-            for (let i = 0; i < blocks.length; i++) { if (blocks[i].index <= tBlk) tPos = i; else break; }
-            if (tPos < 0) { this.compose(); return; }
+            // PNIX omits silent blocks. Find the last block at or before the target.
+            let lo = 0, hi = blocks.length;
+            while (lo < hi) {
+                const mid = Math.floor((lo + hi) / 2);
+                if (blocks[mid].index <= tBlk) lo = mid + 1;
+                else hi = mid;
+            }
+            const tPos = lo - 1;
+            if (tPos < 0) { this.resetPicture(); this.compose(); return; }
             let kfPos = tPos, kfIn = bmPrev(blocks[tPos].kfBm, blocks[tPos].index === tBlk ? tIn : BLOCK_BEATS - 1);
             while (kfIn < 0 && kfPos > 0) { kfPos--; kfIn = bmPrev(blocks[kfPos].kfBm, BLOCK_BEATS - 1); }
-            if (kfIn < 0) { this.compose(); return; }
+            if (kfIn < 0) { this.resetPicture(); this.compose(); return; }
             const kfRec = blocks[kfPos].map.get(kfIn);
             this.unwindUndo(kfRec.kf ? kfRec.kf.uo : 0);
             this.applyRec(kfRec);

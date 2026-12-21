@@ -46,6 +46,7 @@ pub struct PinotRecorder {
     blocks: Vec<PinotBlock>,
     cur_block: PinotBlock,
     committed_any: bool,
+    anchor_due: bool,
 }
 
 impl PinotRecorder {
@@ -187,9 +188,6 @@ impl PinotRecorder {
     pub fn commit_beat(&mut self, beat: u64) -> Option<BeatRecord> {
         let block_idx = (beat / u64::from(BLOCK_BEATS)) as u32;
         let beat_in_block = (beat % u64::from(BLOCK_BEATS)) as u16;
-        if block_idx != self.cur_block.block_index {
-            self.rotate_block(block_idx);
-        }
 
         let mut ops: Vec<BeatOp> = Vec::new();
         let cur_len = self.logical.lines.len() as u64;
@@ -291,7 +289,8 @@ impl PinotRecorder {
         }
 
         let force_kf = !self.committed_any || self.pending_resize_barrier || self.pending_alt_barrier;
-        let is_anchor_beat = beat > 0 && beat.is_multiple_of(u64::from(ANCHOR_INTERVAL));
+        let is_anchor_beat = self.anchor_due
+            || (beat > 0 && beat.is_multiple_of(u64::from(ANCHOR_INTERVAL)));
         let pending_resize = self.pending_spatial_resize.take();
         let spatial_changed = pending_resize.is_some();
         let range = if force_kf || is_anchor_beat || spatial_changed {
@@ -315,7 +314,11 @@ impl PinotRecorder {
         let subbeats = std::mem::take(&mut self.pending_subbeats);
         let mouse_mode_changed = self.mouse_mode != self.last_mouse_mode;
 
-        if !force_kf && !is_anchor_beat && ops.is_empty() && !spatial_changed && spatial_delta.is_empty() && !cursor_moved && mouse_events.is_empty() && !mouse_mode_changed {
+        if !self.pending_resize_barrier && !self.pending_alt_barrier && subbeats.is_empty()
+            && ops.is_empty() && !spatial_changed && spatial_delta.is_empty()
+            && !cursor_moved && mouse_events.is_empty() && !mouse_mode_changed
+        {
+            self.anchor_due = is_anchor_beat;
             self.spatial_prev.cursor.set_flags(self.spatial_curr.cursor.flags());
             self.dirty_row_min = None;
             self.dirty_row_max = None;
@@ -437,7 +440,11 @@ impl PinotRecorder {
             ops,
         };
 
-        self.cur_block.push(rec.clone());
+        if block_idx != self.cur_block.block_index {
+            self.rotate_block(block_idx);
+        }
+        self.anchor_due = false;
+        self.cur_block.push(rec.archived_copy());
         self.spatial_prev = self.spatial_curr.clone();
         self.spatial_sub_prev = self.spatial_curr.clone();
         self.committed_logical_len = cur_len;

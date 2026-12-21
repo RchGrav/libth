@@ -75,15 +75,6 @@ impl BeatRecord {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
-        self.encode_inner(out, false);
-    }
-
-    /// Encode for `PNK2` blocks paired with `PNLG` (rewrites `0x01`/`0x02` to compact `0x05`/`0x06`).
-    pub fn encode_archived(&self, out: &mut Vec<u8>) {
-        self.encode_inner(out, true);
-    }
-
-    fn encode_inner(&self, out: &mut Vec<u8>, archived: bool) {
         let mut f = self.flags & (flags::KEYFRAME | flags::ANCHOR | flags::IS_RESIZE_BARRIER | flags::IS_ALT_BARRIER);
         if self.glyphs.is_some() || !self.glyph_adds.is_empty() { f |= flags::HAS_GLYPHS; }
         if self.mouse_mode.is_some() { f |= flags::HAS_MOUSE_MODE; }
@@ -130,21 +121,51 @@ impl BeatRecord {
         }
         put_varint(out, self.ops.len() as u64);
         for op in &self.ops {
-            if archived {
-                match op {
-                    BeatOp::LogicalAppend(lines) => {
-                        let open_tail_bytes = lines.last().filter(|l| !l.hard_newline).map(|l| l.text.len() as u32);
-                        BeatOp::LogicalAdvance { count: lines.len() as u64, open_tail_bytes }.encode(out);
-                        continue;
-                    }
-                    BeatOp::LogicalExtend { utf8, hard_newline, .. } => {
-                        BeatOp::LogicalTailAdvance { delta_bytes: utf8.len() as u32, hard_newline: *hard_newline }.encode(out);
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
             op.encode(out);
+        }
+    }
+
+    /// Keep live frames self-contained, but retain only PNLG references in blocks.
+    pub(super) fn archived_copy(&self) -> Self {
+        // A keyframe already names its post-beat head and tail. Keep the
+        // advances at resize barriers, where reverse execution needs them.
+        let checkpoint = self.keyframe.is_some()
+            && !self.ops.iter().any(|op| matches!(op, BeatOp::SpatialResize { .. }));
+        let mut ops = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            match op {
+                BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. } if checkpoint => continue,
+                BeatOp::LogicalAppend(lines) => {
+                    let count = lines.len() as u64;
+                    let tail = lines.last().filter(|l| !l.hard_newline).map(|l| l.text.len() as u32);
+                    if let Some(BeatOp::LogicalAdvance { count: n, open_tail_bytes }) = ops.last_mut() {
+                        *n += count;
+                        *open_tail_bytes = tail;
+                    } else {
+                        ops.push(BeatOp::LogicalAdvance { count, open_tail_bytes: tail });
+                    }
+                }
+                BeatOp::LogicalExtend { utf8, hard_newline, .. } => {
+                    ops.push(BeatOp::LogicalTailAdvance {
+                        delta_bytes: utf8.len() as u32, hard_newline: *hard_newline,
+                    });
+                }
+                _ => ops.push(op.clone()),
+            }
+        }
+        Self {
+            beat_in_block: self.beat_in_block, flags: self.flags,
+            mouse_mode: self.mouse_mode.filter(|m| self.keyframe.as_ref().is_none_or(|k| k.mouse_mode != *m)),
+            keyframe: self.keyframe.clone(), anchor: self.anchor.clone(), glyphs: self.glyphs.clone(),
+            glyph_adds: self.glyph_adds.clone(), ops,
+        }
+    }
+
+    pub fn encode_archived(&self, out: &mut Vec<u8>) {
+        if self.ops.iter().any(|o| matches!(o, BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. })) {
+            self.archived_copy().encode(out);
+        } else {
+            self.encode(out);
         }
     }
 
