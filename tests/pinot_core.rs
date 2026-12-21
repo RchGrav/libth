@@ -391,7 +391,7 @@ fn pinot002_rejects_other_header_versions() {
     let mut bytes = PinotArchive::new(24, 80, Codec::Stored).encode().unwrap();
     assert_eq!(bytes[8], 3);
     PinotArchive::decode(&bytes).unwrap();
-    for version in [2, 4] {
+    for version in [1, 4] {
         bytes[8] = version;
         assert!(matches!(PinotArchive::decode(&bytes), Err(th::Error::Unsupported)));
     }
@@ -447,6 +447,7 @@ fn dense_truecolor_snapshot_then_sparse_xor_seeks_both_ways() {
         player.seek_beat(beat).unwrap();
         assert_eq!(&player.spatial.grid, expected);
     }
+}
 
 #[test]
 fn initial_geometry_and_promoted_keyframe_cursor_and_exact_splice_pricing() {

@@ -157,6 +157,7 @@ impl PinotVt {
             }
             47 | 1047 | 1049 => {
                 if on && self.active == 0 {
+                    self.resolve_before_barrier(rec);
                     if param == 1049 {
                         self.saved[0] = (self.cursor_row, self.cursor_col, self.pen);
                     }
@@ -170,6 +171,7 @@ impl PinotVt {
                     rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, true);
                     rec.sync_spatial_from(&self.alt, 0, rows);
                 } else if !on && self.active != 0 {
+                    self.resolve_before_barrier(rec);
                     self.active = 0;
                     self.modes.set(mode::ALT_SCREEN, false);
                     let (top, pinned, max_t) = self.saved_primary_spatial;
@@ -213,13 +215,7 @@ impl PinotVt {
                 rec.mouse_mode = self.modes.mouse_mode_byte();
             }
             2004 => self.modes.set(mode::BRACKETED_PASTE, on),
-            2026 => {
-                self.modes.set(mode::SYNC_UPDATE, on);
-                self.sync_beats_held = 0;
-                if !on && !self.hold_active() {
-                    self.flush_spatial_sync(rec);
-                }
-            }
+            2026 => self.on_sync_mode(rec, on),
             _ => {}
         }
     }

@@ -370,10 +370,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
             beat_deadline = Some(origin + Duration::from_nanos((core.beat_seq + 1) * BEAT_NS));
         }
         if beat_deadline.is_some_and(|dl| Instant::now() >= dl) {
-            core.vt.release_clear_hold(&mut core.rec);
-            drain_pty_final(&child, &mut core);
-    core.vt.release_clear_hold(&mut core.rec);
-    if let Some(rec) = core.try_commit_beat() {
+            if let Some(rec) = core.try_commit_beat() {
                 let mut enc = Vec::new();
                 rec.encode(&mut enc);
                 broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Frame(enc), true);
@@ -384,12 +381,12 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 }
             }
             flush_hook_input(&mut core, &child);
-            beat_deadline = None;
+            beat_deadline = if core.beat_dirty { beat_deadline.map(|dl| dl + Duration::from_nanos(BEAT_NS)) } else { None };
         }
     }
 
     drain_pty_final(&child, &mut core);
-    core.vt.release_clear_hold(&mut core.rec);
+    core.vt.finish(&mut core.rec);
     if let Some(rec) = core.try_commit_beat() {
         let mut enc = Vec::new();
         rec.encode(&mut enc);

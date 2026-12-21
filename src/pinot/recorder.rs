@@ -5,8 +5,8 @@
 
 use super::block::{flags, AnchorMeta, BeatOp, BeatRecord, KeyframeHeader, PinotBlock, SubBeatEntry};
 use super::glyphs::GlyphTable;
-use super::layers::{Screen, SpatialState};
-use super::mouse::{MouseCoalescer, MouseEvent};
+use super::layers::SpatialState;
+use super::mouse::MouseCoalescer;
 use super::rle::{detect_spatial_rotate, encode_spatial_keyframe, encode_spatial_xor};
 use super::undo::{UndoArena, UndoEntry};
 use super::logical::{LineRecord, LogicalArena, StyleSpan};
@@ -33,6 +33,7 @@ pub struct PinotRecorder {
     pending_patches: BTreeMap<u64, LineRecord>,
     pending_truncate_old: Option<u64>,
     pending_spatial_resize: Option<UndoEntry>,
+    pending_picture_ops: Vec<BeatOp>,
     pending_subbeats: Vec<SubBeatEntry>,
     pending_resize_barrier: bool,
     pending_alt_barrier: bool,
@@ -61,7 +62,7 @@ impl PinotRecorder {
             mouse_mode: 0, beat: 0, dirty_row_min: None, dirty_row_max: None,
             committed_logical_len: 0, committed_tail_bytes: 0, committed_tail_hard_nl: true,
             pending_patches: BTreeMap::new(), pending_truncate_old: None,
-            pending_spatial_resize: None, pending_subbeats: Vec::new(),
+            pending_spatial_resize: None, pending_picture_ops: Vec::new(), pending_subbeats: Vec::new(),
             pending_resize_barrier: false, pending_alt_barrier: false,
             last_mouse_mode: 0, logical_gen: 0, undo_gen: 0, initial_rows: rows, initial_cols: cols, codec,
             blocks: Vec::new(), cur_block: PinotBlock::new(0, cols, 0, 0), committed_any: false, anchor_due: false, subbeats_used: false, cum_anchor_diff_bytes: 0,
@@ -134,14 +135,30 @@ impl PinotRecorder {
     pub fn resize_spatial(&mut self, new_w: u16, new_h_spatial: u16, new_term_rows: u16, new_flags: u8, is_alt: bool) {
         let clamped_h = new_h_spatial.min(new_term_rows);
         if self.spatial_curr.term_cols == new_w && self.spatial_curr.h_spatial == clamped_h && self.spatial_curr.term_rows == new_term_rows && self.spatial_curr.flags == new_flags { return; }
-        if self.committed_any && self.pending_spatial_resize.is_none() {
-            let old_planes = encode_spatial_keyframe(&self.spatial_prev.grid);
+        if !self.pending_subbeats.is_empty() {
+            if self.pending_spatial_resize.is_some() {
+                let g = &self.spatial_curr;
+                self.pending_picture_ops.push(BeatOp::SpatialResize {
+                    new_w: g.term_cols, new_h_spatial: g.h_spatial,
+                    new_term_rows: g.term_rows, flags: g.flags,
+                    prev_spatial_undo_off: 0, kf_planes: Vec::new(),
+                });
+            }
+            self.pending_picture_ops.push(BeatOp::SubBeat(std::mem::take(&mut self.pending_subbeats)));
+        }
+        if self.pending_spatial_resize.is_none() && (self.committed_any || !self.pending_picture_ops.is_empty()) {
+            let (base, old_planes) = if self.committed_any {
+                (&self.spatial_prev, encode_spatial_keyframe(&self.spatial_prev.grid))
+            } else {
+                (&self.spatial_curr, Vec::new())
+            };
             self.pending_spatial_resize = Some(UndoEntry::SpatialResize {
-                old_w: self.spatial_prev.term_cols, old_h_spatial: self.spatial_prev.h_spatial,
-                old_term_rows: self.spatial_prev.term_rows, old_flags: self.spatial_prev.flags, old_planes,
+                old_w: base.term_cols, old_h_spatial: base.h_spatial,
+                old_term_rows: base.term_rows, old_flags: base.flags, old_planes,
             });
         }
         let term_resized = self.spatial_curr.term_cols != new_w || self.spatial_curr.term_rows != new_term_rows;
+        self.spatial_sub_prev.resize_spatial(new_w, clamped_h, new_term_rows, new_flags);
         self.spatial_curr.resize_spatial(new_w, clamped_h, new_term_rows, new_flags);
         if is_alt {
             self.pending_alt_barrier = true;
@@ -152,26 +169,7 @@ impl PinotRecorder {
         self.dirty_row_max = Some(clamped_h.saturating_sub(1));
     }
 
-    /// Sync rows `top_row .. top_row + h_spatial` from a live VT screen into `spatial_curr.grid`.
-    pub fn sync_spatial_from(&mut self, screen: &Screen, top_row: u16, h_spatial: u16) {
-        if h_spatial == 0 {
-            return;
-        }
-        self.spatial_curr.grid.copy_rows_from(screen, top_row, h_spatial);
-        self.mark_dirty_rows(0, h_spatial.saturating_sub(1));
-    }
-
-    /// Sync dirty spatial rows `dst_r0 ..= dst_r1` from `screen[top_row + dst_r0 ..]`.
-    pub fn sync_spatial_rows(&mut self, screen: &Screen, top_row: u16, dst_r0: u16, dst_r1: u16) {
-        let count = dst_r1.saturating_sub(dst_r0).saturating_add(1);
-        if count == 0 || self.spatial_curr.h_spatial == 0 { return; }
-        self.spatial_curr.grid.copy_rows_window(screen, top_row.saturating_add(dst_r0), dst_r0, count);
-        self.mark_dirty_rows(dst_r0, dst_r1);
-    }
-
-    pub fn push_mouse(&mut self, ev: MouseEvent) {
-        self.mouse.push(ev);
-    }
+    pub fn pending_subbeat_count(&self) -> usize { self.pending_subbeats.len() }
 
     pub fn capture_subbeat(&mut self, subtick: u8) -> Option<SubBeatEntry> {
         if self.spatial_curr.h_spatial == 0 {
@@ -324,12 +322,15 @@ impl PinotRecorder {
             && ops.is_empty() && super::rle::prefer_snapshot(&self.spatial_curr.grid, spatial_delta.len()));
         let cursor_moved = !self.spatial_curr.cursor.same_position(self.spatial_prev.cursor);
         let mouse_events = self.mouse.take();
+        let picture_ops = std::mem::take(&mut self.pending_picture_ops);
         let subbeats = std::mem::take(&mut self.pending_subbeats);
         let mouse_mode_changed = self.mouse_mode != self.last_mouse_mode;
 
-        if !self.pending_resize_barrier && !self.pending_alt_barrier && subbeats.is_empty()
+        if !self.pending_resize_barrier && !self.pending_alt_barrier && picture_ops.is_empty() && subbeats.is_empty()
             && ops.is_empty() && !spatial_changed && spatial_delta.is_empty()
             && !cursor_moved && mouse_events.is_empty() && !mouse_mode_changed
+            && !(is_anchor_beat && self.glyphs.has_evictable_above_senior(std::slice::from_ref(&self.spatial_curr.grid)))
+            && (self.committed_any || self.spatial_curr.h_spatial == 0 || self.spatial_curr.grid.layers.iter().all(|l| l.planes.is_empty()))
         {
             self.anchor_due = is_anchor_beat;
             self.spatial_prev.cursor.set_flags(self.spatial_curr.cursor.flags());
@@ -426,7 +427,14 @@ impl PinotRecorder {
         }
 
         let is_kf = keyframe.is_some();
+        let mut picture_ops = picture_ops;
         if let Some(undo_off) = resize_undo_off {
+            for mut op in picture_ops.drain(..) {
+                if let BeatOp::SpatialResize { prev_spatial_undo_off, .. } = &mut op {
+                    *prev_spatial_undo_off = undo_off;
+                }
+                ops.push(op);
+            }
             ops.push(BeatOp::SpatialResize {
                 new_w: self.spatial_curr.term_cols, new_h_spatial: self.spatial_curr.h_spatial,
                 new_term_rows: self.spatial_curr.term_rows, flags: self.spatial_curr.flags,
@@ -442,6 +450,7 @@ impl PinotRecorder {
         if is_kf || cursor_moved {
             ops.push(BeatOp::Cursor(self.spatial_curr.cursor));
         }
+        ops.extend(picture_ops);
         if !subbeats.is_empty() {
             ops.push(BeatOp::SubBeat(subbeats));
         }

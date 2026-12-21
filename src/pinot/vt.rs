@@ -47,7 +47,7 @@ pub struct PinotVt {
     pub(super) kitty_stack: [Vec<u8>; 2],
     pub clear_held: bool,
     pub clear_drawn: bool,
-    clear_beats_held: u8,
+    pub(super) clear_beats_held: u8,
     pub(super) sync_beats_held: u8,
     pub query_replies: Vec<Vec<u8>>,
 }
@@ -117,6 +117,7 @@ impl PinotVt {
         if !super::valid_terminal_size(rows, cols) {
             return;
         }
+        self.resolve_before_barrier(rec);
         self.primary = Screen::new(rows, cols);
         self.alt = Screen::new(rows, cols);
         self.prev_primary_snap = Screen::new(rows, cols);
@@ -138,64 +139,6 @@ impl PinotVt {
         } else {
             rec.resize_spatial(cols, 0, rows, 0, false);
         }
-    }
-
-    #[inline]
-    pub fn sync_held(&self) -> bool {
-        self.modes.has(mode::SYNC_UPDATE)
-    }
-
-    #[inline]
-    pub fn hold_active(&self) -> bool {
-        self.sync_held() || self.clear_held
-    }
-
-    /// Stage a fake clear-screen hold so `clear + redraw` diffs against pre-clear state.
-    pub fn begin_clear_hold(&mut self, rec: &mut PinotRecorder) {
-        if self.sync_held() {
-            return;
-        }
-        if self.clear_held {
-            if !self.clear_drawn {
-                return;
-            }
-            self.release_clear_hold(rec);
-        }
-        self.clear_held = true;
-        self.clear_drawn = false;
-        self.clear_beats_held = 0;
-    }
-
-    pub fn release_clear_hold(&mut self, rec: &mut PinotRecorder) {
-        if !self.clear_held {
-            return;
-        }
-        self.clear_held = false;
-        self.clear_drawn = false;
-        self.clear_beats_held = 0;
-        self.flush_spatial_sync(rec);
-    }
-
-    /// Advance beat-level hold watchdogs; returns `true` when the caller may commit this beat.
-    pub fn on_beat_boundary(&mut self, rec: &mut PinotRecorder) -> bool {
-        if self.sync_held() {
-            self.sync_beats_held = self.sync_beats_held.saturating_add(1);
-            if self.sync_beats_held < 16 {
-                return false;
-            }
-            self.modes.set(mode::SYNC_UPDATE, false);
-            self.sync_beats_held = 0;
-            self.flush_spatial_sync(rec);
-            return true;
-        }
-        if self.clear_held {
-            self.clear_beats_held = self.clear_beats_held.saturating_add(1);
-            if !self.clear_drawn && self.clear_beats_held < 2 {
-                return false;
-            }
-            self.release_clear_hold(rec);
-        }
-        true
     }
 
     /// Reconcile `SPATIAL_ARENA`, inline `agy` FNV shift graduation, and cursor domain.
@@ -317,6 +260,19 @@ impl Performer<'_> {
                 }
             }
         }
+    }
+
+    /// Transition pure console into full-screen spatial mode without truncating `LOGICAL_ARENA`
+    /// (used by `CSI 2 J` / full `ED` / `RIS`, which clear visible display while preserving history).
+    pub(super) fn enter_spatial_preserving_logical(&mut self) {
+        if self.vt.active != 0 || self.vt.pinned_bottom || self.vt.spatial_top_row.is_some() {
+            return;
+        }
+        self.vt.tail_line_id = None;
+        self.vt.tail_byte_col = 0;
+        self.vt.spatial_top_row = Some(0);
+        let h = self.rows();
+        self.rec.resize_spatial(self.cols(), h, self.rows(), 0, false);
     }
 
     pub(super) fn erase_row_range(&mut self, row: u16, c0: u16, c1: u16) {

@@ -113,10 +113,10 @@ fn half_block_banner_survives_glyph_compaction_and_alt_screen() {
 fn frozen_primary_survives_65_actual_alt_compactions() {
     let mut rec = PinotRecorder::new(4, 20, Codec::Stored);
     let mut vt = PinotVt::new(4, 20);
-    rec.commit_beat(0).unwrap();
     vt.feed(&mut rec, "▄ banner".as_bytes());
     let banner = dump_screen_text(vt.active_screen(), &rec.glyphs);
     assert_eq!(banner.trim(), "▄ banner");
+    rec.commit_beat(0).unwrap();
     vt.feed(&mut rec, "\x1b[?1049h\x1b[H·".as_bytes());
     let frozen_epoch = rec.glyphs.epoch;
     for i in 1..=65 {

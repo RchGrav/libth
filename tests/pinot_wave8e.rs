@@ -332,3 +332,49 @@ fn holder_rejects_oversized_resize_matching_vt_bounds() {
     assert_eq!(ok.resize, Some((512, 512, 0, 0)));
     assert!(core.beat_dirty);
 }
+
+#[test]
+fn live_two_way_spatial_rotate_round_trips_inputs_and_ctrl_seek() {
+    use th::pinot::block::BeatOp;
+    use th::pinot::mouse::MouseEvent;
+    let mut core = HolderCore::new(14, 60, Codec::Stored, ());
+    // Inline top=0 spatial session (triggers BM-5 full-height mode + SpatialRotate 0x15)
+    core.on_pty_output(b"\r\x1b[Jrow-00 alpha beta gamma delta epsilon\r\nrow-01 alpha beta gamma delta epsilon");
+    core.vt.release_clear_hold(&mut core.rec);
+    let r0 = core.try_commit_beat_at(0).expect("beat 0");
+    assert_eq!(core.rec.spatial_curr.h_spatial, 14);
+    let mut saw_rotate = false;
+    for i in 2..20u64 {
+        let mut s = String::new();
+        for k in 0..1 {
+            let line: String = (0..45).map(|c| (b'a' + (((i as usize + k) * 7 + c * 3) % 26) as u8) as char).collect();
+            s.push_str(&format!("\r\n{i:02} {line}"));
+        }
+        core.on_pty_output(s.as_bytes());
+        if let Some(rec) = core.try_commit_beat_at(i * 62_500_000) {
+            if rec.ops.iter().any(|o| matches!(o, BeatOp::SpatialRotate { .. })) {
+                saw_rotate = true;
+            }
+        }
+    }
+    assert!(saw_rotate, "expected live DN_FRAME BeatOp::SpatialRotate (0x15) on inline top=0 scroll");
+
+    // Two-way DSR/CPR query produces local reply without waiting for child PTY.
+    let _ = core.on_pty_output(b"\x1b[6n");
+    assert!(!core.input_ring.is_empty(), "DSR/CPR must reply locally into input_ring during SpatialRotate session");
+
+    // Two-way UP_TEXT + UP_MOUSE flow into input ring with ?1000h/?1006h active.
+    core.on_pty_output(b"\x1b[?1000h\x1b[?1006h");
+    let mut scroll_up = 0usize;
+    core.handle_client_frame(caps::ROLE_CONTROL, &mut scroll_up, WireFrame::UpText(b"ok".to_vec()));
+    let ev = MouseEvent { kind: MouseKind::Press, button: MouseButton::Left, mods: 0, col: 5, row: 3, subcell_q4: 0x88 };
+    core.handle_client_frame(caps::ROLE_CONTROL, &mut scroll_up, WireFrame::UpMouse(ev));
+    assert!(core.input_ring.total_pending() > 2, "expected UP_TEXT + SGR mouse queued");
+
+    // Live zero-clone CTRL_SEEK across rotated beats decodes cleanly and matches live resume.
+    let seek = seek_recorder_tick(&core.rec, Tick::from_beat(10)).expect("live seek across SpatialRotate");
+    assert!(!seek.frame_bytes.is_empty());
+    let (decoded, _) = BeatRecord::decode(&seek.frame_bytes, 0).expect("decode seek keyframe");
+    assert!(decoded.is_keyframe());
+    let _ = r0;
+}

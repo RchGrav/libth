@@ -277,8 +277,15 @@ const thPinotRecording = inflate => {
             return [{ op, domain: 1, row: Number(r), col: Number(c), flags: df & 0x7f }, off];
         } else if (op === 0x13) {
             const [cnt, n] = readVar(b, off); off = n;
-            for (let i = 0; i < Number(cnt); i++) { off++; const [sl, m] = readVar(b, off); off = m + Number(sl); }
-            return [{ op }, off];
+            const pictures = [];
+            for (let i = 0; i < Number(cnt); i++) {
+                const subtick = b[off++];
+                const [sl, m] = readVar(b, off);
+                off = m + Number(sl);
+                if (off > b.length) throw new Error('truncated subbeat');
+                pictures.push({ subtick, payload: b.subarray(m, off) });
+            }
+            return [{ op, pictures }, off];
         } else if (op === 0x14) {
             const [cnt, n] = readVar(b, off); off = n + Number(cnt) * 8;
             return [{ op }, off];
@@ -705,7 +712,50 @@ const thPinotRecording = inflate => {
             }
             return this.compose();
         }
-        show(seconds) { this.seekBeat(Math.max(0, Math.floor(seconds * 16))); }
+        seekSubbeat(beat, sub) {
+            const block = this.arch.blocks.find(b => b.index === Math.floor(beat / BLOCK_BEATS));
+            const rec = block?.map.get(beat % BLOCK_BEATS);
+            const count = rec?.ops.reduce((n, op) => n + (op.pictures?.length || 0), 0) || 0;
+            let index = Math.floor((sub & 63) * (count + 1) / 64);
+            if (index >= count || (sub & 63) === 63) return this.seekBeat(beat);
+
+            // Subbeat XORs start at the previous picture. Each resize resets
+            // their base to blank, independently of the beat-end keyframe.
+            this.seekBeat(beat ? beat - 1 : 0);
+            if (!beat) {
+                const resize = rec.ops.find(op => op.op === 0x10);
+                const old = resize?.prevUndo && decodeUndoEntries(this.arch.undoRaw, resize.prevUndo)[0];
+                if (old?.kind === 3) {
+                    this.spH = old.oldH;
+                    this.spFl = old.oldFl;
+                    this.grid = newGrid(old.oldH, old.oldW);
+                } else this.grid = newGrid(this.spH, this.grid.cols);
+            }
+            for (const [id, txt] of rec.glyphAdds) {
+                this.glyphs[id] = txt;
+                this.glyphIdx.set(txt, id);
+            }
+            for (const op of rec.ops) {
+                if (op.op === 0x10) {
+                    this.spH = op.newH;
+                    this.spFl = op.flags;
+                    this.grid = newGrid(op.newH, op.newW);
+                } else if (op.op === 0x13) {
+                    for (const picture of op.pictures) {
+                        applySpatialXor(this.grid, picture.payload);
+                        if (index-- === 0) {
+                            this.compose();
+                            this.all = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        show(seconds) {
+            const tick = Math.max(0, Math.floor(seconds * 1024));
+            this.seekSubbeat(Math.floor(tick / 64), tick % 64);
+        }
         width() { return this.wPlay; }
     };
 };

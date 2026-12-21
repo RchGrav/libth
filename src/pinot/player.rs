@@ -308,7 +308,7 @@ impl PinotPlayer {
         if let Some((bp, beat, rec)) = anchor {
             let an = rec.anchor.as_ref().ok_or(Error::Corrupt)?;
             let (st_pos, st_beat) = if reverse { (tpos, target_beat) } else { (bp, beat) };
-            self.replay_anchor_state(blocks, kf_pos, kf_beat, st_pos, st_beat, bp, beat);
+            self.replay_anchor_state(blocks, (kf_pos, kf_beat), (st_pos, st_beat), (bp, beat));
             self.apply_anchor(an)?;
             ops += 1;
             if reverse {
@@ -338,7 +338,7 @@ impl PinotPlayer {
         Ok(())
     }
 
-    fn replay_anchor_state(&mut self, blocks: &[PinotBlock], kf_pos: usize, kf_beat: u64, state_pos: usize, state_beat: u64, glyph_pos: usize, glyph_beat: u64) {
+    fn replay_anchor_state(&mut self, blocks: &[PinotBlock], (kf_pos, kf_beat): (usize, u64), (state_pos, state_beat): (usize, u64), (glyph_pos, glyph_beat): (usize, u64)) {
         for (idx, blk) in blocks.iter().enumerate().take(glyph_pos + 1).skip(kf_pos) {
             let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
             for rec in &blk.records {
@@ -393,27 +393,7 @@ impl PinotPlayer {
                 self.pos = target;
                 Ok(())
             }
-            ExecRegime::SlowSubBeat => {
-                self.seek_beat(target.beat())?;
-                if target.sub() > 0 {
-                    let b = target.beat();
-                    let blk_idx = (b / u64::from(BLOCK_BEATS)) as u32;
-                    let in_blk = (b % u64::from(BLOCK_BEATS)) as u16;
-                    if let Some(rec) = self.archive.find_block(blk_idx).and_then(|blk| blk.get_beat(in_blk)) {
-                        for op in &rec.ops {
-                            if let BeatOp::SubBeat(sbs) = op {
-                                for sb in sbs {
-                                    if sb.subtick <= target.sub() {
-                                        self.planes.apply(&mut self.spatial.grid, &sb.payload)?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                self.pos = target;
-                Ok(())
-            }
+            ExecRegime::SlowSubBeat => self.seek_subbeat(target.beat(), target.sub()),
         }
     }
 

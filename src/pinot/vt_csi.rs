@@ -46,6 +46,9 @@ impl Perform for Performer<'_> {
         match (intermediates, byte) {
             ([], b'c') => {
                 self.vt.begin_clear_hold(self.rec);
+                if self.pure_console() {
+                    self.enter_spatial_preserving_logical();
+                }
                 let (rows, cols) = (self.rows(), self.cols());
                 self.vt.cursor_row = 0;
                 self.vt.cursor_col = 0;
@@ -189,7 +192,7 @@ impl Perform for Performer<'_> {
                 if replaces_all {
                     self.vt.begin_clear_hold(self.rec);
                     if self.pure_console() {
-                        self.enter_inline_spatial(0);
+                        self.enter_spatial_preserving_logical();
                     }
                 }
                 match m {
@@ -198,7 +201,16 @@ impl Perform for Performer<'_> {
                     2 => { for rr in 0..rows { self.erase_row_range(rr, 0, cols); } }
                     3 => {
                         self.rec.logical_truncate(0);
-                        for rr in 0..rows { self.erase_row_range(rr, 0, cols); }
+                        self.vt.tail_line_id = None;
+                        self.vt.tail_byte_col = 0;
+                        self.vt.tail_dirty_cr = false;
+                        let blank = self.vt.pen.blank();
+                        for rr in 0..rows {
+                            self.vt.active_screen_mut().fill_row_range(rr, 0, cols, blank);
+                            if self.vt.active == 0 {
+                                if let Some(w) = self.vt.primary.wraps.get_mut(usize::from(rr)) { *w = false; }
+                            }
+                        }
                     }
                     _ => {}
                 }

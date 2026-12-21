@@ -1,8 +1,10 @@
 //! Forward & `O(1)` reverse `BeatOp` execution helpers for `PinotPlayer`.
 
-use super::block::BeatOp;
+use super::block::{BeatOp, BeatRecord};
+use super::layers::Screen;
 use super::player::PinotPlayer;
 use super::undo::UndoEntry;
+use super::BLOCK_BEATS;
 use crate::{Error, Result};
 
 impl PinotPlayer {
@@ -186,5 +188,137 @@ impl PinotPlayer {
             BeatOp::Cursor(_) | BeatOp::SubBeat(_) | BeatOp::Mouse(_) => {}
         }
         Ok(())
+    }
+
+    fn prepare_subbeat_base(&mut self, beat: u64, rec: &BeatRecord) -> Result<()> {
+        let first_is_subbeat = rec
+            .ops
+            .iter()
+            .find(|o| matches!(o, BeatOp::SubBeat(_) | BeatOp::SpatialResize { .. }))
+            .is_some_and(|o| matches!(o, BeatOp::SubBeat(_)));
+        let has_resize = rec.ops.iter().any(|o| matches!(o, BeatOp::SpatialResize { .. }));
+        if beat == 0 {
+            self.seek_beat(0)?;
+            if first_is_subbeat {
+                if let Some(BeatOp::SpatialResize { prev_spatial_undo_off, .. }) =
+                    rec.ops.iter().find(|o| matches!(o, BeatOp::SpatialResize { .. }))
+                {
+                    if *prev_spatial_undo_off != 0 {
+                        if let UndoEntry::SpatialResize { old_w, old_h_spatial, old_term_rows, old_flags, .. } =
+                            self.archive.undo.get(*prev_spatial_undo_off)?
+                        {
+                            self.spatial.resize_spatial(old_w, old_h_spatial, old_term_rows, old_flags);
+                        }
+                    }
+                }
+            }
+            self.spatial.grid = Screen::new(self.spatial.h_spatial, self.spatial.term_cols);
+        } else if !first_is_subbeat && (rec.is_barrier() || has_resize) {
+            self.seek_beat(beat)?;
+            self.spatial.grid = Screen::new(self.spatial.h_spatial, self.spatial.term_cols);
+        } else {
+            self.seek_beat(beat - 1)?;
+            if let Some(snap) = &rec.glyphs {
+                if snap.epoch == self.glyphs.epoch {
+                    self.glyphs.restore_snapshot(snap);
+                }
+            } else {
+                for (id, text) in &rec.glyph_adds {
+                    self.glyphs.apply_additions(*id, std::slice::from_ref(text));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn step_subbeat_ops(
+        &mut self,
+        rec: &BeatRecord,
+        stop_at: Option<usize>,
+        mut out: Option<&mut Vec<Screen>>,
+    ) -> Result<()> {
+        let mut seen = 0usize;
+        for op in &rec.ops {
+            match op {
+                BeatOp::SpatialResize { new_w, new_h_spatial, new_term_rows, flags, .. } => {
+                    self.spatial.resize_spatial(*new_w, *new_h_spatial, *new_term_rows, *flags);
+                }
+                BeatOp::SubBeat(sbs) => {
+                    if self.spatial.h_spatial == 0 && !sbs.is_empty() {
+                        let (r, c) = (self.spatial.term_rows, self.spatial.term_cols);
+                        self.spatial.resize_spatial(c, r, r, 0);
+                    }
+                    for sb in sbs {
+                        self.planes.apply(&mut self.spatial.grid, &sb.payload)?;
+                        if let Some(vec) = out.as_deref_mut() {
+                            vec.push(self.spatial.grid.clone());
+                        }
+                        if stop_at == Some(seen) {
+                            return Ok(());
+                        }
+                        seen += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Seek chronologically within `beat` across all `SubBeat` pictures and the beat-end picture.
+    pub(super) fn seek_subbeat(&mut self, beat: u64, sub: u8) -> Result<()> {
+        let blk_idx = (beat / u64::from(BLOCK_BEATS)) as u32;
+        let in_blk = (beat % u64::from(BLOCK_BEATS)) as u16;
+        let rec = self
+            .archive
+            .find_block(blk_idx)
+            .and_then(|blk| blk.get_beat(in_blk))
+            .cloned();
+        let Some(rec) = rec else {
+            return self.seek_beat(beat);
+        };
+        let sb_count: usize = rec.ops.iter().map(|o| match o {
+            BeatOp::SubBeat(s) => s.len(),
+            _ => 0,
+        }).sum();
+        if sb_count == 0 {
+            return self.seek_beat(beat);
+        }
+        let total = sb_count + 1;
+        let sub = sub & 63;
+        let idx = if sub == 63 {
+            total - 1
+        } else {
+            (usize::from(sub) * total) / 64
+        };
+        if idx >= sb_count {
+            return self.seek_beat(beat);
+        }
+        self.prepare_subbeat_base(beat, &rec)?;
+        self.step_subbeat_ops(&rec, Some(idx), None)
+    }
+
+    /// Reconstruct every observable spatial picture in `beat` in exact order
+    /// (all intermediate `BeatOp::SubBeat` pictures followed by the beat-end picture).
+    pub fn beat_pictures(&mut self, beat: u64) -> Result<Vec<Screen>> {
+        let blk_idx = (beat / u64::from(BLOCK_BEATS)) as u32;
+        let in_blk = (beat % u64::from(BLOCK_BEATS)) as u16;
+        let rec = self
+            .archive
+            .find_block(blk_idx)
+            .and_then(|blk| blk.get_beat(in_blk))
+            .cloned();
+        let Some(rec) = rec else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let has_sb = rec.ops.iter().any(|o| matches!(o, BeatOp::SubBeat(s) if !s.is_empty()));
+        if has_sb {
+            self.prepare_subbeat_base(beat, &rec)?;
+            self.step_subbeat_ops(&rec, None, Some(&mut out))?;
+        }
+        self.seek_beat(beat)?;
+        out.push(self.spatial.grid.clone());
+        Ok(out)
     }
 }

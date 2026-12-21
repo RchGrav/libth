@@ -342,7 +342,7 @@ impl<H: HolderHooks> HolderCore<H> {
     /// Commit any dirty beat at wall-clock `elapsed_ns`, advancing monotonically
     /// (`>= prev + 1`) without emitting empty filler records across idle gaps.
     pub fn try_commit_beat_at(&mut self, elapsed_ns: u64) -> Option<BeatRecord> {
-        if !self.beat_dirty || self.vt.sync_held() {
+        if !self.beat_dirty {
             return None;
         }
         let wall_beat = elapsed_ns / super::BEAT_NS;
@@ -351,11 +351,17 @@ impl<H: HolderHooks> HolderCore<H> {
         } else {
             wall_beat
         };
-        let rec = self.rec.commit_beat(target_beat);
+        let at = self.vt.publication_beat(&mut self.rec, target_beat);
+        let Some(beat) = at else {
+            self.has_committed = true;
+            self.beat_seq = target_beat.saturating_add(1);
+            return None;
+        };
+        let rec = self.rec.commit_beat(beat);
         self.beat_dirty = false;
         if rec.is_some() {
             self.has_committed = true;
-            self.beat_seq = target_beat.saturating_add(1);
+            self.beat_seq = beat.saturating_add(1);
         }
         rec
     }

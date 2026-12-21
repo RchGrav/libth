@@ -3,9 +3,32 @@
 use super::archive::PinotArchive;
 use super::block::PinotBlock;
 use super::recorder::PinotRecorder;
+use super::layers::Screen;
+use super::mouse::MouseEvent;
 use super::Codec;
 
 impl PinotRecorder {
+    /// Sync rows `top_row .. top_row + h_spatial` from a live VT screen into `spatial_curr.grid`.
+    pub fn sync_spatial_from(&mut self, screen: &Screen, top_row: u16, h_spatial: u16) {
+        if h_spatial == 0 {
+            return;
+        }
+        self.spatial_curr.grid.copy_rows_from(screen, top_row, h_spatial);
+        self.mark_dirty_rows(0, h_spatial.saturating_sub(1));
+    }
+
+    /// Sync dirty spatial rows `dst_r0 ..= dst_r1` from `screen[top_row + dst_r0 ..]`.
+    pub fn sync_spatial_rows(&mut self, screen: &Screen, top_row: u16, dst_r0: u16, dst_r1: u16) {
+        let count = dst_r1.saturating_sub(dst_r0).saturating_add(1);
+        if count == 0 || self.spatial_curr.h_spatial == 0 { return; }
+        self.spatial_curr.grid.copy_rows_window(screen, top_row.saturating_add(dst_r0), dst_r0, count);
+        self.mark_dirty_rows(dst_r0, dst_r1);
+    }
+
+    pub fn push_mouse(&mut self, ev: MouseEvent) {
+        self.mouse.push(ev);
+    }
+
     pub(super) fn rotate_block(&mut self, next_idx: u32) {
         if !self.cur_block.records.is_empty() {
             let done = std::mem::replace(

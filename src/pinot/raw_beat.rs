@@ -249,18 +249,18 @@ impl RawBeatStream {
                     dirty = true;
                 }
                 RawBeatRecord::Beat => {
-                    if vt.on_beat_boundary(&mut rec) {
+                    if let Some(at) = vt.publication_beat(&mut rec, beat) {
                         if dirty {
-                            rec.commit_beat(beat);
-                            last_committed = beat;
+                            rec.commit_beat(at);
+                            last_committed = at;
                             dirty = false;
                         }
-                        beat += 1;
                     }
+                    beat += 1;
                 }
                 RawBeatRecord::Input { .. } => {}
                 RawBeatRecord::End { .. } => {
-                    vt.release_clear_hold(&mut rec);
+                    vt.finish(&mut rec);
                     if dirty {
                         rec.commit_beat(beat);
                         last_committed = beat;
@@ -269,7 +269,7 @@ impl RawBeatStream {
                 }
             }
         }
-        vt.release_clear_hold(&mut rec);
+        vt.finish(&mut rec);
         if dirty || beat == 0 {
             rec.commit_beat(beat);
             last_committed = beat;

@@ -29,6 +29,7 @@ pub mod search_pinot;
 pub mod undo;
 pub mod vt;
 mod vt_csi;
+mod vt_hold;
 pub mod vt_modes;
 mod vt_sgr;
 pub mod wire;
