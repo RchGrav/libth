@@ -148,6 +148,30 @@ impl Layer {
         }
     }
 
+    pub fn rotate_rows(&mut self, cols: usize, top: usize, bot: usize, k: i32) {
+        if k == 0 || cols == 0 || top >= bot || self.planes.is_empty() {
+            return;
+        }
+        let span = bot - top + 1;
+        let abs_k = (k.unsigned_abs() as usize) % span;
+        if abs_k == 0 {
+            return;
+        }
+        let start = top * cols;
+        let end = (bot + 1) * cols;
+        let dist = abs_k * cols;
+        for plane in &mut self.planes {
+            if plane.len() < end {
+                continue;
+            }
+            if k > 0 {
+                plane[start..end].rotate_left(dist);
+            } else {
+                plane[start..end].rotate_right(dist);
+            }
+        }
+    }
+
     pub fn shift_rows(&mut self, cols: usize, top: usize, bot: usize, k: i32) {
         if k == 0 || cols == 0 || self.planes.is_empty() {
             return;
@@ -251,6 +275,28 @@ impl Screen {
     pub fn reclaim_zero_planes(&mut self) {
         for layer in &mut self.layers {
             layer.reclaim_zero_planes();
+        }
+    }
+
+    /// Bijectively rotate rows `top..=bot` by `k` (`k > 0` up, `k < 0` down).
+    /// Self-inverting via `rotate_rows(top, bot, -k)` for `O(1)` reverse without UNDO storage.
+    pub fn rotate_rows(&mut self, top: u16, bot: u16, k: i32) {
+        let cols = usize::from(self.cols);
+        let (t, b) = (usize::from(top), usize::from(bot));
+        if k == 0 || t >= b || b >= usize::from(self.rows) {
+            return;
+        }
+        for layer in &mut self.layers {
+            layer.rotate_rows(cols, t, b, k);
+        }
+        let span = b - t + 1;
+        let abs_k = (k.unsigned_abs() as usize) % span;
+        if abs_k != 0 {
+            if k > 0 {
+                self.wraps[t..=b].rotate_left(abs_k);
+            } else {
+                self.wraps[t..=b].rotate_right(abs_k);
+            }
         }
     }
 

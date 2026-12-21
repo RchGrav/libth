@@ -172,6 +172,28 @@ const thPinotRecording = inflate => {
         return { rows, cols, layers: Array.from({length: LAYERS}, () => []) };
     }
 
+    function rotateRows(grid, top, bot, k) {
+        const cols = grid.cols;
+        if (!k || !cols || top >= bot || bot >= grid.rows) return;
+        const span = bot - top + 1, ak = Math.abs(k) % span;
+        if (!ak) return;
+        const start = top * cols, end = (bot + 1) * cols, dist = ak * cols, total = end - start;
+        const tmp = new Uint8Array(total);
+        for (let l = 0; l < LAYERS; l++) {
+            for (const p of grid.layers[l]) {
+                if (p.length < end) continue;
+                tmp.set(p.subarray(start, end));
+                if (k > 0) {
+                    p.set(tmp.subarray(dist), start);
+                    p.set(tmp.subarray(0, dist), end - dist);
+                } else {
+                    p.set(tmp.subarray(total - dist), start);
+                    p.set(tmp.subarray(0, total - dist), start + dist);
+                }
+            }
+        }
+    }
+
     function applySpatialXor(grid, payload) {
         if (!payload || !payload.length || !grid.rows || !grid.cols) return;
         const cells = grid.rows * grid.cols;
@@ -260,6 +282,14 @@ const thPinotRecording = inflate => {
         } else if (op === 0x14) {
             const [cnt, n] = readVar(b, off); off = n + Number(cnt) * 8;
             return [{ op }, off];
+        } else if (op === 0x15) {
+            const [top, n1] = readVar(b, off); off = n1;
+            const [bot, n2] = readVar(b, off); off = n2;
+            const [zz, n3] = readVar(b, off); off = n3;
+            const k = Number((zz >> 1n) ^ -(zz & 1n));
+            const [len, n4] = readVar(b, off); off = n4;
+            const payload = b.subarray(off, off + Number(len)); off += Number(len);
+            return [{ op, top: Number(top), bot: Number(bot), k, payload }, off];
         }
         throw new Error('unknown beat op ' + op);
     }
@@ -452,6 +482,7 @@ const thPinotRecording = inflate => {
                 }
                 else if (op.op === 0x10) { this.spH = op.newH; this.spFl = op.flags; this.grid = newGrid(op.newH, op.newW); applySpatialXor(this.grid, op.kf); }
                 else if (op.op === 0x11) applySpatialXor(this.grid, op.payload);
+                else if (op.op === 0x15) { rotateRows(this.grid, op.top, op.bot, op.k); applySpatialXor(this.grid, op.payload); }
                 else if (op.op === 0x12) this.cursor = op;
             }
         }

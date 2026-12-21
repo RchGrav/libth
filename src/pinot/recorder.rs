@@ -8,7 +8,7 @@ use super::block::{flags, AnchorMeta, BeatOp, BeatRecord, KeyframeHeader, PinotB
 use super::glyphs::GlyphTable;
 use super::layers::{Screen, SpatialState};
 use super::mouse::{MouseCoalescer, MouseEvent};
-use super::rle::{encode_spatial_keyframe, encode_spatial_xor};
+use super::rle::{detect_spatial_rotate, encode_spatial_keyframe, encode_spatial_xor};
 use super::undo::{UndoArena, UndoEntry};
 use super::logical::{LineRecord, LogicalArena, StyleSpan};
 use super::{Codec, ANCHOR_INTERVAL, ANCHOR_PROMOTE_DEN, ANCHOR_PROMOTE_NUM, BLOCK_BEATS};
@@ -392,7 +392,11 @@ impl PinotRecorder {
                 prev_spatial_undo_off: undo_off, kf_planes: if is_kf { Vec::new() } else { spatial_delta },
             });
         } else if !spatial_delta.is_empty() && !is_kf && anchor.is_none() {
-            ops.push(BeatOp::SpatialXor(spatial_delta));
+            if let Some((top, bot, k, xor_payload)) = detect_spatial_rotate(&self.spatial_prev.grid, &self.spatial_curr.grid, spatial_delta.len()) {
+                ops.push(BeatOp::SpatialRotate { top, bot, k, xor_payload });
+            } else {
+                ops.push(BeatOp::SpatialXor(spatial_delta));
+            }
         }
         if force_kf || cursor_moved {
             ops.push(BeatOp::Cursor(self.spatial_curr.cursor));

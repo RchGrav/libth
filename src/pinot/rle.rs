@@ -216,6 +216,84 @@ pub fn encode_spatial_xor(
     out
 }
 
+/// Detect a vertical scroll in `prev -> curr` and encode as a bijective circular
+/// row rotation `[top..=bot]` by `k` plus a residual planar XOR delta.
+/// Returns `Some((top, bot, k, xor_payload))` only when strictly smaller than `raw_xor_len`.
+pub fn detect_spatial_rotate(
+    prev: &Screen,
+    curr: &Screen,
+    raw_xor_len: usize,
+) -> Option<(u16, u16, i16, Vec<u8>)> {
+    if raw_xor_len < 256 || prev.rows != curr.rows || prev.cols != curr.cols || prev.rows < 4 {
+        return None;
+    }
+    let rows = usize::from(prev.rows);
+    let mut ph = Vec::with_capacity(rows);
+    let mut ch = Vec::with_capacity(rows);
+    let mut pb = Vec::with_capacity(rows);
+    for r in 0..prev.rows {
+        ph.push(prev.row_hash64(r));
+        ch.push(curr.row_hash64(r));
+        pb.push(prev.row_is_blank(r));
+    }
+    let mut top = 0usize;
+    while top < rows && ph[top] == ch[top] {
+        top += 1;
+    }
+    if top >= rows {
+        return None;
+    }
+    let mut bot = rows - 1;
+    while bot > top && ph[bot] == ch[bot] {
+        bot -= 1;
+    }
+    let span = bot - top + 1;
+    if span < 4 {
+        return None;
+    }
+    let max_k = (span / 2).min(12) as i32;
+    let mut best_k = 0i32;
+    let mut best_matches = 0usize;
+    let mut best_bounds = (top, bot);
+    for k in -max_k..=max_k {
+        if k == 0 {
+            continue;
+        }
+        let ak = k.unsigned_abs() as usize;
+        let mut matched = 0usize;
+        let mut lo = usize::MAX;
+        let mut hi = 0usize;
+        for r in top..=(bot - ak) {
+            let (pr, cr) = if k > 0 { (r + ak, r) } else { (r, r + ak) };
+            if !pb[pr] && ph[pr] == ch[cr] {
+                matched += 1;
+                lo = lo.min(pr.min(cr));
+                hi = hi.max(pr.max(cr));
+            }
+        }
+        if matched > best_matches {
+            best_matches = matched;
+            best_k = k;
+            best_bounds = (lo, hi);
+        }
+    }
+    if best_matches < 3 {
+        return None;
+    }
+    let (rt, rb) = best_bounds;
+    if rb <= rt {
+        return None;
+    }
+    let mut rot = prev.clone();
+    rot.rotate_rows(rt as u16, rb as u16, best_k);
+    let delta = encode_spatial_xor(&rot, curr, None);
+    if delta.len() + 24 < raw_xor_len {
+        Some((rt as u16, rb as u16, best_k as i16, delta))
+    } else {
+        None
+    }
+}
+
 /// Encode a Full Spatial Keyframe against an all-zero baseline.
 pub fn encode_spatial_keyframe(grid: &Screen) -> Vec<u8> {
     if grid.cells() == 0 {

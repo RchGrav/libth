@@ -74,6 +74,12 @@ impl PinotPlayer {
             BeatOp::SpatialXor(payload) => {
                 apply_spatial_xor(&mut self.spatial.grid, payload)?;
             }
+            BeatOp::SpatialRotate { top, bot, k, xor_payload } => {
+                self.spatial.grid.rotate_rows(*top, *bot, i32::from(*k));
+                if !xor_payload.is_empty() {
+                    apply_spatial_xor(&mut self.spatial.grid, xor_payload)?;
+                }
+            }
             BeatOp::Cursor(c) => { self.spatial.cursor = *c; }
             BeatOp::SubBeat(_) | BeatOp::Mouse(_) => {}
         }
@@ -163,6 +169,10 @@ impl PinotPlayer {
                 }
             }
             BeatOp::SpatialXor(payload) => { apply_spatial_xor(&mut self.spatial.grid, payload)?; }
+            BeatOp::SpatialRotate { top, bot, k, xor_payload } => {
+                if !xor_payload.is_empty() { apply_spatial_xor(&mut self.spatial.grid, xor_payload)?; }
+                self.spatial.grid.rotate_rows(*top, *bot, -i32::from(*k));
+            }
             BeatOp::Cursor(_) | BeatOp::SubBeat(_) | BeatOp::Mouse(_) => {}
         }
         Ok(())

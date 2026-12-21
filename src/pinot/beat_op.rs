@@ -19,6 +19,7 @@ pub mod opcode {
     pub const CURSOR: u8 = 0x12;
     pub const SUBBEAT: u8 = 0x13;
     pub const MOUSE: u8 = 0x14;
+    pub const SPATIAL_ROTATE: u8 = 0x15;
 }
 
 /// Optional intra-beat sub-tick spatial XOR delta (`2^-10 s` resolution).
@@ -56,6 +57,8 @@ pub enum BeatOp {
         kf_planes: Vec<u8>,
     },
     SpatialXor(Vec<u8>),
+    /// Bijective circular row rotation `[top..=bot]` by `k` + residual planar XOR.
+    SpatialRotate { top: u16, bot: u16, k: i16, xor_payload: Vec<u8> },
     Cursor(CursorState),
     SubBeat(Vec<SubBeatEntry>),
     Mouse(Vec<MouseEvent>),
@@ -122,6 +125,15 @@ impl BeatOp {
                 out.push(opcode::SPATIAL_XOR);
                 put_varint(out, payload.len() as u64);
                 out.extend_from_slice(payload);
+            }
+            Self::SpatialRotate { top, bot, k, xor_payload } => {
+                out.push(opcode::SPATIAL_ROTATE);
+                put_varint(out, u64::from(*top));
+                put_varint(out, u64::from(*bot));
+                let zz = ((i64::from(*k) << 1) ^ (i64::from(*k) >> 63)) as u64;
+                put_varint(out, zz);
+                put_varint(out, xor_payload.len() as u64);
+                out.extend_from_slice(xor_payload);
             }
             Self::Cursor(c) => {
                 out.push(opcode::CURSOR);
@@ -242,6 +254,20 @@ impl BeatOp {
                 if off + len > src.len() { return Err(Error::Corrupt); }
                 let payload = src[off..off + len].to_vec(); off += len;
                 Ok((Self::SpatialXor(payload), off))
+            }
+            opcode::SPATIAL_ROTATE => {
+                let (top, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+                let (bot, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+                let (zz, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+                let k = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+                let top = u16::try_from(top).map_err(|_| Error::Corrupt)?;
+                let bot = u16::try_from(bot).map_err(|_| Error::Corrupt)?;
+                let k = i16::try_from(k).map_err(|_| Error::Corrupt)?;
+                let (len, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+                let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+                if off + len > src.len() { return Err(Error::Corrupt); }
+                let xor_payload = src[off..off + len].to_vec(); off += len;
+                Ok((Self::SpatialRotate { top, bot, k, xor_payload }, off))
             }
             opcode::CURSOR => {
                 let df = *src.get(off).ok_or(Error::Corrupt)?; off += 1;

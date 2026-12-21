@@ -228,7 +228,7 @@ impl PinotVt {
                     }
                 }
             }
-            let bot = if self.pinned_bottom {
+            let bot = if self.pinned_bottom || top == 0 {
                 rows.saturating_sub(1)
             } else {
                 self.max_touched_row.max(top).min(rows.saturating_sub(1))
@@ -303,7 +303,7 @@ impl Performer<'_> {
             self.vt.tail_line_id = None;
             self.vt.tail_byte_col = 0;
             self.vt.spatial_top_row = Some(new_top);
-            let h = self.vt.max_touched_row.max(new_top).saturating_sub(new_top) + 1;
+            let h = if new_top == 0 { self.rows() } else { self.vt.max_touched_row.max(new_top).saturating_sub(new_top) + 1 };
             self.rec.resize_spatial(self.cols(), h, self.rows(), 0, false);
         } else if let Some(cur) = self.vt.spatial_top_row {
             if new_top < cur && !self.vt.pinned_bottom {

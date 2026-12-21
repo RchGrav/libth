@@ -353,3 +353,35 @@ fn csi_ech_erases_cells_with_bce_without_moving_cursor() {
     assert_eq!(grid.get_cell(0, 6)[L_GLYPH], (b'G' - 0x1f) as u32);
     assert_eq!(rec.spatial_curr.cursor, CursorState::Spatial { row: 0, col: 2, flags: 1 });
 }
+
+#[test]
+fn inline_top_zero_avoids_spatial_resize_and_emits_reversible_spatial_rotate() {
+    let mut rec = PinotRecorder::new(14, 60, Codec::Stored);
+    let mut vt = PinotVt::new(14, 60);
+    // Start inline spatial at row 0 via CSI J, then grow line-by-line and scroll.
+    vt.feed(&mut rec, b"\r\x1b[Jrow-00 alpha beta gamma delta epsilon\r\nrow-01 alpha beta gamma delta epsilon");
+    vt.on_beat_boundary(&mut rec);
+    rec.commit_beat(0).unwrap();
+    assert_eq!(rec.spatial_curr.h_spatial, 14);
+    for i in 2..14 {
+        let line: String = (0..45).map(|c| (b'a' + (((i as usize) * 7 + c * 3) % 26) as u8) as char).collect();
+        vt.feed(&mut rec, format!("\r\nrow-{i:02} {line}").as_bytes());
+        let b = rec.commit_beat(i).unwrap();
+        assert!(b.ops.iter().all(|o| !matches!(o, BeatOp::SpatialResize { .. })));
+    }
+    assert!(rec.undo.is_empty(), "inline top=0 growth must emit 0 UNDO bytes");
+
+    // Scroll all 14 rows up by 1 line on beat 14 -> should emit SpatialRotate.
+    let before = rec.spatial_curr.grid.clone();
+    vt.feed(&mut rec, b"\r\nrow-14 brand new bottom transcript line 0123456789");
+    let b14 = rec.commit_beat(14).unwrap();
+    assert!(b14.ops.iter().any(|o| matches!(o, BeatOp::SpatialRotate { k: 1, .. })));
+    let after = rec.spatial_curr.grid.clone();
+
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let mut pl = PinotPlayer::from_archive(arch);
+    pl.seek_beat(14).unwrap();
+    assert_eq!(pl.spatial.grid, after);
+    pl.apply_backward(&b14).unwrap();
+    assert_eq!(pl.spatial.grid, before, "SpatialRotate O(1) backward must restore exact prior grid");
+}
