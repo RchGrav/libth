@@ -70,3 +70,42 @@ pub type Result<T> = core::result::Result<T, Error>;
 mod ffi_search;
 #[cfg(unix)]
 pub mod search;
+
+/// Decompress a single Zstandard frame with bounded window size into exactly
+/// `expected_len` bytes, reusing `libth`'s built-in Zstd decoder.
+pub fn decompress_zstd(frame: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        zstd_native::decompress(frame, expected_len)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        zstd_web::decompress(frame, expected_len)
+    }
+}
+
+#[cfg(test)]
+mod lib_feature_tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decompress_zstd_round_trips_and_rejects_bad_length() {
+        let payload = b"backmux hybrid font pack probe payload ".repeat(16);
+        let packed = crate::zstd_native::compress(&payload, 3).unwrap().unwrap();
+        assert_eq!(crate::decompress_zstd(&packed, payload.len()).unwrap(), payload);
+        assert_eq!(
+            crate::decompress_zstd(&packed, payload.len() + 1).unwrap_err(),
+            crate::Error::Corrupt
+        );
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "player")))]
+    #[test]
+    fn player_disabled_returns_unsupported() {
+        let opts = crate::rec::html::HtmlOptions::default();
+        let mut buf = Vec::new();
+        assert_eq!(
+            crate::rec::player_write_scripts(&mut buf, &opts).unwrap_err(),
+            crate::Error::Unsupported
+        );
+    }
+}

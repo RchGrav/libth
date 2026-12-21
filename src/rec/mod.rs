@@ -23,6 +23,8 @@ pub mod mouse;
 pub mod html;
 #[cfg(not(target_arch = "wasm32"))]
 mod player;
+#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "player")))]
+pub(crate) use player::write_scripts as player_write_scripts;
 pub mod moves;
 pub mod play;
 pub mod playhead;

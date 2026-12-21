@@ -129,3 +129,17 @@ limits on decompression. In the 1,536-step spinner check a sealed chunk
 occupied 146 bytes before compression. The two-terminal test in
 tests/stream_pty.py checks idle silence, UTF-8 keys, mouse input, resize,
 exit and matching saved recordings.
+
+## Amendments
+
+### 2026-12-21 — `decompress_zstd` and optional `player` feature
+
+- Exposed `th::decompress_zstd(frame, expected_len)` so host applications
+  (such as Backmux's hybrid font pack) reuse `libth`'s existing bounded
+  Zstandard decoder without adding a duplicate codec dependency.
+- Added the `player` Cargo feature (enabled in `default` alongside
+  `log-filter`). Building with `--no-default-features` skips compressing and
+  embedding the browser HTML/JS/CSS player bundles while preserving all C ABI
+  `th_play_export_html*` symbols, which return `Error::Unsupported` (`-4`).
+  Slim recorder-only builds (`log-filter` and `player` disabled) keep full
+  Format 6 capture, replay, and two-way stream compatibility.

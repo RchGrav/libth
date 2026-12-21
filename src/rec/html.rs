@@ -14,7 +14,10 @@ use super::chunk::{pack, Chunk, LeadIn};
 use super::file::Recording;
 use crate::{Error, Result};
 
+#[cfg(feature = "player")]
 const MARKUP: &str = include_str!("../../web/player.html");
+#[cfg(not(feature = "player"))]
+const MARKUP: &str = "";
 pub use super::player::{parse_views, ALL as VIEWS_ALL, CLASSIC as VIEW_CLASSIC, STUDIO as VIEW_STUDIO,
                         TERMINAL as VIEW_TERMINAL, WIDE as VIEW_WIDE, LCD as VIEW_LCD};
 use super::player::{views, write_scripts};
@@ -360,6 +363,9 @@ impl Recording {
     /// only a stop time when a process stayed idle after the final move.
     pub fn export_chapter(&mut self, what: &Export, opts: &HtmlOptions,
         extra_end: Option<u64>, chapter: (usize, usize, &str), out: &mut dyn Write) -> Result<()> {
+        if !cfg!(feature = "player") {
+            return Err(Error::Unsupported);
+        }
         let (index,count,name) = chapter;
         if index >= count { return Err(Error::InvalidArg); }
         let tag = if count > 1 { format!(" data-th-seg=\"{index}\"") } else { String::new() };

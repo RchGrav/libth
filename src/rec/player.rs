@@ -1,6 +1,8 @@
 // The browser's recording decoder also reads the compressed player modules.
 // Never splice recording data, presentation JSON or user strings into code.
-use super::html::{base64, HtmlOptions};
+#[cfg(feature = "player")]
+use super::html::base64;
+use super::html::HtmlOptions;
 use crate::{Error, Result};
 use std::io::Write;
 
@@ -38,12 +40,19 @@ pub fn views(opts: &HtmlOptions) -> Result<u32> {
     }
 }
 
+#[cfg(feature = "player")]
 macro_rules! asset {
     ($name:literal) => {
         include_bytes!(concat!(env!("OUT_DIR"), "/", $name)).as_slice()
     };
 }
 
+#[cfg(not(feature = "player"))]
+pub fn write_scripts(_out: &mut dyn Write, _opts: &HtmlOptions) -> Result<()> {
+    Err(Error::Unsupported)
+}
+
+#[cfg(feature = "player")]
 pub fn write_scripts(out: &mut dyn Write, opts: &HtmlOptions) -> Result<()> {
     let mask = views(opts)?;
     let mut frames = vec![asset!("reader")];
