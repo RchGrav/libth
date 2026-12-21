@@ -120,15 +120,25 @@ impl PtyChild {
         // SAFETY: WNOHANG waitpid does not block.
         let r = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
         if r == self.pid {
-            if libc::WIFEXITED(status) {
-                Some(libc::WEXITSTATUS(status))
-            } else if libc::WIFSIGNALED(status) {
-                Some(128 + libc::WTERMSIG(status))
-            } else {
-                Some(1)
-            }
+            Some(decode_status(status))
         } else {
             None
+        }
+    }
+
+    /// Block until the child exits (retrying on `EINTR`) and return its exit code
+    /// (`128 + sig` when terminated by a signal).
+    pub fn wait_exit(&self) -> i32 {
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: waitpid on owned child pid.
+            let r = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            if r == self.pid {
+                return decode_status(status);
+            }
+            if r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return 0;
+            }
         }
     }
 
@@ -165,6 +175,16 @@ impl PtyChild {
                 Err(err)
             }
         }
+    }
+}
+
+fn decode_status(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
     }
 }
 

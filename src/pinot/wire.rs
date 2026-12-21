@@ -21,6 +21,7 @@ pub mod tag {
     pub const DN_DICT: u8 = 0x03;
     pub const DN_HISTORY: u8 = 0x04;
     pub const DN_EVENT: u8 = 0x05;
+    pub const DN_SPOOL_CHUNK: u8 = 0x06;
 
     pub const UP_TEXT: u8 = 0x20;
     pub const UP_KEY: u8 = 0x21;
@@ -34,6 +35,8 @@ pub mod tag {
     pub const CTRL_HISTORY: u8 = 0x44;
     pub const CTRL_LIVE: u8 = 0x45;
     pub const CTRL_EXPORT: u8 = 0x46;
+    pub const CTRL_SPOOL_ACK: u8 = 0x47;
+    pub const CTRL_TOMBSTONE_REAP: u8 = 0x48;
 }
 
 /// Key event kinds for `UP_KEY`.
@@ -205,6 +208,9 @@ pub enum WireFrame {
     CtrlHistory { before_row: u32, count: u16 },
     CtrlLive,
     CtrlExport(ExportFormat),
+    SpoolChunk { offset: u64, kind: u8, data: Vec<u8> },
+    CtrlSpoolAck(u64),
+    CtrlTombstoneReap(u8),
 }
 
 impl WireFrame {
@@ -219,6 +225,8 @@ impl WireFrame {
                 | Self::CtrlResize { .. }
                 | Self::CtrlFocus(_)
                 | Self::CtrlSignal(_)
+                | Self::CtrlSpoolAck(_)
+                | Self::CtrlTombstoneReap(_)
         )
     }
 
@@ -256,6 +264,15 @@ impl WireFrame {
             }
             Self::CtrlLive => push_env(&mut out, tag::CTRL_LIVE, &[]),
             Self::CtrlExport(fmt) => push_env(&mut out, tag::CTRL_EXPORT, &[*fmt as u8]),
+            Self::SpoolChunk { offset, kind, data } => {
+                let mut p = Vec::with_capacity(9 + data.len());
+                p.extend_from_slice(&offset.to_le_bytes());
+                p.push(*kind);
+                p.extend_from_slice(data);
+                push_env(&mut out, tag::DN_SPOOL_CHUNK, &p);
+            }
+            Self::CtrlSpoolAck(off) => push_env(&mut out, tag::CTRL_SPOOL_ACK, &off.to_le_bytes()),
+            Self::CtrlTombstoneReap(r) => push_env(&mut out, tag::CTRL_TOMBSTONE_REAP, &[*r]),
         }
         out
     }
@@ -319,6 +336,15 @@ impl WireFrame {
                 };
                 Self::CtrlExport(fmt)
             }
+            tag::DN_SPOOL_CHUNK if p.len() >= 9 => Self::SpoolChunk {
+                offset: u64::from_le_bytes(p[0..8].try_into().unwrap()),
+                kind: p[8],
+                data: p[9..].to_vec(),
+            },
+            tag::CTRL_SPOOL_ACK if p.len() == 8 => {
+                Self::CtrlSpoolAck(u64::from_le_bytes(p.try_into().unwrap()))
+            }
+            tag::CTRL_TOMBSTONE_REAP if p.len() == 1 => Self::CtrlTombstoneReap(p[0]),
             _ => return Err(Error::Corrupt),
         };
         Ok(Some((frame, end)))

@@ -31,6 +31,10 @@ pub mod holder;
 mod holder_loop;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod pty_unix;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spool;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+mod stdio_cord;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod web_http;
 #[cfg(all(unix, not(target_arch = "wasm32")))]

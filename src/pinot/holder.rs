@@ -25,6 +25,8 @@ use std::time::Instant;
 pub struct HolderReady {
     pub web_addr: Option<SocketAddr>,
     pub web_keys: Option<WebKeys>,
+    pub socket_ready: bool,
+    pub child_pid: i32,
 }
 
 /// Holder configuration.
@@ -38,6 +40,10 @@ pub struct HolderConfig {
     pub web_bind: Option<String>,
     pub ready_notify: Option<Sender<HolderReady>>,
     pub codec: Codec,
+    pub stdio_cord: bool,
+    pub spool_dir: Option<PathBuf>,
+    pub orphan_ttl_ms: Option<u64>,
+    pub wake_fd: Option<i32>,
 }
 
 impl Default for HolderConfig {
@@ -51,6 +57,10 @@ impl Default for HolderConfig {
             web_bind: None,
             ready_notify: None,
             codec: Codec::Zstd,
+            stdio_cord: false,
+            spool_dir: None,
+            orphan_ttl_ms: None,
+            wake_fd: None,
         }
     }
 }
@@ -188,11 +198,14 @@ impl<H: HolderHooks> HolderCore<H> {
                 out.live = true;
             }
             WireFrame::CtrlExport(fmt) => out.export = Some(fmt),
+            WireFrame::CtrlSpoolAck(off) => out.spool_ack = Some(off),
+            WireFrame::CtrlTombstoneReap(r) => out.tombstone_reap = Some(r),
             WireFrame::Welcome(_)
             | WireFrame::Frame(_)
             | WireFrame::Dict(_)
             | WireFrame::History(_)
-            | WireFrame::Event(_) => {}
+            | WireFrame::Event(_)
+            | WireFrame::SpoolChunk { .. } => {}
         }
         out
     }
@@ -286,4 +299,6 @@ pub struct ClientOutcome {
     pub export: Option<ExportFormat>,
     pub local_scroll: Option<usize>,
     pub backpressure: Option<u16>,
+    pub spool_ack: Option<u64>,
+    pub tombstone_reap: Option<u8>,
 }

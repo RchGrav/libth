@@ -179,3 +179,19 @@ exit and matching saved recordings.
   - `scroll_200_lines`: PTY 6,890 B -> stored 30,480 B -> Zstd 4,014 B (1.72×)
   - `fake_damage_100beats`: PTY 11,495 B -> stored 1,128 B -> Zstd 435 B (26.43×)
   - `hybrid_composer_60b`: PTY 3,345 B -> stored 6,334 B -> Zstd 1,003 B (3.33×)
+
+### 2026-12-21 — Persistent `PNK1`/`PNSB` spool, `--stdio` cord & anti-orphan reap (`BM-30`)
+
+- Added `th::pinot::spool::SpoolDir` (`meta.bin`, monotonic `ack.offset`,
+  atomic `0600` `c_<offset:016x>_<kind>.bin` chunks for `PNK1` blocks and
+  `PNSB` scrollback) with crash/reboot recovery, `pending_since`,
+  `store_at` (controller idempotent durable sink), `ack_durable` pruning only
+  `<= confirmed_offset`, and `assemble_archive`.
+- Extended `PNSTRM01` (`src/pinot/wire.rs`):
+  - `0x06` `DN_SPOOL_CHUNK` (`offset: u64 LE | kind: u8 | data`)
+  - `0x47` `CTRL_SPOOL_ACK` (`confirmed_offset: u64 LE`, requires `ROLE_CONTROL`)
+  - `0x48` `CTRL_TOMBSTONE_REAP` (`reason: u8`, requires `ROLE_CONTROL`)
+- Extended `HolderConfig` / `holder_loop.rs` / `pinotcord record` with
+  `--stdio` (pre-handshaked `ROLE_CONTROL` stdin/stdout cord), `--spool-dir`,
+  `--orphan-ttl <ms>`, optional `wake_fd` hook wakeup, `0600` Unix listener
+  permissions before `HolderReady`, and exit-flush before socket unlink.

@@ -236,6 +236,7 @@ fn bootstrap_history_export_and_loopback_web_server() {
         web_bind: Some("127.0.0.1:0".into()),
         ready_notify: Some(tx),
         codec: Codec::Stored,
+        ..HolderConfig::default()
     };
     let handle = std::thread::spawn(move || run_holder(&cfg, ()));
     let ready = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();

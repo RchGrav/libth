@@ -406,6 +406,21 @@ impl PinotRecorder {
         }
     }
 
+    /// Number of completed (sealed) 15-second `PNK1` blocks.
+    pub fn sealed_block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Borrow a completed `PNK1` block by ordinal index.
+    pub fn sealed_block(&self, idx: usize) -> Option<&PinotBlock> {
+        self.blocks.get(idx)
+    }
+
+    /// Borrow the active in-progress `PNK1` block.
+    pub fn current_block(&self) -> &PinotBlock {
+        &self.cur_block
+    }
+
     /// Seal all recorded blocks and `ScrollbackStream` into a `PinotArchive`.
     pub fn finish(&self) -> PinotArchive {
         let mut archive = PinotArchive::new(self.b_curr.rows(), self.b_curr.cols(), self.codec);

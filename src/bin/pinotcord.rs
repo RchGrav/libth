@@ -114,6 +114,9 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
     let mut out_path: Option<PathBuf> = None;
     let mut socket_path: Option<PathBuf> = None;
     let mut web_bind: Option<String> = None;
+    let mut spool_dir: Option<PathBuf> = None;
+    let mut orphan_ttl_ms: Option<u64> = None;
+    let mut stdio_cord = false;
     let mut codec = Codec::Zstd;
     let mut i = 0;
     while i < args.len() {
@@ -129,6 +132,18 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
             "--web" if i + 1 < args.len() => {
                 web_bind = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--spool-dir" if i + 1 < args.len() => {
+                spool_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--orphan-ttl" if i + 1 < args.len() => {
+                orphan_ttl_ms = Some(args[i + 1].parse().map_err(|_| "invalid --orphan-ttl")?);
+                i += 2;
+            }
+            "--stdio" => {
+                stdio_cord = true;
+                i += 1;
             }
             "--codec" if i + 1 < args.len() => {
                 codec = match args[i + 1].as_str() {
@@ -161,6 +176,10 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
         web_bind: web_bind.clone(),
         ready_notify: web_bind.as_ref().map(|_| tx),
         codec,
+        stdio_cord,
+        spool_dir,
+        orphan_ttl_ms,
+        wake_fd: None,
     };
     if web_bind.is_some() {
         std::thread::spawn(move || {
