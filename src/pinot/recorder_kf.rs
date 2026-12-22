@@ -1,7 +1,8 @@
 //! Block rotation, archive finalization, and accessors for `PinotRecorder`.
 
 use super::archive::PinotArchive;
-use super::block::PinotBlock;
+use super::block::{flags, AnchorMeta, BeatOp, PinotBlock};
+use super::rle::encode_spatial_xor;
 use super::recorder::PinotRecorder;
 use super::layers::Screen;
 use super::mouse::MouseEvent;
@@ -30,7 +31,52 @@ impl PinotRecorder {
         self.mouse.push(ev);
     }
 
+    // Ordinarily the next anchor can be played backwards. Keep a candidate at
+    // the ninth change for intervals cut short by EOF or a keyframe. Only
+    // sealed archive records need it, never the live forward stream.
+    fn close_gap(block: &mut PinotBlock, fallback: Option<(usize, AnchorMeta)>) {
+        if let Some((i, anchor)) = fallback {
+            let r = &mut block.records[i];
+            r.ops.retain(|op| !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. }));
+            r.flags |= flags::ANCHOR;
+            r.anchor = Some(anchor);
+        }
+    }
+
+    pub(super) fn checkpoint_gap(&mut self, kf: bool, anchor: Option<&AnchorMeta>,
+        state: (u64, u32, u64, u64), delta: &[u8]) {
+        let (head, tail, undo, beat) = state;
+        if kf || anchor.is_some() {
+            let fallback = self.fallback.take();
+            let beyond_lookahead = fallback.as_ref().is_some_and(|(i, _)| {
+                let block = &self.cur_block;
+                let candidate = u64::from(block.block_index) * u64::from(super::BLOCK_BEATS)
+                    + u64::from(block.records[*i].beat_in_block);
+                beat > candidate + u64::from(super::ANCHOR_INTERVAL)
+            });
+            if kf || beyond_lookahead || anchor.is_some_and(|a| a.spatial_h > 0 && a.anchor_prev_spatial.is_empty()) {
+                Self::close_gap(&mut self.cur_block, fallback);
+            }
+            self.since_checkpoint = 0;
+            return;
+        }
+        self.since_checkpoint += 1;
+        if self.since_checkpoint != 9 { return; }
+        let s = &self.spatial_curr;
+        self.fallback = Some((self.cur_block.records.len(), AnchorMeta {
+            logical_line_head: head,
+            logical_tail_bytes: tail,
+            undo_arena_offset: undo,
+            spatial_w: s.term_cols,
+            spatial_h: s.h_spatial,
+            spatial_flags: s.flags,
+            diff_from_kf: encode_spatial_xor(&self.spatial_kf.grid, &s.grid, None),
+            anchor_prev_spatial: delta.to_vec(),
+        }));
+    }
+
     pub(super) fn rotate_block(&mut self, next_idx: u32) {
+        Self::close_gap(&mut self.cur_block, self.fallback.take());
         if !self.cur_block.records.is_empty() {
             let done = std::mem::replace(
                 &mut self.cur_block,
@@ -65,7 +111,9 @@ impl PinotRecorder {
         archive.total_beats = self.beat.saturating_add(1);
         archive.blocks = self.blocks.clone();
         if !self.cur_block.records.is_empty() {
-            archive.blocks.push(self.cur_block.clone());
+            let mut block = self.cur_block.clone();
+            Self::close_gap(&mut block, self.fallback.clone());
+            archive.blocks.push(block);
         }
         archive.logical = self.logical.clone();
         archive.undo = self.undo.clone();

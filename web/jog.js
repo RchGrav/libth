@@ -1,35 +1,30 @@
 // Mirror the same logarithmic curve on both sides of pause. Short flat
 // ranges make the slowest speed and normal speed reachable on touchscreens.
 function thJog(slider, readout, speedSelect, onRate) {
-    const MIN_MAG = 0.0001, MAX_MAG = 100;
-    // Each side has four decades below 1x and two above. The 1x hold
-    // spans 12% of each half of the track, centered on the quarter marks.
-    const slow = .05, normal = .44, fast = .56;
+    function snap(rate) {
+        if (!Number.isFinite(rate)) return 1;
+        if (!rate) return 0;
+        const shift = Math.min(10, Math.max(-7, Math.round(Math.log2(Math.abs(rate)))));
+        return Math.sign(rate) * 2 ** shift;
+    }
     function posToRate(v) {
-        const n = Number(v), p = Math.abs(n);
+        const n = Number(v), p = Math.min(1, Math.abs(n));
         if (!Number.isFinite(n) || p < .012) return 0;
-        const sign = Math.sign(n);
-        if (p <= slow) return sign * MIN_MAG;
-        if (p < normal) return sign * 10 ** (4 * (p - normal) / (normal - slow));
-        if (p <= fast) return sign;
-        return sign * 10 ** (2 * (Math.min(1, p) - fast) / (1 - fast));
+        const shift = p < .44 ? Math.round(7 * (p - .44) / .4)
+            : p <= .56 ? 0 : Math.round(10 * (p - .56) / .44);
+        return snap(Math.sign(n) * 2 ** shift);
     }
     function rateToPos(rate) {
-        const r = Number(rate), mag = Math.abs(r);
-        if (!Number.isFinite(r) || !r) return 0;
-        const sign = Math.sign(r);
-        if (mag <= MIN_MAG) return sign * .03;
-        if (mag === 1) return sign * .5;
-        if (mag >= MAX_MAG) return sign;
-        const log = Math.log10(mag);
-        return sign * (mag < 1 ? normal + log * (normal - slow) / 4 : fast + log * (1 - fast) / 2);
+        const r = snap(Number(rate));
+        if (!r) return 0;
+        const shift = Math.log2(Math.abs(r));
+        return Math.sign(r) * (shift < 0 ? .44 + shift * .4 / 7 : shift > 0 ? .56 + shift * .44 / 10 : .5);
     }
     function formatRate(rate) {
-        if (!Number.isFinite(rate) || Math.abs(rate) < 1e-9) return '0.00\u00d7';
-        const sign = rate > 0 ? '+' : '\u2212';
+        if (!rate) return '0.00×';
         const mag = Math.abs(rate);
-        const digits = mag >= 10 ? 1 : Math.max(2, 1 - Math.floor(Math.log10(mag)));
-        return sign + (mag < .1 ? String(Number(mag.toFixed(digits))) : mag.toFixed(digits)) + '\u00d7';
+        return (rate > 0 ? '+' : '−') + (mag < 1 ? '1/' + (1 / mag)
+            : mag.toFixed(mag >= 100 ? 0 : mag >= 10 ? 1 : 2)) + '×';
     }
     function syncSelect(rate) {
         if (!speedSelect) return;
@@ -58,8 +53,7 @@ function thJog(slider, readout, speedSelect, onRate) {
     }
     let current = 1;
     function setRate(rate, fromSlider) {
-        const r = Number.isFinite(rate) ? Math.max(-MAX_MAG, Math.min(MAX_MAG, rate)) : 1;
-        current = r === 0 ? 0 : Math.sign(r) * Math.max(MIN_MAG, Math.abs(r));
+        current = snap(rate);
         if (slider && !fromSlider) slider.value = String(rateToPos(current));
         const label = formatRate(current);
         if (readout) readout.value = label;
@@ -102,7 +96,7 @@ function thFormatTimePair(cur, tot, rate = 1) {
         return base + '.' + String(Math.min(99, Math.floor((s - Math.floor(s + 1e-6)) * 100 + 0.5))).padStart(2, '0');
     };
     const hours = tot >= 3600 || cur >= 3600;
-    // At 0.0001x the usual hundredths would stand still for 100 seconds.
+    // Show fractional time at the slowest step.
     if (rate && Math.abs(rate) < .01) {
         const us = Math.round(cur * 1e6);
         return fmt(Math.floor(us / 1e6), hours, false) + '.' + String(us % 1e6).padStart(6, '0');
@@ -114,3 +108,18 @@ if (typeof module !== 'undefined') {
     thJog.formatTimePair = thFormatTimePair;
     module.exports = thJog;
 }
+
+// Convert absolute browser timestamps once. Carry units of 1/128 ns
+// through pauses and speed changes without rounding individual ticks.
+thJog.clock = function() {
+    let units = 0n, shown = -1;
+    return (at, duration, rate, previousMs, nowMs) => {
+        if (at !== shown) units = BigInt(Math.round(at * 1e9)) << 7n;
+        const ns = BigInt(Math.round(nowMs * 1e6) - Math.round(previousMs * 1e6));
+        const step = ns << BigInt(7 + Math.log2(Math.abs(rate)));
+        units += rate < 0 ? -step : step;
+        const position = Math.max(0, Math.min(duration, Number(units) / 128e9));
+        shown = position === 0 || position === duration ? -1 : position;
+        return position;
+    };
+};

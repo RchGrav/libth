@@ -16,17 +16,24 @@ body[data-th-standalone]>[data-th-recording]{height:100vh;height:100dvh}
         <button type="button" data-playback disabled>Play</button>
         <output data-time>0:00 / 0:00</output>
         <label data-speed><select aria-label="Playback speed" title="Playback speed" disabled>
-            <option value="0.0001">0.0001×</option>
-            <option value="0.001">0.001×</option>
-            <option value="0.01">0.01×</option>
-            <option value="0.1">0.1×</option>
-            <option value="0.25">0.25×</option>
-            <option value="0.5">0.5×</option>
+            <option value="0.0078125">1/128×</option>
+            <option value="0.015625">1/64×</option>
+            <option value="0.03125">1/32×</option>
+            <option value="0.0625">1/16×</option>
+            <option value="0.125">1/8×</option>
+            <option value="0.25">1/4×</option>
+            <option value="0.5">1/2×</option>
             <option value="1" selected>1×</option>
             <option value="2">2×</option>
             <option value="4">4×</option>
             <option value="8">8×</option>
             <option value="16">16×</option>
+            <option value="32">32×</option>
+            <option value="64">64×</option>
+            <option value="128">128×</option>
+            <option value="256">256×</option>
+            <option value="512">512×</option>
+            <option value="1024">1024×</option>
         </select></label>
         <button type="button" data-find title="Search the recording (f). Right-click a region to filter its history.">Find</button>
         <label data-display title="Choose display"><select data-view aria-label="Display"></select></label>
@@ -86,7 +93,7 @@ body[data-th-standalone]>[data-th-recording]{height:100vh;height:100dvh}
         <div data-th-jog>
             <header>Jog <output data-jog-speed>+1.00×</output></header>
             <input type="range" data-jog aria-label="Playback jog speed" min="-1" max="1" value="0.5" step="any" disabled>
-            <div aria-hidden="true"><span>−100×</span><span>−1×</span><span>0</span><span>+1×</span><span>+100×</span></div>
+            <div aria-hidden="true"><span>−1024×</span><span>−1×</span><span>0</span><span>+1×</span><span>+1024×</span></div>
         </div>
     </div>
 </nav>

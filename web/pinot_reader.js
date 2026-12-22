@@ -10,6 +10,7 @@ const thPinotRecording = inflate => {
         wrapLine, logicalCursorPos,
     } = C;
 
+    const playback = globalThis.thPinotStep || require('./pinot_step.js');
     const MAX_SPATIAL_HISTORY = 4096;
 
     class PinotRecording {
@@ -25,6 +26,7 @@ const thPinotRecording = inflate => {
                 this.arch = parseArchive(bytesOrOpts, inflate);
                 this.endNs = this.arch.totalBeats * BEAT_NS;
             }
+            this.byBlock = new Map(this.arch.blocks.map(b => [b.index, b]));
             this.wPlay = this.arch.cols;
             this.hPlay = this.arch.rows;
             this.scrollUp = 0;
@@ -45,6 +47,7 @@ const thPinotRecording = inflate => {
 
         static createLive(rows = 24, cols = 80) { return new PinotRecording({ live: true, rows, cols }); }
         resetPicture() {
+            this.wrapIndex = this.wholeBeat = null;
             this.lineOv = new Map(); this.wrapCache = new Map();
             this.logicalHead = 0; this.tailBytes = 0; this.mouseMode = 0; this.spH = 0; this.spFl = 0;
             this.grid = newGrid(0, this.arch.cols);
@@ -67,6 +70,7 @@ const thPinotRecording = inflate => {
         }
 
         unwindUndo(minOff) {
+            this.wrapIndex = null;
             this.lineOv.clear();
             const entries = decodeUndoEntries(this.arch.undoRaw, minOff);
             for (let i = entries.length - 1; i >= 0; i--) {
@@ -107,6 +111,7 @@ const thPinotRecording = inflate => {
             this.compose();
         }
         ingestHistory(hBytes) {
+            this.wrapIndex = null;
             const sl = decodeHistorySlice(hBytes);
             if (sl.osc8.length > this.arch.logical.osc8.length) this.arch.logical.osc8 = sl.osc8;
             for (let i = 0; i < sl.lines.length; i++) {
@@ -138,7 +143,23 @@ const thPinotRecording = inflate => {
             }
         }
 
+        applyCursorDelta(delta) {
+            if (!delta) return;
+            const c = this.cursor;
+            const tag = ((c.domain << 7) | c.flags) ^ Math.floor(delta / 4294967296);
+            const pos = ((c.domain ? (c.row << 16) | c.col : c.byteOffset) ^ delta) >>> 0;
+            this.cursor = tag & 128
+                ? {domain: 1, flags: tag & 127, row: pos >>> 16, col: pos & 65535}
+                : {domain: 0, flags: tag & 127, byteOffset: pos};
+        }
+
         applyRec(rec, absBeat) {
+            if (rec.kf) this.wrapIndex = null;
+            for (const op of rec.ops) {
+                if ([1,2,3,4,7].includes(op.op)) this.changedLine = Math.min(this.changedLine ?? Infinity,
+                    op.lineId ?? op.newCount ?? Math.max(0, this.logicalHead - 1));
+            }
+            this.applyCursorDelta(rec.cursorDelta);
             this.mouseMode = rec.kf?.mm ?? rec.mouseMode ?? this.mouseMode;
             if (rec.glyphs) {
                 this.glyphs = ['', ...ASCII, ...rec.glyphs.entries];
@@ -262,6 +283,8 @@ const thPinotRecording = inflate => {
         }
 
         seekBeat(target) {
+            if (playback.step(this, target, this.stepLimit ?? 16)) return;
+            this.wholeBeat = target;
             const blocks = this.arch.blocks;
             if (!blocks.length) { this.compose(); return; }
             const tBlk = Math.floor(target / BLOCK_BEATS), tIn = target % BLOCK_BEATS;
@@ -294,6 +317,7 @@ const thPinotRecording = inflate => {
             if (aIdx >= 0) {
                 for (let i = 0; i <= aIdx; i++) {
                     const rec = refs[i][1];
+                    this.applyCursorDelta(rec.cursorDelta);
                     this.mouseMode = rec.mouseMode ?? this.mouseMode;
                     for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
                     for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
@@ -310,31 +334,22 @@ const thPinotRecording = inflate => {
         }
 
         compose() {
+            this.paintScroll = this.scrollUp;
             // Keep the requested viewport separate so seeking to pure console
             // restores reflow. Scale the entire grid, including the last column.
             const w = this.width(), h = (this.spFl & 1) ? this.grid.rows : this.hPlay, cells = w * h;
-            const scr = Array.from({length: LAYERS}, () => new Uint32Array(cells));
+            const scr = (this.spFl & 1 && this.grid.flat) || Array.from({length: LAYERS}, () => new Uint32Array(cells));
             const alt = (this.spFl & 1) !== 0, pinned = (this.spFl & 2) !== 0;
             const cFlags = this.cursor.flags !== undefined ? this.cursor.flags : 1;
             if (alt) {
-                this.blitSpatial(scr, 0, h, w);
+                if (!this.grid.flat) { this.blitSpatial(scr, 0, h, w); this.grid.flat = scr; }
                 const cr = Math.min(Math.max(0, h - 1), this.cursor.row || 0);
                 const cc = Math.min(Math.max(0, w - 1), this.cursor.col || 0);
                 this.f = { rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, this.spH), mouseMode: this.mouseMode };
                 return this.f;
             }
             const hLog = Math.max(0, h - this.spH);
-            const allWrapped = [];
-            let tailLine = null, tailWrapCount = 0;
-            for (let id = 0; id < this.logicalHead; id++) {
-                const l = this.getLine(id);
-                if (!l || l.truncated) continue;
-                const clamp = id === this.logicalHead - 1 ? this.tailBytes : undefined;
-                const rows = this.wrapCached(id, l, w, clamp);
-                for (const wr of rows) allWrapped.push(wr);
-                tailLine = l;
-                tailWrapCount = rows.length;
-            }
+            const {allWrapped, tailLine, tailWrapCount} = playback.wrapped(this, w);
             const rWrapped = allWrapped.length;
             const endIdx = Math.max(0, rWrapped - this.scrollUp);
             const startIdx = Math.max(0, endIdx - hLog);
@@ -419,12 +434,13 @@ const thPinotRecording = inflate => {
 
         seekSubbeat(beat, sub) {
             const s = sub & 63;
-            const block = this.arch.blocks.find(b => b.index === Math.floor(beat / BLOCK_BEATS));
+            const block = this.byBlock.get(Math.floor(beat / BLOCK_BEATS));
             const rec = block?.map.get(beat % BLOCK_BEATS);
             const count = rec?.ops.reduce((n, op) => n + (op.pictures?.length || 0), 0) || 0;
             let index = Math.floor(s * (count + 1) / 64);
             if (index >= count || s === 63) return this.seekBeat(beat);
             this.seekBeat(beat ? beat - 1 : 0);
+            this.wholeBeat = null;
             if (!beat) {
                 const resize = rec.ops.find(op => op.op === 0x10);
                 const old = resize?.prevUndo && decodeUndoEntries(this.arch.undoRaw, resize.prevUndo)[0];
@@ -447,7 +463,10 @@ const thPinotRecording = inflate => {
 
         show(seconds) {
             const tick = Math.max(0, Math.floor(seconds * 1024));
-            this.seekSubbeat(Math.floor(tick / 64), tick % 64);
+            const beat = Math.floor(tick / 64);
+            this.stepLimit = this.playRate >= 128 ? 0 : 16;
+            if (this.playRate >= 8) this.seekBeat(beat);
+            else this.seekSubbeat(beat, tick % 64);
         }
         width() { return this.spH ? this.grid.cols : this.wPlay; }
     }

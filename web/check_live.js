@@ -404,7 +404,7 @@ function makeAppendBeatBytes(lineText) {
     assert(snap.sessionGen >= 4);
 
     // Search worker (sessionGen, queryGen) cancellation test.
-    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_codec', 'pinot_reader', 'history', 'search_worker']
+    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_codec', 'pinot_step', 'pinot_reader', 'history', 'search_worker']
         .map(n => fs.readFileSync(__dirname + '/' + n + '.js', 'utf8')).join('\n');
     const swSelf = {}, posted = [];
     let swChan;

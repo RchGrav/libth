@@ -77,6 +77,7 @@ impl<'a> LiveCursor<'a> {
     }
 
     fn apply_record(&mut self, rec: &BeatRecord, defer_spatial_xor: bool) -> Result<()> {
+        self.spatial.cursor.apply_delta(rec.cursor_delta);
         if let Some(m) = rec.mouse_mode {
             self.mouse_mode = m;
         }
@@ -212,6 +213,7 @@ impl<'a> LiveCursor<'a> {
         ops.push(BeatOp::Cursor(self.spatial.cursor));
         let kf = BeatRecord {
             beat_in_block: 0,
+            cursor_delta: 0,
             flags: flags::KEYFRAME,
             mouse_mode: Some(self.mouse_mode),
             keyframe: Some(KeyframeHeader {

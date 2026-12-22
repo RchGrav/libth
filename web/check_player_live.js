@@ -135,7 +135,7 @@ function bootPlayer(resizeOwner) {
         window: Object.assign(makeEl('window'), { devicePixelRatio: 1 }),
         ResizeObserver: class { constructor(cb) { resizeObsCb = cb; } observe() {} },
         thLens: () => ({ scale: 1, set() {} }),
-        thJog: () => ({ setRate() {}, rate: () => 1, setDisabled() {}, drive() {} }),
+        thJog: Object.assign(() => ({ setRate() {}, rate: () => 1, setDisabled() {}, drive() {} }), { clock: require('./jog.js').clock }),
         thColors: () => () => '#fff',
         thFonts: 'monospace',
         thShapes: () => () => {},
@@ -156,7 +156,7 @@ function bootPlayer(resizeOwner) {
     // Exported HTML runs inside a private globalThis, with no Node require.
     sandbox.globalThis = {};
     vm.createContext(sandbox);
-    for (const f of ['pinot_codec.js', 'pinot_wire.js', 'pinot_reader.js', 'live.js', 'player_crt.js', 'player.js']) {
+    for (const f of ['pinot_codec.js', 'pinot_wire.js', 'pinot_step.js', 'pinot_reader.js', 'live.js', 'player_crt.js', 'player.js']) {
         vm.runInContext(fs.readFileSync(__dirname + '/' + f, 'utf8'), sandbox, { filename: f });
     }
     const deliver = (bytes) => {

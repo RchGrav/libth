@@ -32,6 +32,26 @@ impl Default for CursorState {
 }
 
 impl CursorState {
+    /// Low 32 bits hold a logical byte offset or row:column (16 bits each).
+    /// The high byte is the same domain and flags as the keyframe cursor.
+    pub fn packed(self) -> u64 {
+        let value = match self {
+            Self::Logical { byte_offset, .. } => u64::from(byte_offset),
+            Self::Spatial { row, col, .. } => (1 << 39) | (u64::from(row) << 16) | u64::from(col),
+        };
+        value | (u64::from(self.flags() & 0x7f) << 32)
+    }
+
+    pub fn apply_delta(&mut self, delta: u64) {
+        let value = self.packed() ^ delta;
+        let flags = ((value >> 32) & 0x7f) as u8;
+        *self = if value & (1 << 39) == 0 {
+            Self::Logical { byte_offset: value as u32, flags }
+        } else {
+            Self::Spatial { row: (value >> 16) as u16, col: value as u16, flags }
+        };
+    }
+
     #[inline]
     pub const fn flags(self) -> u8 {
         match self {

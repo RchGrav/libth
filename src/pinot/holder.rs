@@ -275,6 +275,7 @@ impl<H: HolderHooks> HolderCore<H> {
         ops.push(BeatOp::Cursor(spatial.cursor));
         let rec = BeatRecord {
             beat_in_block: 0,
+            cursor_delta: 0,
             flags: flags::KEYFRAME,
             mouse_mode: Some(mouse_mode),
             keyframe: Some(KeyframeHeader {

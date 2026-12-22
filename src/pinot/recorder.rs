@@ -48,6 +48,8 @@ pub struct PinotRecorder {
     subbeats_used: bool,
     cum_anchor_diff_bytes: usize,
     anchor_due: bool,
+    pub(super) since_checkpoint: u8,
+    pub(super) fallback: Option<(usize, AnchorMeta)>,
 }
 
 impl PinotRecorder {
@@ -64,7 +66,7 @@ impl PinotRecorder {
             pending_spatial_resize: None, pending_picture_ops: Vec::new(), pending_subbeats: Vec::new(),
             pending_resize_barrier: false, pending_alt_barrier: false,
             last_mouse_mode: 0, logical_gen: 0, undo_gen: 0, initial_rows: rows, initial_cols: cols, codec,
-            blocks: Vec::new(), cur_block: PinotBlock::new(0, cols, 0, 0), committed_any: false, anchor_due: false, subbeats_used: false, cum_anchor_diff_bytes: 0,
+            blocks: Vec::new(), cur_block: PinotBlock::new(0, cols, 0, 0), committed_any: false, anchor_due: false, since_checkpoint: 0, fallback: None, subbeats_used: false, cum_anchor_diff_bytes: 0,
         }
     }
 
@@ -301,7 +303,7 @@ impl PinotRecorder {
         }
 
         let force_kf = !self.committed_any || self.pending_resize_barrier || self.pending_alt_barrier;
-        let is_anchor_beat = self.anchor_due
+        let is_anchor_beat = self.anchor_due || self.since_checkpoint >= 15
             || (beat > 0 && beat.is_multiple_of(u64::from(ANCHOR_INTERVAL)));
         let pending_resize = self.pending_spatial_resize.take();
         let spatial_changed = pending_resize.is_some();
@@ -334,7 +336,6 @@ impl PinotRecorder {
             && (self.committed_any || self.spatial_curr.h_spatial == 0 || self.spatial_curr.grid.layers.iter().all(|l| l.planes.is_empty()))
         {
             self.anchor_due = is_anchor_beat;
-            self.spatial_prev.cursor.set_flags(self.spatial_curr.cursor.flags());
             self.changed_cells = None;
             return None;
         }
@@ -427,6 +428,8 @@ impl PinotRecorder {
         }
 
         let is_kf = keyframe.is_some();
+        if block_idx != self.cur_block.block_index { self.rotate_block(block_idx); }
+        self.checkpoint_gap(is_kf, anchor.as_ref(), (cur_len, tail_bytes, undo_watermark, beat), &spatial_delta);
         let mut picture_ops = picture_ops;
         if let Some(undo_off) = resize_undo_off {
             for mut op in picture_ops.drain(..) {
@@ -447,7 +450,7 @@ impl PinotRecorder {
                 ops.push(BeatOp::SpatialXor(spatial_delta));
             }
         }
-        if is_kf || cursor_moved {
+        if is_kf {
             ops.push(BeatOp::Cursor(self.spatial_curr.cursor));
         }
         ops.extend(picture_ops);
@@ -460,6 +463,9 @@ impl PinotRecorder {
 
         let rec = BeatRecord {
             beat_in_block,
+            cursor_delta: if is_kf { 0 } else {
+                self.spatial_prev.cursor.packed() ^ self.spatial_curr.cursor.packed()
+            },
             flags: rec_flags,
             mouse_mode: (force_kf || mouse_mode_changed).then_some(self.mouse_mode),
             keyframe,
@@ -469,9 +475,6 @@ impl PinotRecorder {
             ops,
         };
 
-        if block_idx != self.cur_block.block_index {
-            self.rotate_block(block_idx);
-        }
         self.anchor_due = false;
         self.cur_block.push(rec.archived_copy());
         self.spatial_prev.copy_from(&self.spatial_curr);

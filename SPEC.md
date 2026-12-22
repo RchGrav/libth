@@ -428,3 +428,30 @@ Alternating A and B at cell offset 10,613 and returning home 20,000 times
 took 11.30 to 2.83 microseconds per pass. The two complete archives
 matched byte for byte at 267,416 bytes. These timings include VT input
 and beat commitment, excluding final serialization and screen rendering.
+
+### Pinot archive v4 — reversible cursor and bidirectional playback
+
+Writers emit PINOT002 version 4. Readers accept versions 2, 3 and 4.
+Keyframes retain the absolute 0x12 cursor. For other beats, flag 0x40
+places a varint after the optional mouse mode. Its value is the XOR of
+the previous and current packed cursors. Bit 39 selects spatial, bits
+32–38 hold flags, and the low 32 bits hold the logical byte offset or
+(row << 16) | col. Zero is implicit. Applying the same XOR again restores
+the prior cursor without a stack. Live peers must understand this header.
+
+The 18 rates in each direction use shifts −7 through +10. PlaybackClock
+retains fractions of a 1/1024-second tick across rate changes and pauses.
+Nearby whole beats reuse the decoded picture where reversible. Discontinuities
+and hyper-scrub use the sparse block index and checkpoints. To cover the
+end of a recording or an unavailable reverse anchor, a recorder may keep
+the ninth change as a direct anchor when sealing. It discards this candidate
+if the next regular anchor is usable. The two checkpoint loads are counted
+separately from the budget of eight picture changes. Metadata restoration
+and undo processing are additional work.
+
+WSL2 release probe on the 180×60 Stored box-drawing fixture above measured
+268,578 bytes with v4 versus 267,416 with v3. Of 20,000 alternating edits
+each produced one change, averaging 2.91 microseconds per edit. Across
+1,000 backward steps from beat 23,000, adjacent playback took 74 microseconds
+total and forced checkpoint seeks took 22.35 milliseconds. Both produced
+the same sampled cell sum. These timings exclude composition and rendering.

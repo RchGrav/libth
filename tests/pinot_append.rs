@@ -116,10 +116,10 @@ fn tail_then_batch_replays_without_future_suffix_or_extra_undo() {
             BeatOp::LogicalAdvance {
                 count: 2,
                 open_tail_bytes: None
-            },
-            BeatOp::Cursor(_)
+            }
         ]
     ));
+    assert_eq!(batch.cursor_delta, 5);
     let mut p = PinotPlayer::from_archive(a);
     p.seek_beat(1).unwrap();
     assert_eq!(

@@ -1,4 +1,4 @@
-// Verifies web/jog.js bidirectional exponential jog math (-100x..100x) and control sync.
+// Verifies web/jog.js bidirectional exponential jog math (-1024x..1024x) and control sync.
 'use strict';
 const assert = require('assert');
 const thJog = require('./jog.js');
@@ -44,38 +44,39 @@ assert.strictEqual(jog.posToRate(0), 0);
 let previous = 0;
 for (let i = 1; i <= 10000; i++) {
     const p = i / 10000, rate = jog.posToRate(p);
-    assert(rate >= previous && rate <= 100);
-    assert(rate === 0 || rate >= 0.0001);
+    assert(rate >= previous && rate <= 1024);
+    assert(rate === 0 || rate >= 1/128 && Number.isInteger(Math.log2(rate)));
     assert.equal(jog.posToRate(-p), -rate);
     previous = rate;
 }
 for (const sign of [-1, 1]) {
-    for (const mag of [.0001, .00013, .001, .01, .1, .25, .5, .99, 1, 1.01, 2, 16, 99, 100]) {
+    for (let shift = -7; shift <= 10; shift++) {
+        const mag = 2 ** shift;
         const rate = mag * sign;
         assert(Math.abs(jog.posToRate(jog.rateToPos(rate)) / rate - 1) < 1e-9);
     }
     assert.strictEqual(jog.posToRate(sign * .005), 0);
-    for (const p of [.02, .03, .05]) assert.strictEqual(jog.posToRate(sign * p), sign * .0001);
+    for (const p of [.02, .03, .05]) assert.strictEqual(jog.posToRate(sign * p), sign * 1/128);
     for (const p of [.44, .45, .5, .55, .56]) assert.strictEqual(jog.posToRate(sign * p), sign);
 }
-// Equal travel multiplies speed by ten within each logarithmic ramp.
-for (const [p, expected] of [[.1475,.001], [.245,.01], [.3425,.1], [.78,10]]) {
-    assert(Math.abs(jog.posToRate(p) / expected - 1) < 1e-12);
+// Every position on the two ramps snaps to a permitted magnitude.
+for (const [p, expected] of [[.04,1/128], [.44,1], [.78,32], [1,1024]]) {
+    assert.strictEqual(jog.posToRate(p), expected);
 }
-jog.drive(-.0001);
-assert.strictEqual(readout.value, '−0.0001×');
+jog.drive(-1/128);
+assert.strictEqual(readout.value, '−1/128×');
 assert.strictEqual(slider['aria-valuetext'], readout.value);
-assert.strictEqual(Number(select.value), -.0001);
-assert.deepStrictEqual(events.at(-1), [-.0001, true]);
-assert.strictEqual(jog.setRate(.00001), .0001);
-assert.strictEqual(jog.setRate(-105), -100);
+assert.strictEqual(Number(select.value), -1/128);
+assert.deepStrictEqual(events.at(-1), [-1/128, true]);
+assert.strictEqual(jog.setRate(.00001), 1/128);
+assert.strictEqual(jog.setRate(-105), -128);
 
 // Slider movement updates rate, signed readout, and custom <select> option
 slider.value = '.03';
 slider.oninput();
-assert.strictEqual(jog.rate(), .0001);
-assert.strictEqual(readout.value, '+0.0001×');
-assert.strictEqual(Number(select.value), .0001);
+assert.strictEqual(jog.rate(), 1/128);
+assert.strictEqual(readout.value, '+1/128×');
+assert.strictEqual(Number(select.value), 1/128);
 assert.strictEqual(events[events.length - 1][1], true);
 
 // Reverse slider movement updates negative signed readout
@@ -104,7 +105,12 @@ assert.strictEqual(thJog.formatTimePair(848, 1530), '14:08 / 25:30');
 assert.strictEqual(thJog.formatTimePair(4448, 7530), '1:14:08 / 2:05:30');
 assert.strictEqual(thJog.formatTimePair(0, 0), '0:00 / 0:00');
 
-assert.strictEqual(thJog.formatTimePair(4.250001, 18.5, .0001), '0:04.250001');
-assert.strictEqual(thJog.formatTimePair(59.9999999, 61, -.0001), '1:00.000000');
+assert.strictEqual(thJog.formatTimePair(4.250001, 18.5, 1/128), '0:04.250001');
+assert.strictEqual(thJog.formatTimePair(59.9999999, 61, -1/128), '1:00.000000');
 assert.strictEqual(thJog.formatTimePair(3600.5, 3700, -.001), '1:00:00.500000');
+const advance = thJog.clock();
+let at = 1;
+for (let i = 0; i < 128; i++) at = advance(at, 2, 1/128, i/1e6, (i+1)/1e6);
+assert.strictEqual(at, 1.000000001);
+assert.strictEqual(advance(at, 2, -1/128, 0, 128/1e6), 1);
 console.log('check_jog: PASS');

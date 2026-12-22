@@ -4,6 +4,8 @@
 pub mod archive;
 mod beat_op;
 pub mod block;
+pub mod clock;
+mod player_step;
 pub mod color;
 pub mod compose;
 pub mod export;
@@ -138,6 +140,7 @@ impl Tick {
     }
 
     #[inline]
+    /// Scale a cumulative offset from a fixed origin. For rate changes use PlaybackClock.
     pub fn advance_by(self, speed: Speed, base_ticks: u64) -> Self {
         let s = speed.shift();
         let delta = if s >= 0 {

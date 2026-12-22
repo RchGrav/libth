@@ -9,7 +9,7 @@ use super::glyphs::GlyphTable;
 use super::layers::{Screen, SpatialState};
 use super::logical::{LineRecord, LogicalArena};
 use super::undo::UndoEntry;
-use super::{bitmap_next_set, bitmap_prev_set, ExecRegime, Speed, Tick, ANCHOR_INTERVAL, BLOCK_BEATS};
+use super::{bitmap_next_set, bitmap_prev_set, Speed, Tick, ANCHOR_INTERVAL, BLOCK_BEATS};
 use crate::{Error, Result};
 use std::collections::HashMap;
 
@@ -34,11 +34,9 @@ pub struct PinotPlayer {
     pub logical_head: u64,
     pub logical_tail_bytes: u32,
     pub spatial: SpatialState,
-    // The archive stores cursor destinations. Retain their predecessors
-    // between checkpoints for direct reversal without changing the wire.
-    cursor_undo: Vec<(u16, super::layers::CursorState)>,
     pub glyphs: GlyphTable,
     pub pos: Tick,
+    pub(super) at_beat: bool,
     pub speed: Speed,
     pub mouse_mode: u8,
     pub scroll_up: usize,
@@ -53,13 +51,13 @@ impl PinotPlayer {
         Self {
             archive,
             planes: Default::default(),
-            cursor_undo: Vec::new(),
             line_overlay: HashMap::new(),
             logical_head: 0,
             logical_tail_bytes: 0,
             spatial: SpatialState::new(rows, cols),
             glyphs: GlyphTable::new(),
             pos: Tick::from_beat(0),
+            at_beat: false,
             speed: Speed::ONE,
             mouse_mode: 0,
             scroll_up: 0,
@@ -114,18 +112,10 @@ impl PinotPlayer {
         Ok(())
     }
 
-    fn remember_cursor(&mut self, rec: &BeatRecord) {
-        if rec.is_keyframe() || rec.is_anchor() {
-            self.cursor_undo.clear();
-        } else if rec.ops.iter().any(|op| matches!(op, BeatOp::Cursor(_))) {
-            if self.cursor_undo.len() >= usize::from(BLOCK_BEATS) { self.cursor_undo.clear(); }
-            self.cursor_undo.push((rec.beat_in_block, self.spatial.cursor));
-        }
-    }
-
     /// Apply one beat record forward across both arenas.
     pub fn apply_forward(&mut self, rec: &BeatRecord) -> Result<()> {
-        self.remember_cursor(rec);
+        self.at_beat = false;
+        self.spatial.cursor.apply_delta(rec.cursor_delta);
         if let Some(m) = rec.mouse_mode {
             self.mouse_mode = m;
         }
@@ -175,6 +165,7 @@ impl PinotPlayer {
 
     /// Reverse one non-keyframe beat record in `O(1)` using XOR self-inverse + `UNDO_ARENA`.
     pub fn apply_backward(&mut self, rec: &BeatRecord) -> Result<()> {
+        self.at_beat = false;
         if rec.is_anchor() {
             return Err(Error::InvalidArg);
         }
@@ -192,13 +183,11 @@ impl PinotPlayer {
             return self.seek_beat(beat.checked_sub(1).ok_or(Error::Corrupt)?);
         }
         self.undo_picture(rec)?;
-        if self.cursor_undo.last().is_some_and(|(beat, _)| *beat == rec.beat_in_block) {
-            self.spatial.cursor = self.cursor_undo.pop().unwrap().1;
-        }
+        self.spatial.cursor.apply_delta(rec.cursor_delta);
         Ok(())
     }
 
-    fn undo_picture(&mut self, rec: &BeatRecord) -> Result<()> {
+    pub(super) fn undo_picture(&mut self, rec: &BeatRecord) -> Result<()> {
         for op in rec.ops.iter().rev() {
             self.apply_op_backward(op)?;
         }
@@ -207,7 +196,6 @@ impl PinotPlayer {
 
     fn seek_before_first(&mut self, beat: u64) {
         self.pos = Tick::from_beat(beat);
-        self.cursor_undo.clear();
         self.logical_head = 0;
         self.logical_tail_bytes = 0;
         self.line_overlay.clear();
@@ -220,6 +208,13 @@ impl PinotPlayer {
 
     /// Reconstruct `target_beat` via `O(log blocks)` `PNIX` + bitmap jump (`<= 10` ops, `<= 2` blocks).
     pub fn seek_beat(&mut self, target_beat: u64) -> Result<()> {
+        self.at_beat = false;
+        self.seek_checkpoint(target_beat)?;
+        self.at_beat = true;
+        Ok(())
+    }
+
+    fn seek_checkpoint(&mut self, target_beat: u64) -> Result<()> {
         let target_blk_idx = (target_beat / u64::from(BLOCK_BEATS)) as u32;
         let target_in = (target_beat % u64::from(BLOCK_BEATS)) as u16;
         let Some(tpos) = self.archive.find_block_pos(target_blk_idx).or_else(|| {
@@ -261,7 +256,7 @@ impl PinotPlayer {
 
     // Temporarily split record storage from mutable playback state. Replay
     // still reads the logical and undo arenas. Restore blocks even on Err.
-    fn with_blocks<T>(&mut self, f: impl FnOnce(&mut Self, &[PinotBlock]) -> T) -> T {
+    pub(super) fn with_blocks<T>(&mut self, f: impl FnOnce(&mut Self, &[PinotBlock]) -> T) -> T {
         let blocks = std::mem::take(&mut self.archive.blocks);
         let result = f(self, &blocks);
         self.archive.blocks = blocks;
@@ -369,7 +364,7 @@ impl PinotPlayer {
                 let abs = base + u64::from(rec.beat_in_block);
                 if abs <= kf_beat || abs > glyph_beat { continue; }
                 if idx <= state_pos && abs <= state_beat {
-                    self.remember_cursor(rec);
+                    self.spatial.cursor.apply_delta(rec.cursor_delta);
                     self.mouse_mode = rec.mouse_mode.unwrap_or(self.mouse_mode);
                     for op in &rec.ops {
                         if let BeatOp::Cursor(c) = op { self.spatial.cursor = *c; }
@@ -393,33 +388,6 @@ impl PinotPlayer {
             self.planes.apply(&mut self.spatial.grid, &an.diff_from_kf)?;
         }
         Ok(())
-    }
-
-    pub fn step_to(&mut self, target: Tick) -> Result<()> {
-        match self.speed.regime() {
-            ExecRegime::BitmapJump => self.seek_beat(target.beat()),
-            ExecRegime::CoalescedDelta | ExecRegime::SequentialBeat => {
-                if target.beat() > self.pos.beat() {
-                    self.with_blocks(|player, blocks| -> Result<()> {
-                        for b in (player.pos.beat() + 1)..=target.beat() {
-                            let blk_idx = (b / u64::from(BLOCK_BEATS)) as u32;
-                            let in_blk = (b % u64::from(BLOCK_BEATS)) as u16;
-                            if let Ok(i) = blocks.binary_search_by_key(&blk_idx, |b| b.block_index) {
-                                if let Some(rec) = blocks[i].get_beat(in_blk) {
-                                    player.apply_forward(rec)?;
-                                }
-                            }
-                        }
-                        Ok(())
-                    })?;
-                } else if target.beat() < self.pos.beat() {
-                    self.seek_beat(target.beat())?;
-                }
-                self.pos = target;
-                Ok(())
-            }
-            ExecRegime::SlowSubBeat => self.seek_subbeat(target.beat(), target.sub()),
-        }
     }
 
     pub fn compose(&mut self, w_play: u16, h_play: u16) -> ComposedView {
@@ -450,8 +418,8 @@ impl PinotPlayer {
     pub fn next_active_beat(&self, from_beat: u64) -> Option<u64> {
         let start_blk = (from_beat / u64::from(BLOCK_BEATS)) as u32;
         let start_in = (from_beat % u64::from(BLOCK_BEATS)) as u16;
-        for blk in &self.archive.blocks {
-            if blk.block_index < start_blk { continue; }
+        let start = self.archive.blocks.partition_point(|b| b.block_index < start_blk);
+        for blk in &self.archive.blocks[start..] {
             let query = if blk.block_index == start_blk { start_in } else { 0 };
             if let Some(hit) = bitmap_next_set(&blk.active_bitmap, query) {
                 return Some(u64::from(blk.block_index) * u64::from(BLOCK_BEATS) + u64::from(hit));
@@ -463,8 +431,8 @@ impl PinotPlayer {
     pub fn prev_active_beat(&self, from_beat: u64) -> Option<u64> {
         let start_blk = (from_beat / u64::from(BLOCK_BEATS)) as u32;
         let start_in = (from_beat % u64::from(BLOCK_BEATS)) as u16;
-        for blk in self.archive.blocks.iter().rev() {
-            if blk.block_index > start_blk { continue; }
+        let end = self.archive.blocks.partition_point(|b| b.block_index <= start_blk);
+        for blk in self.archive.blocks[..end].iter().rev() {
             let query = if blk.block_index == start_blk { start_in } else { BLOCK_BEATS - 1 };
             if let Some(hit) = bitmap_prev_set(&blk.active_bitmap, query) {
                 return Some(u64::from(blk.block_index) * u64::from(BLOCK_BEATS) + u64::from(hit));

@@ -7,8 +7,8 @@ use super::undo::UndoArena;
 use super::{Codec, MAGIC_ARCHIVE, MAGIC_INDEX, MAGIC_LOGICAL, MAGIC_UNDO};
 use crate::{Error, Result};
 
-/// PINOT002 header byte at offset 8. Version 3 adds SpatialRotate.
-pub const ARCHIVE_VERSION: u8 = 3;
+/// PINOT002 header byte at offset 8. Version 4 adds reversible cursor metadata.
+pub const ARCHIVE_VERSION: u8 = 4;
 
 /// One `PNIX` footer index entry mapping `block_index` to file offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +144,7 @@ impl PinotArchive {
         if src.len() < 50 || &src[..8] != MAGIC_ARCHIVE {
             return Err(Error::Corrupt);
         }
-        if src[8] != 2 && src[8] != ARCHIVE_VERSION {
+        if !(2..=ARCHIVE_VERSION).contains(&src[8]) {
             return Err(Error::Unsupported);
         }
         let codec = Codec::from_u8(src[9]).ok_or(Error::Corrupt)?;

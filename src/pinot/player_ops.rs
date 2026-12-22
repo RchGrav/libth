@@ -295,7 +295,10 @@ impl PinotPlayer {
             return self.seek_beat(beat);
         }
         self.prepare_subbeat_base(beat, &rec)?;
-        self.step_subbeat_ops(&rec, Some(idx), None)
+        self.at_beat = false;
+        self.step_subbeat_ops(&rec, Some(idx), None)?;
+        self.pos = super::Tick::new(beat, sub);
+        Ok(())
     }
 
     /// Reconstruct every observable spatial picture in `beat` in exact order

@@ -10,6 +10,7 @@ use super::{
 use crate::{Error, Result};
 
 pub mod flags {
+    pub const CURSOR_DELTA: u8 = 1 << 6;
     pub const KEYFRAME: u8 = 1 << 0;
     pub const ANCHOR: u8 = 1 << 1;
     pub const HAS_GLYPHS: u8 = 1 << 2;
@@ -49,6 +50,7 @@ pub struct AnchorMeta {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BeatRecord {
     pub beat_in_block: u16,
+    pub cursor_delta: u64,
     pub flags: u8,
     pub mouse_mode: Option<u8>,
     pub keyframe: Option<KeyframeHeader>,
@@ -78,10 +80,12 @@ impl BeatRecord {
         let mut f = self.flags & (flags::KEYFRAME | flags::ANCHOR | flags::IS_RESIZE_BARRIER | flags::IS_ALT_BARRIER);
         if self.glyphs.is_some() || !self.glyph_adds.is_empty() { f |= flags::HAS_GLYPHS; }
         if self.mouse_mode.is_some() { f |= flags::HAS_MOUSE_MODE; }
+        if self.cursor_delta != 0 { f |= flags::CURSOR_DELTA; }
         out.push(f);
         if let Some(m) = self.mouse_mode {
             out.push(m);
         }
+        if self.cursor_delta != 0 { put_varint(out, self.cursor_delta); }
         if let Some(kf) = &self.keyframe {
             put_varint(out, kf.logical_line_head);
             put_varint(out, u64::from(kf.logical_tail_bytes));
@@ -154,7 +158,7 @@ impl BeatRecord {
             }
         }
         Self {
-            beat_in_block: self.beat_in_block, flags: self.flags,
+            beat_in_block: self.beat_in_block, cursor_delta: self.cursor_delta, flags: self.flags,
             mouse_mode: self.mouse_mode.filter(|m| self.keyframe.as_ref().is_none_or(|k| k.mouse_mode != *m)),
             keyframe: self.keyframe.clone(), anchor: self.anchor.clone(), glyphs: self.glyphs.clone(),
             glyph_adds: self.glyph_adds.clone(), ops,
@@ -179,6 +183,12 @@ impl BeatRecord {
         } else {
             None
         };
+        let cursor_delta = if f & flags::CURSOR_DELTA != 0 {
+            let (value, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
+            if value >= 1 << 40 || f & flags::KEYFRAME != 0 { return Err(Error::Corrupt); }
+            off += n;
+            value
+        } else { 0 };
         let mut keyframe = None;
         let mut anchor = None;
         if (f & flags::KEYFRAME) != 0 {
@@ -268,7 +278,7 @@ impl BeatRecord {
             ops.push(op);
         }
         Ok((
-            Self { beat_in_block, flags: f, mouse_mode, keyframe, anchor, glyphs, glyph_adds, ops },
+            Self { beat_in_block, cursor_delta, flags: f, mouse_mode, keyframe, anchor, glyphs, glyph_adds, ops },
             off,
         ))
     }

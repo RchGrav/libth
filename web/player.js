@@ -34,7 +34,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     let segFrom = head.from || 0, segTo = head.to || 0, segWidths = head.widths || [];
     let duration = Math.max(0, segTo - segFrom), clipped = false;
     let loopPlayback = Boolean(head.loop);
-    const autoplay = Boolean(head.autoplay);
+    const autoplay = Boolean(head.autoplay), advanceClock = thJog.clock();
 
     let recording, source, liveSource = null, livePinot = null, liveSession = null, shown, elapsed = 0, playing = false;
     let rafId = 0, lastFrameTime = null, scrub = 0, lastFitCols = 0, textCols = 0, textRows = 0;
@@ -334,7 +334,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     function tick(now) {
         try {
             const dt = document.hidden || lastFrameTime === null ? 0 : Math.max(0, (now - lastFrameTime) / 1000);
-            lastFrameTime = now;
+            const previousTime = lastFrameTime; lastFrameTime = now;
             const tweened = crtCtl.tickTween(dt);
             if (orchestrator && orchestrator.isActive()) orchestrator.tick(dt);
             if (playing) {
@@ -342,7 +342,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
                 if (rate === 0) {
                     stop();
                 } else {
-                    elapsed = Math.max(0, Math.min(duration, elapsed + dt * rate));
+                    elapsed = advanceClock(elapsed, duration, rate, dt ? previousTime : now, now);
+                    if (recording?.seekBeat) recording.playRate = Math.abs(rate);
                     update(dt);
                     if (rate > 0 ? elapsed === duration : elapsed === 0) {
                         const handled = orchestrator && orchestrator.isActive() && orchestrator.onSegmentEnded();

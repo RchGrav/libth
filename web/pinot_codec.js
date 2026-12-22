@@ -175,15 +175,19 @@
         return out;
     }
 
-    function applyPlaneXor(dst, src) {
+    function applyPlaneXor(dst, src, flat, shift) {
         let off = 0, cur = 0;
         while (off < src.length) {
-            const op = src[off++];
+            const start = cur, op = src[off++];
             if (op <= 0x7e) cur += op + 1;
             else if (op === 0x7f) { const [ex, n] = readVar(src, off); off = n; cur += Number(ex) + 128; }
             else if (op <= 0xdf) { const len = (op - 0x80) + 1; for (let k = 0; k < len; k++) dst[cur++] ^= src[off++]; }
             else if (op <= 0xfe) { const rep = (op - 0xe0) + 3, v = src[off++]; for (let k = 0; k < rep; k++) dst[cur++] ^= v; }
             else { const [ex, n] = readVar(src, off); off = n; const rep = Number(ex) + 34, v = src[off++]; for (let k = 0; k < rep; k++) dst[cur++] ^= v; }
+            if (flat && op >= 0x80) {
+                const mask = ~(255 << shift);
+                for (let i = start; i < cur; i++) flat[i] = (flat[i] & mask) | (dst[i] << shift);
+            }
         }
     }
 
@@ -192,6 +196,7 @@
     }
 
     function rotateRows(grid, top, bot, k) {
+        grid.flat = null;
         const cols = grid.cols;
         if (!k || !cols || top >= bot || bot >= grid.rows) return;
         const span = bot - top + 1, ak = Math.abs(k) % span;
@@ -216,6 +221,9 @@
     function applySpatialXor(grid, payload) {
         if (!payload || !payload.length || !grid.rows || !grid.cols) return;
         const cells = grid.rows * grid.cols;
+        // Previous frames may still be displayed. Copy just the changed layers.
+        const previous = grid.flat;
+        if (previous) grid.flat = previous.slice();
         let [mask, off] = readVar(payload, 0), pop = 0;
         for (let m = mask; m !== 0n; m &= m - 1n) pop++;
         const single = pop === 1;
@@ -226,7 +234,8 @@
                 if (single) { slice = payload.subarray(off); off = payload.length; }
                 else { const [len, n] = readVar(payload, off); off = n; slice = payload.subarray(off, off + Number(len)); off += Number(len); }
                 while (grid.layers[l].length <= p) grid.layers[l].push(new Uint8Array(cells));
-                applyPlaneXor(grid.layers[l][p], slice);
+                if (previous && grid.flat[l] === previous[l]) grid.flat[l] = previous[l].slice();
+                applyPlaneXor(grid.layers[l][p], slice, grid.flat?.[l], 8 * p);
             }
         }
     }
@@ -323,6 +332,12 @@
     function decodeBeatRecord(src, off, beat) {
         const f = src[off++], rec = { beat, flags: f, mouseMode: null, kf: null, anchor: null, glyphs: null, glyphAdds: [], ops: [] };
         if (f & 8) rec.mouseMode = src[off++];
+        if (f & 64) {
+            const [delta, next] = readVar(src, off);
+            if (delta >= (1n << 40n) || (f & 1)) throw new Error('invalid cursor delta');
+            rec.cursorDelta = Number(delta);
+            off = next;
+        }
         if (f & 1) {
             const [lh, n1] = readVar(src, off); off = n1;
             const [tb, n2] = readVar(src, off); off = n2;
@@ -393,7 +408,7 @@
 
     function parseArchive(bytes, inflate) {
         if (dec.decode(bytes.subarray(0, 8)) !== 'PINOT002') throw new Error('not PINOT002');
-        if (bytes[8] !== 2 && bytes[8] !== 3) throw new Error('unsupported PINOT002 version');
+        if (![2, 3, 4].includes(bytes[8])) throw new Error('unsupported PINOT002 version');
         const decomp = (raw, codec) => (codec === 0 ? raw : inflate(raw));
         const rows = u16(bytes, 10), cols = u16(bytes, 12), totalBeats = u64(bytes, 14);
         const lgOff = u64(bytes, bytes.length - 28), unOff = u64(bytes, bytes.length - 20), idxOff = u64(bytes, bytes.length - 12);
