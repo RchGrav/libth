@@ -11,8 +11,8 @@ use th::pinot::Codec;
 #[test]
 fn dense_checkpoint_revalidates_bytes_and_shape_on_every_hit() {
     let mut screen = Screen::new(8, 64);
-    for (i, b) in screen.plane_mut(0, 0).iter_mut().enumerate() {
-        *b = (i % 200 + 1) as u8;
+    for (i, b) in screen.data.iter_mut().enumerate() {
+        b[0] = (i % 200 + 1) as u32;
     }
     let mut block = PinotBlock::new(0, 64, 8, 0);
     block.push(BeatRecord {
@@ -31,7 +31,7 @@ fn dense_checkpoint_revalidates_bytes_and_shape_on_every_hit() {
     let mut player = PinotPlayer::from_archive(archive);
     for first in [1, 1, 9, 1] {
         // Change only the first literal, preserving length and midpoint.
-        screen.plane_mut(0, 0)[0] = first;
+        screen.data[0][0] = first;
         let kf = player.archive.blocks[0].records[0]
             .keyframe
             .as_mut()
@@ -74,7 +74,7 @@ fn lazy_glyph_lookup_tracks_append_replace_and_restore() {
     assert_eq!(glyphs.intern("甲"), 98);
     glyphs.restore_snapshot(&snap);
     assert_eq!(glyphs.intern("甲"), 96);
-    assert_eq!(glyphs.freq(96), 2);
+    assert_eq!(glyphs.freq(96), 0, "no completed sample window");
 }
 
 #[test]

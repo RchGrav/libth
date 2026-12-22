@@ -149,6 +149,15 @@ typedef struct {
     int (*size)(void *ctx, int file, uint64_t *size_out);
     int (*read_at)(void *ctx, int file, uint64_t offset, void *data, size_t len);
 } th_play_io;
+/* Linked Pinot reads. A list owns its descriptors until close. Each
+ * file is exposed with a u64 LE length prefix. No disk copy is generated.
+ * Reads borrow the caller's output buffer for the duration of the call.
+ * th_play_open_chunks uses file 4 and borrows io->ctx until th_play_close. */
+typedef struct th_chunk_list th_chunk_list;
+th_chunk_list *th_chunks_open(const char *dir, uint64_t *size, uint64_t *generation);
+bool th_chunks_read(const th_chunk_list *list, uint64_t at, void *buf, size_t len);
+void th_chunks_close(th_chunk_list *list);
+th_status th_play_open_chunks(const th_play_io *io, uint64_t size, th_play **out);
 th_status th_play_open_io(const th_play_io *io, th_play **out);
 /* The bytes of `file` before this offset never change: a reader that reads
  * them from far away may keep them. Past it, a file may be cut back and
@@ -162,6 +171,9 @@ th_status th_play_range(th_play *p, uint64_t *origin_ns_out, uint64_t *end_ns_ou
 th_status th_play_select_run(th_reader *r, th_play *p, uint64_t run, uint64_t *start, uint64_t *end);
 /* Pass the time from th_reader_beat_time. Set spread for both playback
  * and pause inside a beat. Clear it to select the complete beat at the end. */
+/* Set the traversal regime for subsequent seeks. Time is already scaled
+ * by the transport. Direction follows successive absolute times. */
+th_status th_play_set_shift(th_play *p, int shift);
 th_status th_play_seek(th_play *p, uint64_t time_ns, bool spread);
 /* Adjust an automatic playback step for IdleSkip. Threshold in beats, 0 off.
  * Time arguments and result are recording nanoseconds. On error return target. */
@@ -271,6 +283,26 @@ th_status th_play_scrollback_size(th_play *p, uint32_t rows, uint32_t cols, uint
  * with mouse reporting off. False before the first successful selection. */
 bool th_play_scrollback_terminal(const th_play *p);
 th_status th_play_scrollback_view(th_play *p, uint64_t scroll_up, uint32_t rows, uint32_t cols, th_state *out);
+
+/* A shim owns this handle through finish. append borrows the range only
+ * for the call and ctx outlives the handle. Zero output bytes mean resize.
+ * Poll returns ms until a pending publication, -1 for idle or -2 on failure.
+ * The receiver owns its spool and decoder until rx_close. Callbacks borrow
+ * their bytes for the call only and return zero on successful delivery. */
+typedef struct th_capture th_capture;
+th_capture *th_capture_new(uint16_t rows, uint16_t cols, uint64_t origin, void *ctx,
+                           int (*append)(void *, const void *, size_t));
+int th_capture_poll(th_capture *c);
+void th_capture_output(th_capture *c, const void *data, size_t len, uint16_t rows, uint16_t cols);
+bool th_capture_finish(th_capture *c);
+typedef struct th_capture_rx th_capture_rx;
+void th_capture_replies(th_capture *c, int (*reply)(void *, const void *, size_t), void *ctx);
+bool th_capture_receive(th_capture_rx **slot, const char *root, const void *data, size_t len,
+                        void *ctx, int (*output)(void *, const void *, size_t));
+/* Borrow the receiver at the relay's batched ACK boundary. False withholds
+ * the ACK for an incomplete fragment or a failed disk checkpoint. */
+bool th_capture_rx_checkpoint(th_capture_rx *rx);
+bool th_capture_rx_close(th_capture_rx **slot);
 
 #ifdef __cplusplus
 }

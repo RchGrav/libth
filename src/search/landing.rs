@@ -57,6 +57,20 @@ impl Hit {
         rows: u32,
         run: Option<u64>,
     ) -> Result<Landing> {
+        if let Some((origin, archive)) = source.pinot(self.at)? {
+            let mut view = crate::ffi_rec::PinotViewport::from_archive(archive, 0, origin)?;
+            if let Some(id) = run {
+                let reader = Reader::open(FileStorage::new(source.archive()?))?;
+                let (window, _) = reader.run_window(id, Some(view.end()))?;
+                if origin != window.start_ns || !window.contains(self.time) || !window.contains(self.at) {
+                    return Err(Error::NotFound);
+                }
+            }
+            let mut state = State::new(1, 1)?;
+            view.seek(self.at, false)?;
+            view.fill(&mut state, Some((rows, cols)))?;
+            return Ok(Landing { state, playback_ns: self.at });
+        }
         let mut player = Viewport::new(source.screens()?);
         if let Some(id) = run {
             let reader = Reader::open(FileStorage::new(source.archive()?))?;

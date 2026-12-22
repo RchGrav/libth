@@ -136,6 +136,17 @@ impl<S: Storage> Runs<S> {
         })
     }
 
+    // Only a relay with a matching saved spool position may resume
+    // an open lifetime. Normal launches always append a new start.
+    pub(crate) fn resume(&mut self) -> Result<()> {
+        let mut d=Directory::default();
+        d.refresh(&self.io)?;
+        if !d.runs.last().is_some_and(|r|r.end_ns==STILL_OPEN){
+            return Err(Error::InvalidArg);
+        }
+        self.active=true;
+        Ok(())
+    }
     pub fn into_storage(self) -> S {
         self.io
     }

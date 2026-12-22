@@ -373,3 +373,7 @@ impl Sink for Worker {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pinot_tests.rs"]
+mod pinot_tests;

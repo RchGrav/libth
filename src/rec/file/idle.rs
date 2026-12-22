@@ -13,9 +13,12 @@ impl Recording {
         let i = self.entries.partition_point(|e| e.start_ns <= at);
         let j = self.live.partition_point(|c| c.start_ns <= at);
         let start = |n: usize| {
-            if n < self.entries.len() { Some(self.entries[n].start_ns) }
-            else { self.live.get(n - self.entries.len()).map(|c| c.start_ns) }
-                .filter(|&s| self.selected(s))
+            if n < self.entries.len() {
+                Some(self.entries[n].start_ns)
+            } else {
+                self.live.get(n - self.entries.len()).map(|c| c.start_ns)
+            }
+            .filter(|&s| self.selected(s))
         };
         let n = i + j;
         let current = n.checked_sub(1).and_then(start);
@@ -30,13 +33,19 @@ impl Recording {
             right = list.get(split).map(instant);
             if left.is_none() {
                 if let Some(p) = prior {
-                    left = self.activity_at(p)?.last().map(|&b| p.saturating_add(u64::from(b) * BEAT_NS));
+                    left = self
+                        .activity_at(p)?
+                        .last()
+                        .map(|&b| p.saturating_add(u64::from(b) * BEAT_NS));
                 }
             }
         }
         if right.is_none() {
             if let Some(s) = next {
-                right = self.activity_at(s)?.first().map(|&b| s.saturating_add(u64::from(b) * BEAT_NS));
+                right = self
+                    .activity_at(s)?
+                    .first()
+                    .map(|&b| s.saturating_add(u64::from(b) * BEAT_NS));
             }
         }
         Ok((left, right))
@@ -44,35 +53,54 @@ impl Recording {
 
     /// Remove all empty beats between updates farther apart than the threshold.
     /// Spend the unconsumed part of the playback step on the far side of a gap.
-    pub fn idle_target(&mut self, mut at: u64, target: u64, low: u64, high: u64, threshold: u16) -> Result<u64> {
-        if threshold == 0 || at == target || !(low..=high).contains(&at) { return Ok(target); }
-        let reverse = target < at;
-        let limit = u64::from(threshold) * BEAT_NS;
-        let mut remaining = at.abs_diff(target);
-        while remaining > 0 && if reverse { at > low } else { at < high } {
-            let (left, right) = self.neighbors(at - u64::from(reverse))?;
-            let start = left.unwrap_or(low).max(low);
-            let end = right.unwrap_or(high).min(high);
-            let gap = end.saturating_sub(start) > limit;
-            let kept = if gap {
-                left.map_or(low, |l| l.saturating_add(BEAT_NS).max(low)).min(end)
-            } else { end };
-            let old = at;
-            if reverse {
-                at = at.min(kept);
-                let step = remaining.min(at.saturating_sub(start));
-                at -= step;
-                remaining -= step;
-            } else {
-                let step = remaining.min(kept.saturating_sub(at));
-                at += step;
-                remaining -= step;
-                if at >= kept { at = end; }
-            }
-            if at == old { return Err(Error::Corrupt); }
-        }
-        Ok(at)
+    pub fn idle_target(&mut self, at: u64, target: u64, low: u64, high: u64, threshold: u16) -> Result<u64> {
+        advance(at, target, low, high, threshold, |ns| self.neighbors(ns))
     }
+}
+
+fn advance(
+    mut at: u64,
+    target: u64,
+    low: u64,
+    high: u64,
+    threshold: u16,
+    mut neighbors: impl FnMut(u64) -> Result<(Option<u64>, Option<u64>)>,
+) -> Result<u64> {
+    if threshold == 0 || at == target || !(low..=high).contains(&at) {
+        return Ok(target);
+    }
+    let reverse = target < at;
+    let limit = u64::from(threshold) * BEAT_NS;
+    let mut remaining = at.abs_diff(target);
+    while remaining > 0 && if reverse { at > low } else { at < high } {
+        let (left, right) = neighbors(at - u64::from(reverse))?;
+        let start = left.unwrap_or(low).max(low);
+        let end = right.unwrap_or(high).min(high);
+        let gap = end.saturating_sub(start) > limit;
+        let kept = if gap {
+            left.map_or(low, |l| l.saturating_add(BEAT_NS).max(low)).min(end)
+        } else {
+            end
+        };
+        let old = at;
+        if reverse {
+            at = at.min(kept);
+            let step = remaining.min(at.saturating_sub(start));
+            at -= step;
+            remaining -= step;
+        } else {
+            let step = remaining.min(kept.saturating_sub(at));
+            at += step;
+            remaining -= step;
+            if at >= kept {
+                at = end;
+            }
+        }
+        if at == old {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(at)
 }
 
 /// # Safety
@@ -80,8 +108,18 @@ impl Recording {
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[no_mangle]
 pub unsafe extern "C" fn th_play_idle_target(
-    p: *mut crate::ffi_rec::th_play, at: u64, target: u64, low: u64, high: u64, threshold: u16,
+    p: *mut crate::ffi_rec::th_play,
+    at: u64,
+    target: u64,
+    low: u64,
+    high: u64,
+    threshold: u16,
 ) -> u64 {
     let Some(p) = p.as_mut() else { return target };
-    p.recording.idle_target(at, target, low, high, threshold).unwrap_or(target)
+    use crate::ffi_rec::th_play;
+    match p {
+        th_play::Stored(v) => v.recording.idle_target(at, target, low, high, threshold),
+        th_play::Pinot(n) => advance(at, target, low, high, threshold, |ns| Ok(n.neighbors(ns))),
+    }
+    .unwrap_or(target)
 }

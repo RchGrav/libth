@@ -33,8 +33,7 @@ impl PinotVt {
                 return;
             }
             self.release_clear_hold(rec);
-            let subtick = rec.pending_subbeat_count().min(63) as u8;
-            rec.capture_subbeat(subtick);
+            rec.capture_subbeat(super::subbeat::UNTIMED);
         }
         self.clear_held = true;
         self.clear_drawn = false;
@@ -58,8 +57,7 @@ impl PinotVt {
     pub(super) fn resolve_before_barrier(&mut self, rec: &mut PinotRecorder) {
         if !self.sync_held() && self.clear_held {
             self.release_clear_hold(rec);
-            let subtick = rec.pending_subbeat_count().min(63) as u8;
-            rec.capture_subbeat(subtick);
+            rec.capture_subbeat(super::subbeat::UNTIMED);
         }
     }
 
@@ -76,21 +74,24 @@ impl PinotVt {
             self.clear_drawn = false;
             self.clear_beats_held = 0;
         }
-        if had_sync || had_clear {
+        if had_sync || had_clear || self.pending_address {
             self.flush_spatial_sync(rec);
         }
     }
 
     /// Handle `CSI ? 2026 h/l` synchronized update transitions.
     pub(super) fn on_sync_mode(&mut self, rec: &mut PinotRecorder, on: bool) {
-        if !self.sync_held() || !on { self.redraw_reach = None; }
+        if !self.sync_held() && on {
+            self.redraw_reach = None;
+        }
         if on {
-            if self.max_touched_row == 0 { self.repaint.follow(); }
+            if self.max_touched_row == 0 {
+                self.repaint.follow();
+            }
             if self.clear_held {
                 if self.clear_drawn {
                     self.release_clear_hold(rec);
-                    let subtick = rec.pending_subbeat_count().min(63) as u8;
-                    rec.capture_subbeat(subtick);
+                    rec.capture_subbeat(super::subbeat::UNTIMED);
                 } else {
                     self.clear_held = false;
                     self.clear_beats_held = 0;
@@ -105,6 +106,7 @@ impl PinotVt {
             self.clear_drawn = false;
             self.clear_beats_held = 0;
             self.flush_spatial_sync(rec);
+            self.redraw_reach=None;
         }
     }
 
@@ -112,7 +114,8 @@ impl PinotVt {
     /// Genuine blanks and sync releases take effect at the release boundary.
     pub(super) fn publication_beat(&mut self, rec: &mut PinotRecorder, beat: u64) -> Option<u64> {
         let redraw = self.clear_held && self.clear_drawn && self.clear_beats_held == 1;
-        self.on_beat_boundary(rec).then_some(beat.saturating_sub(u64::from(redraw)))
+        self.on_beat_boundary(rec)
+            .then_some(beat.saturating_sub(u64::from(redraw)))
     }
 
     /// Advance beat-level hold watchdogs; returns `true` when the caller may commit this beat.
@@ -137,7 +140,124 @@ impl PinotVt {
             }
             self.release_clear_hold(rec);
         }
+        if self.pending_address { self.flush_spatial_sync(rec); }
         self.redraw_reach = None;
         true
+    }
+}
+
+impl PinotVt {
+    // ED2 changes the emulator immediately. Only withdraw the visible
+    // transcript if the completed picture actually replaced it.
+    pub(super) fn resolve_console_clear(&mut self, rec: &mut PinotRecorder) {
+        let Some(ids) = self.cleared_lines.as_ref() else {
+            return;
+        };
+        let Some(last) = ids.iter().rposition(Option::is_some) else {
+            self.cleared_lines = None;
+            return;
+        };
+        let tail = ids[last].unwrap();
+        let Some(line) = rec.logical.lines.get(tail as usize) else {
+            return self.withdraw_console_clear(rec);
+        };
+        let open = !line.hard_newline;
+        let end = last + usize::from(!open);
+        if self.pinned_bottom
+            || end != usize::from(self.max_touched_row)
+            || end != usize::from(self.cursor_row)
+            || self.band_rows != Some(1)
+            || (!open && self.cursor_col != 0)
+        {
+            return self.withdraw_console_clear(rec);
+        }
+        let mut edits = Vec::new();
+        let mut row = 0;
+        while row <= last {
+            let Some(id) = ids[row] else {
+                return self.withdraw_console_clear(rec);
+            };
+            let Some(old) = rec.logical.lines.get(id as usize) else {
+                return self.withdraw_console_clear(rec);
+            };
+            let start = row;
+            while row < last && self.primary.wraps[row] {
+                row += 1;
+            }
+            if ids[start..=row].iter().any(|&n| n != Some(id))
+                || ids.get(row + 1) == Some(&Some(id))
+                || (start == 0
+                    && super::compose::wrap_line(id, old, self.primary.cols, None).len() > row + 1)
+            {
+                return self.withdraw_console_clear(rec);
+            }
+            let current = super::compose::rows_to_line_record(
+                &self.primary,
+                &rec.glyphs,
+                start as u16,
+                row as u16,
+                old.hard_newline,
+            );
+            if old.text != current.text || old.spans != current.spans {
+                edits.push((id, current));
+            }
+            row += 1;
+        }
+        for (id, line) in edits {
+            rec.logical_patch(id, line);
+        }
+        self.row_lines = self.cleared_lines.take().unwrap();
+        self.band_rows = None;
+        self.prefix_dirty = false;
+        self.prefix_edited = false;
+        self.tail_line_id = open.then_some(tail);
+        self.tail_byte_col = if open {
+            let text = &rec.logical.lines[tail as usize].text;
+            let column = self.cursor_col as usize + usize::from(self.wrap_next);
+            let mut width = 0;
+            text.char_indices()
+                .find_map(|(i, c)| {
+                    width += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                    (width > column).then_some(i)
+                })
+                .unwrap_or(text.len())
+        } else {
+            0
+        };
+        self.tail_dirty_cr = false;
+    }
+
+    pub(super) fn withdraw_console_clear(&mut self, rec: &mut PinotRecorder) {
+        let Some(ids) = self.cleared_lines.take() else {
+            return;
+        };
+        let Some(id) = ids
+            .iter()
+            .flatten()
+            .copied()
+            .find(|&id| id != super::vt_repaint::REPAINTED)
+        else {
+            return;
+        };
+        // A wrapped line may straddle the boundary with earlier history.
+        let mut cut = id;
+        if ids[0] == Some(id) {
+            let visible = ids.iter().take_while(|&&slot| slot == Some(id)).count();
+            let line = &rec.logical.lines[id as usize];
+            let layout = super::compose::wrap_line(id, line, self.primary.cols, None);
+            if layout.len() > visible {
+                let end = layout[layout.len() - visible].byte_start;
+                let mut past = line.clone();
+                past.text.truncate(end);
+                past.hard_newline = true;
+                past.spans.retain(|s| s.offset < end as u32);
+                for sp in &mut past.spans {
+                    sp.byte_len = sp.byte_len.min(end as u32 - sp.offset);
+                }
+                rec.logical_patch(id, past);
+                cut += 1;
+            }
+        }
+        rec.logical_truncate(cut);
     }
 }

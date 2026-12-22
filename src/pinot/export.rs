@@ -41,34 +41,44 @@ pub fn export_html(_archive: &PinotArchive, _title: &str) -> Result<String> {
 
 #[cfg(all(feature = "player", not(target_arch = "wasm32")))]
 pub fn export_html(archive: &PinotArchive, title: &str) -> Result<String> {
-    use crate::rec::html::{write_markup, HtmlOptions, Theme};
+    use crate::rec::html::{HtmlOptions, Theme};
+    export_options(archive,title,&Theme::default(),false,&HtmlOptions::default())
+}
+
+#[cfg(all(feature = "player", not(target_arch = "wasm32")))]
+pub(crate) fn export_options(archive: &PinotArchive, title: &str, theme: &crate::rec::html::Theme,
+    crt: bool, opts: &crate::rec::html::HtmlOptions) -> Result<String> {
+    use crate::rec::html::{write_markup,write_options};
     use crate::rec::player_write_scripts as write_scripts;
     use std::io::Write as _;
 
     let encoded = archive.encode()?;
     let b64 = super_b64(&encoded);
-    let theme_b64 = super_b64(&Theme::default().pack_bytes());
+    let theme_b64 = super_b64(&theme.pack_bytes());
     let dur_s = archive.total_beats as f64 / f64::from(super::BEAT_HZ);
     let escaped = title
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;");
+    let mut options = Vec::new();
+    write_options(&mut options,crt,opts)?;
+    let options = String::from_utf8(options).map_err(|_| crate::Error::Io)?;
     let head_json = format!(
-        "{{\"theme\":\"{theme_b64}\",\"from\":0,\"to\":{dur_s:.4},\"widths\":[[0,{}]],\"format\":\"pinot002\"}}",
+        "{{\"theme\":\"{theme_b64}\",\"from\":0,\"to\":{dur_s:.4},\"widths\":[[0,{}]],\"format\":\"pinot002\"{options}}}",
         archive.initial_cols
     );
-    let opts = HtmlOptions::default();
+
     let mut out = Vec::new();
     let _ = writeln!(out, "<!doctype html><html><head><meta charset=\"utf-8\"><title>{escaped}</title></head><body data-th-standalone>");
-    write_markup(&mut out, false, &opts)?;
+    write_markup(&mut out, crt, opts)?;
     let _ = writeln!(
         out,
         "<script type=\"application/json\" data-th-head>{head_json}</script>\n\
 <script type=\"text/plain\" data-pinot-archive=\"{}\" data-pinot-rows=\"{}\" data-pinot-cols=\"{}\" data-pinot-beats=\"{}\">{b64}</script>",
         escaped, archive.initial_rows, archive.initial_cols, archive.total_beats
     );
-    write_scripts(&mut out, &opts)?;
+    write_scripts(&mut out, opts)?;
     let _ = writeln!(out, "</body></html>");
     String::from_utf8(out).map_err(|_| crate::Error::Io)
 }

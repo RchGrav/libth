@@ -8,6 +8,7 @@ use th::BEAT_NS;
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
+    let explicit_size=args.iter().any(|a|a=="--size");
     let mut size = (80, 24);
     if let Some(i) = args.iter().position(|a| a == "--size") {
         let (c, r) = args[i + 1].split_once('x').expect("--size COLSxROWS");
@@ -15,6 +16,59 @@ fn main() {
         args.drain(i..i + 2);
     }
     let path = Path::new(&args[1]);
+    #[cfg(unix)]
+    if th::pinot::chunks::is_archive(path) || path.with_extension("pinot").exists() {
+        use th::pinot::{chunks, player::PinotPlayer, search_pinot::dump_view_text};
+        let root = if th::pinot::chunks::is_archive(path) { path.to_owned() } else { path.with_extension("pinot") };
+        let mut launches = Vec::new();
+        if root.is_dir() {
+            for entry in std::fs::read_dir(&root).unwrap().flatten() {
+                if entry.file_type().unwrap().is_dir() {
+                    if let Ok(origin) = u64::from_str_radix(&entry.file_name().to_string_lossy(),16) {
+                        launches.push((origin,entry.path()));
+                    }
+                }
+            }
+        }
+        if launches.is_empty() { launches.push((0,root)); }
+        launches.sort();
+        let first=launches[0].0;
+        if args.get(2).map(String::as_str) == Some("--when") {
+            for (origin, dir) in &launches {
+                let mut player = PinotPlayer::from_archive(chunks::open(dir).unwrap().0);
+                let mut from=0;
+                while let Some(beat)=player.next_active_beat(from) {
+                    player.seek_beat(beat).unwrap();
+                    let view=player.compose(size.0 as u16, size.1 as u16);
+                    if dump_view_text(&view,&player.glyphs).contains(&args[3]) {
+                        println!("{:.4}", (origin-first) as f64/1e9 + beat as f64/16.);
+                        return;
+                    }
+                    from=beat+1;
+                }
+            }
+            std::process::exit(1);
+        }
+        let at=args.get(2).map(|s| first+(s.parse::<f64>().expect("seconds")*1e9) as u64);
+        let (origin,dir)=launches.iter().rev().find(|(t,_)|*t<=at.unwrap_or(u64::MAX)).unwrap();
+        let (archive, _) = chunks::open(dir).unwrap();
+        let duration = archive.total_beats;
+        let mut player = PinotPlayer::from_archive(archive);
+        let (cols, rows) = (size.0 as u16, size.1 as u16);
+        let mut draw = |beat| {
+            player.seek_beat(beat).unwrap();
+            let (cols,rows) = if player.spatial.alt_screen() || !explicit_size {
+                (player.spatial.term_cols,player.spatial.term_rows)
+            } else { (cols,rows) };
+            let view = player.compose(cols, rows);
+            (cols,rows,player.spatial.alt_screen() as u8, dump_view_text(&view, &player.glyphs))
+        };
+        let at=at.map_or(duration,|ns|(ns-origin)/BEAT_NS);
+        let (cols, rows, buffer, text) = draw(at);
+        let out = format!("# {cols}x{rows} buffer {buffer} length {:.3}s\n{text}", duration as f64 / 16.);
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes());
+        return;
+    }
     let cfg = PlayerConfig {
         autoplay: false,
         show_hud: false,

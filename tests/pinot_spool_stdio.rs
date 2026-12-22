@@ -232,7 +232,7 @@ fn synchronized_unix_attach_has_no_exit_unlink_race() {
 
 #[test]
 fn large_over_1mib_dn_spool_chunk_streams_and_reassembles_without_budget_exceeded() {
-    use th::pinot::layers::{spatial_flags, SpatialState, NUM_LAYERS};
+    use th::pinot::layers::{spatial_flags, SpatialState};
     use th::pinot::spool_replica::SpoolReplica;
     use th::pinot::wire_frag::FRAG_HEADER_LEN;
     use th::pinot::MAX_WIRE_PAYLOAD;
@@ -242,17 +242,14 @@ fn large_over_1mib_dn_spool_chunk_streams_and_reassembles_without_budget_exceede
 
     // 512x512 6-plane grid = 1,572,864 raw cell-plane bytes (> MAX_WIRE_PAYLOAD).
     let dim = 512u16;
-    let cells = usize::from(dim) * usize::from(dim);
     let mut rec = PinotRecorder::new(dim, dim, Codec::Stored);
     let mut sp = SpatialState::new(dim, dim);
     sp.resize_spatial(dim, dim, dim, spatial_flags::ALT_SCREEN);
-    for (l, layer) in sp.grid.layers.iter_mut().enumerate().take(NUM_LAYERS) {
-        let mut plane = vec![0u8; cells];
-        for (i, b) in plane.iter_mut().enumerate() {
-            *b = ((i.wrapping_mul(17) ^ (l * 41 + i / 13)) & 0xff) as u8;
+    for (i, cell) in sp.grid.data.iter_mut().enumerate() {
+        for (l, b) in cell.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17) ^ (l * 41 + i / 13)) & 0xff) as u32;
             if *b == 0 { *b = 7; }
         }
-        layer.planes.push(plane);
     }
     rec.spatial_curr = sp;
     rec.commit_beat(0).unwrap();

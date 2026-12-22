@@ -11,7 +11,7 @@ pub unsafe extern "C" fn th_search_time(
     last: u64,
 ) -> u64 {
     unique(p)
-        .and_then(|view| position(view, h))
+        .and_then(|view| match view {th_play::Pinot(_)=>Ok(h.at),th_play::Stored(v)=>position(v,h)})
         .unwrap_or(h.at)
         .max(first)
         .min(last)
@@ -28,7 +28,7 @@ pub unsafe extern "C" fn th_search_frame(
 ) -> c_int {
     code((|| {
         let state = &mut unique(out)?.state;
-        let player = unique(p)?;
+        let player = match unique(p)? {th_play::Pinot(n)=>{n.seek(h.at,false)?;return n.fill(state,None)},th_play::Stored(v)=>v};
         if let Some(run) = player.recording.window {
             if !run.contains(h.time) || !run.contains(h.at) {
                 return Err(crate::Error::NotFound);

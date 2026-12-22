@@ -29,6 +29,9 @@ pub use watch::Watch;
 /// An application can supply already checked files. A traversal opens a fresh
 /// reader, so appending to a live recording does not invalidate earlier pages.
 pub trait Source: Send {
+    fn pinot(&self, _at: u64) -> Result<Option<(u64, crate::pinot::archive::PinotArchive)>> {
+        Ok(None)
+    }
     fn archive(&self) -> Result<File> { Err(Error::NotFound) }
     fn screens(&self) -> Result<crate::rec::file::Recording>;
 
@@ -39,6 +42,11 @@ pub trait Source: Send {
     }
 }
 impl Source for PathBuf {
+    fn pinot(&self, at: u64) -> Result<Option<(u64, crate::pinot::archive::PinotArchive)>> {
+        let path = self.with_extension("pinot");
+        if !path.exists() { return Ok(None); }
+        crate::pinot::chunks::at_time(&path, at)
+    }
     fn archive(&self) -> Result<File> {
         File::open(self).map_err(|_| Error::Io)
     }

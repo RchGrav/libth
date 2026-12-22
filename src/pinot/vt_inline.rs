@@ -1,6 +1,6 @@
 //! Link the visible primary rows to their unwrapped history lines.
 //! The mapping expires as rows leave the screen. History does not.
-use super::compose::{detect_fnv_shift, rows_to_line_record};
+use super::compose::rows_to_line_record;
 use super::recorder::PinotRecorder;
 use super::vt::{Performer, PinotVt};
 use super::vt_repaint::{Repaint, REPAINTED};
@@ -24,15 +24,16 @@ impl PinotVt {
         let Some((start, height)) = self.band() else { return false };
         self.sync_glyph_epoch(&mut rec.glyphs);
         self.publish_prefix(rec, start);
-        let mut screen = Screen::new(rows, cols);
+        let mut screen = Screen::empty(rows, cols);
         let mut ids = vec![None; usize::from(rows)];
         let used = start + height;
         let from = used.saturating_sub(rows);
         let keep = used - from;
+        let first = start.saturating_sub(from);
+        screen.retain_band(first,keep);
+        screen.copy_rows_window(&self.primary,from+first,first,keep-first);
+        self.row_bytes.copy_within(from as usize..used as usize,0);
         for r in 0..keep {
-            for c in 0..cols.min(self.primary.cols) {
-                screen.set_cell(r, c, self.primary.get_cell(from + r, c));
-            }
             screen.wraps[r as usize] = self.primary.wraps[(from + r) as usize];
             ids[r as usize] = self.row_lines[(from + r) as usize];
         }
@@ -42,10 +43,11 @@ impl PinotVt {
         self.wrap_next &= self.primary.cols == cols;
         self.row_lines = ids;
         self.primary = screen;
-        self.prev_primary_snap.copy_from(&self.primary);
-        self.alt = Screen::new(rows, cols);
+        self.row_bytes.resize(usize::from(rows),0);
+        self.alt = Screen::empty(rows, cols);
         self.scroll_top = 0;
         self.scroll_bot = rows - 1;
+        if self.lr.is_some() { self.lr = Some((0,cols)); }
         self.flush_spatial_sync(rec);
         self.repaint = Repaint::Resized(height);
         true
@@ -58,26 +60,21 @@ impl PinotVt {
         let edited = std::mem::take(&mut self.prefix_edited);
         let stop = usize::from(top);
         if let Some(id) = self.row_lines[stop..].iter().flatten().copied().find(|id| *id != REPAINTED) {
-            rec.logical_truncate(id);
+            if id>=rec.committed_logical_len && rec.logical.lines[id as usize..].iter().all(|l|!l.truncated){
+                rec.logical.lines.truncate(id as usize);
+            }else{rec.logical_truncate(id);}
             for slot in &mut self.row_lines {
                 if slot.is_some_and(|n| n != REPAINTED && n >= id) { *slot = None; }
             }
         }
         if stop == 0 { return; }
         let mut start = 0;
-        if edited && !self.pinned_bottom && self.row_lines[..stop].iter().all(Option::is_some) {
-            if let Some(k) = detect_fnv_shift(&self.prev_primary_snap, &self.primary, top - 1) {
-                self.row_lines.copy_within(usize::from(k)..stop, 0);
-                start = stop - usize::from(k);
-                self.row_lines[start..stop].fill(None);
-            }
-        }
         while start < stop {
             let mut end = start;
             while end + 1 < stop && self.primary.wraps[end] { end += 1; }
             // A previously published row can start mid-line after scrolling.
             // Never replace its complete text with just the part still visible.
-            if self.row_lines[start] == Some(REPAINTED) || !edited && self.row_lines[start].is_some() && self.row_lines[start] == self.row_lines[end] {
+            if self.row_lines[start] == Some(REPAINTED) || (!edited || !self.primary.contains(start as u16)) && self.row_lines[start].is_some() && self.row_lines[start] == self.row_lines[end] {
                 start = end + 1;
                 continue;
             }
@@ -94,10 +91,6 @@ impl PinotVt {
             self.row_lines[start..=end].fill(Some(id));
             start = end + 1;
         }
-        if !self.pinned_bottom {
-            self.prev_primary_snap.copy_from(&self.primary);
-            self.snap_epoch = self.primary_epoch;
-        }
     }
 }
 
@@ -108,16 +101,20 @@ impl Performer<'_> {
     pub(super) fn address_above_tail(&mut self) {
         if self.vt.active != 0 || self.vt.pinned_bottom { return; }
         if self.vt.cursor_row == 0 && self.vt.sync_held() { self.vt.repaint.follow(); }
-        if self.vt.repaint.drawing() { return; }
         let reach = self.vt.max_touched_row.saturating_sub(self.vt.cursor_row) + 1;
         self.vt.redraw_reach = self.vt.redraw_reach.max(Some(reach));
-        self.enter_inline_spatial(self.vt.redraw_reach.unwrap_or(reach));
+        if !self.vt.repaint.drawing(){ self.enter_inline_spatial(self.vt.redraw_reach.unwrap_or(reach).max(self.vt.band_rows.unwrap_or(0))); }
     }
 
     pub(super) fn enter_inline_spatial(&mut self, depth: u16) {
         if self.vt.active != 0 || self.vt.pinned_bottom { return; }
+        let end=(self.vt.max_touched_row.max(self.vt.cursor_row)+1).min(self.rows());
+        self.materialize_text(end.saturating_sub(depth),end);
         if self.vt.band_rows != Some(depth) {
             self.vt.prefix_dirty = true;
+            // Addressing a previously appended tail can change its contents
+            // before it graduates in this very same PTY read.
+            self.vt.prefix_edited |= self.vt.tail_line_id.is_some();
             self.vt.band_rows = Some(depth);
         }
         self.vt.tail_line_id = None;
@@ -127,13 +124,41 @@ impl Performer<'_> {
     pub(super) fn enter_spatial_preserving_logical(&mut self) {
         if self.vt.active != 0 || self.vt.pinned_bottom { return; }
         self.vt.redraw_reach = None;
-        self.vt.row_lines.fill(None);
+        if !self.vt.repaint.drawing() && self.rec.spatial_curr.h_spatial == 0
+            && self.vt.row_lines.iter().any(Option::is_some) && self.vt.cleared_lines.is_none() {
+            // Keep the original line identities until the clear resolves.
+            let empty=vec![None; self.vt.row_lines.len()];
+            self.vt.cleared_lines=Some(std::mem::replace(&mut self.vt.row_lines,empty));
+        } else if self.vt.band_rows.is_some() && !self.vt.repaint.drawing() {
+            self.vt.prefix_dirty = true;
+            self.vt.prefix_edited = true;
+        } else {
+            self.vt.row_lines.fill(None);
+        }
         self.vt.max_touched_row = 0;
         self.enter_inline_spatial(1);
     }
 
     pub(super) fn shift_history(&mut self, top: u16, bot: u16, k: i32) {
-        if self.vt.active != 0 || self.vt.repaint.drawing() { return; }
+        if self.vt.active != 0 { return; }
+        if self.vt.walk_lines.is_some() {
+            if k > 0 && top == 0 {
+                let count = (k.unsigned_abs() as u16).min(bot - top + 1);
+                let mut r = 0u16;
+                while r < count {
+                    let mut end = r;
+                    while end + 1 < count && self.vt.primary.wraps[end as usize] { end += 1; }
+                    let lr = rows_to_line_record(&self.vt.primary, &self.rec.glyphs, r, end, true);
+                    if let Some(walk) = self.vt.walk_lines.as_mut() {
+                        walk.push(lr);
+                    }
+                    r = end + 1;
+                }
+            }
+            return;
+        }
+        if self.vt.repaint.drawing() { return; }
+        self.vt.withdraw_console_clear(self.rec);
         let count = (k.unsigned_abs() as u16).min(bot - top + 1);
         if let Some((split, _)) = self.vt.band() {
             if k > 0 && top == 0 {
@@ -154,16 +179,27 @@ impl Performer<'_> {
             }
             if split > top {
                 self.vt.prefix_dirty = true;
-                self.vt.prev_primary_snap.shift_rows(top, bot, k);
+
             }
+        }
+        if top != 0 {
+            // A partial region edit leaves both adjacent runs in place.
+            // Patch those line IDs rather than appending inserted rows
+            // beyond the untouched rows below the scroll region.
+            self.vt.prefix_edited = true;
+            self.vt.prefix_dirty = true;
+            return;
         }
         let ids = &mut self.vt.row_lines[usize::from(top)..=usize::from(bot)];
         let n = usize::from(count);
         let len = ids.len();
+        let offsets=&mut self.vt.row_bytes[usize::from(top)..=usize::from(bot)];
         if k > 0 {
+            offsets.copy_within(n..,0); offsets[len-n..].fill(0);
             ids.copy_within(n.., 0);
             ids[len-n..].fill(None);
         } else {
+            offsets.copy_within(..len-n,n);offsets[..n].fill(0);
             ids.copy_within(..len-n, n);
             ids[..n].fill(None);
         }

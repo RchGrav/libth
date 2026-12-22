@@ -2,10 +2,14 @@
 //! recording, bidirectional replay, VT terminal model, and standalone `pinotcord` holder.
 
 pub mod archive;
+#[cfg(unix)]
+pub mod chunks;
 mod beat_op;
+mod cursor;
 pub mod block;
 pub mod clock;
 mod player_step;
+mod subbeat;
 pub mod color;
 pub mod compose;
 pub mod export;
@@ -16,15 +20,19 @@ pub mod layers;
 mod layers_copy;
 pub mod live_seek;
 pub mod logical;
+mod logical_reflow;
 mod logical_span;
 pub mod mouse;
 pub mod player;
 mod player_ops;
+mod player_seek;
 pub mod pty_ring;
 pub mod raster;
 pub mod raw_beat;
 pub mod recorder;
 mod recorder_kf;
+mod recorder_grid;
+mod rotation;
 pub mod render_ansi;
 pub mod rle;
 pub mod search_pinot;
@@ -33,6 +41,7 @@ pub mod vt;
 mod vt_csi;
 mod vt_hold;
 mod vt_inline;
+mod vt_text;
 mod vt_repaint;
 pub mod vt_modes;
 mod vt_sgr;
@@ -85,8 +94,6 @@ pub const SUB_TICKS: u64 = 64;
 pub const SUB_TICK_MASK: u64 = SUB_TICKS - 1;
 /// Beats per sparse block container (15 s * 16 Hz = 240 beats).
 pub const BLOCK_BEATS: u16 = 240;
-/// Tier-1 direct-diff anchor interval (16 beats = 1 s).
-pub const ANCHOR_INTERVAL: u16 = 16;
 /// Fixed byte length of each bitmap in the 60-byte block footer (240 / 8).
 pub const BITMAP_BYTES: usize = 30;
 /// Maximum allowed wire packet payload size (1 MiB).
@@ -100,10 +107,6 @@ pub const fn valid_terminal_size(rows: u16, cols: u16) -> bool {
         && cols <= 1024
         && (rows as usize) * (cols as usize) <= 262_144
 }
-/// Default promotion threshold: promote Anchor A to Full K when diff >= 90%.
-pub const ANCHOR_PROMOTE_NUM: usize = 90;
-pub const ANCHOR_PROMOTE_DEN: usize = 100;
-
 /// Fixed-point playback position: `(beat_index << 6) | sub_beat_tick`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tick(pub u64);

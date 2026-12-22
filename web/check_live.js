@@ -265,12 +265,12 @@ const { encodeTimedFrame, encodeUpPaste, encodeCtrlLive, encodeCtrlSeek, encodeC
 function makeKfBytes(lineText, lh = 1) {
     const t = new TextEncoder().encode(lineText);
     const hdr = [0x01, lh, t.length, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-    const ops = [0x02, 0x01, 0x01, (t.length << 2) | 0x01, ...t, 0x12, 0x00, t.length];
+    const ops = [0x00, t.length, 0x01, 0x01, 0x01, (t.length << 2) | 0x01, ...t];
     return Uint8Array.from([...hdr, ...ops]);
 }
 function makeAppendBeatBytes(lineText) {
     const t = new TextEncoder().encode(lineText);
-    return Uint8Array.from([0x00, 0x01, 0x01, 0x01, (t.length << 2) | 0x01, ...t]);
+    return Uint8Array.from([0, 1, t.length, 0x01, 0x01, 0x01, (t.length << 2) | 0x01, ...t]);
 }
 {
     const psandbox = {
@@ -314,6 +314,14 @@ function makeAppendBeatBytes(lineText) {
     assert.strictEqual(ps.pinot.getLine(1).text, 'AFTER_GAP');
     assert.strictEqual(ps.pinot.lineCreatedBeat.get(1), 160);
     assert(ps.pinot.endNs >= 161 * codecMod.BEAT_NS);
+
+    sent.length=0;
+    ps.seek(0);
+    assert.strictEqual(sent.length,0,'a received target must not issue CTRL_SEEK');
+    assert.strictEqual(ps.pinot.displaySource().logicalHead,1);
+    assert.strictEqual(ps.pinot.displaySource().getLine(0).text,'INIT');
+    assert.strictEqual(ps.pinot.logicalHead,2);
+    ps.snapLive();
 
     // SeekPreview must stay isolated & NOT mutate live baseline or endNs.
     const endBefore = ps.pinot.endNs;
@@ -404,7 +412,7 @@ function makeAppendBeatBytes(lineText) {
     assert(snap.sessionGen >= 4);
 
     // Search worker (sessionGen, queryGen) cancellation test.
-    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_codec', 'pinot_step', 'pinot_reader', 'history', 'search_worker']
+    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_cells', 'pinot_codec', 'pinot_step', 'pinot_reader', 'history', 'search_worker']
         .map(n => fs.readFileSync(__dirname + '/' + n + '.js', 'utf8')).join('\n');
     const swSelf = {}, posted = [];
     let swChan;

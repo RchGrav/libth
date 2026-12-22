@@ -114,23 +114,24 @@ fn frozen_primary_survives_65_actual_alt_compactions() {
     let mut rec = PinotRecorder::new(4, 20, Codec::Stored);
     let mut vt = PinotVt::new(4, 20);
     vt.feed(&mut rec, "▄ banner".as_bytes());
-    let banner = dump_screen_text(vt.active_screen(), &rec.glyphs);
+    let banner = vt.visible_text(&rec);
     assert_eq!(banner.trim(), "▄ banner");
     rec.commit_beat(0).unwrap();
     vt.feed(&mut rec, "\x1b[?1049h\x1b[H·".as_bytes());
     let frozen_epoch = rec.glyphs.epoch;
     for i in 1..=65 {
-        // Cold off-screen entries force each anchor to promote to a keyframe.
-        for ch in 'А'..='я' {
+        // Exercise 65 actual minute boundaries, including unchanged pictures.
+        for ch in 'А'..='ӿ' {
             rec.glyphs.intern(&ch.to_string());
         }
         vt.feed(&mut rec, "\x1b[H·".as_bytes());
-        assert!(rec.commit_beat(i * 16).unwrap().is_keyframe());
+        let frame=rec.commit_beat(i*960);
+        assert_eq!(frame.is_some(),i==1);
         assert_eq!(rec.glyphs.epoch, frozen_epoch + i as u32);
         assert_eq!(dump_screen_text(&rec.spatial_curr.grid, &rec.glyphs).trim(), "·");
     }
     vt.feed(&mut rec, b"\x1b[?1049l");
-    assert_eq!(dump_screen_text(vt.active_screen(), &rec.glyphs), banner);
+    assert_eq!(vt.visible_text(&rec), banner);
 }
 
 #[test]
@@ -148,7 +149,7 @@ fn reverse_resize_restores_previous_glyph_dictionary_and_input_state() {
     let mut reverse = PinotPlayer::from_archive(archive);
     reverse.seek_beat(1).unwrap();
     assert_eq!(fresh.glyphs.snapshot().entries[0], "▄");
-    assert_eq!(reverse.glyphs.snapshot().entries[0], "·");
+    assert_eq!(reverse.glyphs.snapshot().entries, ["▄","·"]);
     assert_ne!(fresh.mouse_mode, reverse.mouse_mode);
     reverse.apply_backward(&resize).unwrap();
     assert_eq!(dump_screen_text(&reverse.spatial.grid, &reverse.glyphs).trim(), "▄");

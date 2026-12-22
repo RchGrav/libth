@@ -2,11 +2,11 @@
 //!
 //! Subcommands:
 //!   pinotcord                        Record current shell immediately (zero-arg)
-//!   pinotcord record [-o FILE] [-s SOCK] [--web ADDR:PORT] [--codec stored|zstd] -- CMD...
+//!   pinotcord record [-o DIRECTORY] [-s SOCK] [--web ADDR:PORT] [--codec stored|zstd] -- CMD...
 //!   pinotcord attach <sock> [--readonly] [--headless]
 //!   pinotcord control <sock> resize <rows> <cols> | signal <num> | seek <beat> | live
-//!   pinotcord inspect <file.pinot>
-//!   pinotcord export <file.pinot> --html OUT | --mp4 OUT | --binary OUT
+//!   pinotcord inspect <directory | file.pinot>
+//!   pinotcord export <directory | file.pinot> --html OUT | --mp4 OUT | --binary OUT
 //!   pinotcord web-keys
 
 #[cfg(unix)]
@@ -93,6 +93,10 @@ fn run(args: &[String]) -> Result<i32, String> {
         "record" => cmd_record(&args[1..]),
         "attach" => cmd_attach(&args[1..]),
         "control" => cmd_control(&args[1..]),
+        "repair" if args.len()==2 => {
+            th::pinot::chunks::repair_chunks(std::path::Path::new(&args[1])).map_err(|e|e.to_string())?;
+            Ok(0)
+        }
         "inspect" => cmd_inspect(&args[1..]),
         "export" => cmd_export(&args[1..]),
         "web-keys" => {
@@ -102,7 +106,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "-h" | "--help" | "help" => {
-            println!("usage: pinotcord [record|attach|control|inspect|export|web-keys]");
+            println!("usage: pinotcord [record|attach|control|inspect|repair|export|web-keys]\nrecord -o DIR writes recording chunks. repair DIR repairs a stopped recording in place.");
             Ok(0)
         }
         other => Err(format!("unknown subcommand '{other}'")),
@@ -117,7 +121,7 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
     let mut spool_dir: Option<PathBuf> = None;
     let mut orphan_ttl_ms: Option<u64> = None;
     let mut stdio_cord = false;
-    let mut codec = Codec::Zstd;
+    let mut codec = Codec::Stored;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -172,7 +176,7 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
         rows,
         cols,
         socket_path,
-        out_path: out_path.clone(),
+        out_path,
         web_bind: web_bind.clone(),
         ready_notify: web_bind.as_ref().map(|_| tx),
         codec,
@@ -191,12 +195,7 @@ fn cmd_record(args: &[String]) -> Result<i32, String> {
             }
         });
     }
-    let (code, rec) = run_holder(&cfg, ()).map_err(|e| e.to_string())?;
-    if let Some(path) = out_path {
-        let archive = rec.finish();
-        let bytes = archive.encode().map_err(|e| format!("encode error: {e:?}"))?;
-        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    }
+    let (code, _) = run_holder(&cfg, ()).map_err(|e| e.to_string())?;
     Ok(code)
 }
 
@@ -241,9 +240,8 @@ fn cmd_control(args: &[String]) -> Result<i32, String> {
 
 #[cfg(unix)]
 fn cmd_inspect(args: &[String]) -> Result<i32, String> {
-    let path = args.first().ok_or("inspect requires <file.pinot>")?;
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let arch = PinotArchive::decode(&bytes).map_err(|e| format!("decode error: {e:?}"))?;
+    let path = args.first().ok_or("inspect requires <directory | file.pinot>")?;
+    let (arch,size) = th::pinot::chunks::open(std::path::Path::new(&path)).map_err(|e|e.to_string())?;
     println!(
         "PINOT002 v{} codec={:?} size={}x{} blocks={} total_beats={} logical_lines={} h_spatial={} bytes={}",
         arch.version,
@@ -254,7 +252,7 @@ fn cmd_inspect(args: &[String]) -> Result<i32, String> {
         arch.total_beats,
         arch.logical.scoped_count(),
         arch.blocks.last().map_or(0, |b| b.initial_h_spatial),
-        bytes.len()
+        size
     );
     Ok(0)
 }
@@ -262,10 +260,9 @@ fn cmd_inspect(args: &[String]) -> Result<i32, String> {
 #[cfg(unix)]
 fn cmd_export(args: &[String]) -> Result<i32, String> {
     if args.len() < 3 {
-        return Err("usage: pinotcord export <file.pinot> --html <out> | --mp4 <out> | --binary <out>".into());
+        return Err("usage: pinotcord export <directory | file.pinot> --html <out> | --mp4 <out> | --binary <out>".into());
     }
-    let raw = std::fs::read(&args[0]).map_err(|e| e.to_string())?;
-    let arch = PinotArchive::decode(&raw).map_err(|e| format!("decode error: {e:?}"))?;
+    let (arch,_)=th::pinot::chunks::open(std::path::Path::new(&args[0])).map_err(|e|e.to_string())?;
     match args[1].as_str() {
         "--html" => {
             let html = export_html(&arch, &args[0]).map_err(|e| format!("export error: {e:?}"))?;
@@ -279,6 +276,7 @@ fn cmd_export(args: &[String]) -> Result<i32, String> {
         "--binary" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let exe_bytes = std::fs::read(exe).map_err(|e| e.to_string())?;
+            let raw=arch.encode().map_err(|e|format!("archive error {e:?}"))?;
             let bundle = pack_binary_bundle(&exe_bytes, &raw);
             std::fs::write(&args[2], bundle).map_err(|e| e.to_string())?;
             Ok(0)

@@ -19,6 +19,10 @@ use vte::Parser;
 
 /// Complete VT terminal state driving a Quad-Stream `PinotRecorder`.
 pub struct PinotVt {
+    #[cfg(test)] pub(super) compared: usize,
+    // Flat offsets of candidate writes since the last handoff.
+    pub(super) edits: std::ops::Range<usize>,
+    pub(super) synced: Option<(u8,u16,u16)>,
     parser: Parser,
     pub modes: VtModes,
     pub(super) primary: Screen,
@@ -30,6 +34,7 @@ pub struct PinotVt {
     pub(super) pen: Pen,
     pub(super) scroll_top: u16,
     pub(super) scroll_bot: u16,
+    pub(super) lr: Option<(u16,u16)>,
     pub(super) saved: [(u16, u16, Pen); 2],
     pub(super) saved_primary_spatial: (Option<u16>, bool, u16),
     pub(super) band_rows: Option<u16>,
@@ -40,16 +45,21 @@ pub struct PinotVt {
     pub(super) prefix_dirty: bool,
     pub(super) prefix_edited: bool,
     pub(super) redraw_reach: Option<u16>,
-    pub(super) prev_primary_snap: Screen,
+    pub(super) row_bytes:Vec<usize>,
     pub(super) primary_epoch: u32,
     pub(super) alt_epoch: u32,
-    pub(super) snap_epoch: u32,
+    pub(super) overwrite: bool,
     pub(super) wrap_next: bool,
     /// Tracks active logical tail line edited in pure console mode.
     pub(super) tail_line_id: Option<u64>,
     pub(super) tail_byte_col: usize,
     pub(super) tail_dirty_cr: bool,
     pub(super) kitty_stack: [Vec<u8>; 2],
+    pub(super) pending_address: bool,
+    pub(super) cleared_lines: Option<Vec<Option<u64>>>,
+    /// Active `ED 3` scrollback repaint walk (collects repopulated lines for
+    /// non-destructive diff against `LOGICAL_ARENA` on frame close).
+    pub(super) walk_lines: Option<Vec<LineRecord>>,
     pub clear_held: bool,
     pub clear_drawn: bool,
     pub(super) clear_beats_held: u8,
@@ -60,10 +70,13 @@ pub struct PinotVt {
 impl PinotVt {
     pub fn new(rows: u16, cols: u16) -> Self {
         Self {
+            edits: 0..0,
+            synced: None,
             parser: Parser::new(),
+            #[cfg(test)] compared: 0,
             modes: VtModes::default(),
-            primary: Screen::new(rows, cols),
-            alt: Screen::new(rows, cols),
+            primary: Screen::empty(rows, cols),
+            alt: Screen::empty(rows, cols),
             active: 0,
             cursor_row: 0,
             cursor_col: 0,
@@ -71,6 +84,7 @@ impl PinotVt {
             pen: Pen::default(),
             scroll_top: 0,
             scroll_bot: rows.saturating_sub(1),
+            lr: None,
             saved: [(0, 0, Pen::default()); 2],
             saved_primary_spatial: (None, false, 0),
             band_rows: None,
@@ -81,15 +95,18 @@ impl PinotVt {
             prefix_dirty: false,
             prefix_edited: false,
             redraw_reach: None,
-            prev_primary_snap: Screen::new(rows, cols),
+            row_bytes:vec![0;rows as usize],
             primary_epoch: 0,
             alt_epoch: 0,
-            snap_epoch: 0,
+            overwrite: false,
             wrap_next: false,
             tail_line_id: None,
             tail_byte_col: 0,
             tail_dirty_cr: false,
             kitty_stack: [Vec::new(), Vec::new()],
+            pending_address: false,
+            cleared_lines: None,
+            walk_lines: None,
             clear_held: false,
             clear_drawn: false,
             clear_beats_held: 0,
@@ -105,6 +122,15 @@ impl PinotVt {
 
     #[inline]
     pub(super) fn active_screen_mut(&mut self) -> &mut Screen {
+        self.synced = None;
+        if self.active == 0 { &mut self.primary } else { &mut self.alt }
+    }
+
+    #[inline]
+    fn edit(&mut self, row:u16, col:u16, count:usize) -> &mut Screen {
+        let at = usize::from(row)*usize::from(self.primary.cols)+usize::from(col);
+        self.edits.start=self.edits.start.min(at);
+        self.edits.end=self.edits.end.max(at+count);
         if self.active == 0 { &mut self.primary } else { &mut self.alt }
     }
 
@@ -114,7 +140,7 @@ impl PinotVt {
         let mut perf = Performer { vt: self, rec };
         parser.advance(&mut perf, bytes);
         self.parser = parser;
-        if !self.hold_active() {
+        if !self.hold_active() && !self.pending_address {
             self.flush_spatial_sync(rec);
         }
     }
@@ -129,18 +155,23 @@ impl PinotVt {
         }
         if (rows, cols) == (self.primary.rows, self.primary.cols) { return; }
         self.resolve_before_barrier(rec);
+        self.synced = None;
         self.repaint = Repaint::Idle;
         if self.resize_inline(rec, rows, cols) { return; }
+        if self.active == 0 && !self.pinned_bottom && !rec.logical.lines.is_empty() {
+            self.repaint = Repaint::Resized(0);
+        }
         self.row_lines = vec![None; rows as usize];
         self.prefix_dirty = false;
         self.prefix_edited = false;
         self.redraw_reach = None;
-        self.primary = Screen::new(rows, cols);
-        self.alt = Screen::new(rows, cols);
-        self.prev_primary_snap = Screen::new(rows, cols);
-        self.primary_epoch = rec.glyphs.epoch; self.alt_epoch = rec.glyphs.epoch; self.snap_epoch = rec.glyphs.epoch;
+        self.primary = Screen::empty(rows, cols);
+        self.alt = if self.active!=0 {Screen::new(rows,cols)} else {Screen::empty(rows,cols)};
+        self.row_bytes=vec![0;rows as usize];
+        self.primary_epoch = rec.glyphs.epoch; self.alt_epoch = rec.glyphs.epoch;
         self.scroll_top = 0;
         self.scroll_bot = rows.saturating_sub(1);
+        if self.lr.is_some() { self.lr = Some((0,cols)); }
         self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
         self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
         self.wrap_next = false;
@@ -157,35 +188,43 @@ impl PinotVt {
 
     /// Reconcile `SPATIAL_ARENA`, inline `agy` FNV shift graduation, and cursor domain.
     pub fn flush_spatial_sync(&mut self, rec: &mut PinotRecorder) {
+        self.pending_address=false;
         self.sync_glyph_epoch(&mut rec.glyphs);
         let rows = self.primary.rows;
         let cols = self.primary.cols;
         if self.active != 0 {
-            rec.sync_spatial_from(&self.alt, 0, rows);
+            self.sync_edits(rec,0,rows);
             rec.spatial_curr.cursor = CursorState::Spatial {
                 row: self.cursor_row.min(rows.saturating_sub(1)),
                 col: self.cursor_col.min(cols.saturating_sub(1)),
-                flags: self.cursor_flags,
+                flags: self.cursor_flags | (u8::from(self.wrap_next) << 6),
             };
             return;
         }
+        self.resolve_console_clear(rec);
         self.end_repaint(rec);
         if let Some((top, h_sp)) = self.band() {
+            if h_sp!=1 || self.pinned_bottom {rec.overwrite_row=false;}
             self.publish_prefix(rec, top);
+            if !self.pinned_bottom {self.primary.retain_band(top,top+h_sp);}
             let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
             rec.resize_spatial(cols, h_sp, rows, fl, false);
-            rec.sync_spatial_from(&self.primary, top, h_sp);
+            self.sync_edits(rec,top,h_sp);
             let sp_row = self.cursor_row.saturating_sub(top).min(h_sp.saturating_sub(1));
             rec.spatial_curr.cursor = CursorState::Spatial {
                 row: sp_row,
                 col: self.cursor_col.min(cols.saturating_sub(1)),
-                flags: self.cursor_flags,
+                flags: self.cursor_flags | (u8::from(self.wrap_next) << 6),
             };
         } else {
+            self.synced=None;
             let byte_off = self.tail_byte_col as u32;
             rec.spatial_curr.cursor = CursorState::Logical {
                 byte_offset: byte_off,
-                flags: self.cursor_flags,
+                flags: self.cursor_flags | (u8::from(self.wrap_next) << 6)
+                    | if byte_off == 0 && self.tail_line_id.is_some() {
+                        CursorState::OPEN_AT_START
+                    } else { 0 },
             };
         }
     }
@@ -223,8 +262,13 @@ impl Performer<'_> {
 
     pub(super) fn erase_row_range(&mut self, row: u16, c0: u16, c1: u16) {
         let cols = self.cols();
+        self.rec.initial_order.clear();
+        if self.pure_console() && row==self.vt.cursor_row && self.vt.tail_line_id.is_some_and(|id|
+            self.vt.tail_byte_col<self.rec.logical.lines[id as usize].text.len() || c0<self.vt.cursor_col) {
+            self.begin_overwrite();
+        }
         let blank = self.vt.pen.blank();
-        self.vt.active_screen_mut().fill_row_range(row, c0, c1, blank);
+        self.vt.edit(row,c0,usize::from(c1.saturating_sub(c0))).fill_row_range(row, c0, c1, blank);
         if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| row < top) {
             self.vt.prefix_dirty = true;
             self.vt.prefix_edited = true;
@@ -234,37 +278,33 @@ impl Performer<'_> {
                 *w = false;
             }
         }
-        if self.pure_console() && row == self.vt.cursor_row && c1 >= cols {
-            let tid = self.ensure_tail_line();
-            self.vt.row_lines[self.vt.cursor_row as usize] = Some(tid);
-            if c0 == 0 {
-                self.rec.snapshot_for_patch(tid);
-                if let Some(l) = self.rec.logical.lines.get_mut(tid as usize) {
-                    l.text.clear();
-                    l.spans.clear();
-                }
-                self.vt.tail_byte_col = 0;
-                self.vt.tail_dirty_cr = true;
-            } else {
-                let target_b = self.vt.tail_byte_col;
-                self.rec.snapshot_for_patch(tid);
-                if let Some(l) = self.rec.logical.lines.get_mut(tid as usize) {
-                    l.text.truncate(target_b);
-                    l.spans.retain(|s| (s.offset as usize) < target_b);
-                    for s in &mut l.spans {
-                        if (s.offset + s.byte_len) as usize > target_b {
-                            s.byte_len = target_b as u32 - s.offset;
-                        }
-                    }
-                }
-                self.vt.tail_dirty_cr = true;
-            }
-        }
     }
 
     pub(super) fn scroll_region(&mut self, top: u16, bot: u16, k: i32) {
         if k == 0 || top > bot || bot >= self.rows() {
             return;
+        }
+        if let Some((left,right)) = self.vt.lr.filter(|&lr| lr != (0,self.cols())) {
+            let blank = self.vt.pen.blank();
+            let screen = self.vt.active_screen_mut();
+            for i in 0..=bot-top {
+                let to = if k > 0 { top+i } else { bot-i };
+                let from = i32::from(to) + k;
+                for col in left..right {
+                    let cell = if (i32::from(top)..=i32::from(bot)).contains(&from) {
+                        screen.get_cell(from as u16,col)
+                    } else { blank };
+                    screen.set_cell(to,col,cell);
+                }
+            }
+            return;
+        }
+        self.rec.initial_order.clear();
+        // A region straddling logical and materialized rows must move
+        // their contents together. A disjoint band only moves line IDs.
+        if self.vt.active == 0 && self.vt.pinned_bottom
+            && top < self.vt.primary.origin && bot >= self.vt.primary.origin {
+            self.materialize_text(top,bot+1);
         }
         self.shift_history(top, bot, k);
         self.vt.active_screen_mut().shift_rows(top, bot, k);
@@ -286,7 +326,15 @@ impl Performer<'_> {
     }
 
     pub(super) fn line_feed(&mut self, hard_nl: bool) {
-        if self.pure_console() && hard_nl {
+        // An accepted console line ends the resize interval. A spinner byte
+        // or a soft wrap before the application redraws does not.
+        if hard_nl && matches!(self.vt.repaint, Repaint::Resized(_)) {
+            self.vt.repaint = Repaint::Idle;
+        }
+        self.vt.overwrite=false;
+        if self.rec.overwrite_row && hard_nl && self.vt.active==0 {
+            self.graduate_overwrite();
+        } else if self.pure_console() && hard_nl {
             let tid = self.ensure_tail_line();
             self.vt.row_lines[self.vt.cursor_row as usize] = Some(tid);
             if let Some(l) = self.rec.logical.lines.get_mut(tid as usize) {
@@ -309,9 +357,22 @@ impl Performer<'_> {
     }
 
     pub(super) fn put_char(&mut self, ch: char) {
+        self.vt.pending_address=false;
         self.vt.repaint.printed();
         let w = ch.width().unwrap_or(0);
-        if w == 0 || self.cols() == 0 || self.rows() == 0 {
+        if self.cols() == 0 || self.rows() == 0 { return; }
+        if w == 0 {
+            let (r,c) = (self.vt.cursor_row,self.vt.cursor_col+u16::from(self.vt.wrap_next));
+            if self.pure_console(){
+                self.append_combining(r,c,ch);
+                return;
+            }
+            if !super::compose::combine(self.vt.active_screen_mut(),r,c,ch,&mut self.rec.glyphs) {
+                return;
+            } else if self.vt.active==0 && self.vt.band().is_some_and(|(top,_)|r<top) {
+                self.vt.prefix_dirty=true;
+                self.vt.prefix_edited=true;
+            }
             return;
         }
         let cols = self.cols();
@@ -334,27 +395,54 @@ impl Performer<'_> {
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
         let pen = self.vt.pen;
+        if self.vt.active==0 && self.vt.band_rows.is_some() && !self.vt.hold_active()
+            && !self.vt.pinned_bottom && self.rec.previous_height()==0
+            && self.rec.pending_subbeats.is_empty() && self.vt.primary.get_cell(r,c)==[0;6] {
+            self.rec.initial_order.push((r,c));
+        }
+        let overstrike = std::mem::take(&mut self.vt.overwrite);
+        let editing=self.pure_console() && self.vt.tail_line_id.is_some_and(|id|
+            self.vt.tail_byte_col<self.rec.logical.lines[id as usize].text.len());
+        if (overstrike || editing || self.rec.overwrite_row) && !self.vt.hold_active() {
+            let old=self.vt.active_screen().get_cell(r,c);
+            if editing || (old[0]!=0 && self.rec.glyphs.resolve(old[0]) != s) {
+                // A relative overwrite is an inline picture even when
+                // a whole burst, including LF, arrives in one PTY read.
+                let first_run = self.pure_console() && c == 0 && !self.rec.overwrite_row
+                    && self.vt.tail_line_id.is_some_and(|id| id >= self.rec.committed_logical_len);
+                if self.pure_console() {
+                    self.begin_overwrite();
+                }else{self.vt.flush_spatial_sync(self.rec);}
+                self.rec.capture_subbeat(super::subbeat::UNTIMED);
+                if first_run { super::subbeat::initial_run(self.rec); }
+                else if let Some((top,_))=self.vt.band() {
+                    super::subbeat::initial_inline(self.rec,top);
+                }
+            }
+        }
         const VISIBLE_BLANK_ATTRS: u32 = attr::UNDERLINE | attr::REVERSE | attr::STRIKE;
         let is_plain_blank = ch == ' ' && (pen.attrs & VISIBLE_BLANK_ATTRS) == 0 && pen.link == 0;
         if self.vt.clear_held && (!is_plain_blank || pen.bg != 0) {
             self.vt.clear_drawn = true;
         }
-        if w == 2 {
+        if self.pure_console(){
+            if self.vt.row_lines[r as usize].is_none(){self.vt.row_bytes[r as usize]=self.vt.tail_byte_col;}
+        } else if w == 2 {
             let gid = self.rec.glyphs.intern(s);
-            self.vt.active_screen_mut().set_cell(r, c, pen.with_glyph(gid, attr::WIDE_LEAD));
+            self.vt.edit(r,c,1).set_cell(r, c, pen.with_glyph(gid, attr::WIDE_LEAD));
             if c + 1 < cols {
-                self.vt.active_screen_mut().set_cell(r, c + 1, pen.with_glyph(0, attr::WIDE_TRAIL));
+                self.vt.edit(r,c+1,1).set_cell(r, c + 1, pen.with_glyph(0, attr::WIDE_TRAIL));
             }
         } else if self.vt.active != 0 {
             let old = self.vt.alt.get_cell(r, c);
             let cell = if is_plain_blank { pen.blank() }
                 else { pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0) };
-            if old != cell { self.vt.alt.set_cell(r, c, cell); }
+            if old != cell { self.vt.edit(r,c,1).set_cell(r, c, cell); }
         } else if is_plain_blank {
-            self.vt.active_screen_mut().set_cell(r, c, pen.blank());
+            self.vt.edit(r,c,1).set_cell(r, c, pen.blank());
         } else {
             let gid = self.rec.glyphs.intern(s);
-            self.vt.active_screen_mut().set_cell(r, c, pen.with_glyph(gid, 0));
+            self.vt.edit(r,c,1).set_cell(r, c, pen.with_glyph(gid, 0));
         }
         if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| r < top) {
             self.vt.prefix_dirty = true;
@@ -367,31 +455,19 @@ impl Performer<'_> {
         if self.pure_console() {
             let tid = self.ensure_tail_line();
             self.vt.row_lines[self.vt.cursor_row as usize] = Some(tid);
-            let style = pen.as_style();
-            let byte_pos = self.vt.tail_byte_col;
-            if self.vt.tail_dirty_cr || byte_pos < self.rec.logical.lines[tid as usize].text.len() {
-                self.rec.snapshot_for_patch(tid);
-                let l = &mut self.rec.logical.lines[tid as usize];
-                if byte_pos >= l.text.len() {
-                    l.push_styled(s, style);
-                } else {
-                    let mut end = byte_pos + 1;
-                    while end < l.text.len() && !l.text.is_char_boundary(end) { end += 1; }
-                    l.text.replace_range(byte_pos..end, s);
-                    if !style.is_default_style() {
-                        l.spans.retain(|sp| {
-                            let se = sp.offset + sp.byte_len;
-                            (se as usize) <= byte_pos || (sp.offset as usize) >= byte_pos + s.len()
-                        });
-                        l.spans.push(super::logical::StyleSpan { offset: byte_pos as u32, byte_len: s.len() as u32, ..style });
-                        l.spans.sort_by_key(|sp| sp.offset);
-                    }
-                }
-                self.vt.tail_byte_col = byte_pos + s.len();
-            } else {
-                self.rec.logical.lines[tid as usize].push_styled(s, style);
-                self.vt.tail_byte_col += s.len();
+            // Raw PTY (`ONLCR = 0`): bare `\n` preserves `cursor_col` across rows.
+            // Materialize leading spaces before the first glyph on an empty line.
+            if self.vt.tail_byte_col == 0
+                && self.vt.cursor_col > 0
+                && self.rec.logical.lines[tid as usize].text.is_empty()
+            {
+                let pad = " ".repeat(usize::from(self.vt.cursor_col));
+                self.rec.logical.lines[tid as usize].push_styled(&pad, super::logical::StyleSpan::default());
+                self.vt.tail_byte_col = pad.len();
             }
+            let style = pen.as_style();
+            self.rec.logical.lines[tid as usize].push_styled(s, style);
+            self.vt.tail_byte_col += s.len();
         }
         if c + (w as u16) >= cols {
             self.vt.cursor_col = cols - 1;

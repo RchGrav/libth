@@ -166,6 +166,12 @@ pub fn compose_viewport(
     }
 
     let h_logical = usize::from(h_play.saturating_sub(spatial.h_spatial));
+    // A hard line ending leaves the cursor on an unwritten row. This
+    // consumes viewport space without appending a synthetic PNLG line.
+    let next = spatial.h_spatial == 0 && spatial.cursor.after_line(
+        logical_head.checked_sub(1).and_then(|id| logical.line_at(id as usize)), tail_bytes);
+    let h_logical = h_logical.saturating_sub(usize::from(next && scroll_up == 0));
+    let scroll_up = scroll_up.saturating_sub(usize::from(next));
     let mut tail_line_wrap_count = 0usize;
     let mut tail_line_ref: Option<&LineRecord> = None;
     let mut need_rows = h_logical + scroll_up;
@@ -207,8 +213,12 @@ pub fn compose_viewport(
         }
     }
 
-    // Drop the bottom-most `scroll_up` rows, then reverse to top-down order.
-    let skip = scroll_up.min(collected.len());
+    // Inline rows move down with the text. A line leaves the bottom
+    // of the text viewport only after the widget has scrolled away.
+    let displaced = if spatial.pinned_bottom() { 0 } else {
+        scroll_up.min(usize::from(spatial.h_spatial.min(h_play)))
+    };
+    let skip = (scroll_up - displaced).min(collected.len());
     let vis = &collected[skip..];
     for (r_idx, wr) in vis.iter().rev().enumerate() {
         render_wrapped_row(&mut out, r_idx as u16, wr, glyphs);
@@ -219,8 +229,8 @@ pub fn compose_viewport(
     } else {
         (r_wrapped.min(h_logical)) as u16
     };
-    let y_spatial = y_base.saturating_add(scroll_up.min(u16::MAX as usize) as u16);
-    let visible_spatial = spatial.h_spatial.saturating_sub(scroll_up.min(u16::MAX as usize) as u16).min(h_play);
+    let y_spatial = y_base.saturating_add(displaced as u16);
+    let visible_spatial = spatial.h_spatial.min(h_play.saturating_sub(y_spatial));
     if visible_spatial > 0 && y_spatial < h_play {
         blit_spatial(&mut out, &spatial.grid, y_spatial, visible_spatial, x_pan);
     }
@@ -229,10 +239,12 @@ pub fn compose_viewport(
         CursorState::Spatial { row, col, flags } => (
             y_spatial.saturating_add(row).min(h_play.saturating_sub(1)),
             col.saturating_sub(x_pan).min(w_play.saturating_sub(1)),
-            flags,
+            if row < visible_spatial { flags } else { 0 },
         ),
         CursorState::Logical { byte_offset, flags } => {
-            if let Some(tl) = tail_line_ref {
+            if next {
+                ((vis.len() as u16).min(h_play.saturating_sub(1)), 0, flags)
+            } else if let Some(tl) = tail_line_ref {
                 let (lr, lc) = logical_cursor_pos(tl, byte_offset, w_play);
                 let rel_row = (vis.len() + skip + lr).saturating_sub(tail_line_wrap_count);
                 let r = rel_row.min(usize::from(h_play.saturating_sub(1))) as u16;
@@ -248,18 +260,32 @@ pub fn compose_viewport(
         cursor_row: cr,
         cursor_col: cc,
         cursor_flags: cf,
-        y_spatial: y_base,
+        y_spatial,
         visible_spatial,
         r_wrapped,
     }
 }
 
-fn render_wrapped_row(out: &mut Screen, row: u16, wr: &WrappedRow<'_>, glyphs: &mut GlyphTable) {
+/// A zero-width mark extends the previous grapheme without advancing the pen.
+pub(super) fn combine(grid: &mut Screen,row:u16,end:u16,ch:char,glyphs:&mut GlyphTable) -> bool {
+    let Some(mut col) = end.checked_sub(1) else { return false };
+    if col>0 && grid.get_cell(row,col)[3] & attr::WIDE_TRAIL !=0 { col-=1; }
+    let mut cell=grid.get_cell(row,col);
+    if cell[0]==0 { return false; }
+    let mut text=glyphs.resolve(cell[0]).to_owned();
+    text.push(ch);
+    cell[0]=glyphs.intern(&text);
+    grid.set_cell(row,col,cell);
+    true
+}
+
+pub(crate) fn render_wrapped_row(out: &mut Screen, row: u16, wr: &WrappedRow<'_>, glyphs: &mut GlyphTable) {
     let w = out.cols;
     let mut col = 0u16;
     for (rel, ch) in wr.text.char_indices() {
         let cw = ch.width().unwrap_or(0) as u16;
         if cw == 0 {
+            combine(out,row,col,ch,glyphs);
             continue;
         }
         if col + cw > w {
@@ -293,28 +319,11 @@ fn blit_spatial(out: &mut Screen, src: &Screen, y_dst: u16, max_rows: u16, x_pan
     let copy_r = max_rows.min(src.rows).min(out.rows.saturating_sub(y_dst));
     let copy_c = out.cols.min(src.cols.saturating_sub(x_pan));
     if copy_c == 0 || copy_r == 0 { return; }
-    // Spatial rows are disjoint from logical rows. Keep lazy plane allocation
-    // identical to set_cell, even when the crop excludes all nonzero bytes.
-    let width = usize::from(copy_c);
-    for (layer, data) in src.layers.iter().enumerate() {
-        for (plane, bytes) in data.planes.iter().enumerate() {
-            if src.cols == out.cols && x_pan == 0 {
-                let start = out.idx(y_dst, 0);
-                let len = width * usize::from(copy_r);
-                if bytes[..len].iter().any(|&b| b != 0) {
-                    out.plane_mut(layer, plane)[start..start + len].copy_from_slice(&bytes[..len]);
-                }
-            } else {
-                for r in 0..copy_r {
-                    let from = src.idx(r, x_pan);
-                    let row = &bytes[from..from + width];
-                    if row.iter().any(|&b| b != 0) {
-                        let start = out.idx(y_dst + r, 0);
-                        out.plane_mut(layer, plane)[start..start + width].copy_from_slice(row);
-                    }
-                }
-            }
-        }
+    for row in 0..copy_r {
+        let i=out.idx(y_dst+row,0);
+        let j=src.idx(row,x_pan);
+        let w=usize::from(copy_c);
+        out.data[i..i+w].copy_from_slice(&src.data[j..j+w]);
     }
 }
 

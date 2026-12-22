@@ -1,9 +1,9 @@
-// Shared binary codec, planar-XOR engine, and wide-grapheme wrapper for
+// Shared binary codec, cell XOR engine, and wide-grapheme wrapper for
 // Pinot v2.0 (PINOT002 / PNK2 / PNLG / PNUN / PNIX / PNSTRM01).
 (function (root) {
     'use strict';
 
-    const BLOCK_BEATS = 240, ANCHOR_INTERVAL = 16, BITMAP_BYTES = 30;
+    const BLOCK_BEATS = 240, BITMAP_BYTES = 30;
     const LAYERS = 6, MAX_PLANES = 4, BEAT_NS = 62500000;
     const ASCII = Array.from({length: 95}, (_, i) => String.fromCharCode(0x20 + i));
     const dec = new TextDecoder();
@@ -170,29 +170,16 @@
                 const oldBytes = b.subarray(pos, pos + Number(ol)); pos += Number(ol);
                 const [newLen, n4] = readVar(b, pos); pos = n4;
                 out.push({ offset: start, kind: 4, lineId: Number(tid), prefix: Number(prefix), oldBytes, newLen: Number(newLen) });
+            } else if (tag === 5) {
+                const [rop, n1] = (root.thPinotStep || require('./pinot_step.js')).decodeReflow(b, pos); pos = n1;
+                out.push({ offset: start, kind: 5, reflow: rop });
             } else break;
         }
         return out;
     }
 
-    function applyPlaneXor(dst, src, flat, shift) {
-        let off = 0, cur = 0;
-        while (off < src.length) {
-            const start = cur, op = src[off++];
-            if (op <= 0x7e) cur += op + 1;
-            else if (op === 0x7f) { const [ex, n] = readVar(src, off); off = n; cur += Number(ex) + 128; }
-            else if (op <= 0xdf) { const len = (op - 0x80) + 1; for (let k = 0; k < len; k++) dst[cur++] ^= src[off++]; }
-            else if (op <= 0xfe) { const rep = (op - 0xe0) + 3, v = src[off++]; for (let k = 0; k < rep; k++) dst[cur++] ^= v; }
-            else { const [ex, n] = readVar(src, off); off = n; const rep = Number(ex) + 34, v = src[off++]; for (let k = 0; k < rep; k++) dst[cur++] ^= v; }
-            if (flat && op >= 0x80) {
-                const mask = ~(255 << shift);
-                for (let i = start; i < cur; i++) flat[i] = (flat[i] & mask) | (dst[i] << shift);
-            }
-        }
-    }
-
     function newGrid(rows, cols) {
-        return { rows, cols, layers: Array.from({length: LAYERS}, () => []) };
+        return { rows, cols, data: new Uint32Array(rows * cols * 6) };
     }
 
     function rotateRows(grid, top, bot, k) {
@@ -201,44 +188,19 @@
         if (!k || !cols || top >= bot || bot >= grid.rows) return;
         const span = bot - top + 1, ak = Math.abs(k) % span;
         if (!ak) return;
-        const start = top * cols, end = (bot + 1) * cols, dist = ak * cols, total = end - start;
-        const tmp = new Uint8Array(total);
-        for (let l = 0; l < LAYERS; l++) {
-            for (const p of grid.layers[l]) {
-                if (p.length < end) continue;
-                tmp.set(p.subarray(start, end));
-                if (k > 0) {
-                    p.set(tmp.subarray(dist), start);
-                    p.set(tmp.subarray(0, dist), end - dist);
-                } else {
-                    p.set(tmp.subarray(total - dist), start);
-                    p.set(tmp.subarray(0, total - dist), start + dist);
-                }
-            }
+        const start=top*cols*6, end=(bot+1)*cols*6, dist=ak*cols*6, p=grid.data;
+        if (k>0) {
+            const first=p.slice(start,start+dist);
+            p.copyWithin(start,start+dist,end);
+            p.set(first,end-dist);
+        } else {
+            const last=p.slice(end-dist,end);
+            p.copyWithin(start+dist,start,end-dist);
+            p.set(last,start);
         }
     }
 
-    function applySpatialXor(grid, payload) {
-        if (!payload || !payload.length || !grid.rows || !grid.cols) return;
-        const cells = grid.rows * grid.cols;
-        // Previous frames may still be displayed. Copy just the changed layers.
-        const previous = grid.flat;
-        if (previous) grid.flat = previous.slice();
-        let [mask, off] = readVar(payload, 0), pop = 0;
-        for (let m = mask; m !== 0n; m &= m - 1n) pop++;
-        const single = pop === 1;
-        for (let p = 0; p < MAX_PLANES; p++) {
-            for (let l = 0; l < LAYERS; l++) {
-                if ((mask & (1n << BigInt(p * LAYERS + l))) === 0n) continue;
-                let slice;
-                if (single) { slice = payload.subarray(off); off = payload.length; }
-                else { const [len, n] = readVar(payload, off); off = n; slice = payload.subarray(off, off + Number(len)); off += Number(len); }
-                while (grid.layers[l].length <= p) grid.layers[l].push(new Uint8Array(cells));
-                if (previous && grid.flat[l] === previous[l]) grid.flat[l] = previous[l].slice();
-                applyPlaneXor(grid.layers[l][p], slice, grid.flat?.[l], 8 * p);
-            }
-        }
-    }
+    const applySpatialXor = root.thPinotCells || require('./pinot_cells.js');
 
     function decodeBeatOp(b, off) {
         const op = b[off++];
@@ -287,6 +249,10 @@
             const [nl, n5] = readVar(b, off); off = n5;
             const newBytes = b.subarray(off, off + Number(nl)); off += Number(nl);
             return [{ op, lineId: Number(lid), undoOff: Number(uo), prefix: Number(prefix), oldBytes, newBytes }, off];
+        } else if (op === 0x08) {
+            const [uo, n1] = readVar(b, off); off = n1;
+            const [reflow, n2] = (root.thPinotStep || require('./pinot_step.js')).decodeReflow(b, off); off = n2;
+            return [{ op, undoOff: Number(uo), reflow }, off];
         } else if (op === 0x10) {
             const newW = u16(b, off), newH = u16(b, off + 2), newRows = u16(b, off + 4), flags = b[off + 6]; off += 7;
             const [pu, n1] = readVar(b, off); off = n1;
@@ -314,9 +280,11 @@
             }
             return [{ op, pictures }, off];
         } else if (op === 0x14) {
-            const [cnt, n] = readVar(b, off); off = n + Number(cnt) * 8;
-            return [{ op }, off];
-        } else if (op === 0x15) {
+            const [cnt, n] = readVar(b, off);
+            if (cnt > BigInt((b.length - n) >> 3)) throw new Error('truncated pointer reports');
+            off = n + Number(cnt) * 8;
+            return [{ op, reports: b.subarray(n,off) }, off];
+        } else if (op === 0xf4) {
             const [top, n1] = readVar(b, off); off = n1;
             const [bot, n2] = readVar(b, off); off = n2;
             const [zz, n3] = readVar(b, off); off = n3;
@@ -330,14 +298,15 @@
     }
 
     function decodeBeatRecord(src, off, beat) {
-        const f = src[off++], rec = { beat, flags: f, mouseMode: null, kf: null, anchor: null, glyphs: null, glyphAdds: [], ops: [] };
-        if (f & 8) rec.mouseMode = src[off++];
-        if (f & 64) {
-            const [delta, next] = readVar(src, off);
-            if (delta >= (1n << 40n) || (f & 1)) throw new Error('invalid cursor delta');
-            rec.cursorDelta = Number(delta);
-            off = next;
+        const f = src[off++], rec = { beat, flags: f, mouseMode: null, kf: null, differential: null, glyphs: null, glyphAdds: [], ops: [] };
+        if (f === 0x42) {
+            const [head,n] = readVar(src, off), [tail,m] = readVar(src, n);
+            rec.cursor = {domain:0, flags:1, byteOffset:0};
+            rec.differential = {lh:Number(head),tb:Number(tail),uo:1,spH:0,spFl:0};
+            rec.ops.push({op:5,count:1});
+            return [rec,m];
         }
+        if (f & 8) rec.mouseMode = src[off++];
         if (f & 1) {
             const [lh, n1] = readVar(src, off); off = n1;
             const [tb, n2] = readVar(src, off); off = n2;
@@ -353,9 +322,21 @@
             const spW = u16(src, off), spH = u16(src, off + 2), spFl = src[off + 4]; off += 5;
             const [dl, n4] = readVar(src, off); off = n4;
             const diffKf = src.subarray(off, off + Number(dl)); off += Number(dl);
-            const [pl, n5] = readVar(src, off); off = n5;
-            const prevSp = src.subarray(off, off + Number(pl)); off += Number(pl);
-            rec.anchor = { lh: Number(lh), tb: Number(tb), uo: Number(uo), spW, spH, spFl, diffKf, prevSp };
+            rec.differential = { lh: Number(lh), tb: Number(tb), uo: Number(uo), spW, spH, spFl, diffKf };
+        }
+        const tag = src[off++], flags = tag & 127;
+        if (tag & 128) {
+            const h = rec.kf?.spH ?? rec.differential?.spH, w = rec.kf?.termCols ?? rec.differential?.spW;
+            const n = h <= 128 && w <= 512 ? 2 : h <= 2048 && w <= 8192 ? 3 : 4;
+            const shift = n === 2 ? 9 : n === 3 ? 13 : 16;
+            let value = 0;
+            for (let j = 0; j < n; j++) value += src[off++] * 256 ** j;
+            const row = value >>> shift, col = value & ((1 << shift)-1);
+            if (!(row < h && col < w) || off > src.length) throw new Error('invalid cursor');
+            rec.cursor = {domain:1, flags, row, col};
+        } else {
+            const [v,next] = readVar(src,off); off = next;
+            rec.cursor = {domain:0, flags, byteOffset:Number(v)};
         }
         if (f & 4) {
             const k = src[off++];
@@ -375,7 +356,11 @@
             }
         }
         const [oc, no] = readVar(src, off); off = no;
-        for (let i = 0; i < Number(oc); i++) { const [op, m] = decodeBeatOp(src, off); off = m; rec.ops.push(op); }
+        for (let i = 0; i < Number(oc); i++) {
+            const [op, m] = decodeBeatOp(src, off);
+            off = m;
+            rec.ops.push(op);
+        }
         return [rec, off];
     }
 
@@ -408,7 +393,7 @@
 
     function parseArchive(bytes, inflate) {
         if (dec.decode(bytes.subarray(0, 8)) !== 'PINOT002') throw new Error('not PINOT002');
-        if (![2, 3, 4].includes(bytes[8])) throw new Error('unsupported PINOT002 version');
+        if (bytes[8] !== 5) throw new Error('unsupported PINOT002 version');
         const decomp = (raw, codec) => (codec === 0 ? raw : inflate(raw));
         const rows = u16(bytes, 10), cols = u16(bytes, 12), totalBeats = u64(bytes, 14);
         const lgOff = u64(bytes, bytes.length - 28), unOff = u64(bytes, bytes.length - 20), idxOff = u64(bytes, bytes.length - 12);
@@ -448,7 +433,7 @@
         let cur = [], col = 0, gOff = 0, rowStartG = 0, byteOff = 0, rowStartB = 0;
         for (const ch of clamped) {
             const cp = ch.codePointAt(0), blen = utf8CharLen(cp), cw = charWidth(cp);
-            if (cw === 0) { gOff++; byteOff += blen; continue; }
+            if (cw === 0) { if (cur.length) cur[cur.length - 1].ch += ch; gOff++; byteOff += blen; continue; }
             if (col > 0 && col + cw > w) {
                 rows.push({ lineId, graphemeOff: rowStartG, byteStart: rowStartB, cells: cur, spans });
                 cur = []; col = 0; rowStartG = gOff; rowStartB = byteOff;
@@ -477,11 +462,11 @@
     }
 
     const api = {
-        BLOCK_BEATS, ANCHOR_INTERVAL, BITMAP_BYTES, LAYERS, MAX_PLANES, BEAT_NS, ASCII,
+        BLOCK_BEATS, BITMAP_BYTES, LAYERS, MAX_PLANES, BEAT_NS, ASCII,
         dec, enc, u16, u32, u64, u64Big, putU16, putU32, putU64, putVar, readVar,
         bmGet, bmPrev, bmNext, charWidth, utf8CharLen,
         decodeSpan, decodeLineCompact, decodeLogicalArena, decodeUndoEntries,
-        applyPlaneXor, newGrid, rotateRows, applySpatialXor, decodeBeatOp,
+        newGrid, rotateRows, applySpatialXor, decodeBeatOp,
         decodeBeatRecord, decodeDictSnapshot, decodeHistorySlice, parseArchive,
         wrapLine, logicalCursorPos,
     };

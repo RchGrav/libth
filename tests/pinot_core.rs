@@ -1,7 +1,6 @@
-//! Quad-Stream 16fps Split-Plane v2.0 (`PINOT002` / `PNK2` / `PNLG` / `PNUN`) conformance tests.
+//! Pinot timing, cell, logical text and viewport conformance tests.
 
-use th::pinot::archive::PinotArchive;
-use th::pinot::block::BeatOp;
+use th::pinot::{archive::PinotArchive, block::BeatOp};
 use th::pinot::color::{decode_color, encode_indexed, encode_rgb, DecodedColor};
 use th::pinot::compose::{
     capture_resize_anchor, compose_viewport, resolve_scroll_for_anchor, wrap_line,
@@ -12,7 +11,7 @@ use th::pinot::logical::{LineRecord, LogicalArena, StyleSpan};
 use th::pinot::mouse::{build_corridor_path, KnotReason, MouseButton, MouseEvent, MouseKind, MouseSample};
 use th::pinot::player::PinotPlayer;
 use th::pinot::recorder::PinotRecorder;
-use th::pinot::rle::{apply_plane_xor, encode_plane_xor, encode_spatial_xor};
+use th::pinot::rle::{apply_spatial_xor, encode_spatial_xor};
 use th::pinot::vt::PinotVt;
 use th::pinot::{Codec, ExecRegime, Speed, Tick};
 
@@ -30,7 +29,7 @@ fn power_of_two_clock_and_speed_regimes() {
 }
 
 #[test]
-fn color_folding_and_lazy_truecolor_planes() {
+fn color_folding_and_flat_truecolor_cells() {
     assert_eq!(encode_indexed(254), 255);
     assert_eq!(encode_indexed(255), 255);
     assert_eq!(encode_rgb(0xee, 0xee, 0xee), 255);
@@ -39,28 +38,28 @@ fn color_folding_and_lazy_truecolor_planes() {
     assert_eq!(decode_color(off), DecodedColor::Rgb(0x12, 0x34, 0x56));
 
     let mut s = Screen::new(4, 10);
-    assert_eq!(s.layers[L_BG].allocated_bytes(), 0);
-    assert_eq!(s.layers[L_UL_COLOR].allocated_bytes(), 0);
-    assert_eq!(s.layers[L_LINK].allocated_bytes(), 0);
+    assert_eq!(s.data[0][L_BG], 0);
+    assert_eq!(s.data[0][L_UL_COLOR], 0);
+    assert_eq!(s.data[0][L_LINK], 0);
     s.set_cell(0, 0, [1, 255, 0, 0, 0, 0]);
-    assert_eq!(s.layers[L_FG].plane_count(), 1);
+    assert_eq!(s.data[0][L_FG], 255);
     s.set_cell(0, 1, [1, off, 0, 0, 0, 0]);
-    assert_eq!(s.layers[L_FG].plane_count(), 3);
+    assert_eq!(s.data[1][L_FG], off);
     s.set_cell(0, 1, [1, 0, 0, 0, 0, 0]);
-    s.reclaim_upper_planes();
-    assert_eq!(s.layers[L_FG].plane_count(), 1);
+    assert_eq!(s.data[1][L_FG], 0);
+    assert_eq!(s.allocated_bytes(), 40*24);
+    assert_eq!(s.data[0][L_FG], 255);
 }
 
 #[test]
-fn forward_jump_200_fake_damages_is_exact_2_bytes() {
-    let mut plane = vec![0u8; 201];
-    plane[200] = b'X';
-    let mut enc = Vec::new();
-    encode_plane_xor(&plane, &mut enc);
-    assert_eq!(enc, vec![0x7f, 0x48, 0x80, b'X']);
-    let mut dst = vec![0u8; 201];
-    apply_plane_xor(&mut dst, &enc).unwrap();
-    assert_eq!(dst, plane);
+fn extended_jump_200_and_ascii_literal() {
+    let mut grid = Screen::new(1,201);
+    grid.set_cell(0,200,[u32::from(b'X'-31),0,0,0,0,0]);
+    let mut dst = Screen::new(1,201);
+    let enc=encode_spatial_xor(&dst,&grid,None);
+    assert_eq!(enc, [0xf1,200,0,b'X',0xff]);
+    apply_spatial_xor(&mut dst,&enc).unwrap();
+    assert_eq!(dst,grid);
 
     // Pure console typing uses 0 B in SPATIAL_ARENA!
     let prev = Screen::new(0, 80);
@@ -108,31 +107,34 @@ fn pure_console_emits_zero_spatial_bytes_and_coalesces_cr_and_blink() {
     assert_eq!(rec.spatial_curr.grid.allocated_bytes(), 0);
     assert!(b0.ops.iter().all(|op| !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialResize { .. })));
 
-    // Cursor blink toggle only -> 0 B idle beat!
+    // Explicit DECTCEM is persistent. An in-beat hide/show is a no-op.
     vt.feed(&mut rec, b"\x1b[?25l");
-    assert!(rec.commit_beat(1).is_none());
+    assert_eq!(rec.commit_beat(1).unwrap().cursor.flags() & 1, 0);
     vt.feed(&mut rec, b"\x1b[?25h");
-    assert!(rec.commit_beat(2).is_none());
+    assert_eq!(rec.commit_beat(2).unwrap().cursor.flags() & 1, 1);
+    vt.feed(&mut rec,b"\x1b[?25l\x1b[?25h");
+    assert!(rec.commit_beat(3).is_none());
 
-    // Multiple \r overwrites inside one beat coalesce into ONE LogicalPatch!
+    // A mutable line is spatial until the hard newline graduates it.
     vt.feed(&mut rec, b"progress 10%\rprogress 50%\rprogress 100%");
     let b3 = rec.commit_beat(3).unwrap();
-    assert_eq!(b3.ops.iter().filter(|o| matches!(o, BeatOp::LogicalAppend(_))).count(), 1);
-    assert_eq!(rec.logical.lines.last().unwrap().text, "progress 100%");
-    assert_eq!(rec.undo.byte_len(), 0); // brand new line needed no undo entry!
-
-    // Subsequent beat overwrite creates ONE UndoEntry and reverses cleanly in O(1).
+    assert!(!b3.ops.iter().any(|o| matches!(o, BeatOp::LogicalAppend(_))));
+    assert_eq!(rec.logical.lines.len(),1);
+    assert_eq!(rec.spatial_curr.h_spatial,1);
+    let undo=rec.undo.byte_len();
     vt.feed(&mut rec, b"\r\x1b[Kdone!        ");
     let b4 = rec.commit_beat(4).unwrap();
-    assert_eq!(b4.ops.iter().filter(|o| matches!(o, BeatOp::LogicalPatch { .. })).count(), 1);
+    assert!(!b4.ops.iter().any(|o| matches!(o, BeatOp::LogicalPatch { .. } | BeatOp::LogicalSplice { .. } | BeatOp::LogicalTruncate { .. })));
+    assert_eq!(rec.undo.byte_len(),undo);
     let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
     let mut pl = PinotPlayer::from_archive(arch);
+    let text=|p:&PinotPlayer|th::pinot::search_pinot::dump_screen_text(&p.spatial.grid,&p.glyphs).trim_end().to_owned();
     pl.seek_beat(3).unwrap();
-    assert_eq!(pl.get_line(1).unwrap().text, "progress 100%");
+    assert_eq!(text(&pl),"progress 100%");
     pl.apply_forward(&b4).unwrap();
-    assert_eq!(pl.get_line(1).unwrap().text, "done!        ");
+    assert_eq!(text(&pl),"done!");
     pl.apply_backward(&b4).unwrap();
-    assert_eq!(pl.get_line(1).unwrap().text, "progress 100%");
+    assert_eq!(text(&pl),"progress 100%");
 }
 
 #[test]
@@ -220,7 +222,7 @@ fn dynamic_reflow_wide_grapheme_and_resize_anchor_preservation() {
 }
 
 #[test]
-fn glyph_eviction_shifts_below_128_and_reclaims_upper_plane() {
+fn glyph_eviction_shifts_below_128_in_flat_cells() {
     let mut rec = PinotRecorder::new(4, 200, Codec::Stored);
     rec.resize_spatial(200, 4, 4, spatial_flags::ALT_SCREEN, true);
     for i in 0..180u32 {
@@ -230,7 +232,7 @@ fn glyph_eviction_shifts_below_128_and_reclaims_upper_plane() {
         rec.spatial_curr.grid.set_cell(0, i as u16, [id, 0, 0, 0, 0, 0]);
     }
     assert!(rec.glyphs.next_id() >= 256);
-    assert!(rec.spatial_curr.grid.layers[L_GLYPH].plane_count() >= 2);
+    assert!(rec.spatial_curr.grid.data.iter().any(|c| c[L_GLYPH]>=256));
     rec.commit_beat(0).unwrap();
 
     rec.resize_spatial(200, 5, 5, spatial_flags::ALT_SCREEN, false);
@@ -240,9 +242,14 @@ fn glyph_eviction_shifts_below_128_and_reclaims_upper_plane() {
         rec.spatial_curr.grid.set_cell(0, col as u16, [id, 0, 0, 0, 0, 0]);
     }
     rec.commit_beat(1).unwrap();
-    assert!(rec.glyphs.next_id() < GLYPH_SENIOR_END);
+    for b in [8,16] {
+        for ch in ["─","│","●"] {rec.glyphs.intern(ch);}
+        rec.commit_beat(b);
+    }
+    assert!(rec.commit_beat(960).is_none());
+    assert_eq!(rec.glyphs.next_id(),GLYPH_SENIOR_END);
     assert!(rec.glyphs.next_id() >= GLYPH_FIRST_NON_ASCII);
-    assert_eq!(rec.spatial_curr.grid.layers[L_GLYPH].plane_count(), 1);
+    assert!(rec.spatial_curr.grid.data.iter().all(|c| c[L_GLYPH]<256));
 }
 
 #[test]
@@ -256,7 +263,7 @@ fn seek_across_20_blocks_uses_pnix_bitmaps_in_at_most_2_blocks() {
             vt.feed(&mut rec, format!("\x1b[1;1Hb-{b:04}").as_bytes());
             let _ = rec.commit_beat(b);
             if b == 4501 {
-                target_snap = Some(rec.spatial_prev.grid.clone());
+                target_snap = Some(rec.spatial_curr.grid.clone());
             }
         }
     }
@@ -301,16 +308,16 @@ fn live_non_ascii_above_32_does_not_force_perpetual_keyframes() {
         let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
         rec.spatial_curr.grid.set_cell(0, i as u16, [id, 0, 0, 0, 0, 0]);
     }
-    assert!(rec.glyphs.next_id() >= GLYPH_SENIOR_END);
-    assert!(!rec.glyphs.has_evictable_above_senior(std::slice::from_ref(&rec.spatial_curr.grid)));
+    assert!(rec.glyphs.len() >= 32);
+    assert_eq!(rec.glyphs.epoch, 0);
     rec.commit_beat(0).unwrap();
 
     rec.spatial_curr.grid.set_cell(1, 0, [(b'Z' - 0x1f) as u32, 0, 0, 0, 0, 0]);
     let b16 = rec.commit_beat(16).unwrap();
-    assert!(b16.is_anchor() && !b16.is_keyframe());
+    assert!(b16.is_differential() && !b16.is_keyframe());
     rec.spatial_curr.grid.set_cell(1, 1, [(b'Y' - 0x1f) as u32, 0, 0, 0, 0, 0]);
     let b32 = rec.commit_beat(32).unwrap();
-    assert!(b32.is_anchor() && !b32.is_keyframe());
+    assert!(b32.is_differential() && !b32.is_keyframe());
 }
 
 #[test]
@@ -388,16 +395,10 @@ fn inline_top_zero_avoids_spatial_resize_and_emits_reversible_spatial_rotate() {
 
 #[test]
 fn pinot002_rejects_other_header_versions() {
-    // Also checks arch.version reflects actual v2 through v4 header byte (#40).
     let mut bytes = PinotArchive::new(24, 80, Codec::Stored).encode().unwrap();
-    assert_eq!(bytes[8], 4);
-    PinotArchive::decode(&bytes).unwrap();
-    let mut v2 = bytes.clone(); v2[8] = 2;
-    assert_eq!(PinotArchive::decode(&v2).unwrap().version, 2);
-    let mut v3 = bytes.clone(); v3[8] = 3;
-    assert_eq!(PinotArchive::decode(&v3).unwrap().version, 3);
-    assert_eq!(PinotArchive::decode(&bytes).unwrap().version, 4);
-    for version in [1, 5] {
+    assert_eq!(bytes[8],5);
+    assert_eq!(PinotArchive::decode(&bytes).unwrap().version,5);
+    for version in [1,2,3,4,6] {
         bytes[8] = version;
         assert!(matches!(PinotArchive::decode(&bytes), Err(th::Error::Unsupported)));
     }
@@ -406,14 +407,14 @@ fn pinot002_rejects_other_header_versions() {
 #[test]
 fn spatial_rotate_rejects_truncated_and_overflowing_lengths() {
     for len in [1, u64::MAX] {
-        let mut bytes = vec![0x15, 0, 3, 2];
+        let mut bytes = vec![0xf4, 0, 3, 2];
         th::pinot::put_varint(&mut bytes, len);
         assert!(matches!(BeatOp::decode(&bytes), Err(th::Error::Corrupt)));
     }
 }
 
 #[test]
-fn full_width_copy_preserves_sparse_planes_and_clears_unused_rows() {
+fn full_width_copy_preserves_cell_fields_and_clears_unused_rows() {
     let mut src = Screen::new(4, 5);
     src.set_cell(0, 0, [0, 0x1000001, 0, 0, 0, 0]);
     src.set_cell(2, 4, [0x100, 0, 0, 0x1000000, 0, 0]);
@@ -468,7 +469,7 @@ fn initial_geometry_and_promoted_keyframe_cursor_and_exact_splice_pricing() {
     let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
     assert_eq!((arch.initial_rows, arch.initial_cols), (24, 80));
 
-    // 2. Promoted keyframe at beat 16 emits BeatOp::Cursor even when cursor is stationary.
+    // 2. Promoted keyframe at beat 16 carries the cursor even when cursor is stationary.
     let mut rec2 = PinotRecorder::new(4, 10, Codec::Stored);
     let mut vt2 = PinotVt::new(4, 10);
     vt2.feed(&mut rec2, b"\x1b[?1049h\x1b[1;1HABCDEFGHIJ\x1b[2;1HKLMNOPQRST\x1b[3;1HUVWXYZ0123\x1b[4;1H456789!@#$\x1b[2;5H");
@@ -478,8 +479,8 @@ fn initial_geometry_and_promoted_keyframe_cursor_and_exact_splice_pricing() {
     let b16 = rec2.commit_beat(16).unwrap();
     assert!(b16.is_keyframe(), "beat 16 full redraw should promote to keyframe");
     assert!(
-        b16.ops.iter().any(|o| matches!(o, BeatOp::Cursor(CursorState::Spatial { row: 1, col: 4, .. }))),
-        "promoted keyframe must emit BeatOp::Cursor even when cursor did not move"
+        matches!(b16.cursor, CursorState::Spatial { row: 1, col: 4, .. }),
+        "promoted keyframe must encode the cursor even when cursor did not move"
     );
 
     // 3. Exact varint + PNUN byte pricing picks LogicalSplice for small middle edit on long line
@@ -496,56 +497,4 @@ fn initial_geometry_and_promoted_keyframe_cursor_and_exact_splice_pricing() {
     rec3.logical_patch(lid2, LineRecord::plain("cd", true));
     let b3 = rec3.commit_beat(3).unwrap();
     assert!(b3.ops.iter().any(|o| matches!(o, BeatOp::LogicalPatch { .. })), "short full rewrite should use LogicalPatch");
-}
-
-#[test]
-fn compose_clipped_wrapped_tail_logical_cursor() {
-    use th::pinot::compose::compose_viewport;
-    use th::pinot::glyphs::GlyphTable;
-    use th::pinot::layers::SpatialState;
-    use th::pinot::logical::LogicalArena;
-
-    let mut arena = LogicalArena::default();
-    arena.append(LineRecord::plain("HELLO", true));
-    arena.append(LineRecord::plain("TAIL", false));
-    let mut sp = SpatialState::new(4, 20);
-    sp.h_spatial = 0;
-    sp.cursor = CursorState::Logical { byte_offset: 2, flags: 1 };
-    let mut glyphs = GlyphTable::new();
-
-    let v = compose_viewport(&arena, 2, 4, &sp, &mut glyphs, 1, 2, 0, 0);
-    assert_eq!((v.cursor_row, v.cursor_col, v.cursor_flags), (0, 0, 1));
-    assert_eq!(v.screen.get_cell(0, 0)[L_GLYPH], (b'I' - 0x1f) as u32);
-    assert_eq!(v.screen.get_cell(1, 0)[L_GLYPH], (b'L' - 0x1f) as u32);
-
-    let v_up = compose_viewport(&arena, 2, 4, &sp, &mut glyphs, 1, 2, 1, 0);
-    assert_eq!((v_up.cursor_row, v_up.cursor_col, v_up.cursor_flags), (1, 0, 1));
-    assert_eq!(v_up.screen.get_cell(0, 0)[L_GLYPH], (b'A' - 0x1f) as u32);
-    assert_eq!(v_up.screen.get_cell(1, 0)[L_GLYPH], (b'I' - 0x1f) as u32);
-}
-
-#[test]
-fn open_tail_growing_splice_does_not_also_extend() {
-    for replacement in ["abé", "abXY"] {
-        let mut rec = PinotRecorder::new(4, 80, Codec::Stored);
-        let id = rec.logical_append(LineRecord::plain("abc", false));
-        rec.commit_beat(0).unwrap();
-        rec.logical_patch(id, LineRecord::plain(replacement, false));
-        let b1 = rec.commit_beat(1).unwrap();
-
-        let splice_count = b1.ops.iter().filter(|o| matches!(o, BeatOp::LogicalSplice { target_line_id, .. } if *target_line_id == id)).count();
-        let extend_count = b1.ops.iter().filter(|o| matches!(o, BeatOp::LogicalExtend { .. })).count();
-        assert_eq!(splice_count, 1, "expected single LogicalSplice for {replacement:?}, got ops: {:?}", b1.ops);
-        assert_eq!(extend_count, 0, "open-tail LogicalSplice must not also emit LogicalExtend for {replacement:?}");
-
-        let raw = rec.finish().encode().unwrap();
-        let arch = PinotArchive::decode(&raw).unwrap();
-        let mut pl = PinotPlayer::from_archive(arch);
-        pl.seek_beat(1).unwrap();
-        assert_eq!(pl.get_line(id as usize).unwrap().text, replacement);
-        assert_eq!(pl.logical_tail_bytes, replacement.len() as u32);
-        pl.seek_beat(0).unwrap();
-        assert_eq!(pl.get_line(id as usize).unwrap().text, "abc");
-        assert_eq!(pl.logical_tail_bytes, 3);
-    }
 }

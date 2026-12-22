@@ -85,3 +85,23 @@ fn emit_style(out: &mut String, fg: u32, bg: u32, a: u32) {
     }
     out.push('m');
 }
+
+#[cfg(unix)]
+/// Style offsets in both appended lines and tail extensions are relative
+/// to the supplied UTF-8. Keep ordinary output on the terminal's text path.
+pub(crate) fn append_text(out:&mut Vec<u8>, text:&str, spans:&[super::logical::StyleSpan]) {
+    let mut a=0;
+    for span in spans {
+        let i=span.offset as usize;
+        let b=i.saturating_add(span.byte_len as usize);
+        let Some((plain,styled))=text.get(a..i).zip(text.get(i..b)) else {continue};
+        out.extend_from_slice(plain.as_bytes());
+        let mut style=String::new();
+        emit_style(&mut style,span.fg,span.bg,u32::from(span.attrs));
+        out.extend_from_slice(style.as_bytes());
+        out.extend_from_slice(styled.as_bytes());
+        out.extend_from_slice(b"\x1b[0m");
+        a=b;
+    }
+    out.extend_from_slice(&text.as_bytes()[a..]);
+}

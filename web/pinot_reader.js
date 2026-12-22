@@ -27,6 +27,16 @@ const thPinotRecording = inflate => {
                 this.endNs = this.arch.totalBeats * BEAT_NS;
             }
             this.byBlock = new Map(this.arch.blocks.map(b => [b.index, b]));
+            this.dictEvents = [];
+            let lastFull = -1;
+            for (const [i,b] of this.arch.blocks.entries()) {
+                b.previousFull = lastFull;
+                for (const [bit,r] of b.map) {
+                    if (r.kf) lastFull = i;
+                    else if (r.glyphs || r.glyphAdds.length) this.dictEvents.push([b.index*BLOCK_BEATS+bit, r]);
+                }
+            }
+            this.pointerAt = playback.pointerTimeline(this.arch.blocks);
             this.wPlay = this.arch.cols;
             this.hPlay = this.arch.rows;
             this.scrollUp = 0;
@@ -39,7 +49,7 @@ const thPinotRecording = inflate => {
             this.spatialHistory = [];
             this._spatialLast = [];
             this.resetPicture();
-            this.f = { rows: this.hPlay, cols: this.wPlay, active: 0, cursor: [0, 0, 1], s: [[], []], ySpatial: 0, visibleSpatial: 0, mouseMode: 0 };
+            this.f = { pinot: true, rows: this.hPlay, cols: this.wPlay, active: 0, cursor: [0, 0, 1], s: [[], []], ySpatial: 0, visibleSpatial: 0, mouseMode: 0 };
             this.all = true;
             if (this.isLive) this.compose();
             else this.show(0);
@@ -91,6 +101,8 @@ const thPinotRecording = inflate => {
                         merged.set(raw.subarray(e.prefix + e.newLen), e.prefix + e.oldBytes.length);
                         this.lineOv.set(e.lineId, { ...cur, version: Math.max(0, (cur.version || 0) - 1), text: dec.decode(merged) });
                     }
+                } else if (e.kind === 5) {
+                    playback.applyReflow(this, e.reflow, false);
                 }
             }
         }
@@ -122,14 +134,14 @@ const thPinotRecording = inflate => {
             this.compose();
         }
         recordSpatialSearch(absBeat) {
-            const g = this.grid, { rows, cols } = g, p0 = g.layers[0][0], p1 = g.layers[0][1];
-            if (!rows || !cols || !p0) return;
+            const g = this.grid, { rows, cols } = g;
+            if (!rows || !cols) return;
             if (this._spatialLast.length !== rows) this._spatialLast = new Array(rows);
             const at = absBeat * BEAT_NS;
             for (let y = 0; y < rows; y++) {
                 let s = '';
                 for (let x = 0; x < cols; x++) {
-                    const idx = y * cols + x, id = p0[idx] | (p1 ? (p1[idx] << 8) : 0);
+                    const idx = y * cols + x, id = g.data[idx*6];
                     s += id ? (this.glyphs[id] || ' ') : ' ';
                 }
                 const text = s.replace(/ +$/, '');
@@ -143,51 +155,37 @@ const thPinotRecording = inflate => {
             }
         }
 
-        applyCursorDelta(delta) {
-            if (!delta) return;
-            const c = this.cursor;
-            const tag = ((c.domain << 7) | c.flags) ^ Math.floor(delta / 4294967296);
-            const pos = ((c.domain ? (c.row << 16) | c.col : c.byteOffset) ^ delta) >>> 0;
-            this.cursor = tag & 128
-                ? {domain: 1, flags: tag & 127, row: pos >>> 16, col: pos & 65535}
-                : {domain: 0, flags: tag & 127, byteOffset: pos};
-        }
-
         applyRec(rec, absBeat) {
             if (rec.kf) this.wrapIndex = null;
             for (const op of rec.ops) {
-                if ([1,2,3,4,7].includes(op.op)) this.changedLine = Math.min(this.changedLine ?? Infinity,
-                    op.lineId ?? op.newCount ?? Math.max(0, this.logicalHead - 1));
+                if ([1,2,3,4,7,8].includes(op.op)) this.changedLine = Math.min(this.changedLine ?? Infinity,
+                    op.reflow?.startLine ?? op.lineId ?? op.newCount ?? Math.max(0, this.logicalHead - 1));
             }
-            this.applyCursorDelta(rec.cursorDelta);
-            this.mouseMode = rec.kf?.mm ?? rec.mouseMode ?? this.mouseMode;
+            this.cursor = rec.cursor;
+            this.mouseMode = rec.kf?.mm ?? rec.mouseMode ?? 0;
             if (rec.glyphs) {
+                const old=this.glyphs;
                 this.glyphs = ['', ...ASCII, ...rec.glyphs.entries];
                 this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
+                if (rec.flags & 128) playback.remap(this.grid,old,this.glyphIdx);
             } else for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
             const trackBeat = absBeat !== undefined ? absBeat : this.liveBeat;
             if (rec.kf) {
                 this.logicalHead = rec.kf.lh; this.tailBytes = rec.kf.tb;
                 this.spH = rec.kf.spH; this.spFl = rec.kf.spFl;
+                this.appliedDiff = undefined;
                 this.grid = newGrid(rec.kf.spH, rec.kf.termCols);
                 applySpatialXor(this.grid, rec.kf.snap);
-                if (this.isLive) {
-                    const appended = rec.ops.reduce((n, op) => n + (op.op === 0x01 ? op.lines.length : 0), 0);
-                    let writeId = Math.max(0, rec.kf.lh - appended);
-                    for (const op of rec.ops) {
-                        if (op.op === 0x01) for (const l of op.lines) {
-                            this.lineOv.set(writeId, l);
-                            if (!this.lineCreatedBeat.has(writeId)) this.lineCreatedBeat.set(writeId, trackBeat);
-                            writeId++;
-                        } else if (op.op === 0x12) this.cursor = op;
-                    }
-                } else for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
-                return;
-            }
-            if (rec.anchor && rec.anchor.prevSp.length && !rec.ops.some(o => o.op === 0x11)) {
-                applySpatialXor(this.grid, rec.anchor.prevSp);
+                if (!this.isLive) {
+                    for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
+                    return;
+                }
+                // Live full pictures can also patch or withdraw text.
+                const n = rec.ops.reduce((v, op) => v + (op.op === 1 ? op.lines.length : 0), 0);
+                this.logicalHead = Math.max(0, rec.kf.lh - n);
             }
             for (const op of rec.ops) {
+                if (rec.kf && op.op >= 0x10 && op.op !== 0x12) continue;
                 if (op.op === 0x01) {
                     for (const l of op.lines) {
                         const id = this.logicalHead++;
@@ -223,12 +221,15 @@ const thPinotRecording = inflate => {
                         this.lineOv.set(op.lineId, { ...cur, version: (cur.version || 0) + 1, text: dec.decode(merged) });
                         if (op.lineId + 1 === this.logicalHead) this.tailBytes = merged.length;
                     }
-                } else if (op.op === 0x10) {
+                } else if (op.op === 0x08) { playback.applyReflow(this, op.reflow, false); }
+                else if (op.op === 0x10 && (rec.flags & 128)) {
                     this.spH = op.newH; this.spFl = op.flags; this.grid = newGrid(op.newH, op.newW); applySpatialXor(this.grid, op.kf);
                 } else if (op.op === 0x11) applySpatialXor(this.grid, op.payload);
-                else if (op.op === 0x15) { rotateRows(this.grid, op.top, op.bot, op.k); applySpatialXor(this.grid, op.payload); }
+                else if (op.op === 0xf4) { rotateRows(this.grid, op.top, op.bot, op.k); applySpatialXor(this.grid, op.payload); }
                 else if (op.op === 0x12) this.cursor = op;
             }
+            if (rec.kf) { this.logicalHead = rec.kf.lh; this.tailBytes = rec.kf.tb; }
+            else if (!(rec.flags & 128)) playback.direct(this, rec);
         }
 
         // Apply a DN_TIMED_FRAME (0x08). SeekPreview updates an isolated preview
@@ -252,11 +253,14 @@ const thPinotRecording = inflate => {
                 this.detached = true;
                 return pv;
             }
-            if (tf.dictBytes && tf.dictBytes.length) this.applyDictBytes(tf.dictBytes);
+            // A resync may bridge missing frames. Never interpolate over that gap.
+            if (tf.kind === 2) this.received = [];
             if (tf.frameBytes && tf.frameBytes.length) {
                 const [rec] = decodeBeatRecord(tf.frameBytes, 0, absBeat % BLOCK_BEATS);
+                playback.remember(this,rec,absBeat,tf.kind);
+                if (tf.dictBytes?.length) this.applyDictBytes(tf.dictBytes);
                 this.applyRec(rec, absBeat);
-            }
+            } else if (tf.dictBytes?.length) this.applyDictBytes(tf.dictBytes);
             this.liveBeat = Math.max(this.liveBeat, absBeat);
             this.endNs = Math.max(this.endNs, (absBeat + 1) * BEAT_NS);
             if (tf.snapshotGen) this.liveSnapshotGen = tf.snapshotGen;
@@ -271,6 +275,7 @@ const thPinotRecording = inflate => {
             return this;
         }
 
+        localSeek(tick) { return playback.rewind(this,tick); }
         exitPreview() { this.preview = null; this.detached = false; return this.compose(); }
         displaySource() { return (this.detached && this.preview) ? this.preview : this; }
         exportSearchSnapshot() {
@@ -283,7 +288,7 @@ const thPinotRecording = inflate => {
         }
 
         seekBeat(target) {
-            if (playback.step(this, target, this.stepLimit ?? 16)) return;
+            if (playback.step(this, target)) return;
             this.wholeBeat = target;
             const blocks = this.arch.blocks;
             if (!blocks.length) { this.compose(); return; }
@@ -294,41 +299,18 @@ const thPinotRecording = inflate => {
                 if (blocks[mid].index <= tBlk) lo = mid + 1;
                 else hi = mid;
             }
-            const tPos = lo - 1;
+            let tPos = lo - 1;
             if (tPos < 0) { this.resetPicture(); this.compose(); return; }
-            let kfPos = tPos, kfIn = bmPrev(blocks[tPos].kfBm, blocks[tPos].index === tBlk ? tIn : BLOCK_BEATS - 1);
-            while (kfIn < 0 && kfPos > 0) { kfPos--; kfIn = bmPrev(blocks[kfPos].kfBm, BLOCK_BEATS - 1); }
-            if (kfIn < 0) { this.resetPicture(); this.compose(); return; }
-            const kfRec = blocks[kfPos].map.get(kfIn);
-            this.unwindUndo(kfRec.kf ? kfRec.kf.uo : 0);
-            this.applyRec(kfRec, blocks[kfPos].index * BLOCK_BEATS + kfIn);
-            const refs = [];
-            for (let bp = kfPos; bp <= tPos; bp++) {
-                const blk = blocks[bp], base = blk.index * BLOCK_BEATS;
-                let cur = bp === kfPos ? kfIn + 1 : 0;
-                while (cur < BLOCK_BEATS) {
-                    const bit = bmNext(blk.activeBm, cur);
-                    if (bit < 0 || base + bit > target) break;
-                    refs.push([base + bit, blk.map.get(bit)]); cur = bit + 1;
-                }
+            let bit = bmPrev(blocks[tPos].activeBm, blocks[tPos].index === tBlk ? tIn : BLOCK_BEATS - 1);
+            if (bit < 0 && --tPos >= 0) bit = bmPrev(blocks[tPos].activeBm, BLOCK_BEATS - 1);
+            if (bit < 0) { this.resetPicture(); this.compose(); return; }
+            let k = tPos, kb = bmPrev(blocks[k].kfBm, bit);
+            if (kb < 0) {
+                k = blocks[k].previousFull;
+                if (k < 0) throw new Error('missing base');
+                kb = bmPrev(blocks[k].kfBm, BLOCK_BEATS - 1);
             }
-            let aIdx = -1;
-            for (let i = 0; i < refs.length; i++) if (refs[i][1].anchor) aIdx = i;
-            if (aIdx >= 0) {
-                for (let i = 0; i <= aIdx; i++) {
-                    const rec = refs[i][1];
-                    this.applyCursorDelta(rec.cursorDelta);
-                    this.mouseMode = rec.mouseMode ?? this.mouseMode;
-                    for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
-                    for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
-                }
-                const an = refs[aIdx][1].anchor;
-                this.unwindUndo(an.uo);
-                this.logicalHead = an.lh; this.tailBytes = an.tb;
-                this.spH = an.spH; this.spFl = an.spFl;
-                applySpatialXor(this.grid, an.diffKf);
-            }
-            for (let i = aIdx + 1; i < refs.length; i++) this.applyRec(refs[i][1], refs[i][0]);
+            playback.replaySeek(this, blocks, k, kb, tPos, bit, target);
             this.compose();
             this.all = true;
         }
@@ -345,15 +327,20 @@ const thPinotRecording = inflate => {
                 if (!this.grid.flat) { this.blitSpatial(scr, 0, h, w); this.grid.flat = scr; }
                 const cr = Math.min(Math.max(0, h - 1), this.cursor.row || 0);
                 const cc = Math.min(Math.max(0, w - 1), this.cursor.col || 0);
-                this.f = { rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, this.spH), mouseMode: this.mouseMode };
+                this.f = { pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, this.spH), mouseMode: this.mouseMode };
                 return this.f;
             }
             const hLog = Math.max(0, h - this.spH);
             const {allWrapped, tailLine, tailWrapCount} = playback.wrapped(this, w);
-            const rWrapped = allWrapped.length;
-            const endIdx = Math.max(0, rWrapped - this.scrollUp);
-            const startIdx = Math.max(0, endIdx - hLog);
-            for (let r = startIdx; r < endIdx; r++) {
+            // At zero offset bit 5 distinguishes a CR on the open line
+            // from the next unwritten row after a hard break.
+            const next = !this.spH && !this.cursor.domain && !this.cursor.byteOffset &&
+                !(cFlags & 32) && !!tailLine?.hardNl && this.tailBytes === enc.encode(tailLine.text).length;
+            const rWrapped = allWrapped.length + Number(next);
+            const displaced = pinned ? 0 : Math.min(h, this.spH, this.scrollUp);
+            const endIdx = Math.max(0, rWrapped - this.scrollUp + displaced);
+            const startIdx = Math.max(0, endIdx - hLog - displaced);
+            for (let r = startIdx; r < Math.min(endIdx, allWrapped.length); r++) {
                 const wr = allWrapped[r], rowBase = (r - startIdx) * w, spans = wr.spans || [];
                 let si = 0, col = 0;
                 for (const c of wr.cells) {
@@ -373,7 +360,7 @@ const thPinotRecording = inflate => {
                 }
             }
             const yBase = pinned ? hLog : Math.min(rWrapped, hLog);
-            const ySp = yBase + this.scrollUp, visSp = Math.min(h, Math.max(0, this.spH - this.scrollUp));
+            const ySp = yBase + displaced, visSp = Math.min(h - ySp, this.spH);
             if (visSp > 0 && ySp < h) this.blitSpatial(scr, ySp, visSp, w);
             this._wrapped = allWrapped;
             this._topRow = startIdx;
@@ -381,12 +368,15 @@ const thPinotRecording = inflate => {
             if (this.cursor.domain === 1) {
                 cr = Math.min(Math.max(0, h - 1), ySp + (this.cursor.row || 0));
                 cc = Math.min(Math.max(0, w - 1), this.cursor.col || 0);
+            } else if (next) {
+                cr = Math.min(h - 1, allWrapped.length - startIdx);
             } else if (tailLine) {
                 const [lr, lc] = logicalCursorPos(tailLine, this.cursor.byteOffset || 0, w);
                 cr = Math.min(Math.max(0, h - 1), Math.max(0, (rWrapped - tailWrapCount) + lr - startIdx));
                 cc = Math.min(Math.max(0, w - 1), lc);
             }
-            this.f = { rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: yBase, visibleSpatial: visSp, rWrapped, mouseMode: this.mouseMode };
+            const flags = this.cursor.domain === 1 && this.cursor.row >= visSp ? 0 : cFlags;
+            this.f = { pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: this.mouseMode };
             return this.f;
         }
 
@@ -397,10 +387,7 @@ const thPinotRecording = inflate => {
                 for (let c = 0; c < cc; c++) {
                     const si = r * this.grid.cols + c, di = (yDst + r) * wPlay + c;
                     for (let l = 0; l < LAYERS; l++) {
-                        let v = 0;
-                        const planes = this.grid.layers[l];
-                        for (let p = 0; p < planes.length; p++) v |= planes[p][si] << (p * 8);
-                        scr[l][di] = v;
+                        scr[l][di] = this.grid.data[si*6+l];
                     }
                 }
             }
@@ -432,41 +419,66 @@ const thPinotRecording = inflate => {
             return this.compose();
         }
 
-        seekSubbeat(beat, sub) {
+        seekSubbeat(beat, sub, fraction) {
             const s = sub & 63;
             const block = this.byBlock.get(Math.floor(beat / BLOCK_BEATS));
             const rec = block?.map.get(beat % BLOCK_BEATS);
-            const count = rec?.ops.reduce((n, op) => n + (op.pictures?.length || 0), 0) || 0;
-            let index = Math.floor(s * (count + 1) / 64);
-            if (index >= count || s === 63) return this.seekBeat(beat);
-            this.seekBeat(beat ? beat - 1 : 0);
-            this.wholeBeat = null;
-            if (!beat) {
-                const resize = rec.ops.find(op => op.op === 0x10);
-                const old = resize?.prevUndo && decodeUndoEntries(this.arch.undoRaw, resize.prevUndo)[0];
-                if (old?.kind === 3) {
-                    this.spH = old.oldH; this.spFl = old.oldFl; this.grid = newGrid(old.oldH, old.oldW);
-                } else this.grid = newGrid(this.spH, this.grid.cols);
+            this.seekBeat(beat);
+            if (rec) this.reversePictures(rec,s,fraction);
+        }
+        reversePictures(rec,s,fraction,geometry) {
+            let undo = 0;
+            if (fraction != null) {
+                let count = 0;
+                for (const op of rec.ops) if (op.pictures)
+                    for (const pic of op.pictures) if ((pic.subtick & 63) === s) count++;
+                if (count > 1) undo = count - Math.floor(count * fraction + .5);
             }
-            for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
-            for (const op of rec.ops) {
-                if (op.op === 0x10) {
-                    this.spH = op.newH; this.spFl = op.flags; this.grid = newGrid(op.newH, op.newW);
-                } else if (op.op === 0x13) {
-                    for (const picture of op.pictures) {
+            let boundary, changed = false, withdrawn = 0;
+            outer: for (let i = rec.ops.length - 1; i >= 0; i--) {
+                const op = rec.ops[i];
+                if (op.op === 0x10) boundary = op;
+                if (op.op !== 0x13) continue;
+                for (let j = op.pictures.length - 1; j >= 0; j--) {
+                    const picture = op.pictures[j];
+                    const prevTick = j > 0 ? (op.pictures[j - 1].subtick & 63) : 0;
+                    const ptick = picture.subtick & 63, isRun = (picture.subtick & 0x80) !== 0;
+                    if (ptick < s || (!isRun && ptick === s && !undo)) break outer;
+                    if (isRun && ptick === s && !undo) break outer;
+                    if (boundary) {
+                        const before = rec.ops.slice(0, i).reverse().find(r => r.op === 0x10);
+                        const old = before || geometry || decodeUndoEntries(this.arch.undoRaw, boundary.prevUndo)[0];
+                        this.spH = old.newH ?? old.oldH;
+                        this.spFl = old.flags ?? old.oldFl;
+                        this.grid = newGrid(this.spH, old.newW ?? old.oldW);
+                        if (this.spH === 1 && !(this.spFl & 1)) withdrawn++;
+                        boundary = null;
+                    }
+                    if (isRun) {
+                        const st = { undo };
+                        const res = applySpatialXor.peelRun(this.grid, picture.payload, prevTick, ptick, s, st);
+                        undo = st.undo;
+                        if (res.changed) changed = true;
+                        if (res.stopped) break outer;
+                    } else {
+                        if (ptick === s) undo--;
                         applySpatialXor(this.grid, picture.payload);
-                        if (index-- === 0) { this.compose(); this.all = true; return; }
+                        changed = true;
                     }
                 }
             }
+            if (withdrawn) {
+                this.logicalHead = Math.max(0, this.logicalHead - withdrawn);
+                this.tailBytes = enc.encode(this.getLine(this.logicalHead - 1)?.text || "").length;
+            }
+            if (changed) { this.wholeBeat = null; this.compose(); this.all = true; }
         }
 
         show(seconds) {
             const tick = Math.max(0, Math.floor(seconds * 1024));
             const beat = Math.floor(tick / 64);
-            this.stepLimit = this.playRate >= 128 ? 0 : 16;
             if (this.playRate >= 8) this.seekBeat(beat);
-            else this.seekSubbeat(beat, tick % 64);
+            else this.seekSubbeat(beat, tick % 64, seconds * 1024 - tick);
         }
         width() { return this.spH ? this.grid.cols : this.wPlay; }
     }

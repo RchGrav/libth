@@ -152,6 +152,8 @@ th_status th_state_resize(th_state *s, uint32_t cols, uint32_t rows);
 
 /* Format 6 run metadata only. Borrows io.ctx until th_writer_close. */
 th_status th_runs_open(th_writer **out, const th_io *io);
+/* Resume an unfinished lifetime after reopening its relay position. */
+th_status th_runs_resume(th_writer *w);
 th_status th_begin_run(th_writer *w, uint64_t time_ns, th_transport transport,
                        const char *term_model, size_t term_model_len, uint64_t *run_id_out /* may be null */);
 th_status th_end_run(th_writer *w, uint64_t time_ns, th_exit_kind exit_kind, int32_t exit_value);

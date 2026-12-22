@@ -262,10 +262,43 @@ function thSurface(stage, root, lens, current, render, fail) {
             let text='',wide=false;
             for(let i=row*f.cols;i<(row+1)*f.cols;i++){
                 text+=src.glyphs[cells[0][i]]||(wide?'':' ');
-                wide=(cells[3][i]>>12&3)===2;
+                wide=f.pinot ? !!(cells[3][i]&2048) : (cells[3][i]>>12&3)===2;
             }
             return text.trimEnd();
         }
     };
 }
 if (typeof module !== 'undefined') module.exports = thHistory;
+
+// Pinot already indexes unwrapped lines. Use the same reader for wheel,
+// script controls, and paint so viewport changes retain its line anchor.
+function thPinotHistory(rec) {
+    const terminal = () => !(rec.spFl & 1);
+    const bar = () => {
+        if (!terminal()) return null;
+        const count = Math.max(0, (rec.f.rWrapped || 0) - Math.max(0, rec.f.rows - rec.spH));
+        return {count, up: Math.min(count, rec.scrollUp)};
+    };
+    return {
+        terminal, bar, select() {},
+        view(rows, cols) {
+            if (terminal() && !rec.spH && rows && cols && (rec.wPlay !== cols || rec.hPlay !== rows))
+                rec.resizeViewport(cols, rows);
+            const pos = bar();
+            if (pos && pos.up !== rec.scrollUp) {
+                rec.scrollUp = pos.up;
+                rec.compose();
+            }
+            return rec;
+        },
+        wheel(row, col, delta) {
+            const pos = bar();
+            if (!pos?.count) return false;
+            const next = Math.max(0, Math.min(pos.count, pos.up + delta));
+            if (next === pos.up) return false;
+            rec.scrollUp = next;
+            rec.compose();
+            return true;
+        },
+    };
+}

@@ -1,4 +1,7 @@
-# Terminal history, format 6
+# Terminal history
+
+New captures follow the [version 5 amendment](PINOT5.md). Earlier Format 6
+and Pinot archive sections below describe the history of the design.
 
 A recording is one sequence of changes to a terminal. The live viewer,
 scrollback, search, reverse player and exports use that sequence. Process
@@ -475,3 +478,23 @@ The same rule applies in reverse. Direct seeks keep original timestamps.
 The native th_play_idle_target helper adjusts an automatic playback target
 without adding any wire or archive bytes. Its optional per-chunk index uses
 two bytes of element storage per active beat (up to 7,680 bytes per chunk).
+
+### Pinot archive version 5 and terminal recording chunks
+
+New recordings use the same row-major cell XOR stream in the holder, in the
+shim spool and on disk. The grid stores flat cells in memory.
+The run index records lifetimes. The full picture and each direct differential
+include the resting cursor so that reverse seeking does not replay an input
+sequence. The C interface adds chunk readers, playback shift selection and
+th_capture_* for timed relay frames and batched ACKs. See [version 5](PINOT5.md) for the
+byte layout, recovery boundaries and benchmark method.
+
+On a synthetic 200x50 terminal, one phone grid + 52 letters at 1-min intervals
+gave one 82,540 B keyframe, 618 B stored cell payloads (260 B live), and 89,677 B
+across 14 files. Chunks retain reversible `LIVE_STEP` transitions while stream
+bytes <= direct diff, emit a direct anchor on crossing (or opening a new 4-min
+chunk window for `header.base` independence), and promote a keyframe only on
+barriers or when both exceed 50% of base. `SubBeatEntry.subtick` bit 7 (`0x80`)
+marks progressive contiguous runs. `ED 3` is non-destructive and emits
+self-inverse `LogicalReflow` (`0x08`/`0x05`) on resize re-wraps. See
+[PINOT5.md](PINOT5.md) for byte layouts, recovery, and the 5-trace table.

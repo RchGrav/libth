@@ -272,10 +272,9 @@ impl<H: HolderHooks> HolderCore<H> {
             let lines = logical.lines[start..logical_head as usize].to_vec();
             ops.push(BeatOp::LogicalAppend(lines));
         }
-        ops.push(BeatOp::Cursor(spatial.cursor));
         let rec = BeatRecord {
             beat_in_block: 0,
-            cursor_delta: 0,
+            cursor: spatial.cursor,
             flags: flags::KEYFRAME,
             mouse_mode: Some(mouse_mode),
             keyframe: Some(KeyframeHeader {
@@ -289,7 +288,7 @@ impl<H: HolderHooks> HolderCore<H> {
                 mouse_mode,
                 spatial_snapshot: encode_spatial_keyframe(&spatial.grid),
             }),
-            anchor: None,
+            differential: None,
             glyphs: Some(glyphs.snapshot()),
             glyph_adds: Vec::new(),
             ops,
@@ -417,9 +416,9 @@ impl<H: HolderHooks> HolderCore<H> {
             return None;
         };
         let prev_epoch = self.rec.glyphs.epoch;
-        let rec = self.rec.commit_beat(beat);
+        let rec = self.rec.commit(beat, true);
         self.beat_dirty = false;
-        if self.rec.glyphs.epoch != prev_epoch {
+        if self.rec.glyphs.epoch != prev_epoch || rec.as_ref().is_some_and(BeatRecord::is_keyframe) {
             self.snapshot_gen = self.snapshot_gen.saturating_add(1);
         }
         if rec.is_some() {

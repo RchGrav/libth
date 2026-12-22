@@ -1,0 +1,151 @@
+// Cell XOR is applied in ASCII space. Translate the VT glyph IDs only at
+// the boundary so the grid remains directly renderable by the compositor.
+(function(root) {
+    'use strict';
+    const rgb = [32,64,0,128,0];
+    function applySpatialXor(grid, payload) {
+        if (!payload?.length) return;
+        const cells = grid.rows * grid.cols, data = grid.data;
+        let i = 0, at = 0, glyph = 0;
+        grid.flat = null;
+        const invalid = () => { throw new Error('invalid cell instruction'); };
+        function byte() { return i < payload.length ? payload[i++] : invalid(); }
+        function word() { return byte() + byte() * 256; }
+        function number() {
+            let v = 0;
+            for (let n = 0; n <= 28; n += 7) {
+                const b = byte();
+                v += (b & 127) * 2 ** n;
+                if (b < 128 && v <= 0xffffffff) return v;
+            }
+            invalid();
+        }
+        function xor(l, value) {
+            data[at*6+l] ^= value;
+        }
+        const palette = Array(16).fill([0,0,0,0,0]);
+        while (i < payload.length) {
+            const b = byte();
+            let count = 0;
+            if (b < 128) { glyph = b; count = 1; }
+            else if (b < 192) at += b - 127;
+            else if (b < 224) count = b - 191;
+            else if (b < 240) palette.unshift(palette.splice(b & 15, 1)[0]);
+            else if (b === 240) { glyph = 128 + number(); if (glyph > 0xffffffff) invalid(); count = 1; }
+            else if (b === 241) at += word();
+            else if (b === 242) {
+                const row = word(), col = word();
+                if (row >= grid.rows || col >= grid.cols) invalid();
+                at = row * grid.cols + col;
+            } else if (b === 243) {
+                const mask = byte();
+
+                palette.pop();
+                const style = [0,0,0,0,0];
+                for (let l=0; l<5; l++) {
+                    if (mask & rgb[l]) {
+                        if (!(mask & (1 << l))) invalid();
+                        style[l] = 256 + word() + byte() * 65536;
+                    } else if (mask & (1 << l)) style[l] = number();
+                }
+                palette.unshift(style);
+            } else if (b === 255 && i === payload.length) return;
+            else invalid();
+            if (at + count > cells) invalid();
+            while (count--) {
+                if (glyph) {
+                    const old = data[at*6];
+                    const w = ((old === 0 ? 0 : old + (old < 96 ? 31 : 32)) ^ glyph) >>> 0;
+                    if ((w && w < 32) || w === 127) invalid();
+                    xor(0, old ^ (w === 0 ? 0 : w - (w < 128 ? 31 : 32)));
+                }
+                for (let l = 1; l < 6; l++) if (palette[0][l-1]) xor(l,palette[0][l-1]);
+                at++;
+            }
+        }
+        invalid();
+    }
+    applySpatialXor.peelRun = function(grid, payload, prevTick, endTick, s, state) {
+        if (!payload?.length) return { stopped: false, changed: false };
+        const cells = grid.rows * grid.cols, data = grid.data;
+        let i = 0, at = 0, glyph = 0;
+        const invalid = () => { throw new Error('invalid cell instruction'); };
+        function byte() { return i < payload.length ? payload[i++] : invalid(); }
+        function word() { return byte() + byte() * 256; }
+        function number() {
+            let v = 0;
+            for (let n = 0; n <= 28; n += 7) {
+                const b = byte();
+                v += (b & 127) * 2 ** n;
+                if (b < 128 && v <= 0xffffffff) return v;
+            }
+            invalid();
+        }
+        const palette = Array(16).fill([0,0,0,0,0]);
+        const ops = [];
+        let done = false;
+        while (i < payload.length) {
+            const b = byte();
+            let count = 0;
+            if (b < 128) { glyph = b; count = 1; }
+            else if (b < 192) at += b - 127;
+            else if (b < 224) count = b - 191;
+            else if (b < 240) palette.unshift(palette.splice(b & 15, 1)[0]);
+            else if (b === 240) { glyph = 128 + number(); if (glyph > 0xffffffff) invalid(); count = 1; }
+            else if (b === 241) at += word();
+            else if (b === 242) {
+                const row = word(), col = word();
+                if (row >= grid.rows || col >= grid.cols) invalid();
+                at = row * grid.cols + col;
+            } else if (b === 243) {
+                const mask = byte();
+                palette.pop();
+                const style = [0,0,0,0,0];
+                for (let l = 0; l < 5; l++) {
+                    if (mask & rgb[l]) {
+                        if (!(mask & (1 << l))) invalid();
+                        style[l] = 256 + word() + byte() * 65536;
+                    } else if (mask & (1 << l)) style[l] = number();
+                }
+                palette.unshift(style);
+            } else if (b === 255 && i === payload.length) { done = true; break; }
+            else invalid();
+            if (at + count > cells) invalid();
+            while (count--) {
+                const st = palette[0];
+                ops.push([at++, glyph, st[0], st[1], st[2], st[3], st[4]]);
+            }
+        }
+        if (!done) invalid();
+        const starts = [];
+        for (let m = 0; m < ops.length;) {
+            starts.push(m);
+            const wide = (ops[m][4] & 0x0800) !== 0 && m + 1 < ops.length &&
+                ops[m + 1][0] === ops[m][0] + 1 && (ops[m + 1][4] & 0x1000) !== 0;
+            m += wide ? 2 : 1;
+        }
+        const k = starts.length, span = Math.max(0, endTick - prevTick);
+        let changed = false;
+        for (let j = k - 1; j >= 0; j--) {
+            const gt = prevTick + Math.ceil(((j + 1) * span) / Math.max(1, k));
+            if (s !== null && (gt < s || (gt === s && !state.undo))) return { stopped: true, changed };
+            if (s !== null && gt === s) state.undo--;
+            const end = j + 1 < k ? starts[j + 1] : ops.length;
+            for (let m = starts[j]; m < end; m++) {
+                const op = ops[m], base = op[0] * 6;
+                if (op[1]) {
+                    const old = data[base];
+                    const w = ((old === 0 ? 0 : old + (old < 96 ? 31 : 32)) ^ op[1]) >>> 0;
+                    if ((w && w < 32) || w === 127) invalid();
+                    data[base] ^= old ^ (w === 0 ? 0 : w - (w < 128 ? 31 : 32));
+                }
+                for (let l = 1; l < 6; l++) if (op[l + 1]) data[base + l] ^= op[l + 1];
+            }
+            grid.flat = null;
+            changed = true;
+        }
+        return { stopped: false, changed };
+    };
+    root.thPinotCells = applySpatialXor;
+    if (typeof module !== 'undefined') module.exports = applySpatialXor;
+})(typeof globalThis !== 'undefined' ? globalThis : window);

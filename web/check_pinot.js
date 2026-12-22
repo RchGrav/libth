@@ -14,7 +14,7 @@ function checkSpec133() {
     const putStr = (off, s) => { for (let i = 0; i < s.length; i++) out[off + i] = s.charCodeAt(i); };
     // Header (22 B)
     putStr(0, 'PINOT002');
-    out[8] = 2; out[9] = 0;
+    out[8] = 5; out[9] = 0;
     dv.setUint16(10, 4, true); dv.setUint16(12, 20, true);
     dv.setBigUint64(14, 1n, true);
     // Block 0 wrapper (9 B @ 22) + PNK2 (100 B @ 31)
@@ -22,7 +22,7 @@ function checkSpec133() {
     putStr(31, 'PNK2');
     dv.setUint32(35, 0, true); dv.setBigUint64(39, 0n, true);
     dv.setUint16(47, 20, true); dv.setUint16(49, 0, true);
-    const recBytes = [0x01, 0x02, 0x04, 0x01, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x12, 0x00, 0x04];
+    const recBytes = [0x01, 0x02, 0x04, 0x01, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00];
     out.set(recBytes, 51);
     out.set([0x00, 0x14, 0x00], 68); // narrow dir: offset 20
     out[71] = 0x01; // active bitmap bit 0
@@ -60,8 +60,8 @@ function checkSpec133() {
 
     // Verify clipped-prefix wrapped-tail logical cursor: visible rows are "I" and "L" from "TAIL".
     const out2 = out.slice();
-    out2[66] = 1; // visible cursor
-    out2[67] = 2; // byte_offset = 2 ('I' in "TAIL")
+    out2[64] = 1; // visible cursor
+    out2[65] = 2; // byte_offset = 2 ('I' in "TAIL")
     const r2 = new (thPinotRecording(fzstd.decompress))(out2);
     r2.seekBeat(0);
     r2.resizeViewport(1, 2);
@@ -76,8 +76,8 @@ if (!path) {
     process.exit(0);
 }
 const bytes = fs.readFileSync(path);
-assert.strictEqual(bytes[8], 4);
-for (const version of [1, 5]) {
+assert.strictEqual(bytes[8], 5);
+for (const version of [1,2,3,4,6]) {
     const invalid = Buffer.from(bytes);
     invalid[8] = version;
     assert.throws(() => new (thPinotRecording(fzstd.decompress))(invalid), /unsupported PINOT002 version/);

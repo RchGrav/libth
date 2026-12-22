@@ -37,7 +37,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
         bundle(
             "reader",
-            &["mouse", "chunk", "reader", "pinot_codec", "pinot_wire", "pinot_step", "pinot_reader", "history"],
+            &["mouse", "chunk", "reader", "pinot_cells", "pinot_codec", "pinot_wire", "pinot_step", "pinot_reader", "history"],
         );
         bundle("filter", &["search_worker", "search"]);
         bundle(

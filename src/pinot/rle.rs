@@ -1,276 +1,449 @@
-//! Section 2.3 100%-dense 8-bit forward-jump / literal / repeat planar XOR bytecode.
-//!
-//! - `changed_planes_mask: varint` places plane-0 of `L_GLYPH..L_LINK` in bits `0..=5`
-//!   (1-byte varint in the common 8-bit case, scaling cleanly to 24 bits).
-//! - `0x00..=0x7E` `JUMP_SHORT`: skip `op + 1` (`1..=127`) zero bytes in 1 byte.
-//! - `0x7F + varint(jump - 128)` `JUMP_LONG`: skip `>= 128` zeros (`200` -> `[0x7F, 0x48]`).
-//! - `0x80..=0xDF` `LIT_RUN`: XOR-apply `(op - 0x80) + 1` (`1..=96`) non-zero bytes.
-//! - `0xE0..=0xFE` `REP_SHORT`: repeat 1 non-zero byte `(op - 0xE0) + 3` (`3..=33`) times.
-//! - `0xFF + varint(rep - 34) + byte` `REP_LONG`: repeat 1 non-zero byte `>= 34` times.
-//! - Implicit end-of-plane skip: trailing zeros emit 0 bytes.
-
-use super::layers::{Screen, MAX_PLANES, NUM_LAYERS};
-use super::{get_varint, put_varint};
+//! Reversible row-major cell instructions. The damage offset is private
+//! to this instruction stream and is never the terminal cursor.
+use super::{get_varint, layers::Screen, put_varint};
 use crate::{Error, Result};
 
-/// Encode a single XOR plane slice into forward-jump bytecode.
-pub fn encode_plane_xor(xor: &[u8], out: &mut Vec<u8>) {
-    encode_plane_after(0, xor, out);
-}
+type Style = [u32; 5];
+// High F3 mask bits select packed RGB in FG, BG and underline respectively.
+// A residual outside the literal RGB interval still uses a full varint.
+const RGB: [u8; 5] = [32, 64, 0, 128, 0];
 
-// The encoder's position is independent of the terminal cursor. Defer
-// the initial jump until there is a literal or repeat to write.
-fn encode_plane_after(mut skipped: usize, xor: &[u8], out: &mut Vec<u8>) {
-    let n = xor.len();
-    let mut i = 0usize;
-    while i < n {
-        let mut z = std::mem::take(&mut skipped);
-        while i + 8 <= n && u64::from_ne_bytes(xor[i..i + 8].try_into().unwrap()) == 0 {
-            z += 8;
-            i += 8;
-        }
-        while i < n && xor[i] == 0 {
-            z += 1;
-            i += 1;
-        }
-        if i == n {
-            break;
-        }
-        if z > 0 {
-            if z <= 127 {
-                out.push((z - 1) as u8);
-            } else {
-                out.push(0x7f);
-                put_varint(out, (z - 128) as u64);
-            }
-        }
-        let b = xor[i];
-        let mut r = 1usize;
-        while i + r < n && xor[i + r] == b {
-            r += 1;
-        }
-        if r >= 3 {
-            if r <= 33 {
-                out.push(0xe0 + (r - 3) as u8);
-            } else {
-                out.push(0xff);
-                put_varint(out, (r - 34) as u64);
-            }
-            out.push(b);
-            i += r;
-            continue;
-        }
-        let start = i;
-        while i < n && (i - start) < 96 && xor[i] != 0 {
-            if i + 2 < n && xor[i] == xor[i + 1] && xor[i] == xor[i + 2] {
-                break;
-            }
-            i += 1;
-        }
-        let len = i - start;
-        debug_assert!((1..=96).contains(&len));
-        out.push(0x80 + (len - 1) as u8);
-        out.extend_from_slice(&xor[start..i]);
+// The VT uses compact printable IDs 1..95. XOR in ASCII space so a
+// literal on a blank screen is the actual character byte.
+fn wire(id: u32) -> u32 {
+    match id {
+        0 => 0,
+        1..=95 => id + 31,
+        _ => id + 32,
+    }
+}
+fn internal(id: u32) -> Result<u32> {
+    match id {
+        0 => Ok(0),
+        32..=126 => Ok(id - 31),
+        128.. => Ok(id - 32),
+        _ => Err(Error::Corrupt),
     }
 }
 
-/// XOR-decode forward-jump bytecode directly onto `dst` in-place.
-pub fn apply_plane_xor(dst: &mut [u8], src: &[u8]) -> Result<usize> {
-    let mut off = 0usize;
-    let mut cur = 0usize;
-    while off < src.len() {
-        let op = src[off];
-        off += 1;
-        match op {
-            0x00..=0x7e => {
-                cur = cur.checked_add(usize::from(op) + 1).ok_or(Error::Corrupt)?;
-                if cur > dst.len() {
-                    return Err(Error::Corrupt);
-                }
-            }
-            0x7f => {
-                let (extra, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
-                off += n;
-                let jump = usize::try_from(extra)
-                    .ok()
-                    .and_then(|v| v.checked_add(128))
-                    .ok_or(Error::Corrupt)?;
-                cur = cur.checked_add(jump).ok_or(Error::Corrupt)?;
-                if cur > dst.len() {
-                    return Err(Error::Corrupt);
-                }
-            }
-            0x80..=0xdf => {
-                let len = usize::from(op - 0x80) + 1;
-                if off + len > src.len() || cur + len > dst.len() {
-                    return Err(Error::Corrupt);
-                }
-                for (d, &s) in dst[cur..cur + len].iter_mut().zip(&src[off..off + len]) {
-                    *d ^= s;
-                }
-                cur += len;
-                off += len;
-            }
-            0xe0..=0xfe => {
-                let rep = usize::from(op - 0xe0) + 3;
-                if off >= src.len() || cur + rep > dst.len() {
-                    return Err(Error::Corrupt);
-                }
-                let val = src[off];
-                off += 1;
-                for d in &mut dst[cur..cur + rep] {
-                    *d ^= val;
-                }
-                cur += rep;
-            }
-            0xff => {
-                let (extra, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
-                off += n;
-                let rep = usize::try_from(extra)
-                    .ok()
-                    .and_then(|v| v.checked_add(34))
-                    .ok_or(Error::Corrupt)?;
-                if off >= src.len() || cur + rep > dst.len() {
-                    return Err(Error::Corrupt);
-                }
-                let val = src[off];
-                off += 1;
-                for d in &mut dst[cur..cur + rep] {
-                    *d ^= val;
-                }
-                cur += rep;
-            }
+fn skip(o: &mut Vec<u8>, mut n: usize, at: usize, cols: u16) {
+    if n > 65535 {
+        o.push(0xf2);
+        o.extend_from_slice(&((at / cols as usize) as u16).to_le_bytes());
+        o.extend_from_slice(&((at % cols as usize) as u16).to_le_bytes());
+    } else if n > 128 {
+        o.push(0xf1);
+        o.extend_from_slice(&(n as u16).to_le_bytes());
+    } else {
+        while n > 0 {
+            let step = n.min(64);
+            o.push(0x80 | (step - 1) as u8);
+            n -= step;
         }
     }
-    Ok(off)
 }
 
-/// Bit index inside `changed_planes_mask` (plane-0 of layers 0..=5 sit in bits 0..=5).
-#[inline]
-pub const fn plane_bit(layer: usize, plane: usize) -> u64 {
-    1u64 << (plane * NUM_LAYERS + layer)
-}
-
-/// Encode planar XOR delta `prev ^ curr` over `(W_rec, H_spatial)`.
-/// Returns empty `Vec` immediately when `curr.cells() == 0` (`0 B` on pure console beats).
-pub fn encode_spatial_xor(
-    prev: &Screen,
-    curr: &Screen,
-    row_range: Option<(u16, u16)>,
-) -> Vec<u8> {
-    let rows = usize::from(curr.rows);
-    let cols = usize::from(curr.cols);
-    let cells = rows * cols;
-    if cells == 0 {
-        return Vec::new();
+#[derive(Default)]
+struct Palette([Style; 16]);
+impl Palette {
+    fn select(&mut self, slot: usize, style: Style) {
+        self.0[..=slot].rotate_right(1);
+        self.0[0] = style;
     }
-    let (lo, hi) = match row_range {
-        Some((r0, r1)) => (
-            usize::from(r0).min(rows) * cols,
-            (usize::from(r1).min(rows.saturating_sub(1)) + 1) * cols,
-        ),
-        None => (0, cells),
-    };
-    encode_cell_xor(prev, curr, Some((lo, hi)))
-}
-
-pub(super) fn encode_cell_xor(prev: &Screen, curr: &Screen, bounds: Option<(usize, usize)>) -> Vec<u8> {
-    let cells = curr.cells();
-    let (lo, hi) = bounds.unwrap_or((0, cells));
-    let hi = hi.min(cells);
-    if lo >= hi { return Vec::new(); }
-    let mut changed: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut mask = 0u64;
-    let mut xor_buf = Vec::new();
-
-    for p in 0..MAX_PLANES {
-        for l in 0..NUM_LAYERS {
-            let max_p = prev.layers[l].plane_count().max(curr.layers[l].plane_count()).min(MAX_PLANES);
-            if p >= max_p {
-                continue;
-            }
-            let pa = prev.plane(l, p);
-            let pb = curr.plane(l, p);
-            if !plane_differs(pa, pb, lo, hi) {
-                continue;
-            }
-            let mut enc = Vec::new();
-            if let (None, Some(b)) = (pa, pb) {
-                // A snapshot has a zero baseline. Trailing zeros are implicit.
-                encode_plane_xor(&b[..b.len().min(cells)], &mut enc);
-            } else if let Some((a, b)) = pa.zip(pb).filter(|(a, b)| a.len() >= cells && b.len() >= cells)
-            {
-                let Some(span) = super::layers_copy::changed_span(&a[lo..hi], &b[lo..hi]) else { continue };
-                let span = lo + span.start..lo + span.end;
-                xor_buf.clear();
-                xor_buf.extend(a[span.clone()].iter().zip(&b[span.clone()]).map(|(x, y)| x ^ y));
-                encode_plane_after(span.start, &xor_buf, &mut enc);
-            } else {
-                xor_buf.clear();
-                xor_buf.resize(cells, 0);
-                if let Some(a) = pa {
-                    let take = a.len().min(cells);
-                    xor_buf[..take].copy_from_slice(&a[..take]);
-                }
-                if let Some(b) = pb {
-                    for (x, &bv) in xor_buf.iter_mut().zip(b) {
-                        *x ^= bv;
+    fn write(&mut self, out: &mut Vec<u8>, style: Style) {
+        if self.0[0] == style {
+            return;
+        }
+        if let Some(i) = self.0.iter().position(|s| *s == style) {
+            out.push(0xe0 + i as u8);
+            self.select(i, style);
+        } else {
+            out.push(0xf3);
+            let mask = out.len();
+            out.push(0);
+            for (i, v) in style.into_iter().enumerate() {
+                if v != 0 {
+                    out[mask] |= 1 << i;
+                    if RGB[i] != 0 && (16384..=0x10000ff).contains(&v) {
+                        out[mask] |= RGB[i];
+                        out.extend_from_slice(&(v - 256).to_le_bytes()[..3]);
+                    } else {
+                        put_varint(out, u64::from(v));
                     }
                 }
-                encode_plane_xor(&xor_buf, &mut enc);
             }
-            if !enc.is_empty() {
-                let bit = plane_bit(l, p);
-                mask |= bit;
-                changed.push((bit, enc));
-            }
+            self.select(15, style);
         }
     }
+}
 
-    if mask == 0 {
-        return Vec::new();
+pub fn encode_spatial_xor(prev: &Screen, curr: &Screen, rows: Option<(u16, u16)>) -> Vec<u8> {
+    let w = usize::from(curr.cols);
+    encode_cell_xor(
+        prev,
+        curr,
+        rows.map(|(a, b)| (a as usize * w, (b as usize + 1) * w)),
+    )
+}
+
+pub fn encode_spatial_keyframe(grid: &Screen) -> Vec<u8> {
+    encode_cell_xor(&Screen::new(0, grid.cols), grid, None)
+}
+
+pub(super) fn encode_cell_xor(
+    prev: &Screen,
+    curr: &Screen,
+    bounds: Option<(usize, usize)>,
+) -> Vec<u8> {
+    encode_until(prev, curr, bounds, usize::MAX)
+}
+
+pub(super) fn encode_cell_xor_counted(
+    prev: &Screen,
+    curr: &Screen,
+    bounds: Option<(usize, usize)>,
+) -> (Vec<u8>, usize) {
+    encode_until_counted(prev, curr, bounds, usize::MAX)
+}
+
+pub(super) fn encode_until(
+    prev: &Screen,
+    curr: &Screen,
+    bounds: Option<(usize, usize)>,
+    limit: usize,
+) -> Vec<u8> {
+    encode_until_counted(prev, curr, bounds, limit).0
+}
+
+fn encode_until_counted(
+    prev: &Screen,
+    curr: &Screen,
+    bounds: Option<(usize, usize)>,
+    limit: usize,
+) -> (Vec<u8>, usize) {
+    if curr.cells() == 0 {
+        return (Vec::new(), 0);
     }
+    let (lo, hi) = bounds.unwrap_or((0, curr.cells()));
     let mut out = Vec::new();
-    put_varint(&mut out, mask);
-    let single = changed.len() == 1;
-    for (_, enc) in changed {
-        if !single {
-            put_varint(&mut out, enc.len() as u64);
+    let mut palette = Palette::default();
+    let mut last = [0; 6];
+    let mut n = 0u8;
+    let mut pos = 0;
+    let mut diff_cells = 0usize;
+    for i in lo..hi.min(curr.cells()) {
+        if out.len() >= limit {
+            break;
         }
-        out.extend_from_slice(&enc);
+        let a = prev.data.get(i).copied().unwrap_or_default();
+        let b = curr.data[i];
+        if a == b {
+            continue;
+        }
+        diff_cells += 1;
+        let mut d: [u32; 6] = std::array::from_fn(|k| a[k] ^ b[k]);
+        d[0] = wire(a[0]) ^ wire(b[0]);
+        if pos == i && last == d {
+            n += 1;
+            if n == 32 {
+                out.push(0xdf);
+                n = 0;
+            }
+        } else {
+            if n > 0 {
+                out.push(0xbf + n);
+                n = 0;
+            }
+            skip(&mut out, i - pos, i, curr.cols);
+            palette.write(&mut out, d[1..].try_into().unwrap());
+            if d[0] < 128 {
+                out.push(d[0] as u8)
+            } else {
+                out.push(0xf0);
+                // F0 implies at least 128. A glyph on a blank cell
+                // now carries its zero-based dictionary slot.
+                put_varint(&mut out, u64::from(d[0] - 128));
+            }
+            last = d;
+        }
+        pos = i + 1;
     }
-    out
+    if n > 0 {
+        out.push(0xbf + n);
+    }
+    if !out.is_empty() {
+        out.push(0xff)
+    }
+    (out, diff_cells)
+}
+
+fn word(src: &mut &[u8]) -> Result<u16> {
+    let (v, tail) = src.split_first_chunk::<2>().ok_or(Error::Corrupt)?;
+    *src = tail;
+    Ok(u16::from_le_bytes(*v))
+}
+fn number(src: &mut &[u8]) -> Result<u32> {
+    if let Some((&b, tail)) = src.split_first() {
+        if b < 128 {
+            *src = tail;
+            return Ok(u32::from(b));
+        }
+    }
+    let (v, n) = get_varint(src).ok_or(Error::Corrupt)?;
+    *src = &src[n..];
+    v.try_into().map_err(|_| Error::Corrupt)
+}
+pub fn apply_spatial_xor(grid: &mut Screen, src: &[u8]) -> Result<()> {
+    apply::<false>(grid, src)
+}
+
+/// Full pictures start blank and the encoder visits each cell once. Repeats
+/// can fill an entire span without reading its old value at every cell.
+pub(super) fn read_full(grid: &mut Screen, src: &[u8]) -> Result<()> {
+    apply::<true>(grid, src)
+}
+
+// Maintain recency by moving the 16 one-byte indexes only. A dense
+// truecolor frame may install a different 20-byte style at every cell.
+struct StyleReader {
+    values: [Style; 16],
+    order: [u8; 16],
+}
+impl StyleReader {
+    fn select(&mut self, i: usize) -> usize {
+        let slot = self.order[i];
+        self.order.copy_within(..i, 1);
+        self.order[0] = slot;
+        slot as usize
+    }
+}
+
+fn apply<const FULL: bool>(grid: &mut Screen, mut src: &[u8]) -> Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let size = grid.cells();
+    let mut p = StyleReader {
+        values: [[0; 5]; 16],
+        order: std::array::from_fn(|i| i as u8),
+    };
+    let mut active = [0; 5];
+    let mut at = 0usize;
+    let mut glyph = 0;
+    while let Some((&b, rest)) = src.split_first() {
+        // Full pictures start on blank cells. A run of printable
+        // literals can share bounds checks and a single style fill.
+        if FULL && (32..=126).contains(&b) && rest.first().is_some_and(|v| (32..=126).contains(v)) {
+            let n = src.iter().take_while(|&&c| (32..=126).contains(&c)).count();
+            let end = at + n;
+            if end > size {
+                return Err(Error::Corrupt);
+            }
+            for (dst, &ch) in grid.data[at..end].iter_mut().zip(src) {
+                dst[0] = u32::from(ch - 31);
+                dst[1..].copy_from_slice(&active);
+            }
+            at = end;
+            glyph = src[n - 1].into();
+            src = &src[n..];
+            continue;
+        }
+        src = rest;
+        let count = match b {
+            0..=127 => {
+                glyph = u32::from(b);
+                1
+            }
+            128..=191 => {
+                at += usize::from(b - 127);
+                0
+            }
+            192..=223 => usize::from(b - 191),
+            224..=239 => {
+                let i = usize::from(b & 15);
+                let slot = p.select(i);
+                active = p.values[slot];
+                0
+            }
+            0xf0 => {
+                glyph = number(&mut src)?.checked_add(128).ok_or(Error::Corrupt)?;
+                1
+            }
+            0xf1 => {
+                at += word(&mut src)? as usize;
+                0
+            }
+            0xf2 => {
+                let y = word(&mut src)?;
+                let x = word(&mut src)?;
+                if x >= grid.cols || y >= grid.rows {
+                    return Err(Error::Corrupt);
+                }
+                let offset = grid.idx(y, x);
+                if FULL && offset < at {
+                    return Err(Error::Corrupt);
+                }
+                at = offset;
+                0
+            }
+            0xf3 => {
+                let (&mask, tail) = src.split_first().ok_or(Error::Corrupt)?;
+                src = tail;
+                // Truecolor foreground and background with no additional
+                // style fields are contiguous. Check the pair only once.
+                let mut style = [0; 5];
+                if mask == 0x63 {
+                    let (&[a, b, c, d, e, f], tail) =
+                        src.split_first_chunk::<6>().ok_or(Error::Corrupt)?;
+                    style[0] = 256 + u32::from_le_bytes([a, b, c, 0]);
+                    style[1] = 256 + u32::from_le_bytes([d, e, f, 0]);
+                    src = tail;
+                } else {
+                    for (i, v) in style.iter_mut().enumerate() {
+                        if mask & RGB[i] != 0 {
+                            if mask & (1 << i) == 0 {
+                                return Err(Error::Corrupt);
+                            }
+                            let (&[r, g, b], tail) =
+                                src.split_first_chunk::<3>().ok_or(Error::Corrupt)?;
+                            *v = 256 + u32::from_le_bytes([r, g, b, 0]);
+                            src = tail;
+                        } else if mask & (1 << i) != 0 {
+                            *v = number(&mut src)?
+                        }
+                    }
+                }
+                let slot = p.select(15);
+                p.values[slot] = style;
+                active = style;
+                0
+            }
+            0xff if src.is_empty() => return Ok(()),
+            _ => return Err(Error::Corrupt),
+        };
+        if at + count > size {
+            return Err(Error::Corrupt);
+        }
+        if count == 0 {
+            continue;
+        }
+        if FULL {
+            let mut cell = [0; 6];
+            cell[0] = internal(glyph)?;
+            cell[1..].copy_from_slice(&active);
+            grid.data[at..at + count].fill(cell);
+        } else {
+            for cell in &mut grid.data[at..at + count] {
+                cell[0] = internal(wire(cell[0]) ^ glyph)?;
+                for (f, mask) in cell[1..].iter_mut().zip(active) {
+                    *f ^= mask;
+                }
+            }
+        }
+        at += count;
+    }
+    Err(Error::Corrupt)
+}
+/// Decode a cell XOR stream into ordered `(cell_idx, xor_delta)` tuples for
+/// progressive reverse peeling of `SUBBEAT_RUN_FLAG` contiguous runs.
+pub(super) fn decode_xor_cells(cols: u16, rows: u16, mut src: &[u8]) -> Result<Vec<(usize, [u32; 6])>> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    let size = usize::from(cols) * usize::from(rows);
+    let mut p = StyleReader { values: [[0; 5]; 16], order: std::array::from_fn(|i| i as u8) };
+    let mut active = [0; 5];
+    let mut at = 0usize;
+    let mut glyph = 0u32;
+    let mut out = Vec::new();
+    while let Some((&b, rest)) = src.split_first() {
+        src = rest;
+        let count = match b {
+            0..=127 => { glyph = u32::from(b); 1 }
+            128..=191 => { at += usize::from(b - 127); 0 }
+            192..=223 => usize::from(b - 191),
+            224..=239 => { let slot = p.select(usize::from(b & 15)); active = p.values[slot]; 0 }
+            0xf0 => { glyph = number(&mut src)?.checked_add(128).ok_or(Error::Corrupt)?; 1 }
+            0xf1 => { at += word(&mut src)? as usize; 0 }
+            0xf2 => {
+                let y = word(&mut src)?;
+                let x = word(&mut src)?;
+                if x >= cols || y >= rows { return Err(Error::Corrupt); }
+                at = usize::from(y) * usize::from(cols) + usize::from(x);
+                0
+            }
+            0xf3 => {
+                let (&mask, tail) = src.split_first().ok_or(Error::Corrupt)?;
+                src = tail;
+                let mut style = [0; 5];
+                for (i, v) in style.iter_mut().enumerate() {
+                    if mask & RGB[i] != 0 {
+                        if mask & (1 << i) == 0 { return Err(Error::Corrupt); }
+                        let (&[r, g, b], tail) = src.split_first_chunk::<3>().ok_or(Error::Corrupt)?;
+                        *v = 256 + u32::from_le_bytes([r, g, b, 0]);
+                        src = tail;
+                    } else if mask & (1 << i) != 0 {
+                        *v = number(&mut src)?;
+                    }
+                }
+                let slot = p.select(15);
+                p.values[slot] = style;
+                active = style;
+                0
+            }
+            0xff if src.is_empty() => return Ok(out),
+            _ => return Err(Error::Corrupt),
+        };
+        if at + count > size { return Err(Error::Corrupt); }
+        for k in 0..count {
+            out.push((at + k, [glyph, active[0], active[1], active[2], active[3], active[4]]));
+        }
+        at += count;
+    }
+    Err(Error::Corrupt)
+}
+
+/// Apply one `(cell_idx, wire_xor_delta)` tuple onto `grid` (self-inverse).
+pub(super) fn xor_one_cell(grid: &mut Screen, idx: usize, d: [u32; 6]) -> Result<()> {
+    let cell = grid.data.get_mut(idx).ok_or(Error::Corrupt)?;
+    cell[0] = internal(wire(cell[0]) ^ d[0])?;
+    for (f, mask) in cell[1..].iter_mut().zip(&d[1..]) {
+        *f ^= *mask;
+    }
+    Ok(())
 }
 
 /// Detect a vertical scroll in `prev -> curr` and encode as a bijective circular
-/// row rotation `[top..=bot]` by `k` plus a residual planar XOR delta.
+/// row rotation `[top..=bot]` by `k` plus a residual cell XOR delta.
 /// Returns `Some((top, bot, k, xor_payload))` only when strictly smaller than `raw_xor_len`.
 pub fn detect_spatial_rotate(
-    prev: &Screen,
+    prev: &mut Screen,
     curr: &Screen,
     raw_xor_len: usize,
 ) -> Option<(u16, u16, i16, Vec<u8>)> {
-    if raw_xor_len < 256 || prev.rows != curr.rows || prev.cols != curr.cols || prev.rows < 4 {
+    if raw_xor_len <= 5 || prev.rows != curr.rows || prev.cols != curr.cols || prev.rows < 4 {
         return None;
     }
     let rows = usize::from(prev.rows);
-    let mut ph = Vec::with_capacity(rows);
-    let mut ch = Vec::with_capacity(rows);
-    let mut pb = Vec::with_capacity(rows);
-    for r in 0..prev.rows {
-        ph.push(prev.row_hash64(r));
-        ch.push(curr.row_hash64(r));
-        pb.push(prev.row_is_blank(r));
-    }
+    // Compare slices directly. Most candidate shifts fail on the
+    // first glyph span, without hashing every byte of both pictures.
+    let cols = usize::from(prev.cols);
+    let same = |p: usize, c: usize| {
+        let (a, b) = (p * cols, c * cols);
+        prev.data[a..a + cols]
+            .iter()
+            .zip(&curr.data[b..b + cols])
+            .all(|(l, r)| l == r)
+    };
     let mut top = 0usize;
-    while top < rows && ph[top] == ch[top] {
+    while top < rows && same(top, top) {
         top += 1;
     }
     if top >= rows {
         return None;
     }
     let mut bot = rows - 1;
-    while bot > top && ph[bot] == ch[bot] {
+    while bot > top && same(bot, bot) {
         bot -= 1;
     }
     let span = bot - top + 1;
@@ -291,7 +464,7 @@ pub fn detect_spatial_rotate(
         let mut hi = 0usize;
         for r in top..=(bot - ak) {
             let (pr, cr) = if k > 0 { (r + ak, r) } else { (r, r + ak) };
-            if !pb[pr] && ph[pr] == ch[cr] {
+            if same(pr, cr) && !prev.row_is_blank(pr as u16) {
                 matched += 1;
                 lo = lo.min(pr.min(cr));
                 hi = hi.max(pr.max(cr));
@@ -310,144 +483,13 @@ pub fn detect_spatial_rotate(
     if rb <= rt {
         return None;
     }
-    let mut rot = prev.clone();
-    rot.rotate_rows(rt as u16, rb as u16, best_k);
-    let delta = encode_spatial_xor(&rot, curr, None);
-    if delta.len() + 24 < raw_xor_len {
+    // Trial the shift on the comparison grid, then restore the base.
+    prev.rotate_rows(rt as u16, rb as u16, best_k);
+    let delta = encode_spatial_xor(prev, curr, None);
+    prev.rotate_rows(rt as u16, rb as u16, -best_k);
+    if super::rotation::cost(rt as u16, rb as u16, best_k as i16, delta.len()) < raw_xor_len {
         Some((rt as u16, rb as u16, best_k as i16, delta))
     } else {
         None
-    }
-}
-
-/// Dense temporal XOR can destroy the repeated gradients in TrueColor frames.
-/// Only pay for a trial snapshot above two encoded bytes per cell. Allow
-/// some RLE growth for better matches across snapshots in the same block.
-pub(super) fn prefer_snapshot(grid: &Screen, delta: usize) -> bool {
-    use super::layers::{L_BG, L_FG};
-    grid.cells() >= 256
-        && delta / 2 >= grid.cells()
-        && (grid.plane(L_FG, 2).is_some() || grid.plane(L_BG, 2).is_some())
-        && encode_spatial_keyframe(grid).len() <= delta + delta / 4
-}
-
-/// Encode a Full Spatial Keyframe against an all-zero baseline.
-pub fn encode_spatial_keyframe(grid: &Screen) -> Vec<u8> {
-    if grid.cells() == 0 {
-        return Vec::new();
-    }
-    let empty = Screen::new(grid.rows, grid.cols);
-    encode_spatial_xor(&empty, grid, None)
-}
-
-/// Apply a planar XOR spatial payload to `grid` in place (symmetric forward & backward!).
-pub fn apply_spatial_xor(grid: &mut Screen, payload: &[u8]) -> Result<()> {
-    apply_planes(grid, payload, |dst, src| apply_plane_xor(dst, src).map(drop))
-}
-
-fn apply_planes(
-    grid: &mut Screen,
-    payload: &[u8],
-    mut apply: impl FnMut(&mut [u8], &[u8]) -> Result<()>,
-) -> Result<()> {
-    if payload.is_empty() || grid.cells() == 0 {
-        return Ok(());
-    }
-    let (mask, mut off) = get_varint(payload).ok_or(Error::Corrupt)?;
-    let single = mask.count_ones() == 1;
-    let mut remaining = mask & ((1 << (MAX_PLANES * NUM_LAYERS)) - 1);
-    while remaining != 0 {
-        let bit = remaining.trailing_zeros() as usize;
-        remaining &= remaining - 1;
-        let slice = if single {
-            let rem = &payload[off..];
-            off = payload.len();
-            rem
-        } else {
-            let (len, n) = get_varint(&payload[off..]).ok_or(Error::Corrupt)?;
-            off += n;
-            let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
-            if off + len > payload.len() {
-                return Err(Error::Corrupt);
-            }
-            let sub = &payload[off..off + len];
-            off += len;
-            sub
-        };
-        apply(grid.plane_mut(bit % NUM_LAYERS, bit / NUM_LAYERS), slice)?;
-    }
-    Ok(())
-}
-
-#[inline]
-fn plane_differs(pa: Option<&[u8]>, pb: Option<&[u8]>, lo: usize, hi: usize) -> bool {
-    match (pa, pb) {
-        (None, None) => false,
-        (Some(a), None) => a.iter().skip(lo).take(hi.saturating_sub(lo)).any(|&x| x != 0),
-        (None, Some(b)) => b.iter().skip(lo).take(hi.saturating_sub(lo)).any(|&x| x != 0),
-        (Some(a), Some(b)) if hi <= a.len().min(b.len()) => lo < hi && a[lo..hi] != b[lo..hi],
-        (Some(a), Some(b)) => {
-            let max_end = hi.min(a.len().max(b.len()));
-            for idx in lo..max_end {
-                let av = a.get(idx).copied().unwrap_or(0);
-                let bv = b.get(idx).copied().unwrap_or(0);
-                if av != bv {
-                    return true;
-                }
-            }
-            false
-        }
-    }
-}
-
-/// Reuse dense plane decodes across forward playback and random seeks.
-/// Sparse runs are cheaper to execute directly. Bound both data and metadata.
-#[derive(Default)]
-pub(super) struct PlaneCache {
-    entries: std::collections::HashMap<(usize, u64), CachedPlane>,
-    bytes: usize,
-}
-
-struct CachedPlane {
-    encoded: Box<[u8]>,
-    delta: Box<[u8]>,
-}
-
-impl PlaneCache {
-    pub(super) fn apply(&mut self, grid: &mut Screen, payload: &[u8]) -> Result<()> {
-        apply_planes(grid, payload, |dst, src| self.apply_one(dst, src))
-    }
-
-    fn apply_one(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
-        const LIMIT: usize = 2 * 1024 * 1024;
-        if src.len() < 256 || src.len() < dst.len() / 8 || src.len() + dst.len() > LIMIT {
-            return apply_plane_xor(dst, src).map(drop);
-        }
-        // A sample selects a candidate only. Verify all bytes and geometry
-        // since callers can replace records or replay unrelated live streams.
-        let mid = src.len() / 2;
-        let key = (src.len(), u64::from_le_bytes(src[mid..mid + 8].try_into().unwrap()));
-        let hit = self.entries.get(&key).filter(|p| {
-            p.delta.len() == dst.len() && &*p.encoded == src
-        });
-        let plane = if let Some(hit) = hit {
-            hit
-        } else {
-            let mut delta = vec![0; dst.len()];
-            apply_plane_xor(&mut delta, src)?;
-            let size = src.len() + dst.len();
-            if self.bytes + size > LIMIT || self.entries.len() >= 1024 {
-                self.entries.clear();
-                self.bytes = 0;
-            }
-            self.bytes += size;
-            let plane = CachedPlane { encoded: src.into(), delta: delta.into_boxed_slice() };
-            self.entries.insert(key, plane);
-            &self.entries[&key]
-        };
-        for (d, &b) in dst.iter_mut().zip(plane.delta.iter()) {
-            *d ^= b;
-        }
-        Ok(())
     }
 }

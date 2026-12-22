@@ -11,10 +11,14 @@ function thZoomedRatio(baseRatio, scale, boxW, boxH) {
 
 function thDrawCanvas(o) {
     const { ctx, canvas, frame, source, bounds, cols, rows, cellRatio, maxCellH,
-            crtOn, aspect, baseRatio, scale, background, foreground, color,
+            crtOn, aspect, baseRatio, scale, background, foreground, color: paletteColor,
             fonts, drawShape, colorEmoji, everything, shown, lastLayoutKey } = o;
     const f = source && source.f;
     if (!f) return null;
+    // Pinot reserves 256 for literal black and carries wide-cell and
+    // decoration flags in the terminal layout until rasterization.
+    const color = f.pinot ? (v, fallback) => v === 256 ? '#000000' : paletteColor(v, fallback) : paletteColor;
+    const reverseBit = f.pinot ? 32 : 16;
     const ratio = thZoomedRatio(baseRatio, scale, bounds.width, bounds.height);
     const box = thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio);
     if (!box) return null;
@@ -48,27 +52,29 @@ function thDrawCanvas(o) {
     ctx.textAlign = 'center';
     let font = '';
     for (let row = 0; row < rows; row++) {
-        if (!all && !source.rows[row]) continue;
+        if (!all && !source.rows?.[row]) continue;
         dirty = true;
-        source.rows[row] = 0;
+        if (source.rows) source.rows[row] = 0;
         const y = edgeY(row), h = edgeY(row + 1) - y, first = row * cols;
         ctx.globalAlpha = 1;
         ctx.fillStyle = background;
         ctx.fillRect(padX, y, contentW, h);
         for (let column = 0; column < cols;) {
-            const i = first + column, reverse = layers[3][i] & 16;
+            const i = first + column, reverse = layers[3][i] & reverseBit;
             const bg = reverse ? color(layers[1][i], foreground) : color(layers[2][i], background);
             let end = column + 1;
             while (end < cols && layers[2][first + end] === layers[2][i] &&
-                layers[1][first + end] === layers[1][i] && (layers[3][first + end] & 16) === reverse) end++;
+                layers[1][first + end] === layers[1][i] && (layers[3][first + end] & reverseBit) === reverse) end++;
             if (bg !== background) { ctx.fillStyle = bg; fill(edgeX(column), y, edgeX(end), y + h); }
             column = end;
         }
         for (let column = 0; column < cols; column++) {
-            const i = first + column, attr = layers[3][i], flags = attr & 255, underline = attr >> 8 & 7;
+            const i = first + column, attr = layers[3][i];
+            const flags = f.pinot ? (attr & 7) | ((attr & 224) >> 1) : attr & 255;
+            const underline = (attr >> 8 & 7) || (f.pinot && (attr & 8));
             const text = glyphs[layers[0][i]];
             if (flags & 32 || (!text && !underline && !(flags & 192))) continue;
-            const columns = Math.min(attr >> 12 & 3 || 1, cols - column);
+            const columns = Math.min(f.pinot ? (attr & 2048 ? 2 : 1) : attr >> 12 & 3 || 1, cols - column);
             const x = edgeX(column), w = edgeX(column + columns) - x;
             const fg = flags & 16 ? color(layers[2][i], background) : color(layers[1][i], foreground);
             ctx.fillStyle = fg;

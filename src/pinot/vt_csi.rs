@@ -17,6 +17,7 @@ impl Perform for Performer<'_> {
         match byte {
             0x07 => self.vt.modes.pending_bell = true,
             0x08 => {
+                self.vt.overwrite = self.vt.cursor_col > 0;
                 self.vt.wrap_next = false;
                 self.vt.cursor_col = self.vt.cursor_col.saturating_sub(1);
                 if self.pure_console() && self.vt.tail_byte_col > 0 {
@@ -34,6 +35,7 @@ impl Perform for Performer<'_> {
             }
             0x0a..=0x0c => { self.vt.wrap_next = false; self.line_feed(true); }
             0x0d => {
+                self.vt.overwrite |= self.vt.cursor_col > 0;
                 self.vt.wrap_next = false;
                 self.vt.cursor_col = 0;
                 if self.pure_console() { self.vt.tail_byte_col = 0; }
@@ -85,6 +87,14 @@ impl Perform for Performer<'_> {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
         let priv_q = intermediates == b"?";
         match (priv_q, intermediates, action) {
+            (false, b" ", 'q') => {
+                // DECSCUSR sets shape and blink independently of DECTCEM.
+                let ps = param_at(params,0,1);
+                if ps <= 6 {
+                    let shape=((ps-1)/2) as u8;
+                    self.vt.cursor_flags=(self.vt.cursor_flags & !14) | (shape<<2) | ((ps as u8 & 1)<<1);
+                }
+            }
             (true, _, 'h') => { for s in params.iter() { let (r, c) = (self.rows(), self.cols()); self.vt.apply_private_mode(self.rec, s[0], true, r, c); } }
             (true, _, 'l') => { for s in params.iter() { let (r, c) = (self.rows(), self.cols()); self.vt.apply_private_mode(self.rec, s[0], false, r, c); } }
             _ if intermediates == b"?$" && action == 'p' => {
@@ -154,7 +164,9 @@ impl Perform for Performer<'_> {
                 self.vt.wrap_next = false;
                 let old_c = self.vt.cursor_col;
                 self.vt.cursor_col = param_at(params, 0, 1).saturating_sub(1).min(self.cols().saturating_sub(1));
-                if self.pure_console() && self.vt.cursor_col != old_c && self.vt.cursor_col != 0 {
+                if self.pure_console() && self.vt.cursor_col==0 && self.vt.tail_line_id.is_some() {
+                    self.vt.tail_byte_col=self.vt.row_bytes[self.vt.cursor_row as usize];
+                } else if self.pure_console() && self.vt.cursor_col != old_c {
                     self.enter_inline_spatial(1);
                 }
             }
@@ -165,9 +177,16 @@ impl Perform for Performer<'_> {
                 let c = param_at(params, 1, 1).saturating_sub(1).min(self.cols().saturating_sub(1));
                 self.vt.cursor_row = r;
                 self.vt.cursor_col = c;
-                // Absolute addressing is not evidence of an inline cursor jump.
-                if (r != old_r || (c != old_c && c != 0)) && (r != 0 || c != 0) {
-                    self.enter_inline_spatial(self.rows());
+                if self.pure_console() && r==old_r && c==0 && self.vt.tail_line_id.is_some(){
+                    self.vt.tail_byte_col=self.vt.row_bytes[r as usize];
+                }
+                // A CUP preceding ED can be split across PTY reads.
+                // Moving over transcript must not withdraw it on read boundaries.
+                self.vt.pending_address |= self.vt.active==0 && !self.vt.pinned_bottom
+                    && self.vt.row_lines.iter().any(Option::is_some);
+                if (r != old_r || (c != old_c && c != 0)) && (r != 0 || c != 0 || self.vt.band_rows.is_some()) {
+                    if r <= self.vt.max_touched_row {self.address_above_tail();}
+                    else {self.enter_inline_spatial(self.rows());}
                 }
             }
             (false, [], 'K') => {
@@ -189,22 +208,27 @@ impl Perform for Performer<'_> {
                     self.vt.begin_clear_hold(self.rec);
                     self.enter_spatial_preserving_logical();
                 }
-                if self.vt.active == 0 && !self.vt.pinned_bottom && m == 0 && !replaces_all {
-                    if let Some((top, _)) = self.vt.band() {
-                        self.enter_inline_spatial(r.saturating_sub(top) + 1);
-                    }
-                    self.vt.max_touched_row = r;
-                }
+                // ED0 changes cells. It says nothing about the widget height.
                 match m {
                     0 => { self.erase_row_range(r, c, cols); for rr in (r + 1)..rows { self.erase_row_range(rr, 0, cols); } }
                     1 => { for rr in 0..r { self.erase_row_range(rr, 0, cols); } self.erase_row_range(r, 0, c.saturating_add(1)); }
                     2 => { for rr in 0..rows { self.erase_row_range(rr, 0, cols); } }
                     3 => {
-                        if !self.vt.repaint.erase_history() { self.rec.logical_truncate(0); }
-                        self.vt.row_lines.fill(None);
-                        self.vt.tail_line_id = None;
-                        self.vt.tail_byte_col = 0;
-                        self.vt.tail_dirty_cr = false;
+                        // `ED 3` is a non-destructive walk: preserve `LOGICAL_ARENA`
+                        // and collect any repopulated lines during this frame to diff
+                        // against existing scrollback on close (0 B if nothing changed
+                        // or if this was a bare `clear`).
+                        self.vt.cleared_lines = None;
+                        if self.vt.active == 0 {
+                            self.vt.repaint.clear();
+                            if self.vt.repaint.drawing() {
+                                self.vt.walk_lines = Some(Vec::new());
+                                self.vt.row_lines.fill(None);
+                                self.vt.tail_line_id = None;
+                                self.vt.tail_byte_col = 0;
+                                self.vt.tail_dirty_cr = false;
+                            }
+                        }
                         let blank = self.vt.pen.blank();
                         for rr in 0..rows {
                             self.vt.active_screen_mut().fill_row_range(rr, 0, cols, blank);
@@ -215,6 +239,40 @@ impl Perform for Performer<'_> {
                     }
                     _ => {}
                 }
+            }
+            (false, [], 's') if self.vt.lr.is_some() => {
+                let left = param_at(params,0,1)-1;
+                let right = param_at(params,1,self.cols()).min(self.cols());
+                if left.saturating_add(1) < right {
+                    self.vt.lr = Some((left,right));
+                    self.vt.cursor_row = 0;
+                    self.vt.cursor_col = 0;
+                    self.vt.wrap_next = false;
+                }
+            }
+            (false, [], 'L' | 'M') => {
+                let r = self.vt.cursor_row;
+                if (self.vt.scroll_top..=self.vt.scroll_bot).contains(&r) {
+                    if self.pure_console() { self.enter_inline_spatial(self.rows()); }
+                    let n = i32::from(param_at(params,0,1));
+                    self.scroll_region(r,self.vt.scroll_bot,if action=='L' { -n } else { n });
+                    self.vt.wrap_next = false;
+                }
+            }
+            (false, [], 'P' | '@') => {
+                if self.pure_console() { self.enter_inline_spatial(1); }
+                let (r,c) = (self.vt.cursor_row,self.vt.cursor_col);
+                let end = self.vt.lr.map_or(self.cols(),|lr|lr.1);
+                let n = param_at(params,0,1).min(end.saturating_sub(c));
+                let screen = self.vt.active_screen_mut();
+                if action=='P' {
+                    for i in c..end-n { screen.set_cell(r,i,screen.get_cell(r,i+n)); }
+                    self.erase_row_range(r,end-n,end);
+                } else {
+                    for i in (c..end-n).rev() { screen.set_cell(r,i+n,screen.get_cell(r,i)); }
+                    self.erase_row_range(r,c,c+n);
+                }
+                self.vt.wrap_next = false;
             }
             (false, [], 'X') => {
                 let n = param_at(params, 0, 1);
@@ -233,12 +291,19 @@ impl Perform for Performer<'_> {
                 let top = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
                 let bot = param_at(params, 1, self.rows()).saturating_sub(1).min(self.rows().saturating_sub(1));
                 if top < bot {
+                    self.vt.synced = None;
                     self.vt.scroll_top = top;
                     self.vt.scroll_bot = bot;
+                    if self.vt.active==0 && top!=0 {
+                        // Scrolling a middle rectangle can edit any line in
+                        // that interval while leaving the prefix untouched.
+                        self.materialize_text(top,bot+1);
+                    }
                     if self.vt.active == 0 && top == 0 {
                         let rows = self.rows();
                         let h_sp = rows.saturating_sub(bot + 1);
                         if h_sp > 0 {
+                            self.materialize_text(bot+1,rows);
                             self.vt.prefix_dirty = true;
                             self.vt.pinned_bottom = true;
                             self.vt.band_rows = Some(h_sp);

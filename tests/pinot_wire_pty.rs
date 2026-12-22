@@ -354,7 +354,7 @@ fn drag_ownership_preserved_through_release_across_mode_changes() {
 fn large_512x512_six_plane_dn_frame_chunks_and_reassembles_compatibly() {
     use th::pinot::block::BeatRecord;
     use th::pinot::glyphs::GlyphTable;
-    use th::pinot::layers::{spatial_flags, SpatialState, NUM_LAYERS};
+    use th::pinot::layers::{spatial_flags, SpatialState};
     use th::pinot::logical::LogicalArena;
     use th::pinot::wire_frag::{WireReassembler, FRAG_HEADER_LEN};
 
@@ -365,16 +365,13 @@ fn large_512x512_six_plane_dn_frame_chunks_and_reassembles_compatibly() {
 
     // Build a real 512x512 6-layer non-zero SpatialState (1,572,864 B > MAX_WIRE_PAYLOAD).
     let dim = 512u16;
-    let cells = usize::from(dim) * usize::from(dim);
     let mut spatial = SpatialState::new(dim, dim);
     spatial.resize_spatial(dim, dim, dim, spatial_flags::ALT_SCREEN);
-    for (l, layer) in spatial.grid.layers.iter_mut().enumerate().take(NUM_LAYERS) {
-        let mut plane = vec![0u8; cells];
-        for (i, b) in plane.iter_mut().enumerate() {
-            *b = ((i.wrapping_mul(31) ^ (l * 53 + i / 17)) & 0xff) as u8;
+    for (i, cell) in spatial.grid.data.iter_mut().enumerate() {
+        for (l, b) in cell.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (l * 53 + i / 17)) & 0xff) as u32;
             if *b == 0 { *b = 1; }
         }
-        layer.planes.push(plane);
     }
     let glyphs = GlyphTable::new();
     let logical = LogicalArena::default();

@@ -16,7 +16,7 @@ for (const beat of [4, 2, 1, 0, 1]) {
         const f = player.resizeViewport(cols, rows);
         assert.strictEqual(f.cols, 12);
         assert.strictEqual(f.rows, rows);
-        assert.strictEqual(f.visibleSpatial, beat >= 2 ? 1 : 2);
+        assert.strictEqual(f.visibleSpatial, 2);
         if (beat !== 1) continue;
         const row = r => Array.from(f.s[0][0].slice(r * 12, r * 12 + 12),
             id => player.glyphs[id] || ' ').join('');

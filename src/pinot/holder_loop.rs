@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 /// Run the standalone event-driven Unix domain socket (+ optional `--stdio`,
 /// `--spool-dir`, `--orphan-ttl`, `--web`) PTY holder.
 pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i32, PinotRecorder)> {
+    let mut writer=cfg.out_path.as_deref().map(super::chunks::ChunkWriter::create).transpose()?;
     let child = PtyChild::spawn(&cfg.command, cfg.rows, cfg.cols)?;
     let listener = if let Some(path) = &cfg.socket_path {
         let _ = std::fs::remove_file(path);
@@ -320,6 +321,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
         }
         if beat_deadline.is_some_and(|dl| Instant::now() >= dl) {
             if let Some(rec) = core.try_commit_beat() {
+        if let Some(w)=&mut writer {w.append(&core.rec,&rec)?;}
                 let mut enc = Vec::new();
                 rec.encode(&mut enc);
                 broadcast_beat(&core, &mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, enc);
@@ -337,6 +339,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
     drain_pty_final(&child, &mut core);
     core.vt.finish(&mut core.rec);
     if let Some(rec) = core.try_commit_beat() {
+        if let Some(w)=&mut writer {w.append(&core.rec,&rec)?;}
         let mut enc = Vec::new();
         rec.encode(&mut enc);
         broadcast_beat(&core, &mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, enc);
@@ -350,6 +353,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
             broadcast_spool(&mut clients, stdio.as_mut(), &mut next_frag_id, &sf);
         }
     }
+    if let Some(w)=&mut writer {w.seal()?;}
     core.hooks.on_child_exit(exit_code);
     broadcast_event(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::ChildExit(exit_code)));
     flush_all_clients(&mut clients, web.as_mut(), stdio.as_mut(), Duration::from_millis(250));

@@ -1,23 +1,17 @@
-//! Section 3.2 unified `L_GLYPH` table with prime 7-bit senior slots (`96..=127`),
-//! aged-frequency (`freq >>= 1`) + seniority eviction, `< 128` downward compaction,
-//! upper byte-plane reclamation, and epoch-scoped snapshots.
-
+//! Sample usage once per eight beats. Rank, decay by old slot, then pack.
 use super::layers::{Screen, L_GLYPH};
 use super::{get_varint, put_varint};
 use std::collections::HashMap;
 
 pub const GLYPH_FIRST_NON_ASCII: u32 = 96;
-pub const GLYPH_SENIOR_END: u32 = 128; // exclusive: 96..=127 (32 prime 7-bit slots)
-pub const GLYPH_BYTE_END: u32 = 256; // exclusive: 96..=255 fits in Plane 0
+pub const GLYPH_SENIOR_END: u32 = GLYPH_FIRST_NON_ASCII + 128;
 pub const MAX_GRAPHEME_BYTES: usize = 4096;
-pub const HOT_MIN_FREQ: u16 = 2;
 const MAX_PREV_EPOCHS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlyphEntry {
     pub text: String,
-    pub freq: u16,
-    pub seniority: u16,
+    score: u8,
 }
 
 /// Epoch-scoped immutable glyph snapshot for `PRIMARY_HISTORY` decoding and seeks.
@@ -82,12 +76,13 @@ const ASCII_TABLE: [&str; 95] = [
 #[derive(Clone, Debug)]
 pub struct GlyphTable {
     entries: Vec<GlyphEntry>,
+    sampled: u64,
     index: HashMap<String, u32>,
     index_pending: bool,
     pub epoch: u32,
     pending_additions: Vec<(u32, String)>,
     prev_epochs: Vec<(u32, Vec<String>)>,
-    pub(super) screen_epochs: [u32; 3],
+    pub(super) screen_epochs: [u32; 2],
 }
 
 impl Default for GlyphTable {
@@ -100,12 +95,13 @@ impl GlyphTable {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            sampled: 0,
             index: HashMap::new(),
             index_pending: false,
             epoch: 0,
             pending_additions: Vec::new(),
             prev_epochs: Vec::new(),
-            screen_epochs: [0; 3],
+            screen_epochs: [0; 2],
         }
     }
 
@@ -129,7 +125,7 @@ impl GlyphTable {
     pub fn freq(&self, id: u32) -> u16 {
         id.checked_sub(GLYPH_FIRST_NON_ASCII)
             .and_then(|i| self.entries.get(i as usize))
-            .map_or(0, |e| e.freq)
+            .map_or(0, |e| u16::from(e.score & 127))
     }
 
     /// Reuse a matching non-ASCII cell without hashing the same box glyph
@@ -139,7 +135,7 @@ impl GlyphTable {
         if let Some(i) = old.checked_sub(GLYPH_FIRST_NON_ASCII) {
             if let Some(entry) = self.entries.get_mut(i as usize) {
                 if entry.text == text {
-                    entry.freq = entry.freq.saturating_add(1);
+                    entry.score |= 128;
                     return old;
                 }
             }
@@ -160,7 +156,7 @@ impl GlyphTable {
         self.ensure_index();
         if let Some(&id) = self.index.get(clamped) {
             if let Some(e) = self.entries.get_mut((id - GLYPH_FIRST_NON_ASCII) as usize) {
-                e.freq = e.freq.saturating_add(1);
+                e.score |= 128;
             }
             return id;
         }
@@ -168,8 +164,7 @@ impl GlyphTable {
         let owned = clamped.to_owned();
         self.entries.push(GlyphEntry {
             text: owned.clone(),
-            freq: 1,
-            seniority: 0,
+            score: 128,
         });
         self.index.insert(owned.clone(), id);
         self.pending_additions.push((id, owned));
@@ -213,10 +208,9 @@ impl GlyphTable {
         for (i, text) in snap.entries.iter().enumerate() {
             if let Some(entry) = self.entries.get_mut(i) {
                 entry.text.clone_from(text);
-                entry.freq = 1;
-                entry.seniority = 1;
+                entry.score = 0;
             } else {
-                self.entries.push(GlyphEntry { text: text.clone(), freq: 1, seniority: 1 });
+                self.entries.push(GlyphEntry { text: text.clone(), score: 0 });
             }
         }
     }
@@ -241,8 +235,7 @@ impl GlyphTable {
             if idx == self.entries.len() {
                 self.entries.push(GlyphEntry {
                     text: text.clone(),
-                    freq: 1,
-                    seniority: 0,
+                    score: 0,
                 });
                 if !self.index_pending { self.index.insert(text.clone(), id); }
             } else if idx < self.entries.len() {
@@ -252,43 +245,6 @@ impl GlyphTable {
                 self.index.insert(text.clone(), id);
             }
         }
-    }
-
-    /// True iff `next_id >= 128` AND compacting on a Full Keyframe would
-    /// actually evict at least one off-screen glyph (preventing perpetual 1s
-    /// Full-Keyframe cliffs when `>= 33` non-ASCII glyphs remain live).
-    pub fn has_evictable_above_senior(&self, screens: &[Screen]) -> bool {
-        if self.next_id() <= GLYPH_SENIOR_END {
-            return false;
-        }
-        let count = self.entries.len();
-        let mut live = vec![false; count];
-        let mut live_count = 0usize;
-        for screen in screens {
-            if screen.layers[L_GLYPH].planes.is_empty() {
-                continue;
-            }
-            for cell in 0..screen.cells() {
-                let id = screen.layers[L_GLYPH].get(cell);
-                if id >= GLYPH_FIRST_NON_ASCII {
-                    let idx = (id - GLYPH_FIRST_NON_ASCII) as usize;
-                    if idx < count && !live[idx] {
-                        live[idx] = true;
-                        live_count += 1;
-                    }
-                }
-            }
-        }
-        if live_count >= count {
-            return false;
-        }
-        let senior_cap = (GLYPH_SENIOR_END - GLYPH_FIRST_NON_ASCII) as usize;
-        let spare = senior_cap.saturating_sub(live_count);
-        let offscreen_hot = (0..count)
-            .filter(|&i| !live[i] && (self.entries[i].freq >> 1) >= HOT_MIN_FREQ)
-            .count();
-        let kept = live_count + offscreen_hot.min(spare);
-        kept < count
     }
 
     fn record_prev_epoch(&mut self) {
@@ -312,8 +268,7 @@ impl GlyphTable {
         let owned = text.to_owned();
         self.entries.push(GlyphEntry {
             text: owned.clone(),
-            freq: 1,
-            seniority: 0,
+            score: 0,
         });
         self.index.insert(owned.clone(), id);
         self.pending_additions.push((id, owned));
@@ -322,7 +277,7 @@ impl GlyphTable {
 
     /// Remap a `Screen`'s `L_GLYPH` plane from `from_epoch` into `self.epoch`.
     pub fn remap_screen_from_epoch(&mut self, from_epoch: u32, screen: &mut Screen) {
-        if from_epoch == self.epoch || screen.layers[L_GLYPH].planes.is_empty() {
+        if from_epoch == self.epoch {
             return;
         }
         let old_entries = self
@@ -330,11 +285,11 @@ impl GlyphTable {
             .iter()
             .find(|(ep, _)| *ep == from_epoch)
             .map(|(_, entries)| entries.clone());
-        let cells = screen.cells();
+        let cells = screen.data.len();
         if let Some(old) = old_entries {
             let mut cache = vec![u32::MAX; old.len()];
             for cell in 0..cells {
-                let id = screen.layers[L_GLYPH].get(cell);
+                let id = screen.data[cell][L_GLYPH];
                 if id >= GLYPH_FIRST_NON_ASCII {
                     let old_idx = (id - GLYPH_FIRST_NON_ASCII) as usize;
                     let mapped = if old_idx < old.len() {
@@ -346,140 +301,68 @@ impl GlyphTable {
                         0
                     };
                     if mapped != id {
-                        screen.layers[L_GLYPH].set(cells, cell, mapped);
+                        screen.data[cell][L_GLYPH] = mapped;
                     }
                 }
             }
         } else {
             let max_valid = self.next_id();
             for cell in 0..cells {
-                let id = screen.layers[L_GLYPH].get(cell);
+                let id = screen.data[cell][L_GLYPH];
                 if id >= max_valid {
-                    screen.layers[L_GLYPH].set(cells, cell, 0);
+                    screen.data[cell][L_GLYPH] = 0;
                 }
             }
         }
-        screen.layers[L_GLYPH].reclaim_zero_planes();
     }
 
-    /// Full-Keyframe compaction (Section 3.2):
-    /// 1. Age all `freq >>= 1`, count live presence across `screens[0..2]`.
-    /// 2. Evict absent zero-freq glyphs; when `next_id >= 128`, aggressively
-    ///    evict off-screen glyphs except hot senior glyphs fitting spare `< 128` slots.
-    /// 3. Sort survivors descending by `(aged_freq + live_count)`, tie-break by
-    ///    descending `seniority` then ascending old ID.
-    /// 4. Remap `screens[0..2]`, reclaim upper planes when `max_id <= 255`, bump epoch.
-    pub fn compact_on_keyframe(&mut self, screens: &mut [Screen]) -> GlyphSnapshot {
-        let count = self.entries.len();
-        if count == 0 {
-            self.record_prev_epoch();
-            self.epoch = self.epoch.wrapping_add(1);
-            self.pending_additions.clear();
-            return self.snapshot();
+    /// Re-index the previous picture before a sequential XOR in a new generation.
+    pub(super) fn remap_to(&self,next:&GlyphSnapshot,grid:&mut Screen)->crate::Result<()> {
+        if self.epoch==next.epoch{return Ok(())}
+        let names:HashMap<_,_>=next.entries.iter().enumerate().map(|(i,s)|(s.as_str(),i as u32+GLYPH_FIRST_NON_ASCII)).collect();
+        for cell in &mut grid.data {
+            let id=cell[L_GLYPH];
+            if id<GLYPH_FIRST_NON_ASCII {continue}
+            let mapped=names.get(self.resolve(id)).ok_or(crate::Error::Corrupt)?;
+            cell[L_GLYPH] = *mapped;
         }
-        let high_pressure = self.next_id() >= GLYPH_SENIOR_END;
-        let mut live = vec![0u32; count];
-        for screen in screens.iter() {
-            let layer = &screen.layers[L_GLYPH];
-            if layer.planes.is_empty() {
-                continue;
-            }
-            for cell in 0..screen.cells() {
-                let id = layer.get(cell);
-                if id >= GLYPH_FIRST_NON_ASCII {
-                    let idx = (id - GLYPH_FIRST_NON_ASCII) as usize;
-                    if idx < count {
-                        live[idx] = live[idx].saturating_add(1);
-                    }
-                }
-            }
+        Ok(())
+    }
+
+    /// Idle windows accrue no credit. The bounded 7-bit score decays to zero
+    /// in at most seven silent minute boundaries, even in the senior tier.
+    pub(super) fn sample(&mut self, beat:u64, grid:&mut Screen) {
+        let window=beat/8;
+        if window<=self.sampled {return}
+        for e in self.entries.iter_mut().take(256) {
+            let score=e.score & 127;
+            e.score=(score+(e.score>>7)).min(127);
         }
-
-        // Age frequencies first.
-        for e in &mut self.entries {
-            e.freq >>= 1;
+        let minutes=window/120-self.sampled/120;
+        self.sampled=window;
+        for _ in 0..minutes.min(8) {
+            if self.entries.is_empty(){break}
+            self.pack(grid);
         }
+    }
 
-        // Collect live indices and candidate hot off-screen indices.
-        let mut keep = vec![false; count];
-        let mut live_count = 0usize;
-        let mut offscreen_hot: Vec<usize> = Vec::new();
-        for i in 0..count {
-            if live[i] > 0 {
-                keep[i] = true;
-                live_count += 1;
-            } else if high_pressure {
-                if self.entries[i].freq >= HOT_MIN_FREQ {
-                    offscreen_hot.push(i);
-                }
-            } else if self.entries[i].freq > 0 {
-                keep[i] = true;
-            }
+    fn pack(&mut self,grid:&mut Screen){
+        let mut order:Vec<usize>=(0..self.entries.len().min(256)).collect();
+        order.sort_unstable_by_key(|&i|(std::cmp::Reverse(self.entries[i].score),i));
+        order.truncate(128);
+        let same=order.len()==self.entries.len() && order.iter().copied().eq(0..order.len());
+        for &i in &order {
+            self.entries[i].score >>= match i {0..=63=>1,64..=127=>2,_=>7};
         }
-
-        if high_pressure {
-            let senior_cap = (GLYPH_SENIOR_END - GLYPH_FIRST_NON_ASCII) as usize;
-            let spare = senior_cap.saturating_sub(live_count);
-            offscreen_hot.sort_by(|&a, &b| {
-                let ea = &self.entries[a];
-                let eb = &self.entries[b];
-                eb.freq
-                    .cmp(&ea.freq)
-                    .then_with(|| eb.seniority.cmp(&ea.seniority))
-                    .then_with(|| a.cmp(&b))
-            });
-            for idx in offscreen_hot.into_iter().take(spare) {
-                keep[idx] = true;
-            }
-        }
-
-        let mut order: Vec<usize> = (0..count).filter(|&i| keep[i]).collect();
-        order.sort_by(|&a, &b| {
-            let sa = u64::from(self.entries[a].freq) + u64::from(live[a]);
-            let sb = u64::from(self.entries[b].freq) + u64::from(live[b]);
-            sb.cmp(&sa)
-                .then_with(|| self.entries[b].seniority.cmp(&self.entries[a].seniority))
-                .then_with(|| a.cmp(&b))
-        });
-
-        let mut remap = vec![0u32; count];
-        let mut new_entries = Vec::with_capacity(order.len());
-        let mut new_index = HashMap::with_capacity(order.len());
-        for (new_idx, old_idx) in order.into_iter().enumerate() {
-            let new_id = GLYPH_FIRST_NON_ASCII + new_idx as u32;
-            remap[old_idx] = new_id;
-            let mut e = self.entries[old_idx].clone();
-            e.seniority = e.seniority.saturating_add(1);
-            new_index.insert(e.text.clone(), new_id);
-            new_entries.push(e);
-        }
-
-        // Remap both screens and reclaim Plane 1+ whenever max_id <= 255.
-        for screen in screens.iter_mut() {
-            let cells = screen.cells();
-            if screen.layers[L_GLYPH].planes.is_empty() {
-                continue;
-            }
-            for cell in 0..cells {
-                let id = screen.layers[L_GLYPH].get(cell);
-                if id >= GLYPH_FIRST_NON_ASCII {
-                    let old_idx = (id - GLYPH_FIRST_NON_ASCII) as usize;
-                    let mapped = remap.get(old_idx).copied().unwrap_or(0);
-                    if mapped != id {
-                        screen.layers[L_GLYPH].set(cells, cell, mapped);
-                    }
-                }
-            }
-            screen.layers[L_GLYPH].reclaim_zero_planes();
-        }
-
+        if same {return}
+        let old=self.epoch;
         self.record_prev_epoch();
-        self.entries = new_entries;
-        self.index = new_index;
-        self.index_pending = false;
-        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch=self.epoch.wrapping_add(1);
+        self.entries=order.into_iter().map(|i|self.entries[i].clone()).collect();
+        self.index.clear();
+        self.index_pending=true;
         self.pending_additions.clear();
-        self.snapshot()
+        self.remap_screen_from_epoch(old,grid);
     }
 }
 

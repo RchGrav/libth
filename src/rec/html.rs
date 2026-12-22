@@ -396,38 +396,7 @@ impl Recording {
             io(out.write_all(b"]"))?;
         }
         if index == 0 {
-            if what.crt && views(opts)? & VIEW_LCD != 0 { io(out.write_all(b",\"startLcd\":true"))?; }
-            let c = opts.controls & HTML_CTRL_ALL;
-            let speed = if opts.initial_speed.is_finite() { opts.initial_speed.clamp(-100.0, 100.0) } else { 1.0 };
-            io(write!(out, ",\"speed\":{speed},\"controls\":{c}"))?;
-            if let Some(font) = opts.initial_font {
-                if font == 0 {
-                    io(out.write_all(b",\"font\":\"fit\""))?;
-                } else {
-                    io(write!(out, ",\"font\":{}", font.clamp(8, 128)))?;
-                }
-            }
-            if opts.autoplay {
-                io(out.write_all(b",\"autoplay\":true"))?;
-            }
-            if opts.loop_playback {
-                io(out.write_all(b",\"loop\":true"))?;
-            }
-            if let Some(ref prof) = opts.crt_profile {
-                io(write!(out, ",\"crtProfile\":{}", json_string(prof)))?;
-            }
-            if let Some(ref params_json) = opts.crt_params_json {
-                io(write!(out, ",\"crtParams\":{}", safe_json_script(params_json)))?;
-            }
-            if let Some(ref vis) = opts.control_visibility {
-                io(write!(out, ",\"controlVisibility\":{}", json_string(vis)))?;
-            }
-            if let Some(ref aspect) = opts.aspect_ratio {
-                io(write!(out, ",\"aspect\":{}", json_string(aspect)))?;
-            }
-            if !opts.embed_filter {
-                io(out.write_all(b",\"filter\":false"))?;
-            }
+            write_options(out, what.crt, opts)?;
         }
         io(out.write_all(b"}</script>\n"))?;
         if let Some(pres_json) = opts.presentation_json.as_ref().filter(|_| index == 0) {
@@ -449,4 +418,45 @@ impl Recording {
         if index + 1 == count { write_scripts(out, opts)?; }
         Ok(())
     }
+}
+
+
+pub(crate) fn write_options(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -> Result<()> {
+    let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
+    if crt && views(opts)? & VIEW_LCD != 0 { io(out.write_all(b",\"startLcd\":true"))?; }
+    let c = opts.controls & HTML_CTRL_ALL;
+    let speed = opts.initial_speed;
+    let speed = if speed==0. || (-7..=10).any(|shift| 2f64.powi(shift)==speed.abs()) {
+        speed
+    } else { 1.0 };
+    io(write!(out, ",\"speed\":{speed},\"controls\":{c}"))?;
+    if let Some(font) = opts.initial_font {
+        if font == 0 {
+            io(out.write_all(b",\"font\":\"fit\""))?;
+        } else {
+            io(write!(out, ",\"font\":{}", font.clamp(8, 128)))?;
+        }
+    }
+    if opts.autoplay {
+        io(out.write_all(b",\"autoplay\":true"))?;
+    }
+    if opts.loop_playback {
+        io(out.write_all(b",\"loop\":true"))?;
+    }
+    if let Some(ref prof) = opts.crt_profile {
+        io(write!(out, ",\"crtProfile\":{}", json_string(prof)))?;
+    }
+    if let Some(ref params_json) = opts.crt_params_json {
+        io(write!(out, ",\"crtParams\":{}", safe_json_script(params_json)))?;
+    }
+    if let Some(ref vis) = opts.control_visibility {
+        io(write!(out, ",\"controlVisibility\":{}", json_string(vis)))?;
+    }
+    if let Some(ref aspect) = opts.aspect_ratio {
+        io(write!(out, ",\"aspect\":{}", json_string(aspect)))?;
+    }
+    if !opts.embed_filter {
+        io(out.write_all(b",\"filter\":false"))?;
+    }
+    Ok(())
 }

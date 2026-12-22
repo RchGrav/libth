@@ -55,6 +55,17 @@ unsafe fn export_opts(
         let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
         colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
     }
+    let p = match p {
+        th_play::Stored(v)=>v,
+        #[cfg(not(feature="player"))]
+        th_play::Pinot(_)=>return Err(Error::Unsupported),
+        #[cfg(feature="player")]
+        th_play::Pinot(n)=>{
+            if chapter.1 != 1 || !n.whole_run(from_ns, to_ns) {return Err(Error::InvalidArg)}
+            let page = crate::pinot::export::export_options(&n.player.archive,title,&colors,crt,opts)?;
+            return out.write_all(page.as_bytes()).map_err(|_|Error::Io);
+        }
+    };
     let what = Export {
         title,
         theme: &colors,
@@ -195,9 +206,12 @@ pub unsafe extern "C" fn th_play_archive_fd(p: *mut th_play, reader: *const th_r
     use std::{io::Write, os::fd::FromRawFd};
     code((|| {
         if fd < 0 { return Err(Error::InvalidArg); }
-        let r = &shared(reader)?.r;
-        let rec = &mut unique(p)?.recording;
         let mut out = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
+        let rec = match unique(p)? {
+            th_play::Stored(v)=>&mut v.recording,
+            th_play::Pinot(n)=>return out.write_all(&n.player.archive.encode()?).map_err(|_|Error::Io),
+        };
+        let r = &shared(reader)?.r;
         let mut crc = 0;
         let mut emit = |b: &[u8]| -> Result<()> {
             out.write_all(b).map_err(|_| Error::Io)?;

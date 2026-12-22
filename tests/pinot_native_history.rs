@@ -64,7 +64,7 @@ fn top_down_chat_preserves_rule_width_and_rewinds_both_planes() {
     assert_eq!(rec.logical.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["first", "second"]);
     vt.feed(&mut rec, b"\x1b[Jshort");
     rec.commit_beat(2).unwrap();
-    assert_eq!(rec.spatial_curr.h_spatial, 1);
+    assert_eq!(rec.spatial_curr.h_spatial, 2);
     vt.feed(&mut rec, b"\x1b[?1049h");
     rec.commit_beat(3).unwrap();
     assert_eq!(rec.spatial_curr.h_spatial, 14);
@@ -77,7 +77,7 @@ fn top_down_chat_preserves_rule_width_and_rewinds_both_planes() {
         let full = p.compose(w, h);
         assert_eq!((full.screen.cols, full.screen.rows), (12, 14));
     }
-    for (beat, height, y) in [(4, 1, 2), (2, 1, 2), (1, 2, 2), (0, 2, 0), (1, 2, 2)] {
+    for (beat, height, y) in [(4, 2, 2), (2, 2, 2), (1, 2, 2), (0, 2, 0), (1, 2, 2)] {
         p.seek_beat(beat).unwrap();
         assert_eq!(p.spatial.h_spatial, height);
         let view = p.compose(5, 7);

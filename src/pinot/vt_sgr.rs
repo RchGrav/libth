@@ -1,7 +1,7 @@
 //! SGR attribute & extended color parser and private mode handler for `PinotVt` v2.
 
 use super::color::{attr, encode_indexed, encode_rgb};
-use super::layers::{spatial_flags, NUM_LAYERS};
+use super::layers::{spatial_flags, CELL_FIELDS};
 use super::logical::StyleSpan;
 use super::recorder::PinotRecorder;
 use super::vt::PinotVt;
@@ -19,12 +19,12 @@ pub(super) struct Pen {
 
 impl Pen {
     #[inline]
-    pub fn blank(self) -> [u32; NUM_LAYERS] {
+    pub fn blank(self) -> [u32; CELL_FIELDS] {
         [0, 0, self.bg, 0, 0, 0]
     }
 
     #[inline]
-    pub fn with_glyph(self, gid: u32, extra_attr: u32) -> [u32; NUM_LAYERS] {
+    pub fn with_glyph(self, gid: u32, extra_attr: u32) -> [u32; CELL_FIELDS] {
         [gid, self.fg, self.bg, self.attrs | extra_attr, self.ul_color, self.link]
     }
 
@@ -122,18 +122,16 @@ impl PinotVt {
     pub fn sync_glyph_epoch(&mut self, glyphs: &mut super::glyphs::GlyphTable) {
         if self.active == 0 {
             if self.primary_epoch != glyphs.epoch {
+                self.synced=None;
                 glyphs.remap_screen_from_epoch(self.primary_epoch, &mut self.primary);
                 self.primary_epoch = glyphs.epoch;
             }
-            if self.snap_epoch != glyphs.epoch {
-                glyphs.remap_screen_from_epoch(self.snap_epoch, &mut self.prev_primary_snap);
-                self.snap_epoch = glyphs.epoch;
-            }
         } else if self.alt_epoch != glyphs.epoch {
+            self.synced=None;
             glyphs.remap_screen_from_epoch(self.alt_epoch, &mut self.alt);
             self.alt_epoch = glyphs.epoch;
         }
-        glyphs.screen_epochs = [self.primary_epoch, self.alt_epoch, self.snap_epoch];
+        glyphs.screen_epochs = [self.primary_epoch, self.alt_epoch];
     }
 
     pub(super) fn apply_private_mode(
@@ -151,11 +149,14 @@ impl PinotVt {
                 self.cursor_row = if on { self.scroll_top } else { 0 };
                 self.cursor_col = 0;
             }
+            69 => self.lr = on.then_some((0,cols)),
             7 => self.modes.set(mode::AUTOWRAP, on),
+            12 => self.cursor_flags = (self.cursor_flags & !2) | (u8::from(on)<<1),
             25 => {
                 if on { self.cursor_flags |= 1; } else { self.cursor_flags &= !1; }
             }
             47 | 1047 | 1049 => {
+                self.synced=None;
                 if on && self.active == 0 {
                     self.resolve_before_barrier(rec);
                     if param == 1049 {
@@ -164,7 +165,7 @@ impl PinotVt {
                     self.saved_primary_spatial = (self.band_rows, self.pinned_bottom, self.max_touched_row);
                     self.active = 1;
                     self.modes.set(mode::ALT_SCREEN, true);
-                    self.alt.clear();
+                    self.alt=super::layers::Screen::new(rows,cols);
                     self.alt_epoch = rec.glyphs.epoch;
                     self.scroll_top = 0;
                     self.scroll_bot = rows.saturating_sub(1);
@@ -172,6 +173,7 @@ impl PinotVt {
                     rec.sync_spatial_from(&self.alt, 0, rows);
                 } else if !on && self.active != 0 {
                     self.resolve_before_barrier(rec);
+                    self.alt=super::layers::Screen::empty(rows,cols);
                     self.active = 0;
                     self.modes.set(mode::ALT_SCREEN, false);
                     let (depth, pinned, max_t) = self.saved_primary_spatial;

@@ -1,6 +1,7 @@
 use super::{c_int, code, th_play, th_rec, unique};
 
 #[repr(C)]
+#[derive(Default)]
 pub struct th_play_mouse_sample {
     pub x: f64,
     pub y: f64,
@@ -49,6 +50,7 @@ pub unsafe extern "C" fn th_play_mouse(
 ) -> c_int {
     code((|| {
         let (p, out) = (unique(p)?, unique(out)?);
+        let p=match p {th_play::Pinot(n)=>{*out=n.mouse(time_ns);return Ok(())},th_play::Stored(v)=>v};
         let s = p.playhead.mouse_at(&mut p.recording, time_ns)?;
         *out = th_play_mouse_sample {
             x: s.x,

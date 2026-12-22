@@ -417,7 +417,7 @@ fn print_pnk2_breakdown(archive: &PinotArchive) {
     for blk in &archive.blocks {
         for r in &blk.records {
             if let Some(kf) = &r.keyframe { kf_n += 1; kf_b += kf.spatial_snapshot.len(); }
-            if let Some(an) = &r.anchor { an_n += 1; an_dk += an.diff_from_kf.len(); an_ps += an.anchor_prev_spatial.len(); }
+            if let Some(an) = &r.differential { an_n += 1; an_dk += an.diff_from_kf.len(); an_ps += r.ops.iter().map(|o|match o {th::pinot::block::BeatOp::SpatialXor(v)=>v.len(),_=>0}).sum::<usize>(); }
             if let Some(g) = &r.glyphs { tmp.clear(); g.encode(&mut tmp); gl_n += 1; gl_b += tmp.len(); }
             for (_, t) in &r.glyph_adds { ga_b += t.len() + 2; }
             for op in &r.ops {
@@ -431,7 +431,7 @@ fn print_pnk2_breakdown(archive: &PinotArchive) {
         }
     }
     println!(
-        "PNK2 breakdown: keyframes={kf_n} ({kf_b} B)  anchors={an_n} (diff_kf={an_dk} B, prev_sp={an_ps} B)  \
+        "PNK2 breakdown: keyframes={kf_n} ({kf_b} B)  differentials={an_n} (diff_kf={an_dk} B, prev_sp={an_ps} B)  \
 spatial_xor={sx_n} ({sx_b} B)  spatial_resize={sr_n} ({sr_b} B)  glyph_tables={gl_n} ({gl_b} B, adds={ga_b} B)  \
 logical_ops={lg_b} B  cursor_ops={cur_n}"
     );

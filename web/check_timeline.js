@@ -5,7 +5,28 @@ const Reader = require('./pinot_reader.js')(require('./fzstd.js').decompress);
 const [, , scenario, hex] = process.argv;
 const bytes = Buffer.from(hex, 'hex');
 const direct = new Reader(bytes);
-if (scenario === 'changing') {
+if (scenario === 'wheel') {
+    direct.seekBeat(0);
+    direct.resizeViewport(7,5);
+    const expected = direct.spFl & 2 ? ['EFGXY','DEFXY','CDEXY','ABCXY'] : ['EFGXY','DEFGX','CDEFG','ABCDE'];
+    for (const [i, up] of [0,1,2,4].entries()) {
+        direct.scrollUp = up;
+        const f = direct.compose();
+        assert.strictEqual(f.cols, 12);
+        const rows = Array.from({length:5}, (_,y) => direct.glyphs[f.s[0][0][y*12]] || ' ');
+        assert.strictEqual(rows.join(''), expected[i]);
+    }
+} else if (scenario === 'rotation') {
+    for (const beat of [0, 1, 2, 3, 2, 1, 0, 3]) {
+        direct.playRate = 1;
+        direct.seekBeat(beat);
+        const ids = direct.grid.data;
+        for (let y = 0; y < 20; y++) for (let x = 0; x < 80; x++) {
+            const value = x === 5 && y >= 20 - beat ? 93 : 1 + (x + (y + beat) % 20) % 90;
+            assert.strictEqual(ids[(y * 80 + x)*6], value, 'rotation ' + [beat, y, x]);
+        }
+    }
+} else if (scenario === 'changing') {
     for (const [beat, col] of [[16, 9], [15, 5]]) {
         const sequential = new Reader(bytes);
         const records = sequential.arch.blocks[0].map;
@@ -34,6 +55,60 @@ if (scenario === 'changing') {
         const cells = direct.f.s[0][0].slice(0, 5);
         assert.strictEqual(Array.from(cells, id => direct.glyphs[id]).join('').trim(), expected);
     }
+} else if (scenario === 'reflow') {
+    const active = r => {
+        const out = [];
+        for (let id = 0; id < r.logicalHead; id++) {
+            const l = r.getLine(id);
+            if (l && !l.truncated) out.push(l.text);
+        }
+        return out;
+    };
+    const div80 = '─'.repeat(80), div160 = '─'.repeat(160);
+    const initial = [div80];
+    for (let i = 0; i < 20; i++) initial.push(`  prefix line ${String(i).padStart(2, '0')} stays unchanged across resize`);
+    initial.push('  word wrap paragraph part one that was split at column eighty');
+    initial.push('  continuation words moved up when terminal widened');
+    initial.push(div80);
+    const widened = [div160];
+    for (let i = 0; i < 20; i++) widened.push(`  prefix line ${String(i).padStart(2, '0')} stays unchanged across resize`);
+    widened.push('  word wrap paragraph part one that was split at column eighty continuation words moved up when terminal widened');
+    widened.push(div160);
+    widened.push('  new trailing reply after widen');
+    direct.seekBeat(1);
+    assert.deepStrictEqual(active(direct), widened);
+    direct.playRate = 1;
+    direct.seekBeat(0);
+    assert.deepStrictEqual(active(direct), initial);
+    const live = Reader.createLive(24, 80);
+    const b1 = direct.arch.blocks[0].map.get(1);
+    const step = globalThis.thPinotStep || require('./pinot_step.js');
+    const initRec = { kf: null, differential: { lh: initial.length, tb: 0, uo: 1, spW: 80, spH: 0, spFl: 0, diffKf: new Uint8Array(0) },
+        flags: 128, cursor: { domain: 0, byteOffset: 0, flags: 1 }, glyphs: null, glyphAdds: [],
+        ops: [{ op: 1, lines: initial.map(text => ({ text, spans: [], hardNl: true, version: 0, truncated: false, prevUndo: 0 })) }] };
+    step.remember(live, initRec, 0, 0);
+    live.applyRec(initRec, 0);
+    live.liveBeat = 0;
+    const b1Live = { ...b1, ops: b1.ops.map(o => o.op === 5 ? { op: 1, lines: [{ text: widened.at(-1), spans: [], hardNl: true, version: 0, truncated: false, prevUndo: 0 }] } : o) };
+    step.remember(live, b1Live, 1, 0);
+    live.applyRec(b1Live, 1);
+    live.liveBeat = 1;
+    assert.deepStrictEqual(active(live), widened);
+    assert.strictEqual(live.localSeek(0), true);
+    assert.deepStrictEqual(active(live.displaySource()), initial);
+} else if (scenario === 'subbeat_run') {
+    const widths = [];
+    for (let t = 0; t < 64; t++) {
+        direct.playRate = 1;
+        direct.seekSubbeat(0, t);
+        const f = direct.compose();
+        let s = '';
+        for (let c = 0; c < 40; c++) s += direct.glyphs[f.s[0][0][c]] || '';
+        if (s.startsWith('a') && widths.at(-1) !== s.length) widths.push(s.length);
+    }
+    assert(widths.length >= 10, 'expected progressive widths, got ' + JSON.stringify(widths));
+    assert.strictEqual(widths[0], 1);
+    assert.strictEqual(widths.at(-1), 40);
 } else {
     const sequential = new Reader(bytes);
     for (const beat of [1, 16]) sequential.applyRec(sequential.arch.blocks[0].map.get(beat));

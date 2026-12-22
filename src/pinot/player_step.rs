@@ -1,22 +1,32 @@
 //! Step through nearby active records without rebuilding the checkpoint.
-use super::{block::BeatOp, player::PinotPlayer, ExecRegime, Tick, BLOCK_BEATS, ANCHOR_INTERVAL};
+use super::{block::BeatOp, player::PinotPlayer, ExecRegime, Tick, BLOCK_BEATS};
 use crate::Result;
 
 impl PinotPlayer {
+    /// Position the player inside a group of writes sharing a tick.
+    pub fn step_at(&mut self, clock: &super::clock::PlaybackClock, now_ns: u64) -> Result<()> {
+        self.step(clock.position(now_ns), Some((clock, now_ns)))
+    }
     pub fn step_to(&mut self, target: Tick) -> Result<()> {
+        self.step(target, None)
+    }
+    fn step(&mut self, target: Tick, clock: Option<(&super::clock::PlaybackClock, u64)>) -> Result<()> {
         let beat = target.beat();
         let from = self.pos.beat();
         let regime = self.speed.regime();
         if !self.speed.skip_subbeats() {
-            let show_partial = matches!(regime, ExecRegime::SlowSubBeat) || target.sub() != 0;
-            if show_partial && self.archive.find_block((beat / u64::from(BLOCK_BEATS)) as u32)
-                .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
-                .is_some_and(|r| r.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(_)))) {
-                return self.seek_subbeat(beat, target.sub());
+            let show_partial = clock.is_some() || matches!(regime, ExecRegime::SlowSubBeat) || target.sub() != 0;
+            if show_partial
+                && self
+                    .archive
+                    .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
+                    .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
+                    .is_some_and(|r| r.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(_))))
+            {
+                return self.seek_subbeat(beat, target.sub(), clock);
             }
         }
-        if !self.at_beat || matches!(regime, ExecRegime::BitmapJump)
-            || from.abs_diff(beat) > u64::from(ANCHOR_INTERVAL) || !self.step_records(from, beat)? {
+        if !self.at_beat || matches!(regime, ExecRegime::BitmapJump) || !self.step_records(from, beat)? {
             self.seek_beat(beat)?;
         }
         self.pos = target;
@@ -27,31 +37,66 @@ impl PinotPlayer {
     fn step_records(&mut self, from: u64, to: u64) -> Result<bool> {
         self.last_seek_ops = 0;
         self.last_seek_blocks = 0;
+        let reverse = to < from;
+        let lo = from.min(to);
+        let hi = from.max(to);
+        if lo == hi {
+            return Ok(true);
+        }
+        let Some(first) = self.next_active_beat(lo + 1).filter(|b| *b <= hi) else {
+            return Ok(true);
+        };
+        let prior = self.prev_active_beat(to);
+        if reverse && prior.is_none() {
+            return Ok(false);
+        }
         self.with_blocks(|p, blocks| {
-            let mut at = from;
-            let reverse = to < from;
-            while at != to {
-                let next = if reverse { at - 1 } else { at + 1 };
-                let b = at.max(next);
-                let index = (b / u64::from(BLOCK_BEATS)) as u32;
-                at = next;
-                let Ok(i) = blocks.binary_search_by_key(&index, |b| b.block_index) else { continue };
-                let Some(rec) = blocks[i].get_beat((b % u64::from(BLOCK_BEATS)) as u16) else { continue };
-                if rec.is_keyframe() || rec.is_barrier() { return Ok(false); }
-                if reverse {
-                    // Older absolute cursor records and mode changes need a checkpoint.
-                    if rec.mouse_mode.is_some() || rec.ops.iter().any(|o| matches!(o,
-                        BeatOp::Cursor(_) | BeatOp::SpatialResize { .. } | BeatOp::LogicalTruncate { .. }
-                        | BeatOp::LogicalExtend { .. } | BeatOp::LogicalAppend(_))) { return Ok(false); }
-                    if let Some(anchor) = &rec.anchor {
-                        p.planes.apply(&mut p.spatial.grid, &anchor.anchor_prev_spatial)?;
+            let start = blocks.partition_point(|b| u64::from(b.block_index) < first / u64::from(BLOCK_BEATS));
+            let end = blocks.partition_point(|b| u64::from(b.block_index) <= hi / u64::from(BLOCK_BEATS));
+            for j in 0..end - start {
+                let blk = &blocks[if reverse { end - 1 - j } else { start + j }];
+                let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
+                let begin = blk.records.partition_point(|r| base + u64::from(r.beat_in_block) <= lo);
+                let stop = blk.records.partition_point(|r| base + u64::from(r.beat_in_block) <= hi);
+                for i in 0..stop - begin {
+                    let rec = &blk.records[if reverse { stop - 1 - i } else { begin + i }];
+                    if rec.is_keyframe() || rec.is_barrier() {
+                        return Ok(false);
                     }
-                    p.undo_picture(rec)?;
-                    p.spatial.cursor.apply_delta(rec.cursor_delta);
-                } else {
-                    p.apply_forward(rec)?;
+                    if reverse {
+                        if rec.glyphs.is_some()
+                            || !rec.glyph_adds.is_empty()
+                            || (rec.flags & super::block::flags::LIVE_STEP) == 0
+                        {
+                            return Ok(false);
+                        }
+                        for op in rec.ops.iter().rev() {
+                            p.apply_op_backward(op)?;
+                        }
+                    } else {
+                        p.apply_forward(rec)?;
+                    }
+                    p.last_seek_ops += 1;
                 }
-                p.last_seek_ops += 1;
+            }
+            if let Some(b) = prior.filter(|_| reverse) {
+                let idx = (b / u64::from(BLOCK_BEATS)) as u32;
+                let Ok(i) = blocks.binary_search_by_key(&idx, |b| b.block_index) else {
+                    return Ok(false);
+                };
+                let Some(r) = blocks[i].get_beat((b % u64::from(BLOCK_BEATS)) as u16) else {
+                    return Ok(false);
+                };
+                p.mouse_mode = r.keyframe.as_ref().map_or(r.mouse_mode.unwrap_or(0), |k| k.mouse_mode);
+                p.spatial.cursor = r.cursor;
+                if let Some(d) = &r.differential {
+                    p.logical_head = d.logical_line_head;
+                    p.logical_tail_bytes = d.logical_tail_bytes;
+                }
+                if let Some(k) = &r.keyframe {
+                    p.logical_head = k.logical_line_head;
+                    p.logical_tail_bytes = k.logical_tail_bytes;
+                }
             }
             Ok(true)
         })

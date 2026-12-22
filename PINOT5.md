@@ -1,0 +1,222 @@
+# Pinot recording and playback in this branch
+
+The file names, flag values and offsets below document the working encoder.
+The recording format differs from earlier PINOT002 archives. The archive
+version field is 5. Readers reject other PINOT002 versions. Preserve the
+original files when testing this branch.
+
+## Storage
+
+The run index pairs the process lifetime with a launch directory under
+`<id>.pinot/<start_ns_hex>/`. Standalone recording uses the directory
+passed to `pinotcord record -o`. Within the directory, each file is
+`<ordinal>_<elapsed_ns_hex>`. Ordinals start at zero. Elapsed time uses the
+monotonic clock and names the first changed beat, including any preceding
+silence. The file rotates after a whole beat at 256 KiB before beat 3360 of
+a 3840-beat window. From beat 3360 the ceiling is 288 KiB, with a split
+when exceeded. Early splits preserve the original window boundary.
+
+The header uses little-endian integers.
+
+| Byte offset | Bytes | Field |
+|---|---:|---|
+| 0 | 7 | PNCH005 |
+| 7 | 1 | Flags, zero for new recordings |
+| 8 | 2 | Initial rows |
+| 10 | 2 | Initial columns |
+| 12 | 2 | Inherited rows |
+| 14 | 2 | Reserved |
+| 16 | 8 | Session start in ns |
+| 24 | 8 | First change in ns relative to session start |
+| 32 | 8 | Window number |
+| 40 | 4 | File ordinal |
+| 44 | 4 | File ordinal containing the opening full base |
+
+Each unsigned varint length encloses a beat offset from file start, a
+length-prefixed PNUN addition, a count of length-prefixed link additions
+and a beat record. A zero length introduces the end bitmap. The final six
+bytes give the bitmap length as u16 followed by PNBM. Bit zero in byte zero
+represents the first beat in this file. An interrupted tail can expose the
+last complete record. Use `pinotcord repair DIR` on a stopped recording.
+The exclusive directory lock prevents repair while a writer is active.
+
+Gap repair writes a .ekey next to the preceding file and a .skey next
+to the following file when those pictures can be reconstructed. Repair
+preserves both neighboring files. A restored chunk takes precedence.
+
+## Terminal transport
+
+For remote terminal recordings the shim sends a session origin (u64 LE)
+and a Pinot wire packet in a SHIM_REC_PINOT record. The holder publishes
+a welcome on a mode change, link definitions when needed and a timed
+transition on a change. The source writes its own recording and the
+receiving relay constructs its own index, full frames, differentials and
+inverse data from the received transitions. SSH byte streams and login
+sessions still pass bytes directly. Linked recording range reads use kind
+4 with a u64 length per chunk. The shim and relay need matching builds.
+
+The writer uses ordinary file writes through the OS page cache. The
+receiving shim relay checks durability at its batched acknowledgment
+boundary and at the end of the session. An incomplete fragmented packet
+blocks acknowledgment. A successful write alone does not prove durability.
+No dedicated disk thread runs per recording.
+
+A browser retains received transitions and the previous cursor, mode,
+line and glyph information needed to step backwards locally. A resync
+starts a new received interval. Targets outside the interval still need
+the holder. The browser currently retains this history in memory.
+
+## Pictures, glyphs and playback
+
+The private damage offset moves across cells. Literal XOR uses ASCII codes
+for printable characters. High bits select skip, repeat, style or extended
+instructions. F0 carries a varint equal to the glyph XOR minus 128. The first 128
+custom glyphs on a blank cell cost one index byte after F0. F1 skips a u16 distance.
+F2 addresses a row and column with two u16 values. F3 uses five low mask
+bits for foreground, background, attributes, underline color and link.
+Three high bits select packed RGB for foreground, background and underline.
+The remaining present fields are varints. F4 rotates a scroll band and
+applies a residual. Reverse applies the residual then the inverse rotation.
+FF ends a nonempty cell stream. See `src/pinot/rle.rs` and
+`web/pinot_cells.js` for the matching decoders.
+
+A separate cursor descriptor selects logical byte offset or spatial
+coordinates. Spatial coordinates pack row above column in 7+9, 11+13 or
+16+16 bits. The extra flag byte carries the domain and wrap state. The
+compact closed-line record implies the default logical cursor. For a
+logical cursor at byte zero, bit 5 distinguishes a carriage return on an
+open line from the start of an unwritten line after a hard break.
+This matters when later output has already closed that line in PNLG. Every
+changed beat records a resting cursor independent of the damage offset.
+
+The sender uses the previous picture for the live XOR. For storage, the
+chunk writer retains sequential `LIVE_STEP` transitions while accumulated
+spatial stream bytes remain at most the size of the direct differential
+against the active full keyframe. When `stream > direct` (or when opening a
+new 4-minute 3,840-beat chunk window so every chunk depends only on
+`header.base`), it emits a Direct Differential Anchor (`!LIVE_STEP`,
+`diff_from_kf` populated, `SpatialXor`/`SpatialRotate` stripped) and resets
+the stream accumulator to zero. A strict greater-than-half test on both sizes
+promotes a new full keyframe. The first frame and geometry or screen changes
+establish a new base. A logical-only change keeps an unchanged spatial picture
+with no spatial payload.
+
+Bit 7 (`SUBBEAT_RUN_FLAG = 0x80`) of `SubBeatEntry.subtick` marks a single
+contiguous progressive cell run so initial intra-beat overstrikes (`a -> ab ->
+abc`) cost one XOR payload instead of `N` per-cell packets while both Rust
+(`subbeat.rs`) and JS (`web/pinot_cells.js::peelRun`) peel individual glyphs
+(keeping wide lead+trail pairs atomic) in reverse sub-tick order.
+
+The sparse phone example (`examples/pinot_rainbow.rs`) records 52 live steps
+of 5 bytes each (260 live cell bytes). Retaining `LIVE_STEP` transitions with
+direct anchor resets reduces stored cell payloads from 1,586 bytes to **618
+bytes** and total 14-file chunk bytes to **89,677 bytes**, with 53 verified
+reverse seeks.
+
+Glyph usage is sampled every eight beats. Bit 7 marks use, and bits 0–6
+hold the saturating score. At the minute boundary, first rank by score
+then by ascending old index. Decay the selected scores by old index
+before packing. Shift by one at 0–63, two at 64–127, and reset at 128–255.
+Current screen glyphs can be re-interned to keep visible characters valid.
+A dictionary snapshot communicates a changed epoch on publication.
+
+The player supports integer speed shifts from −7 through 10 in each
+direction. IdleSkip operates in the original timeline. A seek into a
+partial beat starts with the beat-end state and undoes later steps.
+The ordinal resolves writes at a common tick. Input with no separate
+timestamps can only provide order and interpolated timing.
+
+A display clear (`ED 2`) holds existing spatial cells and diffs only changed
+cells (keeping earlier scrollback). A history clear (`ED 3`) is non-destructive:
+bare `clear` is a 0 B no-op preserving `LOGICAL_ARENA`. After a resize repaint,
+`vt_repaint.rs` first attempts a 3-matching-unwrapped-line seam match upward
+from the console end above the inline band; if the tail re-wrapped without a
+3-line match and matches the session start, it emits self-inverse
+`BeatOp::LogicalReflow` (`0x08`) / `UndoEntry::LogicalReflow` (`0x05`) hunks
+(`Skip`, `Join { indent }`, `Split { indent }`, `Splice`, plus span delta
+maps) so unchanged lines cost 0 B forward and backward. Raw-PTY (`ONLCR = 0`)
+bare `\n` followed by `CUB` (`ESC[nD`) preserves column indentation.
+
+### Measured 5-trace `pinot_cost` results (release, before compression)
+
+| Trace | Raw VT | Baseline Stored | Current Stored | Baseline Full | Current Full | Encode CPU | Seek p50 / p99 | Max Ops | Errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `agy_build_demoscene.pnraw` | 122,959 B | 70,012 B | **52,694 B** | 39 | **19** | 18.10 ms | 7.3 us / 36.6 us | 30 | 0 |
+| `claude_build_player.pnraw` | 82,390 B | 71,048 B | **34,880 B** | 11 | **4** | 20.11 ms | 8.0 us / 24.5 us | 49 | 0 |
+| `codex_build_pong.pnraw` | 383,543 B | 212,836 B | **49,172 B** | 14 | **8** | 41.84 ms | 21.2 us / 59.6 us | 72 | 0 |
+| `run_demoscene_80x23.pnraw` | 6,757,352 B | 986,376 B | **921,795 B** | 74 | **65** | 85.73 ms | 37.0 us / 112.1 us | 4 | 0 |
+| `run_pong_80x23.pnraw` | 2,134,423 B | 16,791 B | **12,293 B** | 60 | **5** | 65.40 ms | 2.2 us / 4.0 us | 8 | 0 |
+| **Total** | **9,480,667 B** | **1,357,063 B** | **1,070,834 B** | **198** | **101** | **231.18 ms** | — | — | **0** |
+
+All 2,252 changed beats match `sequential == seek_beat` across cursor, mouse
+mode, grid, and composed view. Aggregate stored size dropped **21.1%**
+(4 agent+game traces: `370,687 B -> 149,039 B`, **-59.8%**), and full
+keyframes dropped **49.0%** (`198 -> 101`). Encode CPU (`231.18 ms` vs
+`228.64 ms` baseline) is dominated by `vte::Parser` over `8.89 MB` of dense
+SGR in the two demoscene/pong traces (`151.13 ms` combined).
+
+All players and scrollback buffers are aligned to this format: Rust
+`PinotPlayer` (`player_seek.rs`, `player_step.rs`, `subbeat.rs`), native FFI
+`Native` (`ffi_rec/native.rs`, re-seeking on `undo_grew` during tail refresh),
+live primary scrollback (`LiveRows` in `backmux-app`), Web/HTML/live browser
+player (`web/pinot_cells.js::peelRun`, `web/pinot_step.js`,
+`web/pinot_reader.js`), Backmux web cord merger (`cord_history.rs`), and
+`backmux export` (`export.rs`).
+
+## Verification and limits
+
+Run `cargo run --release --example pinot_cost -- TRACE.pnraw` separately
+for each recording. This measures stored archive bytes before compression,
+process CPU for encode and decode, process peak RSS and 2048 random
+in-memory seeks to active beats. Verification afterwards compares each
+sequential picture with its direct seek. Both paths share the VT parser.
+
+Opening a directory currently materializes the archive. Direct seek bounds
+apply after opening it. Gap repair needs a surviving base and enough
+logical and undo history to prove the boundary pictures. A missing
+dependency can make a later run of pictures unreadable. Preserve the
+original chunks for recovery. The active grid may reference more than
+256 distinct glyphs. The bounded scorer covers the first 256 entries.
+
+## Integration status
+
+The native C broker forwards masked output to a Rust observer. The C
+broker and mux still maintain separate live terminal screens. The remote
+shim uses Rust for the VT state and the C adapter owns the PTY. The
+receiver renders ANSI for the local proxy. The separate web cord route
+still transmits spool data as well as live frames. The single Rust PTY
+owner and a common transport across these paths remain unfinished.
+Earlier Format 6 reader and shim receiver code remains. The isolated
+capture check verifies the absence of a parallel Format 6 file.
+
+The recorder uses a working picture and a reversible comparison grid.
+The VT has its own editable interval. A new primary console needs no
+spatial cells. A backward edit materializes the affected area. During a
+normal handoff the VT bounds comparisons by the candidate cell offsets.
+A scroll, resize or mode change can invalidate that bound. A partial ED0
+inside the widget leaves its height unchanged. Resize repaint matching
+starts at the seam and compares up to three unwrapped transcript lines
+using FNV-1a and exact equality. A hard line feed before the clear ends
+the resize interval. A spinner character or soft wrap keeps it open.
+
+There are still exceptions to append-only history. A previously published
+open line may be withdrawn when editing starts. Addressed edits and
+explicit history deletion can generate PNUN. Initial overstrike sequences
+can still emit separate sub-beat entries for individual glyphs. The
+native reader indexes new frames incrementally after initial open.
+
+Full replay of a gap from only a future keyframe and reconstruction of
+missing logical or undo entries remain unsupported. The current mouse
+checks establish discrete report order. They do not verify full curve
+interpolation.
+
+The manager can export an entire selected launch. Its Pinot HTML path
+rejects partial ranges and multiple chapters. Search and default exports
+use the latest launch. The five fixture measurements do not establish
+interactive latency on a busy native console.
+
+The playback control has 37 positions. Position 19 pauses. Distance
+from center 1 through 18 selects bit shifts −7 through +10 with direction
+set by the side of center. IdleSkip offers 1/16, 1/8, 1/4, 1/2, 1, 2,
+4, 8 and 15 seconds, plus Off. If the gap exceeds the setting, playback
+skips the entire gap in either direction.

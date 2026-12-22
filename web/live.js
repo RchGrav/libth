@@ -352,6 +352,10 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 }
                 liveDetached = true;
                 updateLiveBadge();
+                if (pinotRec.localSeek(tick)) {
+                    hooks.renderLive(pinotRec.displaySource());
+                    return;
+                }
                 emit(wire.encodeCtrlSeek(tick), {type: 'seek', tick});
             },
             requestHistory(beforeLine, count = 128) {

@@ -349,7 +349,7 @@ fn live_two_way_spatial_rotate_round_trips_inputs_and_ctrl_seek() {
     use th::pinot::block::BeatOp;
     use th::pinot::mouse::MouseEvent;
     let mut core = HolderCore::new(14, 60, Codec::Stored, ());
-    // Touch the bottom row before exercising full-height SpatialRotate (0x15).
+    // Touch the bottom row before exercising full-height SpatialRotate (0xf4).
     core.on_pty_output(b"\r\x1b[J\x1b[14;1Hfooter\x1b[Hrow-00 alpha beta gamma delta epsilon\r\nrow-01 alpha beta gamma delta epsilon");
     core.vt.release_clear_hold(&mut core.rec);
     let r0 = core.try_commit_beat_at(0).expect("beat 0");
@@ -368,7 +368,7 @@ fn live_two_way_spatial_rotate_round_trips_inputs_and_ctrl_seek() {
             }
         }
     }
-    assert!(saw_rotate, "expected live DN_FRAME BeatOp::SpatialRotate (0x15) on inline top=0 scroll");
+    assert!(saw_rotate, "expected live DN_FRAME BeatOp::SpatialRotate (0xf4) on inline top=0 scroll");
 
     // Two-way DSR/CPR query produces local reply without waiting for child PTY.
     let _ = core.on_pty_output(b"\x1b[6n");

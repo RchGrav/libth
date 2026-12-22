@@ -161,7 +161,7 @@ fn ed2_preserves_prior_console_scrollback_beyond_one_screen() {
     }
     rec.commit_beat(0);
 
-    // ED 2 (CSI 2 J) clears the live screen but must preserve the 6 scrolled-off lines.
+    // The final CRLF leaves a blank row after 07..11. The seven lines 00..06 are scrollback.
     vt.feed(&mut rec, b"\x1b[2J\x1b[1;1HAFTER ED2");
     vt.release_clear_hold(&mut rec);
     rec.commit_beat(1);
@@ -174,14 +174,24 @@ fn ed2_preserves_prior_console_scrollback_beyond_one_screen() {
         .filter(|l| !l.truncated)
         .map(|l| l.text.as_str())
         .collect();
-    assert_eq!(kept.len(), 12, "ED 2 must preserve prior scrollback without truncating LOGICAL_ARENA, got {kept:?}");
+    assert_eq!(arch.logical.lines.len(), 12, "ED2 must retain all text for rewind");
+    assert_eq!(kept.len(), 7, "ED2 must preserve exactly the scrolled-off lines, got {kept:?}");
+    for (i,text) in kept.iter().enumerate() {assert_eq!(*text,format!("SCROLL LINE {i:02}"));}
     assert_eq!(kept[0], "SCROLL LINE 00");
     assert_eq!(kept[5], "SCROLL LINE 05");
 
     let mut p = PinotPlayer::from_archive(arch);
     p.seek_beat(1).unwrap();
     assert!(dump_view(&mut p).contains("AFTER ED2"));
-    p.scroll_up = 6;
+    assert!(!dump_view(&mut p).contains("SCROLL LINE 11"));
+    p.seek_beat(0).unwrap();
+    for i in 0..12 {
+        let line=p.get_line(i).unwrap();
+        assert!(!line.truncated);
+        assert_eq!(line.text,format!("SCROLL LINE {i:02}"));
+    }
+    p.seek_beat(1).unwrap();
+    p.scroll_up = 1;
     let scrolled = p.compose(30, 12);
     let mut back = String::new();
     for r in 0..scrolled.screen.rows {
@@ -465,46 +475,4 @@ fn partial_el_ech_ed_and_visibly_styled_blanks_preserved() {
     assert_ne!(g.get_cell(0, 1)[L_ATTR] & attr::REVERSE, 0, "REVERSE blank preserved");
     assert_ne!(g.get_cell(0, 2)[L_ATTR] & attr::STRIKE, 0, "STRIKE blank preserved");
     assert_ne!(g.get_cell(0, 3)[L_BG], 0, "bg != 0 blank preserved");
-}
-
-#[test]
-fn csi_3j_reversible_logical_truncate_vs_csi_2j_preserving_logical_arena() {
-    // 1. CSI 2 J preserves LOGICAL_ARENA history.
-    let mut rec2 = PinotRecorder::new(6, 24, Codec::Stored);
-    let mut vt2 = PinotVt::new(6, 24);
-    vt2.feed(&mut rec2, b"LOG_0\r\nLOG_1\r\nLOG_2\r\nLOG_3\r\n");
-    rec2.commit_beat(0);
-    vt2.feed(&mut rec2, b"\x1b[2J\x1b[1;1HAFTER_2J");
-    assert!(vt2.on_beat_boundary(&mut rec2));
-    rec2.commit_beat(1);
-
-    let mut p2 = PinotPlayer::from_archive(PinotArchive::decode(&rec2.finish().encode().unwrap()).unwrap());
-    p2.seek_beat(1).unwrap();
-    assert!(dump_view(&mut p2).contains("AFTER_2J"));
-    assert_eq!(p2.logical_head, 4, "CSI 2 J must keep all 4 logical lines");
-    for id in 0..4 {
-        assert!(!p2.get_line(id).unwrap().truncated, "CSI 2 J must not truncate line {id}");
-    }
-
-    // 2. CSI 3 J emits reversible LOGICAL_TRUNCATE.
-    let mut rec3 = PinotRecorder::new(6, 24, Codec::Stored);
-    let mut vt3 = PinotVt::new(6, 24);
-    vt3.feed(&mut rec3, b"LOG_0\r\nLOG_1\r\nLOG_2\r\nLOG_3\r\n");
-    rec3.commit_beat(0);
-    vt3.feed(&mut rec3, b"\x1b[3J");
-    let b1 = rec3.commit_beat(1).expect("CSI 3 J must commit a beat");
-    assert!(
-        b1.ops.iter().any(|o| matches!(o, BeatOp::LogicalTruncate { old_count: 4, new_count: 0, .. })),
-        "CSI 3 J must emit LogicalTruncate(4 -> 0)"
-    );
-
-    let mut p3 = PinotPlayer::from_archive(PinotArchive::decode(&rec3.finish().encode().unwrap()).unwrap());
-    p3.seek_beat(1).unwrap();
-    for id in 0..4 {
-        assert!(p3.get_line(id).unwrap().truncated, "CSI 3 J must mark line {id} truncated at beat 1");
-    }
-    p3.apply_backward(&b1).unwrap();
-    for id in 0..4 {
-        assert!(!p3.get_line(id).unwrap().truncated, "reversing CSI 3 J must restore line {id}");
-    }
 }

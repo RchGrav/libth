@@ -14,15 +14,19 @@ pub mod opcode {
     pub const LOGICAL_ADVANCE: u8 = 0x05;
     pub const LOGICAL_TAIL_ADVANCE: u8 = 0x06;
     pub const LOGICAL_SPLICE: u8 = 0x07;
+    pub const LOGICAL_REFLOW: u8 = 0x08;
     pub const SPATIAL_RESIZE: u8 = 0x10;
     pub const SPATIAL_XOR: u8 = 0x11;
     pub const CURSOR: u8 = 0x12;
     pub const SUBBEAT: u8 = 0x13;
     pub const MOUSE: u8 = 0x14;
-    pub const SPATIAL_ROTATE: u8 = 0x15;
+    pub const SPATIAL_ROTATE: u8 = 0xf4;
 }
 
 /// Optional intra-beat sub-tick spatial XOR delta (`2^-10 s` resolution).
+/// Bit 7 (`SUBBEAT_RUN_FLAG`) marks a single contiguous progressive cell run.
+pub const SUBBEAT_RUN_FLAG: u8 = 0x80;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubBeatEntry {
     pub subtick: u8,
@@ -47,6 +51,11 @@ pub enum BeatOp {
         prefix: u32,
         old_bytes: String,
         new_bytes: String,
+    },
+    /// Self-inverse line reflow hunk (`0x08`) for non-destructive `ED 3` walks.
+    LogicalReflow {
+        undo_off: u64,
+        op: super::logical_reflow::LogicalReflowOp,
     },
     SpatialResize {
         new_w: u16,
@@ -111,6 +120,11 @@ impl BeatOp {
                 put_varint(out, new_bytes.len() as u64);
                 out.extend_from_slice(new_bytes.as_bytes());
             }
+            Self::LogicalReflow { undo_off, op } => {
+                out.push(opcode::LOGICAL_REFLOW);
+                put_varint(out, *undo_off);
+                op.encode(out);
+            }
             Self::SpatialResize { new_w, new_h_spatial, new_term_rows, flags, prev_spatial_undo_off, kf_planes } => {
                 out.push(opcode::SPATIAL_RESIZE);
                 out.extend_from_slice(&new_w.to_le_bytes());
@@ -153,7 +167,7 @@ impl BeatOp {
                 out.push(opcode::SUBBEAT);
                 put_varint(out, entries.len() as u64);
                 for sb in entries {
-                    out.push(sb.subtick & 63);
+                    out.push((sb.subtick & 63) | (sb.subtick & SUBBEAT_RUN_FLAG));
                     put_varint(out, sb.payload.len() as u64);
                     out.extend_from_slice(&sb.payload);
                 }
@@ -234,6 +248,11 @@ impl BeatOp {
                 let new_bytes = std::str::from_utf8(&src[off..off + nlen]).map_err(|_| Error::Corrupt)?.to_owned();
                 off += nlen;
                 Ok((Self::LogicalSplice { target_line_id, undo_off, prefix: prefix as u32, old_bytes, new_bytes }, off))
+            }
+            opcode::LOGICAL_REFLOW => {
+                let (undo_off, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+                let (op, m) = super::logical_reflow::LogicalReflowOp::decode(&src[off..])?; off += m;
+                Ok((Self::LogicalReflow { undo_off, op }, off))
             }
             opcode::SPATIAL_RESIZE => {
                 if off + 7 > src.len() { return Err(Error::Corrupt); }

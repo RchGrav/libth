@@ -53,20 +53,20 @@ fn logical_prefix_survives_final_newline_and_reverse_seek() {
         let records = [
             (
                 0,
-                "0D 00 01 03 01 04 00 14 00 00 00 00 00 00 01 01 00 02 05 03 03 12 01 03",
+                "0D 00 01 03 01 04 00 14 00 00 00 00 00 00 01 03 01 01 00 01 05 03 03",
             ),
             (
                 1,
                 if closed {
-                    "00 02 06 05 12 01 00"
+                    "02 01 05 01 14 00 00 00 00 00 01 00 01 06 05"
                 } else {
-                    "00 02 06 04 12 01 05"
+                    "02 01 05 01 14 00 00 00 00 00 01 05 01 06 04"
                 },
             ),
         ];
         let mut pl = roundtrip(
             fixture(0, &records, Some(LineRecord::plain("HELLO", closed))),
-            246,
+            253,
             "tail",
         );
         for (beat, expected) in [(0, "HEL"), (1, "HELLO"), (0, "HEL")] {
@@ -84,28 +84,28 @@ fn anchor_restores_explicit_and_inherited_state() {
         let records = [
             (
                 0,
-                "0D 00 00 00 01 04 00 14 00 04 00 01 00 00 01 01 00 01 12 81 00 00",
+                "0D 00 00 00 01 04 00 14 00 04 00 01 00 00 81 00 00 01 01 00 00",
             ),
             (
                 1,
                 if inherited {
-                    "08 03 01 12 81 00 05"
+                    "0A 03 00 00 01 14 00 04 00 01 00 81 05 00 00"
                 } else {
-                    "00 01 12 81 00 05"
+                    "02 00 00 01 14 00 04 00 01 00 81 05 00 00"
                 },
             ),
             (
                 16,
                 if inherited {
-                    "02 00 00 01 14 00 04 00 01 00 00 00"
+                    "0A 03 00 00 01 14 00 04 00 01 00 81 05 00 00"
                 } else {
-                    "02 00 00 01 14 00 04 00 01 00 00 01 12 81 00 09"
+                    "02 00 00 01 14 00 04 00 01 00 81 09 00 00"
                 },
             ),
         ];
         let mut direct = roundtrip(
             fixture(4, &records, None),
-            if inherited { 248 } else { 251 },
+            if inherited { 258 } else { 256 },
             if inherited { "inherit" } else { "anchor" },
         );
         let mut seq = PinotPlayer::from_archive(direct.archive.clone());
@@ -128,14 +128,14 @@ fn empty_and_multibyte_prefixes_survive_reflow() {
     let records = [
         (
             0,
-            "0D 00 01 00 01 04 00 14 00 00 00 00 00 00 01 01 00 02 05 03 00 12 01 00",
+            "0D 00 01 00 01 04 00 14 00 00 00 00 00 00 01 00 01 01 00 01 05 03 00",
         ),
-        (1, "00 02 06 06 12 01 03"),
-        (2, "00 02 06 05 12 01 00"),
+        (1, "02 01 03 01 14 00 00 00 00 00 01 03 01 06 06"),
+        (2, "02 01 05 01 14 00 00 00 00 00 01 00 01 06 05"),
     ];
     let mut pl = roundtrip(
         fixture(0, &records, Some(LineRecord::plain("界AB", true))),
-        255,
+        270,
         "unicode",
     );
     for (beat, expected) in [(0, ""), (1, "界"), (2, "界AB"), (0, "")] {
@@ -162,9 +162,10 @@ fn changing_anchor_applies_grid_once_and_keeps_input_state_local_to_each_beat() 
     let mode = recorder.commit_beat(1).unwrap().mouse_mode.unwrap();
     assert_ne!(mode, 0);
     vt.feed(&mut recorder, b"\x1b[?1000l\x1b[1;9HX");
-    let anchor = recorder.commit_beat(16).unwrap().anchor.unwrap();
-    assert!(!anchor.anchor_prev_spatial.is_empty());
-    assert!(!anchor.diff_from_kf.is_empty());
+    let frame = recorder.commit_beat(16).unwrap();
+    let anchor = frame.differential.unwrap();
+    assert!(frame.ops.iter().any(|op| matches!(op, th::pinot::block::BeatOp::SpatialXor(v) if !v.is_empty())));
+    assert!(anchor.diff_from_kf.is_empty());
 
     let bytes = recorder.finish().encode().unwrap();
     check_browser(&bytes, "changing");

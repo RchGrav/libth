@@ -18,15 +18,21 @@ pub struct SearchHit {
 
 /// Dump a single `Screen` grid to plain UTF-8 lines (trimming trailing spaces).
 pub fn dump_screen_text(screen: &Screen, glyphs: &GlyphTable) -> String {
+    screen_text(screen,|_,id|glyphs.resolve(id))
+}
+
+pub(super) fn screen_text<'a>(screen:&Screen,resolve:impl Fn(u16,u32)->&'a str)->String {
     let mut out = String::new();
     for r in 0..screen.rows {
         let mut line = String::new();
         for c in 0..screen.cols {
-            let gid = screen.get_cell(r, c)[L_GLYPH];
+            let cell = screen.get_cell(r,c);
+            if cell[3] & super::color::attr::WIDE_TRAIL != 0 { continue; }
+            let gid = cell[L_GLYPH];
             if gid == 0 {
                 line.push(' ');
             } else {
-                line.push_str(glyphs.resolve(gid));
+                line.push_str(resolve(r,gid));
             }
         }
         out.push_str(line.trim_end());

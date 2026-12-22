@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use th::pinot::block::BeatRecord;
 use th::pinot::holder::{run_holder, HolderConfig, HolderCore, HolderReady};
-use th::pinot::layers::{spatial_flags, SpatialState, NUM_LAYERS};
+use th::pinot::layers::{spatial_flags, SpatialState};
 use th::pinot::logical::LogicalArena;
 use th::pinot::player::PinotPlayer;
 use th::pinot::web_http::{ws_decode_frame, WebKeys};
@@ -72,16 +72,13 @@ fn timed_frame_round_trip_and_large_dn_frag_reassembly() {
 
     // Fragment a >1 MiB TimedFrame via DN_FRAG and reassemble transparently.
     let dim = 512u16;
-    let cells = usize::from(dim) * usize::from(dim);
     let mut spatial = SpatialState::new(dim, dim);
     spatial.resize_spatial(dim, dim, dim, spatial_flags::ALT_SCREEN);
-    for (l, layer) in spatial.grid.layers.iter_mut().enumerate().take(NUM_LAYERS) {
-        let mut plane = vec![0u8; cells];
-        for (i, b) in plane.iter_mut().enumerate() {
-            let v = ((i.wrapping_mul(17) ^ (l * 41)) & 0xff) as u8;
+    for (i, cell) in spatial.grid.data.iter_mut().enumerate() {
+        for (l, b) in cell.iter_mut().enumerate() {
+            let v = ((i.wrapping_mul(17) ^ (l * 41)) & 0xff) as u32;
             *b = if v == 0 { 1 } else { v };
         }
-        layer.planes.push(plane);
     }
     let kf = HolderCore::<()>::build_frame_keyframe_bytes(
         &spatial,

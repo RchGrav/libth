@@ -67,7 +67,7 @@ fn unrelated_erase_and_regular_output_still_work() {
     assert_eq!(rec.logical.scoped_count(), 101);
     assert_eq!(rec.logical.lines.last().unwrap().text, "new");
     vt.feed(&mut rec, b"\x1b[3J");
-    assert_eq!(rec.logical.scoped_count(), 0);
+    assert_eq!(rec.logical.scoped_count(), 101);
 }
 
 #[test]
@@ -119,4 +119,72 @@ fn two_matching_rows_do_not_establish_the_boundary() {
     let prior = rec.logical.lines.clone();
     vt.feed(&mut rec, &[CLEAR, BEGIN, b"line98\r\nline99\r\nold\r\n", WIDGET, END].concat());
     assert_eq!(rec.logical.lines, prior);
+}
+
+#[test]
+fn erasing_inside_the_widget_preserves_its_extent(){
+    let (mut vt,mut r)=setup();
+    vt.feed(&mut r,b"\x1b[1B\x1b[J");
+    assert_eq!(r.spatial_curr.h_spatial,3);
+    assert_eq!(r.logical.scoped_count(),100);
+    vt.feed(&mut r,b"input\r\nstatus\x1b[2A\r");
+    assert!(r.commit_beat(1).is_none());
+}
+
+#[test]
+fn resize_repaint_matches_whole_lines_with_or_without_ed3_and_inflight_bytes(){
+    for clear in [b"\x1b[2J\x1b[H".as_slice(),CLEAR] {
+        for chunk in [1,512]{
+            let mut vt=PinotVt::new(20,40);
+            let mut rec=PinotRecorder::new(20,40,Codec::Stored);
+            let text=b"first\r\nsecond\r\nthird\r\n";
+            vt.feed(&mut rec,&[text.as_slice(),WIDGET].concat());
+            rec.commit_beat(0).unwrap();
+            vt.on_resize(&mut rec,21,10);
+            vt.feed(&mut rec,b"*");
+            let data=[clear,BEGIN,text.as_slice(),b"next\r\n",WIDGET,END].concat();
+            for part in data.chunks(chunk){vt.feed(&mut rec,part);}
+            let lines:Vec<_>=rec.logical.lines.iter().map(|l|(l.text.as_str(),l.truncated)).collect();
+            assert_eq!(lines,[("first",false),("second",false),("third",false),("next",false)]);
+        }
+    }
+}
+
+#[test]
+fn returned_prompt_after_resize_can_start_a_distinct_transcript() {
+    let mut vt = PinotVt::new(24, 80);
+    let mut r = PinotRecorder::new(24, 80, Codec::Stored);
+    vt.feed(&mut r, b"welcome\r\nbash$ \r\x1b[K\rbash$ ");
+    vt.on_resize(&mut r, 24, 49);
+    vt.feed(&mut r, b"\r\x1b[K\rbash$ clear\r\n\x1b[H\x1b[2J\x1b[3J01\r\n02\r\n03\r\nprompt$ ");
+    vt.finish(&mut r);
+    let lines:Vec<_>=r.logical.lines.iter().filter(|l|!l.truncated).map(|l|l.text.as_str()).collect();
+    assert_eq!(lines,["welcome","bash$ clear","01","02","03"]);
+}
+
+#[test]
+fn scroll_after_alternate_preserves_first_untouched_line() {
+    let mut vt = PinotVt::new(20, 30);
+    let mut r = PinotRecorder::new(20, 30, Codec::Stored);
+    for i in 1..=30 {vt.feed(&mut r,format!("{i}\r\n").as_bytes());}
+    vt.feed(&mut r,b"\x1b[5;14r\x1b[14;1Hregion\r\n\x1b[5;1H\x1bMreverse\x1b[r\x1b[?1049halternate");
+    r.commit_beat(0).unwrap();
+    vt.feed(&mut r,b"\x1b[?1049l\x1b[1;6r\x1b[6;1Htop 1\r\ntop 2\r\ntop 3\r\n\x1b[r\x1b[20;1Hend");
+    vt.finish(&mut r);
+    let lines:Vec<_>=r.logical.lines.iter().filter(|l|!l.truncated).map(|l|l.text.as_str()).collect();
+    assert_eq!(lines[14],"15","{lines:?}");
+}
+
+#[test]
+fn first_repaint_of_an_empty_transcript_graduates_new_text() {
+    let mut vt = PinotVt::new(12, 20);
+    let mut rec = PinotRecorder::new(12, 20, Codec::Stored);
+    vt.feed(&mut rec,WIDGET);
+    rec.commit_beat(0).unwrap();
+    assert_eq!(rec.logical.scoped_count(),0);
+    vt.on_resize(&mut rec,12,10);
+    vt.feed(&mut rec,&[CLEAR,BEGIN,b"first-reply\r\n",WIDGET,END].concat());
+    assert_eq!(rec.logical.scoped_count(),1);
+    assert_eq!(rec.logical.lines.last().unwrap().text,"first-reply");
+    assert_eq!(rec.spatial_curr.h_spatial,3);
 }

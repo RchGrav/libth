@@ -1,6 +1,7 @@
 //! Read occurrences with a private playhead. A hit retains the cut needed
 //! for playback even when several records have the same timestamp.
 use super::*;
+mod pinot;
 use crate::rec::frame::Frame;
 use crate::search::Source;
 use crate::BEAT_NS;
@@ -123,6 +124,9 @@ fn region(rec: &mut Recording, s: Scope, at: u64, sink: &mut impl Sink) -> Resul
 }
 
 pub(crate) fn scan_source<S: Sink>(source: &dyn Source, s: Scope, sink: &mut S) -> Result<()> {
+    if let Some((origin, a)) = source.pinot(s.end)? {
+        return pinot::scan(origin, a, s, sink);
+    }
     if s.row >= 0 {
         return region(&mut source.screens()?, s, s.center, sink);
     }

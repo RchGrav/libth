@@ -3,13 +3,13 @@
 //! `W_play` viewport composition with East Asian wide-grapheme wrapping.
 
 use super::archive::PinotArchive;
-use super::block::{BeatOp, BeatRecord, PinotBlock};
+use super::block::{flags, BeatOp, BeatRecord, PinotBlock};
 use super::compose::{compose_viewport, ComposedView, LogicalView};
 use super::glyphs::GlyphTable;
 use super::layers::{Screen, SpatialState};
 use super::logical::{LineRecord, LogicalArena};
 use super::undo::UndoEntry;
-use super::{bitmap_next_set, bitmap_prev_set, Speed, Tick, ANCHOR_INTERVAL, BLOCK_BEATS};
+use super::{bitmap_next_set, bitmap_prev_set, Speed, Tick, BLOCK_BEATS};
 use crate::{Error, Result};
 use std::collections::HashMap;
 
@@ -28,7 +28,10 @@ impl LogicalView for SafeLogicalView<'_> {
 /// Stateless bidirectional Quad-Stream player operating on a `PinotArchive`.
 pub struct PinotPlayer {
     pub archive: PinotArchive,
-    pub(super) planes: super::rle::PlaneCache,
+    pub(super) base: Option<(u16, u16, Vec<u8>, Screen)>,
+    undo_index: super::undo::LogicalIndex,
+    pub(super) held: HashMap<(usize,u16),(usize,u16)>,
+    pub(super) dict_events: Vec<(usize, usize)>,
     /// Per-line CoW overlay (`line_id -> LineRecord`) so random seeks never clone `archive.logical`.
     pub line_overlay: HashMap<usize, LineRecord>,
     pub logical_head: u64,
@@ -48,9 +51,34 @@ impl PinotPlayer {
     pub fn from_archive(archive: PinotArchive) -> Self {
         let rows = archive.initial_rows;
         let cols = archive.initial_cols;
+        let dict_events = archive
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| {
+                block
+                    .records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !r.glyph_adds.is_empty() || (!r.is_keyframe() && r.glyphs.is_some()))
+                    .map(move |(i, _)| (b, i))
+            })
+            .collect();
+        let mut held=HashMap::new();
+        let mut last=None;
+        for (b,block) in archive.blocks.iter().enumerate(){
+            for rec in &block.records {
+                let at=(b,rec.beat_in_block);
+                if rec.holds_picture(){if let Some(prev)=last{held.insert(at,prev);}}
+                else {last=Some(at);}
+            }
+        }
         Self {
+            held,
             archive,
-            planes: Default::default(),
+            base: None,
+            dict_events,
+            undo_index: Default::default(),
             line_overlay: HashMap::new(),
             logical_head: 0,
             logical_tail_bytes: 0,
@@ -87,12 +115,17 @@ impl PinotPlayer {
 
     /// Unwind `UNDO_ARENA` entries `>= min_undo_off` onto `self.line_overlay`
     /// so `LOGICAL_ARENA` matches checkpoint state without cloning the entire arena.
-    fn unwind_logical_to_undo(&mut self, min_undo_off: u64) -> Result<()> {
+    pub(super) fn unwind_logical_to_undo(&mut self, min_undo_off: u64) -> Result<()> {
         self.line_overlay.clear();
-        let entries = self.archive.undo.iter_from(min_undo_off)?;
-        for (_, entry) in entries.into_iter().rev() {
+        let offsets = self.undo_index.offsets(&self.archive.undo, min_undo_off)?;
+        for off in offsets.into_iter().rev() {
+            let entry = self.archive.undo.get(off)?;
             match entry {
-                UndoEntry::LogicalPatch { target_line_id, old_line, .. } => {
+                UndoEntry::LogicalPatch {
+                    target_line_id,
+                    old_line,
+                    ..
+                } => {
                     self.line_overlay.insert(target_line_id as usize, old_line);
                 }
                 UndoEntry::LogicalTruncate { old_head, new_head } => {
@@ -100,11 +133,19 @@ impl PinotPlayer {
                         self.set_line_truncated(id as usize, false);
                     }
                 }
-                UndoEntry::LogicalSplice { target_line_id, prefix, old_bytes, new_len } => {
+                UndoEntry::LogicalSplice {
+                    target_line_id,
+                    prefix,
+                    old_bytes,
+                    new_len,
+                } => {
                     let id = target_line_id as usize;
                     if self.get_line(id).is_some() {
                         self.splice_line(id, prefix as usize, new_len as usize, &old_bytes);
                     }
+                }
+                UndoEntry::LogicalReflow(inv) => {
+                    self.apply_reflow_overlay(&inv, false)?;
                 }
                 UndoEntry::SpatialResize { .. } => {}
             }
@@ -114,12 +155,22 @@ impl PinotPlayer {
 
     /// Apply one beat record forward across both arenas.
     pub fn apply_forward(&mut self, rec: &BeatRecord) -> Result<()> {
-        self.at_beat = false;
-        self.spatial.cursor.apply_delta(rec.cursor_delta);
-        if let Some(m) = rec.mouse_mode {
-            self.mouse_mode = m;
+        if let Some(k) = &rec.keyframe {
+            if !self.archive.undo.is_empty() {
+                self.unwind_logical_to_undo(k.undo_arena_offset)?;
+            }
         }
+        self.apply_picture(rec)
+    }
+
+    pub(super) fn apply_picture(&mut self, rec: &BeatRecord) -> Result<()> {
+        self.at_beat = false;
+        self.spatial.cursor = rec.cursor;
+        self.mouse_mode = rec.mouse_mode.unwrap_or(0);
         if let Some(snap) = &rec.glyphs {
+            if rec.flags & flags::LIVE_STEP != 0 {
+                self.glyphs.remap_to(snap, &mut self.spatial.grid)?;
+            }
             self.glyphs.restore_snapshot(snap);
         } else if !rec.glyph_adds.is_empty() {
             for (id, text) in &rec.glyph_adds {
@@ -130,68 +181,119 @@ impl PinotPlayer {
             self.logical_head = kf.logical_line_head;
             self.logical_tail_bytes = kf.logical_tail_bytes;
             self.mouse_mode = kf.mouse_mode;
-            self.spatial.resize_spatial(kf.term_cols, kf.spatial_h, kf.term_rows, kf.spatial_flags);
-            if !kf.spatial_snapshot.is_empty() {
-                self.planes.apply(&mut self.spatial.grid, &kf.spatial_snapshot)?;
+            self.spatial.term_cols = kf.term_cols;
+            self.spatial.term_rows = kf.term_rows;
+            self.spatial.flags = kf.spatial_flags;
+            self.spatial.h_spatial = kf.spatial_h;
+            if !self
+                .base
+                .as_ref()
+                .is_some_and(|(w, h, data, _)| (*w, *h) == (kf.term_cols, kf.spatial_h) && *data == kf.spatial_snapshot)
+            {
+                // Release the old base before decoding its replacement.
+                // Reuse the encoded storage across jumps in either direction.
+                let mut data = self.base.take().map(|(_, _, bytes, _)| bytes).unwrap_or_default();
+                let mut grid = Screen::new(kf.spatial_h, kf.term_cols);
+                super::rle::read_full(&mut grid, &kf.spatial_snapshot)?;
+                data.clone_from(&kf.spatial_snapshot);
+                self.base = Some((kf.term_cols, kf.spatial_h, data, grid));
             }
-            // Keyframe checkpoint is post-op; on live streams (empty archive), seed
-            // line_overlay from embedded visible tail LogicalAppend.
-            for op in &rec.ops {
-                match op {
-                    BeatOp::Cursor(c) => self.spatial.cursor = *c,
-                    BeatOp::LogicalAppend(ls) if self.archive.logical.lines.is_empty() => {
-                        let start = (kf.logical_line_head as usize).saturating_sub(ls.len());
-                        for (i, l) in ls.iter().enumerate() {
-                            self.line_overlay.insert(start + i, l.clone());
-                        }
+            self.spatial.grid.copy_from(&self.base.as_ref().unwrap().3);
+            // A full spatial picture still carries logical transitions.
+            // Archives already applied PNUN. Live peers must update their
+            // own transcript, including cuts at the text/widget seam.
+            if self.archive.logical.lines.is_empty() {
+                let added: u64 = rec.ops.iter().map(|op| match op {
+                    BeatOp::LogicalAppend(ls) => ls.len() as u64,
+                    _ => 0,
+                }).sum();
+                self.logical_head = kf.logical_line_head.saturating_sub(added);
+                for op in &rec.ops {
+                    if matches!(op, BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. }
+                        | BeatOp::LogicalPatch { .. } | BeatOp::LogicalTruncate { .. }
+                        | BeatOp::LogicalSplice { .. } | BeatOp::LogicalReflow { .. }) {
+                        self.apply_op_forward(op)?;
                     }
-                    _ => {}
                 }
+                self.logical_head = kf.logical_line_head;
+                self.logical_tail_bytes = kf.logical_tail_bytes;
+            }
+            for op in &rec.ops {
+                if let BeatOp::Cursor(c) = op { self.spatial.cursor = *c; }
             }
             return Ok(());
-        }
-        if let Some(an) = &rec.anchor {
-            if !an.anchor_prev_spatial.is_empty()
-                && !rec.ops.iter().any(|o| matches!(o, BeatOp::SpatialXor(_)))
-            {
-                self.planes.apply(&mut self.spatial.grid, &an.anchor_prev_spatial)?;
-            }
         }
         for op in &rec.ops {
             self.apply_op_forward(op)?;
         }
+        if rec.flags & flags::LIVE_STEP == 0 {
+            self.restore_spatial(rec)?;
+        }
         Ok(())
     }
 
-    /// Reverse one non-keyframe beat record in `O(1)` using XOR self-inverse + `UNDO_ARENA`.
+    /// Both directions address the destination from the same full picture.
+    pub(super) fn restore_spatial(&mut self, rec: &BeatRecord) -> Result<()> {
+        if self.spatial.h_spatial == 0 { return Ok(()) }
+        let base = &self.base.as_ref().ok_or(Error::Corrupt)?.3;
+        self.spatial.grid.copy_from(base);
+        if let Some(d) = &rec.differential {
+            super::rotation::apply(&mut self.spatial.grid, &d.diff_from_kf, false)?;
+        }
+        Ok(())
+    }
+
+    /// Recover the record for a remote open block after applying a live
+    /// transition. Retains `LIVE_STEP` reversible transport ops directly.
+    pub fn retain_current(&self, frame: &BeatRecord) -> Result<BeatRecord> {
+        let retained = frame.archived_copy();
+        if frame.flags & flags::LIVE_STEP != 0
+            && self.spatial.h_spatial != 0
+            && !frame.holds_picture()
+            && self.base.is_none()
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(retained)
+    }
+
+    /// Restore the previous complete state, including its dictionary and cursor.
     pub fn apply_backward(&mut self, rec: &BeatRecord) -> Result<()> {
         self.at_beat = false;
-        if rec.is_anchor() {
-            return Err(Error::InvalidArg);
+        let current = (self.pos.beat() / u64::from(BLOCK_BEATS)) as u32;
+        let b = self
+            .archive
+            .find_block(current)
+            .into_iter()
+            .chain(&self.archive.blocks)
+            .find(|b| {
+                b.get_beat(rec.beat_in_block).is_some_and(|r| {
+                    if (r.flags & flags::LIVE_STEP) == 0 && !r.is_keyframe() {
+                        let mut anchor_copy = rec.archived_copy();
+                        anchor_copy.flags = r.flags;
+                        anchor_copy.ops.retain(|op| {
+                            !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. })
+                        });
+                        if let (Some(cd), Some(rd)) =
+                            (anchor_copy.differential.as_mut(), r.differential.as_ref())
+                        {
+                            cd.diff_from_kf.clone_from(&rd.diff_from_kf);
+                        }
+                        *r == anchor_copy
+                    } else {
+                        let mut copy = rec.archived_copy();
+                        copy.flags = r.flags;
+                        *r == copy
+                    }
+                })
+            })
+            .ok_or(Error::InvalidArg)?;
+        let at = u64::from(b.block_index) * u64::from(BLOCK_BEATS) + u64::from(rec.beat_in_block);
+        if at == 0 {
+            self.seek_before_first(0);
+            return Ok(());
         }
-        if rec.is_keyframe() {
-            // Resize undo planes use the previous dictionary. Locate the barrier
-            // by its unique undo offset even when apply_forward left pos unchanged.
-            let resize = rec.ops.iter().find(|op| matches!(op, BeatOp::SpatialResize { .. }))
-                .ok_or(Error::InvalidArg)?;
-            let current = (self.pos.beat() / u64::from(BLOCK_BEATS)) as u32;
-            let block = self.archive.find_block(current).into_iter()
-                .chain(&self.archive.blocks)
-                .find(|block| block.get_beat(rec.beat_in_block).is_some_and(|r| r.ops.contains(resize)))
-                .ok_or(Error::Corrupt)?;
-            let beat = u64::from(block.block_index) * u64::from(BLOCK_BEATS) + u64::from(rec.beat_in_block);
-            return self.seek_beat(beat.checked_sub(1).ok_or(Error::Corrupt)?);
-        }
-        self.undo_picture(rec)?;
-        self.spatial.cursor.apply_delta(rec.cursor_delta);
-        Ok(())
-    }
-
-    pub(super) fn undo_picture(&mut self, rec: &BeatRecord) -> Result<()> {
-        for op in rec.ops.iter().rev() {
-            self.apply_op_backward(op)?;
-        }
-        Ok(())
+        self.seek_beat(at - 1)
     }
 
     fn seek_before_first(&mut self, beat: u64) {
@@ -206,7 +308,7 @@ impl PinotPlayer {
         self.last_seek_blocks = 0;
     }
 
-    /// Reconstruct `target_beat` via `O(log blocks)` `PNIX` + bitmap jump (`<= 10` ops, `<= 2` blocks).
+    /// Reconstruct `target_beat` via `O(log blocks)` `PNIX` + bitmap jump (one full frame and at most one direct differential).
     pub fn seek_beat(&mut self, target_beat: u64) -> Result<()> {
         self.at_beat = false;
         self.seek_checkpoint(target_beat)?;
@@ -215,8 +317,12 @@ impl PinotPlayer {
     }
 
     fn seek_checkpoint(&mut self, target_beat: u64) -> Result<()> {
-        let target_blk_idx = (target_beat / u64::from(BLOCK_BEATS)) as u32;
-        let target_in = (target_beat % u64::from(BLOCK_BEATS)) as u16;
+        let Some(active) = self.prev_active_beat(target_beat) else {
+            self.seek_before_first(target_beat);
+            return Ok(());
+        };
+        let target_blk_idx = (active / u64::from(BLOCK_BEATS)) as u32;
+        let target_in = (active % u64::from(BLOCK_BEATS)) as u16;
         let Some(tpos) = self.archive.find_block_pos(target_blk_idx).or_else(|| {
             let p = self.archive.blocks.partition_point(|b| b.block_index < target_blk_idx);
             p.checked_sub(1)
@@ -245,13 +351,10 @@ impl PinotPlayer {
             }
         } else {
             kf_pos = self.archive.active_kf_block_pos(tpos).ok_or(Error::Corrupt)?;
-            bitmap_prev_set(&self.archive.blocks[kf_pos].keyframe_bitmap, BLOCK_BEATS - 1)
-                .ok_or(Error::Corrupt)?
+            bitmap_prev_set(&self.archive.blocks[kf_pos].keyframe_bitmap, BLOCK_BEATS - 1).ok_or(Error::Corrupt)?
         };
 
-        self.with_blocks(|player, blocks| {
-            player.replay_seek(blocks, kf_pos, kf_in, tpos, target_beat)
-        })
+        self.with_blocks(|player, blocks| player.replay_seek(blocks, (kf_pos, kf_in), (tpos, target_in), target_beat))
     }
 
     // Temporarily split record storage from mutable playback state. Replay
@@ -263,139 +366,23 @@ impl PinotPlayer {
         result
     }
 
-    fn replay_seek(&mut self, blocks: &[PinotBlock], kf_pos: usize, kf_in: u16,
-                   tpos: usize, target_beat: u64) -> Result<()> {
-        let kf_rec = blocks[kf_pos].get_beat(kf_in).ok_or(Error::Corrupt)?;
-        let kf_beat = u64::from(blocks[kf_pos].block_index) * u64::from(BLOCK_BEATS) + u64::from(kf_in);
-        let mut ops = 1;
-        let mut touched = 1;
-        let mut forward = Vec::new();
-        let mut anchor = None;
-
-        // Records are packed in active bitmap order. Locate the boundary
-        // once per block, then retain references instead of ranking each bit.
-        'previous: for bp in (kf_pos..=tpos).rev() {
-            let block = &blocks[bp];
-            let base = u64::from(block.block_index) * u64::from(BLOCK_BEATS);
-            touched += usize::from(bp != kf_pos);
-            let end = block.records.partition_point(|r| base + u64::from(r.beat_in_block) <= target_beat);
-            for rec in block.records[..end].iter().rev() {
-                let beat = base + u64::from(rec.beat_in_block);
-                if beat <= kf_beat { break 'previous; }
-                if rec.is_anchor() {
-                    anchor = Some((bp, beat, rec));
-                    break 'previous;
-                }
-                forward.push(rec);
-            }
-        }
-
-        // Direct checkpoint hits need no lookahead. Stop as soon as the
-        // reverse path cannot beat the forward path, including ties.
-        let mut backward = Vec::new();
-        let mut reverse = false;
-        let scan_end = target_beat.saturating_add(u64::from(ANCHOR_INTERVAL));
-        'next: for (bp, block) in blocks.iter().enumerate().skip(tpos) {
-            let base = u64::from(block.block_index) * u64::from(BLOCK_BEATS);
-            if forward.is_empty() || base > scan_end { break; }
-            touched += usize::from(bp != tpos);
-            let start = block.records.partition_point(|r| base + u64::from(r.beat_in_block) <= target_beat);
-            for rec in &block.records[start..] {
-                let beat = base + u64::from(rec.beat_in_block);
-                if beat > scan_end || rec.is_keyframe() || rec.is_barrier() { break 'next; }
-                if rec.is_anchor() {
-                    let an = rec.anchor.as_ref().ok_or(Error::Corrupt)?;
-                    if !an.anchor_prev_spatial.is_empty() || an.spatial_h == 0 {
-                        anchor = Some((bp, beat, rec));
-                        reverse = true;
-                    }
-                    break 'next;
-                }
-                backward.push(rec);
-                if backward.len() >= forward.len() { break 'next; }
-            }
-        }
-
-        // Restore only the selected logical checkpoint. The anchor diff
-        // applies in place to the freshly decoded keyframe grid.
-        if anchor.is_none() {
-            let offset = kf_rec.keyframe.as_ref().map_or(0, |k| k.undo_arena_offset);
-            self.unwind_logical_to_undo(offset)?;
-        }
-        self.apply_forward(kf_rec)?;
-        if let Some((bp, beat, rec)) = anchor {
-            let an = rec.anchor.as_ref().ok_or(Error::Corrupt)?;
-            let (st_pos, st_beat) = if reverse { (tpos, target_beat) } else { (bp, beat) };
-            self.replay_anchor_state(blocks, (kf_pos, kf_beat), (st_pos, st_beat), (bp, beat));
-            self.apply_anchor(an)?;
-            ops += 1;
-            if reverse {
-                self.planes.apply(&mut self.spatial.grid, &an.anchor_prev_spatial)?;
-                for op in rec.ops.iter().rev() {
-                    if !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. }) {
-                        self.apply_op_backward(op)?;
-                    }
-                }
-                ops += 1;
-            }
-        }
-        if reverse {
-            for rec in backward.into_iter().rev() {
-                // replay_anchor_state already restored the target cursor.
-                self.undo_picture(rec)?;
-                ops += 1;
-            }
-        } else {
-            for rec in forward.into_iter().rev() {
-                self.apply_forward(rec)?;
-                ops += 1;
-            }
-        }
-        self.pos = Tick::from_beat(target_beat);
-        self.last_seek_ops = ops;
-        self.last_seek_blocks = touched;
-        Ok(())
-    }
-
-    fn replay_anchor_state(&mut self, blocks: &[PinotBlock], (kf_pos, kf_beat): (usize, u64), (state_pos, state_beat): (usize, u64), (glyph_pos, glyph_beat): (usize, u64)) {
-        for (idx, blk) in blocks.iter().enumerate().take(glyph_pos + 1).skip(kf_pos) {
-            let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
-            for rec in &blk.records {
-                let abs = base + u64::from(rec.beat_in_block);
-                if abs <= kf_beat || abs > glyph_beat { continue; }
-                if idx <= state_pos && abs <= state_beat {
-                    self.spatial.cursor.apply_delta(rec.cursor_delta);
-                    self.mouse_mode = rec.mouse_mode.unwrap_or(self.mouse_mode);
-                    for op in &rec.ops {
-                        if let BeatOp::Cursor(c) = op { self.spatial.cursor = *c; }
-                    }
-                }
-                for (id, text) in &rec.glyph_adds {
-                    self.glyphs.apply_additions(*id, std::slice::from_ref(text));
-                }
-            }
-        }
-    }
-
-    fn apply_anchor(&mut self, an: &super::block::AnchorMeta) -> Result<()> {
-        self.unwind_logical_to_undo(an.undo_arena_offset)?;
-        self.logical_head = an.logical_line_head;
-        self.logical_tail_bytes = an.logical_tail_bytes;
-        self.spatial.term_cols = an.spatial_w;
-        self.spatial.h_spatial = an.spatial_h;
-        self.spatial.flags = an.spatial_flags;
-        if !an.diff_from_kf.is_empty() {
-            self.planes.apply(&mut self.spatial.grid, &an.diff_from_kf)?;
-        }
-        Ok(())
-    }
-
     pub fn compose(&mut self, w_play: u16, h_play: u16) -> ComposedView {
-        let view = SafeLogicalView { base: &self.archive.logical, lines: &self.line_overlay };
+        let view = SafeLogicalView {
+            base: &self.archive.logical,
+            lines: &self.line_overlay,
+        };
         // A hybrid picture scales as one unit. Only pure text reflows to an
         // arbitrary column count. Fixed-cell clients can use compose_viewport.
-        let w_play = if self.spatial.h_spatial > 0 { self.spatial.term_cols } else { w_play };
-        let h_play = if self.spatial.alt_screen() { self.spatial.term_rows } else { h_play };
+        let w_play = if self.spatial.h_spatial > 0 {
+            self.spatial.term_cols
+        } else {
+            w_play
+        };
+        let h_play = if self.spatial.alt_screen() {
+            self.spatial.term_rows
+        } else {
+            h_play
+        };
         compose_viewport(
             &view,
             self.logical_head,
@@ -433,7 +420,11 @@ impl PinotPlayer {
         let start_in = (from_beat % u64::from(BLOCK_BEATS)) as u16;
         let end = self.archive.blocks.partition_point(|b| b.block_index <= start_blk);
         for blk in self.archive.blocks[..end].iter().rev() {
-            let query = if blk.block_index == start_blk { start_in } else { BLOCK_BEATS - 1 };
+            let query = if blk.block_index == start_blk {
+                start_in
+            } else {
+                BLOCK_BEATS - 1
+            };
             if let Some(hit) = bitmap_prev_set(&blk.active_bitmap, query) {
                 return Some(u64::from(blk.block_index) * u64::from(BLOCK_BEATS) + u64::from(hit));
             }

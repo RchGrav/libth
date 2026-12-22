@@ -314,12 +314,13 @@ pub struct MouseCoalescer {
 
 impl MouseCoalescer {
     pub fn push(&mut self, ev: MouseEvent) {
-        if ev.kind == MouseKind::Move {
-            if let Some(last) = self.pending.last_mut() {
-                if last.kind == MouseKind::Move {
-                    *last = ev;
-                    return;
-                }
+        if let Some(last) = self.pending.last_mut() {
+            // A terminal can position the pointer immediately before a
+            // click. The click itself already carries that exact point.
+            if last.kind == MouseKind::Move && (ev.kind == MouseKind::Move ||
+                (last.col,last.row,last.subcell_q4,last.mods)==(ev.col,ev.row,ev.subcell_q4,ev.mods)) {
+                *last = ev;
+                return;
             }
         }
         self.pending.push(ev);

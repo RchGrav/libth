@@ -176,7 +176,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (liveSource) {
             pointer?.paint(null);
             source = livePinot && typeof livePinot.displaySource === 'function' ? livePinot.displaySource() : liveSource;
-            if (source !== livePinot) fitSpatial(source);
+            fitSpatial(source);
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
             thTerminalModes(root, source.f.extra, originalAgent, originalMouse);
             thScrollBar(root);
@@ -199,7 +199,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         controls?.geometry(source.f.cols * cellRatio / source.f.rows);
         recording.history ??= recording.starts
             ? thHistory(recording)
-            : {select(){}, terminal: () => false, view: () => recording};
+            : thPinotHistory(recording);
         recording.history.select(root.dataset.mouseReporting === 'on');
         const [width, height] = stageViewport();
         const rows = Math.floor(height * source.f.cols * cellRatio / Math.max(1, width));
@@ -207,7 +207,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         // on agent and hybrid frames, even when a font preference is wider.
         const grid = recording.history.terminal() &&
             (root.dataset.agentHarness === 'yes' || (thFrameFlags(recording.f) & 64));
-        if (recording.history.terminal() && !grid) {
+        if (recording.history.terminal() && !grid && !recording.spH) {
             size.disabled = false;
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', false);
             if (!textCols || (size.value === 'fit' && fitCols() !== lastFitCols)) resize();
@@ -386,7 +386,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             w = segWidths[0][1];
             for (const [t, cols] of segWidths) if (t <= at) w = cols;
         }
-        if (w <= 0) w = recording ? recording.width(at) : 0;
+        if (w <= 0) w = recording?.arch?.cols || (recording ? recording.width(at) : 0);
         if (w <= 0) w = 80;
         const fixedTube = crt?.on && crtCtl.getAspect() !== 'fit-browser';
         return fixedTube ? Math.max(80, w) : w;

@@ -129,7 +129,7 @@ mod judge {
         seek_p50_us: f64,
         seek_p99_us: f64,
         keyframes: usize,
-        anchors: usize,
+        differentials: usize,
     }
 
     fn default_fixtures_dir() -> PathBuf {
@@ -175,13 +175,13 @@ mod judge {
         let secs = parse_section_sizes(&zstd_bytes)?;
 
         let mut keyframes = 0usize;
-        let mut anchors = 0usize;
+        let mut differentials = 0usize;
         let mut active_list = Vec::new();
         for blk in &arch_zstd.blocks {
             let base = u64::from(blk.block_index) * 240;
             for rec in &blk.records {
                 if rec.is_keyframe() { keyframes += 1; }
-                if rec.is_anchor() { anchors += 1; }
+                if rec.is_differential() { differentials += 1; }
                 active_list.push(base + u64::from(rec.beat_in_block));
             }
         }
@@ -264,7 +264,7 @@ mod judge {
             seek_p50_us: p50,
             seek_p99_us: p99,
             keyframes,
-            anchors,
+            differentials,
         })
     }
 
@@ -329,11 +329,11 @@ mod judge {
             let mut items = Vec::with_capacity(results.len());
             for r in &results {
                 items.push(format!(
-                    "{{\"name\":\"{}\",\"pnraw_bytes\":{},\"vt_bytes\":{},\"beats\":{},\"active_beats\":{},\"stored_bytes\":{},\"zstd_bytes\":{},\"pnk2_raw\":{},\"pnk2_zstd\":{},\"pnlg_raw\":{},\"pnlg_zstd\":{},\"pnun_raw\":{},\"pnun_zstd\":{},\"encode_cpu_ms\":{:.2},\"decode_cpu_ms\":{:.2},\"seek_p50_us\":{:.2},\"seek_p99_us\":{:.2},\"keyframes\":{},\"anchors\":{}}}",
+                    "{{\"name\":\"{}\",\"pnraw_bytes\":{},\"vt_bytes\":{},\"beats\":{},\"active_beats\":{},\"stored_bytes\":{},\"zstd_bytes\":{},\"pnk2_raw\":{},\"pnk2_zstd\":{},\"pnlg_raw\":{},\"pnlg_zstd\":{},\"pnun_raw\":{},\"pnun_zstd\":{},\"encode_cpu_ms\":{:.2},\"decode_cpu_ms\":{:.2},\"seek_p50_us\":{:.2},\"seek_p99_us\":{:.2},\"keyframes\":{},\"differentials\":{}}}",
                     r.name, r.pnraw_bytes, r.vt_bytes, r.beats, r.active_beats,
                     r.stored_bytes, r.zstd_bytes,
                     r.secs.pnk2_raw, r.secs.pnk2_comp, r.secs.pnlg_raw, r.secs.pnlg_comp, r.secs.pnun_raw, r.secs.pnun_comp,
-                    r.encode_cpu_ms, r.decode_cpu_ms, r.seek_p50_us, r.seek_p99_us, r.keyframes, r.anchors
+                    r.encode_cpu_ms, r.decode_cpu_ms, r.seek_p50_us, r.seek_p99_us, r.keyframes, r.differentials
                 ));
             }
             println!(

@@ -18,6 +18,7 @@ function thPointer(root,frame,refresh) {
         sample:()=>sample,
         set(on){input.checked=on;refresh();},
         read(rec,t,end=Infinity) {
+            if (rec.pointerAt) return rec.pointerAt(Math.min(t,end));
             return rec.mouseSlice?.atTime(t,rec.index+rec.slice*15e9,end);
         },
         paint(m,f,pad,crt,lcd,offset=0) {
