@@ -428,10 +428,23 @@ impl History {
                 && self.rows.iter().all(|r| u32::from(r.cols) == cols && r.end.is_none());
             let window = (rows as usize).saturating_mul(8).max(256);
             if !same_cols && self.rows.len() > window {
-                let tail_start = self.rows.len() - window;
+                // A narrower viewport often fits entirely inside the current
+                // frame. Decode earlier lines only if they can reach the view.
+                let floor = self.rows.len() - window;
+                let mut tail_start = self.rows.len();
                 let mut view = layout::Layout::default();
-                view.build(&self.rows[tail_start..], rec, ph, rows, cols, self.resized)?;
-                self.projected = Some((view.limit, 0));
+                loop {
+                    while tail_start > floor && self.rows[tail_start - 1].wrapped {
+                        tail_start -= 1;
+                    }
+                    view.build(&self.rows[tail_start..], rec, ph, rows, cols, self.resized)?;
+                    if view.limit > 0 || tail_start == floor {
+                        break;
+                    }
+                    tail_start = tail_start.saturating_sub(rows as usize).max(floor);
+                }
+                // The first wheel input resolves the exact reflowed history.
+                self.projected = Some((view.limit + tail_start, 0));
                 self.projected_windowed = Some((rows, cols));
                 self.anchor = None;
                 return view.render(&self.rows[tail_start..], rec, ph, 0, out);

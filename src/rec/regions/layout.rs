@@ -26,6 +26,10 @@ pub(crate) struct Layout {
     history_rows: usize,
     hidden: usize,
     reflow: bool,
+    // Only reuse rows within this cut and geometry, even when the caller
+    // renders each wheel step into a different output buffer.
+    previous: Option<(usize, State)>,
+    reader: Playhead,
 }
 
 fn wide(cell: [u32; 6]) -> bool {
@@ -67,6 +71,8 @@ impl Layout {
         self.height = height;
         self.width = width;
         self.parts.clear();
+        self.previous = None;
+        self.reader = Playhead::default();
         self.history_rows = rows.len();
         let f = live.frame().ok_or(Error::NotFound)?;
         self.reflow = metadata(f).0;
@@ -236,7 +242,7 @@ impl Layout {
     }
 
     pub(super) fn render(
-        &self,
+        &mut self,
         rows: &[Row],
         rec: &mut Recording,
         live: &Playhead,
@@ -254,17 +260,35 @@ impl Layout {
             ..Default::default()
         };
         let blank = Cell::empty();
-        for y in 0..self.height {
-            out.set_row_meta(screen, y, &meta)?;
-            for x in 0..self.width {
-                out.set_cell(screen, y, x, &blank)?;
-            }
-        }
         let top = self.limit.saturating_sub(up);
         let end = top + self.height as usize;
-        let mut reader = Playhead::default();
+        let previous = self.previous.take();
+        let overlap = previous.as_ref().map_or(0..0, |(start, _)| {
+            *start..*start + self.height as usize
+        });
+        for y in 0..self.height {
+            let row = top + y as usize;
+            out.set_row_meta(screen, y, &meta)?;
+            if let Some((start, view)) = previous.as_ref().filter(|_| overlap.contains(&row)) {
+                let src = (row - start) as u32;
+                for x in 0..self.width {
+                    out.set_cell(screen, y, x, view.cell_ref(screen, src, x)?)?;
+                }
+                out.set_row_meta(screen, y, &view.row_meta(screen, src)?)?;
+            } else {
+                for x in 0..self.width {
+                    out.set_cell(screen, y, x, &blank)?;
+                }
+            }
+        }
+        // Adjacent wheel steps usually land in the same slice. Retain the
+        // decoder so stepping back only undoes the intervening operations.
+        let reader = &mut self.reader;
         let mut draw = |p: &Part| -> Result<()> {
-            let (src, y, wrap) = source(rows, p.src, &mut reader, rec, live)?;
+            if overlap.contains(&p.row) {
+                return Ok(());
+            }
+            let (src, y, wrap) = source(rows, p.src, reader, rec, live)?;
             if y >= src.rows {
                 return Err(Error::Corrupt);
             }
@@ -325,6 +349,9 @@ impl Layout {
         out.set_title(metadata(f).2)?;
         if rec.shown() != Some(live.position()?.0) {
             rec.prepare_chunk(live.position()?.0)?;
+        }
+        if up > 0 {
+            self.previous = Some((top, out.clone()));
         }
         Ok(())
     }

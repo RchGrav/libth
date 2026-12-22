@@ -142,3 +142,73 @@ fn beat_zero_blank_resize_keeps_scrollback_fast_and_exact() {
 
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn wheel_steps_match_fresh_views_across_resize_and_seek() {
+    let path = temp("wheel-steps.th6");
+    let origin = 2_000_000_000u64;
+    let mut fr = FileRecorder::create(&path, 12, 32, origin, 3).unwrap();
+    fr.recorder().extra(origin, b"\0BM6T\x20").unwrap();
+    for i in 1..=80u64 {
+        let t = origin + BEAT_NS * i;
+        write_row(&mut fr, t, 0, 32, &format!("line-{i:04}"), 7);
+        fr.recorder().scroll(t, 0, 11, 1).unwrap();
+        write_row(&mut fr, t, 11, 32, &format!("prompt-{i:04}"), 2);
+    }
+    fr.finish(origin + 81 * BEAT_NS).unwrap();
+    let mut rec = Recording::open(&path).unwrap();
+    let mut ph = Playhead::default();
+    let mut sb = SpatialScrollback::default();
+    for (beat, width) in [(80, 32), (80, 16), (41, 16), (42, 32)] {
+        let at = Some(origin + beat * BEAT_NS);
+        sb.select(at);
+        for up in [1, 4, 7, 5, 23, 20, 2, 0] {
+            let mut got = State::new(width, 12).unwrap();
+            sb.fill_viewport(&mut rec, &mut ph, up, 12, width, &mut got).unwrap();
+            let mut fresh = SpatialScrollback::default();
+            fresh.select(at);
+            let mut expected = State::new(width, 12).unwrap();
+            fresh.fill_viewport(&mut rec, &mut Playhead::default(), up, 12, width, &mut expected).unwrap();
+            for y in 0..12 {
+                assert_eq!(got.row_meta(0, y), expected.row_meta(0, y));
+                for x in 0..width {
+                    assert_eq!(got.cell(0, y, x), expected.cell(0, y, x));
+                }
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn narrow_playback_matches_full_reflow_in_both_directions() {
+    let path = temp("narrow-playback.th6");
+    let origin = 3_000_000_000u64;
+    let mut fr = FileRecorder::create(&path, 10, 48, origin, 3).unwrap();
+    fr.recorder().extra(origin, b"\0BM6T\x20").unwrap();
+    for i in 1..=320u64 {
+        let t = origin + BEAT_NS * i;
+        write_row(&mut fr, t, 0, 48, &format!("earlier line number {i}"), 3);
+        fr.recorder().scroll(t, 0, 9, 1).unwrap();
+        write_row(&mut fr, t, 9, 48, &format!("current prompt {i}"), 6);
+    }
+    fr.finish(origin + 321 * BEAT_NS).unwrap();
+    let mut play = th::rec::viewport::Viewport::new(Recording::open(&path).unwrap());
+    let mut rec = Recording::open(&path).unwrap();
+    let mut ph = Playhead::default();
+    let mut sb = SpatialScrollback::default();
+    for (beat, height) in [(310, 8), (309, 8), (320, 24), (288, 24)] {
+        let at = origin + beat * BEAT_NS;
+        let mut got = State::new(16, height).unwrap();
+        play.seek_view(origin, at, height, 16, &mut got).unwrap();
+        sb.select(Some(at));
+        let mut expected = State::new(16, height).unwrap();
+        sb.fill_viewport(&mut rec, &mut ph, 0, height, 16, &mut expected).unwrap();
+        assert_eq!(got.cursor(0), expected.cursor(0));
+        for y in 0..height {
+            assert_eq!(got.row_meta(0, y), expected.row_meta(0, y));
+            assert_eq!(row_text(&got, y), row_text(&expected, y));
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
