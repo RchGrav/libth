@@ -188,3 +188,24 @@ fn a_chunk_received_but_not_put_in_the_file_goes_in_after_a_stop() {
     let _ = fs::remove_dir_all(there);
     let _ = fs::remove_dir_all(here);
 }
+
+#[test]
+fn file_numbers_survive_early_rollover_removal_and_silence() {
+    let d = dir("numbering");
+    let spool = d.join("t.th6");
+    let mut writer = FileRecorder::spool(&spool, 24, 80, ORIGIN).unwrap();
+    writer.recorder().extra(ORIGIN, &vec![1; 256 * 1024]).unwrap();
+    writer.recorder().extra(ORIGIN + BEAT_NS, &[2]).unwrap();
+    writer.flush().unwrap();
+    let first = d.join("t.th6.chunk-0000000000000000-0");
+    assert_eq!(chunks(&spool), std::slice::from_ref(&first));
+    fs::remove_file(first).unwrap();
+    let later = 3 * th::rec::CHUNK_BEATS * BEAT_NS;
+    writer.recorder().extra(ORIGIN + later, &[3]).unwrap();
+    writer.finish(ORIGIN + later + BEAT_NS).unwrap();
+    assert_eq!(chunks(&spool), [
+        d.join(format!("t.th6.chunk-{BEAT_NS:016x}-1")),
+        d.join(format!("t.th6.chunk-{later:016x}-2")),
+    ]);
+    fs::remove_dir_all(d).unwrap();
+}

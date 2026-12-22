@@ -109,8 +109,9 @@ th_status th_rec_recover(const char *file, int level, int *recovered_out);
 /* Spool mode, for a host that sends a recording to another machine. As
  * th_rec_create, but nothing is compressed and nothing is written to
  * `file` after its header: the open chunk is `file`.tail, as always, and
- * each chunk that closes is `file`.chunk-<its start time in 16 lowercase hex
- * digits>, uncompressed, whole once it has that name; the host deletes it
+ * each closed chunk is `file`.chunk-<elapsed_ns:016x>-<index>. Elapsed
+ * nanoseconds from origin_ns use 16 lowercase hex digits. The decimal
+ * index starts at zero per recording. The host deletes the complete file
  * once the other machine has it. th_rec_finish adds the last chunk and
  * `file`.end, the end time (8 bytes, little endian). */
 th_status th_rec_create_spool(const char *file, uint16_t rows, uint16_t cols, uint64_t origin_ns, th_rec **out);

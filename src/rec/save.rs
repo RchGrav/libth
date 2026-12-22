@@ -44,7 +44,7 @@ pub struct FileRecorder {
     /// A chunk is with the compressor, and in `NAME.closing`.
     busy: bool,
     /// Spool mode: closed chunks go to files of their own, uncompressed.
-    spool: bool,
+    next_spool_index: Option<u64>,
 }
 
 impl FileRecorder {
@@ -106,14 +106,15 @@ impl FileRecorder {
                 }
             }
         }))?;
-        Ok(FileRecorder { rec, main, path: path.to_owned(), tail: None, entries, pos, jobs: Some(jobs), done, busy: false, spool: false })
+        Ok(FileRecorder { rec, main, path: path.to_owned(), tail: None, entries, pos, jobs: Some(jobs), done, busy: false, next_spool_index: None })
     }
 
     /// Starts a recording in spool mode, for a host that sends it to
     /// another machine, where `receive::Receiver` puts it together. `NAME`
     /// gets its header and nothing more. The open chunk is `NAME.tail`, as
-    /// always; each chunk that closes is `NAME.chunk-<its start time in 16
-    /// hex digits>`, uncompressed and whole once it has that name, and the
+    /// always. Each closed chunk is `NAME.chunk-<elapsed_ns:016x>-<index>`.
+    /// The index starts at zero per recording, independent of start time.
+    /// The file is uncompressed and whole once it has that name, and the
     /// host deletes it when the other machine has it. `finish` adds the
     /// last chunk and `NAME.end`, the end time (8 bytes, little endian).
     pub fn spool(path: &Path, rows: u16, cols: u16, origin_ns: u64) -> Result<FileRecorder> {
@@ -134,7 +135,7 @@ impl FileRecorder {
             jobs: None,
             done,
             busy: false,
-            spool: true,
+            next_spool_index: Some(0),
         })
     }
 
@@ -187,9 +188,12 @@ impl FileRecorder {
         self.collect(false)?;
         for record in self.rec.take_chunks() {
             tap(&record)?;
-            if self.spool {
-                let name = format!(".chunk-{:016x}", LeadIn::parse(&record)?.start_ns);
+            if let Some(index) = self.next_spool_index {
+                let elapsed = LeadIn::parse(&record)?.start_ns
+                    .checked_sub(self.rec.origin_ns()).ok_or(Error::Corrupt)?;
+                let name = format!(".chunk-{elapsed:016x}-{index}");
                 put_whole(&beside(&self.path, &name), &record)?;
+                self.next_spool_index = Some(index + 1);
                 if self.tail.take().is_some() {
                     let _ = fs::remove_file(beside(&self.path, ".tail"));
                 }
@@ -238,7 +242,7 @@ impl FileRecorder {
         let now_ns = self.rec.mouse_end_ns(now_ns);
         self.rec.finish()?;
         self.flush()?;
-        if self.spool {
+        if self.next_spool_index.is_some() {
             return put_whole(&beside(&self.path, ".end"), &now_ns.to_le_bytes());
         }
         self.collect(true)?;

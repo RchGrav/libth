@@ -101,7 +101,7 @@ static int spool(const char *file) {
     CHECK(n == 16 && spew(here, buf, (size_t)n) == 0);
     th_rec_rx *rx = NULL;
     CHECK(th_rec_rx_open(here, 3, &rx) == TH_OK);
-    snprintf(name, sizeof(name), "%s.chunk-%016llx", there, 1000ull);
+    snprintf(name, sizeof(name), "%s.chunk-0000000000000000-0", there);
     CHECK((n = slurp(name, buf, sizeof(buf))) > 0);
     CHECK(th_rec_rx_chunk(rx, buf, (size_t)n) == TH_OK);
     CHECK(th_rec_rx_chunk(rx, buf, (size_t)n) == TH_OK); /* sent again: no change */

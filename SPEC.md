@@ -455,3 +455,12 @@ each produced one change, averaging 2.91 microseconds per edit. Across
 1,000 backward steps from beat 23,000, adjacent playback took 74 microseconds
 total and forced checkpoint seeks took 22.35 milliseconds. Both produced
 the same sampled cell sum. These timings exclude composition and rendering.
+
+### Format 6 spool filenames
+
+A complete spool chunk uses `NAME.chunk-<elapsed_ns:016x>-<index>`.
+Elapsed time is the chunk start minus the recording origin in nanoseconds.
+A decimal sequence starts at zero per spool recording and increments once
+per published file, independently of early closure or idle intervals.
+This distinguishes file order from time. The suffix adds a hyphen and the
+decimal digits of the index to the filename. Archive and wire bytes are unchanged.
