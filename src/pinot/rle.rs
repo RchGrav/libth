@@ -15,10 +15,16 @@ use crate::{Error, Result};
 
 /// Encode a single XOR plane slice into forward-jump bytecode.
 pub fn encode_plane_xor(xor: &[u8], out: &mut Vec<u8>) {
+    encode_plane_after(0, xor, out);
+}
+
+// The encoder's position is independent of the terminal cursor. Defer
+// the initial jump until there is a literal or repeat to write.
+fn encode_plane_after(mut skipped: usize, xor: &[u8], out: &mut Vec<u8>) {
     let n = xor.len();
     let mut i = 0usize;
     while i < n {
-        let mut z = 0usize;
+        let mut z = std::mem::take(&mut skipped);
         while i + 8 <= n && u64::from_ne_bytes(xor[i..i + 8].try_into().unwrap()) == 0 {
             z += 8;
             i += 8;
@@ -165,6 +171,14 @@ pub fn encode_spatial_xor(
         ),
         None => (0, cells),
     };
+    encode_cell_xor(prev, curr, Some((lo, hi)))
+}
+
+pub(super) fn encode_cell_xor(prev: &Screen, curr: &Screen, bounds: Option<(usize, usize)>) -> Vec<u8> {
+    let cells = curr.cells();
+    let (lo, hi) = bounds.unwrap_or((0, cells));
+    let hi = hi.min(cells);
+    if lo >= hi { return Vec::new(); }
     let mut changed: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut mask = 0u64;
     let mut xor_buf = Vec::new();
@@ -184,6 +198,13 @@ pub fn encode_spatial_xor(
             if let (None, Some(b)) = (pa, pb) {
                 // A snapshot has a zero baseline. Trailing zeros are implicit.
                 encode_plane_xor(&b[..b.len().min(cells)], &mut enc);
+            } else if let Some((a, b)) = pa.zip(pb).filter(|(a, b)| a.len() >= cells && b.len() >= cells)
+            {
+                let Some(span) = super::layers_copy::changed_span(&a[lo..hi], &b[lo..hi]) else { continue };
+                let span = lo + span.start..lo + span.end;
+                xor_buf.clear();
+                xor_buf.extend(a[span.clone()].iter().zip(&b[span.clone()]).map(|(x, y)| x ^ y));
+                encode_plane_after(span.start, &xor_buf, &mut enc);
             } else {
                 xor_buf.clear();
                 xor_buf.resize(cells, 0);

@@ -34,6 +34,9 @@ pub struct PinotPlayer {
     pub logical_head: u64,
     pub logical_tail_bytes: u32,
     pub spatial: SpatialState,
+    // The archive stores cursor destinations. Retain their predecessors
+    // between checkpoints for direct reversal without changing the wire.
+    cursor_undo: Vec<(u16, super::layers::CursorState)>,
     pub glyphs: GlyphTable,
     pub pos: Tick,
     pub speed: Speed,
@@ -50,6 +53,7 @@ impl PinotPlayer {
         Self {
             archive,
             planes: Default::default(),
+            cursor_undo: Vec::new(),
             line_overlay: HashMap::new(),
             logical_head: 0,
             logical_tail_bytes: 0,
@@ -110,8 +114,18 @@ impl PinotPlayer {
         Ok(())
     }
 
+    fn remember_cursor(&mut self, rec: &BeatRecord) {
+        if rec.is_keyframe() || rec.is_anchor() {
+            self.cursor_undo.clear();
+        } else if rec.ops.iter().any(|op| matches!(op, BeatOp::Cursor(_))) {
+            if self.cursor_undo.len() >= usize::from(BLOCK_BEATS) { self.cursor_undo.clear(); }
+            self.cursor_undo.push((rec.beat_in_block, self.spatial.cursor));
+        }
+    }
+
     /// Apply one beat record forward across both arenas.
     pub fn apply_forward(&mut self, rec: &BeatRecord) -> Result<()> {
+        self.remember_cursor(rec);
         if let Some(m) = rec.mouse_mode {
             self.mouse_mode = m;
         }
@@ -177,6 +191,14 @@ impl PinotPlayer {
             let beat = u64::from(block.block_index) * u64::from(BLOCK_BEATS) + u64::from(rec.beat_in_block);
             return self.seek_beat(beat.checked_sub(1).ok_or(Error::Corrupt)?);
         }
+        self.undo_picture(rec)?;
+        if self.cursor_undo.last().is_some_and(|(beat, _)| *beat == rec.beat_in_block) {
+            self.spatial.cursor = self.cursor_undo.pop().unwrap().1;
+        }
+        Ok(())
+    }
+
+    fn undo_picture(&mut self, rec: &BeatRecord) -> Result<()> {
         for op in rec.ops.iter().rev() {
             self.apply_op_backward(op)?;
         }
@@ -185,6 +207,7 @@ impl PinotPlayer {
 
     fn seek_before_first(&mut self, beat: u64) {
         self.pos = Tick::from_beat(beat);
+        self.cursor_undo.clear();
         self.logical_head = 0;
         self.logical_tail_bytes = 0;
         self.line_overlay.clear();
@@ -323,7 +346,8 @@ impl PinotPlayer {
         }
         if reverse {
             for rec in backward.into_iter().rev() {
-                self.apply_backward(rec)?;
+                // replay_anchor_state already restored the target cursor.
+                self.undo_picture(rec)?;
                 ops += 1;
             }
         } else {
@@ -345,6 +369,7 @@ impl PinotPlayer {
                 let abs = base + u64::from(rec.beat_in_block);
                 if abs <= kf_beat || abs > glyph_beat { continue; }
                 if idx <= state_pos && abs <= state_beat {
+                    self.remember_cursor(rec);
                     self.mouse_mode = rec.mouse_mode.unwrap_or(self.mouse_mode);
                     for op in &rec.ops {
                         if let BeatOp::Cursor(c) = op { self.spatial.cursor = *c; }

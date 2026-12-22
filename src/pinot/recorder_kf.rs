@@ -13,8 +13,9 @@ impl PinotRecorder {
         if h_spatial == 0 {
             return;
         }
-        self.spatial_curr.grid.copy_rows_from(screen, top_row, h_spatial);
-        self.mark_dirty_rows(0, h_spatial.saturating_sub(1));
+        if let Some((first, last)) = self.spatial_curr.grid.sync_band(screen, top_row, h_spatial) {
+            self.mark_cells(first, last);
+        }
     }
 
     /// Sync dirty spatial rows `dst_r0 ..= dst_r1` from `screen[top_row + dst_r0 ..]`.

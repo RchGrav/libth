@@ -132,6 +132,21 @@ impl GlyphTable {
             .map_or(0, |e| e.freq)
     }
 
+    /// Reuse a matching non-ASCII cell without hashing the same box glyph
+    /// again. Keep the frequency accounting used by glyph compaction.
+    #[inline]
+    pub(super) fn intern_at(&mut self, text: &str, old: u32) -> u32 {
+        if let Some(i) = old.checked_sub(GLYPH_FIRST_NON_ASCII) {
+            if let Some(entry) = self.entries.get_mut(i as usize) {
+                if entry.text == text {
+                    entry.freq = entry.freq.saturating_add(1);
+                    return old;
+                }
+            }
+        }
+        self.intern(text)
+    }
+
     /// Intern a grapheme cluster (`<= 4096 B`) returning its unified `L_GLYPH` ID.
     pub fn intern(&mut self, text: &str) -> u32 {
         if text.is_empty() {

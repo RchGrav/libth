@@ -91,3 +91,55 @@ impl SpatialState {
         self.grid.copy_from(&src.grid);
     }
 }
+
+/// Compare equal-size byte planes. Skip equal blocks before locating the
+/// exact first and last changed cell. No scratch plane for a no-op.
+pub(super) fn changed_span(a: &[u8], b: &[u8]) -> Option<std::ops::Range<usize>> {
+    debug_assert_eq!(a.len(), b.len());
+    if a == b { return None; }
+    let mut lo = 0;
+    let mut hi = a.len();
+    while lo + 256 <= hi && a[lo..lo + 256] == b[lo..lo + 256] { lo += 256; }
+    while hi >= lo + 256 && a[hi - 256..hi] == b[hi - 256..hi] { hi -= 256; }
+    while a[lo] == b[lo] { lo += 1; }
+    while a[hi - 1] == b[hi - 1] { hi -= 1; }
+    Some(lo..hi)
+}
+
+impl Screen {
+    /// Apply a full-width VT band. Missing planes are zero, including
+    /// when the last colored or high-glyph cell has just been erased.
+    pub(super) fn sync_band(&mut self, src: &Screen, top: u16, height: u16) -> Option<(usize, usize)> {
+        if self.cols != src.cols || self.rows != height || top.saturating_add(height) > src.rows
+            || src.layers.iter().flat_map(|l| &l.planes).any(|p| p.len() < src.cells())
+            || self.layers.iter().flat_map(|l| &l.planes).any(|p| p.len() < self.cells())
+        {
+            self.copy_rows_from(src, top, height);
+            return Some((0, self.cells()));
+        }
+        let n = self.cells();
+        let off = src.idx(top, 0);
+        let (mut low, mut high) = (n, 0);
+        for (dst, from) in self.layers.iter_mut().zip(&src.layers) {
+            for p in 0..from.planes.len().max(dst.planes.len()) {
+                let old = dst.planes.get(p).map(|v| &v[..n]);
+                let new = from.planes.get(p).map(|v| &v[off..off+n]);
+                let span = match (old, new) {
+                    (Some(a), Some(b)) => changed_span(a, b),
+                    (Some(v), None) | (None, Some(v)) => v.iter().position(|&b| b != 0)
+                        .map(|i| i..v.iter().rposition(|&b| b != 0).unwrap() + 1),
+                    _ => None,
+                };
+                let Some(span) = span else { continue };
+                low = low.min(span.start);
+                high = high.max(span.end);
+                if p >= dst.planes.len() { dst.planes.resize_with(p + 1, || vec![0; n]); }
+                let out = &mut dst.planes[p][span.clone()];
+                if let Some(bytes) = new { out.copy_from_slice(&bytes[span]); }
+                else { out.fill(0); }
+            }
+            dst.planes.truncate(from.planes.len());
+        }
+        (low < high).then_some((low, high))
+    }
+}

@@ -402,3 +402,29 @@ the same replay produced no additional beat. With three synthetic prior
 lines and a four-row widget, five captured redraw passes at 252 and 77
 columns produced zero appended lines. This checks suppression without a
 matching tail. The fixture separately exercises successful matching.
+
+### Amendment — Spatial cell offsets and cursor reversal
+
+A terminal print advances according to width and wrap state even when
+the existing glyph and style match. Erasing cells can leave the cursor
+stationary. The spatial encoder has an independent position in each
+plane. Skip equal cells and emit a jump only before a change. Omit an
+unchanged suffix. The VT band comparison and the Rust recorder track
+a half-open cell interval in changed_cells, replacing dirty_row_min
+and dirty_row_max. The row-window API translates its bounds to cells.
+The comparison can still read the whole band.
+
+Direct forward playback retains the previous cursor for cursor updates
+between checkpoints. Direct reversal restores it. Reverse anchor seeks
+instead replay cursor destinations through the target beat before undoing
+picture deltas. This requires no extra archive data or format change.
+
+WSL2 release probe, median of three paired runs, 180 columns by 60 rows,
+Stored codec, alternate screen with cyan box drawing. A 2-column right
+and left movement repeated 20,000 times took 1.123 to 0.876 microseconds
+per pass. Repainting the same grid and returning home 400 times took
+559 to 329 microseconds per pass. Neither emitted another picture.
+Alternating A and B at cell offset 10,613 and returning home 20,000 times
+took 11.30 to 2.83 microseconds per pass. The two complete archives
+matched byte for byte at 267,416 bytes. These timings include VT input
+and beat commitment, excluding final serialization and screen rendering.

@@ -7,7 +7,7 @@ use super::block::{flags, AnchorMeta, BeatOp, BeatRecord, KeyframeHeader, PinotB
 use super::glyphs::GlyphTable;
 use super::layers::SpatialState;
 use super::mouse::MouseCoalescer;
-use super::rle::{detect_spatial_rotate, encode_spatial_keyframe, encode_spatial_xor};
+use super::rle::{detect_spatial_rotate, encode_spatial_keyframe, encode_spatial_xor, encode_cell_xor};
 use super::undo::{UndoArena, UndoEntry};
 use super::logical::{LineRecord, LogicalArena, StyleSpan};
 use super::{Codec, ANCHOR_INTERVAL, ANCHOR_PROMOTE_DEN, ANCHOR_PROMOTE_NUM, BLOCK_BEATS};
@@ -25,8 +25,7 @@ pub struct PinotRecorder {
     pub mouse: MouseCoalescer,
     pub mouse_mode: u8,
     pub beat: u64,
-    pub dirty_row_min: Option<u16>,
-    pub dirty_row_max: Option<u16>,
+    pub changed_cells: Option<(usize, usize)>, // half-open, in spatial cell offsets
     committed_logical_len: u64,
     committed_tail_bytes: u32,
     committed_tail_hard_nl: bool,
@@ -59,7 +58,7 @@ impl PinotRecorder {
             spatial_prev: initial.clone(), spatial_curr: initial.clone(),
             spatial_sub_prev: initial.clone(), spatial_kf: initial,
             glyphs: GlyphTable::new(), mouse: MouseCoalescer::default(),
-            mouse_mode: 0, beat: 0, dirty_row_min: None, dirty_row_max: None,
+            mouse_mode: 0, beat: 0, changed_cells: None,
             committed_logical_len: 0, committed_tail_bytes: 0, committed_tail_hard_nl: true,
             pending_patches: BTreeMap::new(), pending_truncate_old: None,
             pending_spatial_resize: None, pending_picture_ops: Vec::new(), pending_subbeats: Vec::new(),
@@ -74,9 +73,12 @@ impl PinotRecorder {
     }
 
     pub fn mark_dirty_rows(&mut self, r0: u16, r1: u16) {
-        let (lo, hi) = (r0.min(r1), r0.max(r1));
-        self.dirty_row_min = Some(self.dirty_row_min.map_or(lo, |m| m.min(lo)));
-        self.dirty_row_max = Some(self.dirty_row_max.map_or(hi, |m| m.max(hi)));
+        let cols = usize::from(self.spatial_curr.grid.cols);
+        self.mark_cells(usize::from(r0.min(r1)) * cols, (usize::from(r0.max(r1)) + 1) * cols);
+    }
+
+    pub(super) fn mark_cells(&mut self, lo: usize, hi: usize) {
+        self.changed_cells = Some(self.changed_cells.map_or((lo, hi), |(a,b)| (a.min(lo), b.max(hi))));
     }
 
     /// Append a new unwrapped `LineRecord` to `LOGICAL_ARENA`.
@@ -165,8 +167,7 @@ impl PinotRecorder {
         } else if term_resized {
             self.pending_resize_barrier = true;
         }
-        self.dirty_row_min = Some(0);
-        self.dirty_row_max = Some(clamped_h.saturating_sub(1));
+        self.changed_cells = Some((0, self.spatial_curr.grid.cells()));
     }
 
     pub fn pending_subbeat_count(&self) -> usize { self.pending_subbeats.len() }
@@ -179,8 +180,8 @@ impl PinotRecorder {
             self.spatial_sub_prev.copy_from(&self.spatial_prev);
             self.subbeats_used = true;
         }
-        let range = self.dirty_row_min.zip(self.dirty_row_max);
-        let payload = encode_spatial_xor(&self.spatial_sub_prev.grid, &self.spatial_curr.grid, range);
+        let range = self.changed_cells;
+        let payload = encode_cell_xor(&self.spatial_sub_prev.grid, &self.spatial_curr.grid, range);
         if payload.is_empty() {
             return None;
         }
@@ -307,7 +308,7 @@ impl PinotRecorder {
         let range = if force_kf || is_anchor_beat || spatial_changed {
             None
         } else {
-            self.dirty_row_min.zip(self.dirty_row_max)
+            self.changed_cells
         };
 
         let spatial_delta = if force_kf || self.spatial_curr.h_spatial == 0 {
@@ -315,7 +316,7 @@ impl PinotRecorder {
         } else if spatial_changed {
             encode_spatial_keyframe(&self.spatial_curr.grid)
         } else {
-            encode_spatial_xor(&self.spatial_prev.grid, &self.spatial_curr.grid, range)
+            encode_cell_xor(&self.spatial_prev.grid, &self.spatial_curr.grid, range)
         };
 
         let force_kf = force_kf || (!spatial_changed && self.pending_subbeats.is_empty()
@@ -334,8 +335,7 @@ impl PinotRecorder {
         {
             self.anchor_due = is_anchor_beat;
             self.spatial_prev.cursor.set_flags(self.spatial_curr.cursor.flags());
-            self.dirty_row_min = None;
-            self.dirty_row_max = None;
+            self.changed_cells = None;
             return None;
         }
 
@@ -479,8 +479,7 @@ impl PinotRecorder {
         self.committed_logical_len = cur_len;
         self.committed_tail_bytes = tail_bytes;
         self.committed_tail_hard_nl = self.logical.lines.last().is_none_or(|l| l.hard_newline);
-        self.dirty_row_min = None;
-        self.dirty_row_max = None;
+        self.changed_cells = None;
         self.pending_resize_barrier = false;
         self.pending_alt_barrier = false;
         self.last_mouse_mode = self.mouse_mode;

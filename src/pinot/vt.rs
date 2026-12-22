@@ -345,6 +345,11 @@ impl Performer<'_> {
             if c + 1 < cols {
                 self.vt.active_screen_mut().set_cell(r, c + 1, pen.with_glyph(0, attr::WIDE_TRAIL));
             }
+        } else if self.vt.active != 0 {
+            let old = self.vt.alt.get_cell(r, c);
+            let cell = if is_plain_blank { pen.blank() }
+                else { pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0) };
+            if old != cell { self.vt.alt.set_cell(r, c, cell); }
         } else if is_plain_blank {
             self.vt.active_screen_mut().set_cell(r, c, pen.blank());
         } else {
