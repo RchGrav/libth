@@ -57,7 +57,7 @@ const thPinotRecording = inflate => {
 
         static createLive(rows = 24, cols = 80) { return new PinotRecording({ live: true, rows, cols }); }
         resetPicture() {
-            this.wrapIndex = this.wholeBeat = null;
+            this.wrapIndex = this.wholeBeat = this.baseGrid = null;
             this.lineOv = new Map(); this.wrapCache = new Map();
             this.logicalHead = 0; this.tailBytes = 0; this.mouseMode = 0; this.spH = 0; this.spFl = 0;
             this.grid = newGrid(0, this.arch.cols);
@@ -155,7 +155,7 @@ const thPinotRecording = inflate => {
             }
         }
 
-        applyRec(rec, absBeat) {
+        applyRec(rec, absBeat, skipUnwind) {
             if (rec.kf) this.wrapIndex = null;
             for (const op of rec.ops) {
                 if ([1,2,3,4,7,8].includes(op.op)) this.changedLine = Math.min(this.changedLine ?? Infinity,
@@ -171,11 +171,12 @@ const thPinotRecording = inflate => {
             } else for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
             const trackBeat = absBeat !== undefined ? absBeat : this.liveBeat;
             if (rec.kf) {
+                if (!this.isLive && !skipUnwind && this.arch.undoRaw.length) this.unwindUndo(rec.kf.uo);
                 this.logicalHead = rec.kf.lh; this.tailBytes = rec.kf.tb;
                 this.spH = rec.kf.spH; this.spFl = rec.kf.spFl;
-                this.appliedDiff = undefined;
                 this.grid = newGrid(rec.kf.spH, rec.kf.termCols);
                 applySpatialXor(this.grid, rec.kf.snap);
+                this.baseGrid = { rows: this.grid.rows, cols: this.grid.cols, data: this.grid.data.slice() };
                 if (!this.isLive) {
                     for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
                     return;

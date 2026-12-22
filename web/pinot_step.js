@@ -29,11 +29,10 @@
         if (reverse) rotateRows(grid,op.top,op.bot,-op.k);
     }
     function direct(p, rec) {
+        if (!p.spH || !p.baseGrid) return;
+        p.grid = { rows: p.baseGrid.rows, cols: p.baseGrid.cols, data: p.baseGrid.data.slice() };
         const next = rec.differential?.diffKf;
-        if (p.appliedDiff === next) return;
-        change(p.grid, p.appliedDiff, true);
-        change(p.grid, next, false);
-        p.appliedDiff = next;
+        if (next?.length) change(p.grid, next, false);
     }
     function step(p, target) {
         let at = p.wholeBeat;
@@ -49,7 +48,6 @@
             if (r.kf || (r.flags & 48)) return false;
             changed = true;
             if (!back) {
-                if (r.differential && !(r.flags & 128)) return false;
                 p.applyRec(r, b);
                 continue;
             }
@@ -297,7 +295,7 @@
         const full = blocks[k].map.get(kb), base = blocks[k].index * BLOCK_BEATS + kb;
         const r = blocks[tPos].map.get(bit), d = r.differential;
         p.unwindUndo(d ? d.uo : full.kf.uo);
-        p.applyRec(full, base);
+        p.applyRec(full, base, true);
         if (!d) return;
         let anchor = null, startPos = [k, kb + 1];
         for (let bi = tPos; bi >= k; bi--) {

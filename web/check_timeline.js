@@ -26,6 +26,19 @@ if (scenario === 'wheel') {
             assert.strictEqual(ids[(y * 80 + x)*6], value, 'rotation ' + [beat, y, x]);
         }
     }
+    const seq = new Reader(bytes);
+    for (const blk of seq.arch.blocks) {
+        const base = blk.index * 240;
+        for (let bit = 0; bit < 240; bit++) {
+            const r = blk.map.get(bit);
+            if (!r) continue;
+            seq.applyRec(r, base + bit);
+            seq.compose();
+            direct.seekBeat(base + bit);
+            assert.deepStrictEqual(seq.grid.data, direct.grid.data, 'seq rotation grid at ' + (base + bit));
+            assert.deepStrictEqual(seq.f, direct.f, 'seq rotation frame at ' + (base + bit));
+        }
+    }
 } else if (scenario === 'changing') {
     for (const [beat, col] of [[16, 9], [15, 5]]) {
         const sequential = new Reader(bytes);
@@ -96,6 +109,19 @@ if (scenario === 'wheel') {
     assert.deepStrictEqual(active(live), widened);
     assert.strictEqual(live.localSeek(0), true);
     assert.deepStrictEqual(active(live.displaySource()), initial);
+    const seq = new Reader(bytes);
+    for (const blk of seq.arch.blocks) {
+        const base = blk.index * 240;
+        for (let bit = 0; bit < 240; bit++) {
+            const r = blk.map.get(bit);
+            if (!r) continue;
+            seq.applyRec(r, base + bit);
+            seq.compose();
+            direct.seekBeat(base + bit);
+            assert.deepStrictEqual(active(seq), active(direct), 'seq reflow lines at ' + (base + bit));
+            assert.deepStrictEqual(seq.f, direct.f, 'seq reflow frame at ' + (base + bit));
+        }
+    }
 } else if (scenario === 'subbeat_run') {
     const widths = [];
     for (let t = 0; t < 64; t++) {

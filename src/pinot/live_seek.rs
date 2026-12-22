@@ -49,6 +49,7 @@ impl<'a> LiveCursor<'a> {
 
     fn unwind_undo(&mut self, min_off: u64) -> Result<()> {
         self.overlay.clear();
+        let mut head = self.logical.lines.len();
         for (_, entry) in self.undo.iter_from(min_off)?.into_iter().rev() {
             match entry {
                 UndoEntry::LogicalPatch {
@@ -59,6 +60,7 @@ impl<'a> LiveCursor<'a> {
                     self.overlay.insert(target_line_id as usize, old_line);
                 }
                 UndoEntry::LogicalTruncate { old_head, new_head } => {
+                    head = head.max(old_head as usize);
                     for id in new_head..old_head {
                         self.set_truncated(id as usize, false);
                     }
@@ -81,12 +83,31 @@ impl<'a> LiveCursor<'a> {
                 }
                 UndoEntry::LogicalReflow(inv) => {
                     let start = inv.start_line as usize;
-                    let old_slice: Vec<_> = (start..start + inv.old_lines as usize)
+                    let old_c = inv.old_lines as usize;
+                    let new_c = inv.new_lines as usize;
+                    let old_slice: Vec<_> = (start..start + old_c)
                         .map(|id| self.line(id).cloned().unwrap_or_default())
                         .collect();
                     let replaced = inv.apply(&old_slice, false)?;
-                    for (i, l) in replaced.into_iter().enumerate() {
-                        self.overlay.insert(start + i, l);
+                    if new_c == old_c {
+                        for (i, l) in replaced.into_iter().enumerate() {
+                            self.overlay.insert(start + i, l);
+                        }
+                    } else {
+                        let tail: Vec<_> = (start + old_c..head)
+                            .map(|id| self.line(id).cloned().unwrap_or_default())
+                            .collect();
+                        for (i, l) in replaced.into_iter().enumerate() {
+                            self.overlay.insert(start + i, l);
+                        }
+                        for (i, l) in tail.into_iter().enumerate() {
+                            self.overlay.insert(start + new_c + i, l);
+                        }
+                        let next_head = start + new_c + head.saturating_sub(start + old_c);
+                        for id in next_head..head {
+                            self.overlay.remove(&id);
+                        }
+                        head = next_head;
                     }
                 }
                 UndoEntry::SpatialResize { .. } => {}

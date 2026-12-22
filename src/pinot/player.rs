@@ -156,7 +156,7 @@ impl PinotPlayer {
     /// Apply one beat record forward across both arenas.
     pub fn apply_forward(&mut self, rec: &BeatRecord) -> Result<()> {
         if let Some(k) = &rec.keyframe {
-            if !self.archive.undo.is_empty() {
+            if !self.archive.undo.is_empty() && !self.archive.logical.lines.is_empty() {
                 self.unwind_logical_to_undo(k.undo_arena_offset)?;
             }
         }
@@ -203,11 +203,12 @@ impl PinotPlayer {
             // Archives already applied PNUN. Live peers must update their
             // own transcript, including cuts at the text/widget seam.
             if self.archive.logical.lines.is_empty() {
-                let added: u64 = rec.ops.iter().map(|op| match op {
-                    BeatOp::LogicalAppend(ls) => ls.len() as u64,
+                let head_delta: i64 = rec.ops.iter().map(|op| match op {
+                    BeatOp::LogicalAppend(ls) => ls.len() as i64,
+                    BeatOp::LogicalReflow { op, .. } => i64::from(op.new_lines) - i64::from(op.old_lines),
                     _ => 0,
                 }).sum();
-                self.logical_head = kf.logical_line_head.saturating_sub(added);
+                self.logical_head = (kf.logical_line_head as i64 - head_delta).max(0) as u64;
                 for op in &rec.ops {
                     if matches!(op, BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. }
                         | BeatOp::LogicalPatch { .. } | BeatOp::LogicalTruncate { .. }

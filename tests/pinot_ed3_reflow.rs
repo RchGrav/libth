@@ -193,3 +193,37 @@ fn subbeat_run_flag_encodes_40_char_initial_run_in_one_packet() {
     assert_eq!(seen_widths.first(), Some(&1));
     assert_eq!(seen_widths.last(), Some(&40));
 }
+
+#[test]
+fn live_seek_unwinds_length_changing_reflow_with_trailing_lines() {
+    use th::pinot::{block::BeatRecord, live_seek::seek_recorder_tick};
+    let mut vt = PinotVt::new(24, 80);
+    let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
+    let initial = vec![
+        "word wrap paragraph part one that was split at column eighty".to_owned(),
+        "continuation words moved up when terminal widened".to_owned(),
+        "TAIL_AFTER".to_owned(),
+    ];
+    for line in &initial {
+        vt.feed(&mut rec, format!("{line}\r\n").as_bytes());
+    }
+    rec.commit_beat(0).unwrap();
+
+    vt.on_resize(&mut rec, 24, 160);
+    vt.feed(
+        &mut rec,
+        b"\x1b[2J\x1b[3J\x1b[H\x1b[?2026hword wrap paragraph part one that was split at column eighty continuation words moved up when terminal widened\r\nTAIL_AFTER\r\nPOST_RESIZE\r\n\x1b[?2026l",
+    );
+    let b1 = rec.commit_beat(1).unwrap();
+    assert!(b1.ops.iter().any(|op| matches!(op, BeatOp::LogicalReflow { .. })));
+
+    let sf = seek_recorder_tick(&rec, Tick::from_beat(0)).unwrap();
+    let (kf, _) = BeatRecord::decode(&sf.frame_bytes, 0).unwrap();
+    let mut live_p = PinotPlayer::from_archive(PinotArchive::new(24, 80, Codec::Stored));
+    live_p.apply_forward(&kf).unwrap();
+
+    let mut arch_p = PinotPlayer::from_archive(PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap());
+    arch_p.seek_beat(0).unwrap();
+    assert_eq!(active_lines(&live_p), initial);
+    assert_eq!(active_lines(&live_p), active_lines(&arch_p));
+}

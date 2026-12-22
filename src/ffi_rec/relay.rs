@@ -270,6 +270,48 @@ fn shim_transmits_only_timed_transitions_and_spools_on_both_sides() {
     std::fs::remove_dir_all(tmp).unwrap();
 }
 
+#[test]
+fn shim_preserves_ed3_reflow_and_direct_differential_anchor() {
+    use crate::pinot::{block::flags, chunks};
+    let tmp = std::env::temp_dir().join(format!("pinot-shim-rf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (src, dst) = (tmp.join("src.pinot"), tmp.join("dst.pinot"));
+    unsafe extern "C" fn collect(ctx: *mut c_void, p: *const u8, n: usize) -> c_int {
+        unsafe { (*(ctx as *mut Vec<Vec<u8>>)).push(std::slice::from_raw_parts(p, n).to_vec()); }
+        0
+    }
+    let mut packets: Vec<Vec<u8>> = vec![];
+    let ctx = (&mut packets as *mut Vec<Vec<u8>>).cast();
+    let mut c = Capture::start(&src, 10, 40, 456, ctx, collect).unwrap();
+    let send = |c: &mut Capture, s: &[u8]| {
+        unsafe { th_capture_output(c, s.as_ptr(), s.len(), 0, 0); }
+        c.publish(false).unwrap();
+    };
+    send(&mut c, b"prefix line unchanged across resize\r\nwrap part one at forty\r\ncontinuation tail\r\n");
+    unsafe { th_capture_output(&mut c, std::ptr::null(), 0, 10, 80); }
+    send(&mut c, b"\x1b[2J\x1b[3J\x1b[H\x1b[?2026hprefix line unchanged across resize\r\nwrap part one at forty continuation tail\r\n\x1b[?2026l");
+    send(&mut c, b"\x1b[?1049h\x1b[1;1H0000000000");
+    for i in 0..8u8 {
+        let ch = (b'A' + i) as char;
+        send(&mut c, format!("\x1b[1;1H{}{}{}{}{}{}{}{}{}{}", ch, ch, ch, ch, ch, ch, ch, ch, ch, ch).as_bytes());
+    }
+    c.publish(true).unwrap();
+    drop(c);
+    let mut rx = Receiver::default();
+    for (pi, pkt) in packets.iter().enumerate() {
+        if let Err(e) = rx.receive(Some(&dst), pkt) {
+            let wf = crate::pinot::wire::WireFrame::decode(&pkt[8..]).ok().flatten().map(|(w, _)| w);
+            panic!("pkt {pi}/{}: {e:?} wf_tag={:?}", packets.len(), wf.as_ref().map(std::mem::discriminant));
+        }
+    }
+    rx.seal().unwrap();
+    let (a, b) = (chunks::open(&src).unwrap().0, chunks::open(&dst).unwrap().0);
+    assert!(a.blocks.iter().flat_map(|x| &x.records).any(|r| !r.is_keyframe() && (r.flags & flags::LIVE_STEP) == 0));
+    assert_eq!(a.encode().unwrap(), b.encode().unwrap());
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
 // Private trace replay uses the same envelopes as the C shim. Supply
 // PINOT_RAW_DIR explicitly so a checkout doesn't need user transcripts.
 #[test]

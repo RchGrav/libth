@@ -56,11 +56,14 @@ pub fn cat_archive(archive: &PinotArchive) -> Result<String> {
         }
     }
     let mut out = String::new();
-    let skip = usize::from(archive.logical.inherited_rows).min(archive.logical.lines.len());
-    for line in &archive.logical.lines[skip..] {
-        if !line.truncated {
-            out.push_str(&line.text);
-            out.push('\n');
+    let total = (player.logical_head as usize).max(archive.logical.lines.len());
+    let skip = usize::from(archive.logical.inherited_rows).min(total);
+    for id in skip..total {
+        if let Some(line) = player.get_line(id) {
+            if !line.truncated {
+                out.push_str(&line.text);
+                out.push('\n');
+            }
         }
     }
     if player.spatial.h_spatial > 0 {
@@ -72,18 +75,8 @@ pub fn cat_archive(archive: &PinotArchive) -> Result<String> {
 /// Case-insensitive full-text search across unwrapped `LOGICAL_ARENA` and spatial beats.
 pub fn search_archive(archive: &PinotArchive, query: &str) -> Result<Vec<SearchHit>> {
     let needle = query.to_ascii_lowercase();
-    let mut hits = Vec::new();
-    let skip = usize::from(archive.logical.inherited_rows).min(archive.logical.lines.len());
-    for (idx, line) in archive.logical.lines[skip..].iter().enumerate() {
-        if !line.truncated && !line.text.is_empty() && line.text.to_ascii_lowercase().contains(&needle) {
-            hits.push(SearchHit {
-                source: "logical",
-                beat_or_row: (skip + idx) as u64,
-                line: line.text.clone(),
-            });
-        }
-    }
     let mut player = PinotPlayer::from_archive(archive.clone());
+    let mut spatial_hits = Vec::new();
     let mut prev_matches: std::collections::HashSet<String> = std::collections::HashSet::new();
     for blk in &archive.blocks {
         let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
@@ -99,7 +92,7 @@ pub fn search_archive(archive: &PinotArchive, query: &str) -> Result<Vec<SearchH
             for line in text.lines() {
                 if !line.is_empty() && line.to_ascii_lowercase().contains(&needle) {
                     if !prev_matches.contains(line) && !cur_matches.contains(line) {
-                        hits.push(SearchHit {
+                        spatial_hits.push(SearchHit {
                             source: "spatial",
                             beat_or_row: abs,
                             line: line.to_owned(),
@@ -111,5 +104,20 @@ pub fn search_archive(archive: &PinotArchive, query: &str) -> Result<Vec<SearchH
             prev_matches = cur_matches;
         }
     }
+    let mut hits = Vec::new();
+    let total = (player.logical_head as usize).max(archive.logical.lines.len());
+    let skip = usize::from(archive.logical.inherited_rows).min(total);
+    for id in skip..total {
+        if let Some(line) = player.get_line(id) {
+            if !line.truncated && !line.text.is_empty() && line.text.to_ascii_lowercase().contains(&needle) {
+                hits.push(SearchHit {
+                    source: "logical",
+                    beat_or_row: id as u64,
+                    line: line.text.clone(),
+                });
+            }
+        }
+    }
+    hits.extend(spatial_hits);
     Ok(hits)
 }

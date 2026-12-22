@@ -185,10 +185,18 @@ function thSearchWorker() {
     }
     function* pinotScreens() {
         if (!pinot) return;
+        const seen = new Set();
         const lines = pinot.arch.logical.lines;
         for (let i = 0; i < lines.length; i++) {
             const l = lines[i];
             if (l && !l.truncated && l.text) {
+                seen.add(l.text);
+                yield {text: l.text, at: 0, op: i, line: i, time: 0};
+            }
+        }
+        for (const [i, l] of pinot.lineOv) {
+            if (l && !l.truncated && l.text && !seen.has(l.text)) {
+                seen.add(l.text);
                 yield {text: l.text, at: 0, op: i, line: i, time: 0};
             }
         }
@@ -200,13 +208,21 @@ function thSearchWorker() {
                 if (!(blk.activeBm[bit >> 3] & (1 << (bit & 7)))) continue;
                 const r = blk.map.get(bit);
                 if (!r) continue;
-                pinot.applyRec(r);
+                const absBeat = base + bit, at = absBeat * beat;
+                pinot.applyRec(r, absBeat);
+                if (r.ops.some(o => o.op === 3 || o.op === 7 || o.op === 8)) {
+                    for (const [id, l] of pinot.lineOv) {
+                        if (l && !l.truncated && l.text && !seen.has(l.text)) {
+                            seen.add(l.text);
+                            yield {text: l.text, at, op: id, line: id, time: at};
+                        }
+                    }
+                }
                 const g = pinot.grid, rows = g.rows, cols = g.cols;
                 if (!rows || !cols) continue;
                 const p0 = g.layers[0][0], p1 = g.layers[0][1];
                 if (!p0) continue;
                 if (rows !== lastRows || cols !== lastCols) { before = []; lastRows = rows; lastCols = cols; }
-                const absBeat = base + bit, at = absBeat * beat;
                 for (let y = 0; y < rows; y++) {
                     const rowOff = y * cols;
                     let s = '';

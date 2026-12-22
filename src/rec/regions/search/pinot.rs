@@ -2,7 +2,10 @@
 //! width, so repeated pictures of a fixed footer need no text reflow.
 use super::{Hit, Scope, Sink, BEAT_NS};
 use crate::{
-    pinot::{archive::PinotArchive, player::PinotPlayer, search_pinot::dump_screen_text, Tick},
+    pinot::{
+        archive::PinotArchive, block::BeatOp, player::PinotPlayer, search_pinot::dump_screen_text,
+        Tick, BLOCK_BEATS,
+    },
     Error, Result,
 };
 
@@ -42,8 +45,22 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
             time,
             ..Default::default()
         };
+        let dirty_min = player
+            .archive
+            .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
+            .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
+            .into_iter()
+            .flat_map(|r| r.ops.iter())
+            .filter_map(|op| match op {
+                BeatOp::LogicalPatch { target_line_id, .. }
+                | BeatOp::LogicalSplice { target_line_id, .. } => Some(*target_line_id as usize),
+                BeatOp::LogicalReflow { op, .. } => Some(op.start_line as usize),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(usize::MAX);
         let head = player.logical_head as usize;
-        let from = prev_head.min(head).saturating_sub(1);
+        let from = prev_head.min(head).saturating_sub(1).min(dirty_min).min(head);
         for id in from..head {
             if id % 256 == 0 {
                 sink.checkpoint()?;
