@@ -135,7 +135,7 @@ function bootPlayer(resizeOwner) {
         window: Object.assign(makeEl('window'), { devicePixelRatio: 1 }),
         ResizeObserver: class { constructor(cb) { resizeObsCb = cb; } observe() {} },
         thLens: () => ({ scale: 1, set() {} }),
-        thJog: Object.assign(() => ({ setRate() {}, rate: () => 1, setDisabled() {}, drive() {} }), { clock: require('./jog.js').clock }),
+        thJog: Object.assign(() => ({ setRate() {}, rate: () => 1, setDisabled() {}, drive() {} }), { clock: require('./jog.js').clock, idle: require('./jog.js').idle }),
         thColors: () => () => '#fff',
         thFonts: 'monospace',
         thShapes: () => () => {},

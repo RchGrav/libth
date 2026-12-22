@@ -123,3 +123,66 @@ thJog.clock = function() {
         return position;
     };
 };
+
+// Activity comes from recorded updates. Only automatic playback uses this mapping.
+thJog.idle = function($) {
+    const stops = [1,2,4,8,16,32,64,128,240,0];
+    const slider = $('[data-idle]'), value = $('[data-idle-value]');
+    if (slider && value) {
+        slider.oninput = () => {
+            const n = stops[slider.value];
+            value.value = n === 0 ? 'Off' : n < 16 ? '1/' + 16/n + 's' : n / 16 + 's';
+            slider.setAttribute('aria-valuetext', value.value);
+        };
+        slider.oninput();
+    }
+    const beat = 62500000;
+    function upper(list, now, key) {
+        let lo = 0, hi = list.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (key(list[mid]) <= now) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+    function neighbors(rec, now) {
+        const blocks = rec.arch?.blocks;
+        const list = blocks || rec.starts;
+        const next = upper(list, now, b => blocks ? b.index * 240 * beat : b);
+        const times = i => {
+            if (i < 0 || i >= list.length) return [];
+            if (!blocks) return rec.activity(list[i]);
+            const b = blocks[i];
+            return b.activity ||= Array.from(b.map.keys(), k => (b.index * 240 + k) * beat);
+        };
+        const current = times(next - 1), n = upper(current, now, x => x);
+        return [current[n - 1] ?? times(next - 2).at(-1), current[n] ?? times(next)[0]];
+    }
+    return (rec, at, target, offset, from, to) => {
+        const limit = stops[slider?.value] * beat;
+        if (!limit || !rec || rec.isLive || (!rec.activity && !rec.arch) || at === target) return target;
+        const low = Math.round(from * 1e9), high = Math.round(to * 1e9);
+        const back = target < at, initial = Math.round((at - offset + from) * 1e9);
+        let pos = initial, left = Math.round(Math.abs(target - at) * 1e9);
+        while (left > 0 && (back ? pos > low : pos < high)) {
+            const [a, b] = neighbors(rec, pos - Number(back));
+            const start = Math.max(low, a ?? low), end = Math.min(high, b ?? high);
+            const kept = end - start > limit ? Math.min(end, Math.max(low, a == null ? low : a + beat)) : end;
+            const before = pos;
+            if (back) {
+                pos = Math.min(pos, kept);
+                const n = Math.min(left, pos - start);
+                pos -= n; left -= n;
+            } else {
+                const n = Math.min(left, Math.max(0, kept - pos));
+                pos += n; left -= n;
+                if (pos >= kept) pos = end;
+            }
+            if (pos === before) return target;
+        }
+        const skipped = Math.abs(pos - initial) + left - Math.round(Math.abs(target - at) * 1e9);
+        return back ? Math.max(0, target - skipped / 1e9) : Math.min(target + skipped / 1e9,
+            Math.max(target, offset + to - from));
+    };
+};

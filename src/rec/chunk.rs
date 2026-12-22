@@ -163,6 +163,7 @@ pub struct Chunk {
     glyphs: Glyphs,
     #[cfg(not(target_arch = "wasm32"))]
     scrolls: std::sync::OnceLock<ScrollIndex>,
+    activity: std::sync::OnceLock<Vec<u16>>,
 }
 
 impl Chunk {
@@ -234,6 +235,7 @@ impl Chunk {
                 glyphs,
                 #[cfg(not(target_arch = "wasm32"))]
                 scrolls: Default::default(),
+                activity: Default::default(),
             },
             lead.len(),
         ))
@@ -284,6 +286,7 @@ impl Chunk {
             glyphs,
             #[cfg(not(target_arch = "wasm32"))]
             scrolls: Default::default(),
+            activity: Default::default(),
         })
     }
 

@@ -18,12 +18,32 @@ impl Chunk {
     }
 
     pub(super) fn scan_timing(&self, mut width: impl FnMut(u64, u16)) -> Result<u32> {
+        self.scan(&mut width, |_| {})
+    }
+
+    /// Ordered change beats, collected only when IdleSkip is enabled.
+    pub(crate) fn activity(&self) -> Result<&[u16]> {
+        if self.activity.get().is_none() {
+            let mut beats = Vec::new();
+            self.scan(|_, _| {}, |b| beats.push(b))?;
+            let _ = self.activity.set(beats);
+        }
+        Ok(self.activity.get().expect("activity initialized"))
+    }
+
+    fn scan(&self, mut width: impl FnMut(u64, u16), mut active: impl FnMut(u16)) -> Result<u32> {
         let mut rd = Rd::new(&self.raw[..self.body_len]);
         rd.i = self.offsets[0] as usize;
         width(self.start_ns, Frame::skip(&mut rd)?);
         let mut beat = 0u32;
+        let mut last = None;
         while !rd.end() {
             let op = rd.byte()?;
+            if !matches!(op, OP_BEAT | OP_BEATS | OP_SLICE | OP_DEFINE | OP_XOR | OP_ONE)
+                && last != Some(beat) {
+                active(beat as u16);
+                last = Some(beat);
+            }
             match op {
                 0..=223 | OP_NEXT_ROW | OP_BELL | OP_ONE | OP_XOR => {}
                 OP_BEAT => beat = beat.checked_add(1).ok_or(Error::Corrupt)?,

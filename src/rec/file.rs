@@ -31,6 +31,7 @@ use super::file_refresh::{stat_all, try_refresh_incremental, FileStamp};
 use super::frame::Frame;
 use super::play::Note;
 use super::CHUNK_BEATS;
+mod idle;
 use crate::{Error, Result, BEAT_NS};
 
 pub(crate) const FILE_MAGIC: &[u8; 8] = b"THREC006";

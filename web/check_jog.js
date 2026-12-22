@@ -113,4 +113,25 @@ let at = 1;
 for (let i = 0; i < 128; i++) at = advance(at, 2, 1/128, i/1e6, (i+1)/1e6);
 assert.strictEqual(at, 1.000000001);
 assert.strictEqual(advance(at, 2, -1/128, 0, 128/1e6), 1);
+
+
+const threshold = {value: '0', setAttribute() {}}, idleValue = {};
+const applyIdle = thJog.idle(s => s === '[data-idle]' ? threshold : idleValue);
+const fixture = {starts: [0, 11520 * 62500000], activity: start => (start ? [11525] : [0,2,34,67,307,548]).map(b => b*62500000)};
+const pinot = {arch: {blocks: [[0,[0,2,34,67]], [1,[67]], [2,[68]], [48,[5]]].map(
+    ([index,beats]) => ({index, map: new Map(beats.map(b => [b, true]))}))}};
+for (const recording of [fixture, pinot]) {
+    for (const [from, to, limit, expected] of [[0,1,0,1],[0,1,1,2],[0,3,1,67],[2,3,32,3],
+        [34,35,32,67],[67,66,32,34],[67,68,240,68],[307,308,240,548],[548,549,240,11525],
+        [11525,11524,1,548],[11526,11519,1,0]]) {
+        threshold.value = String([1,2,4,8,16,32,64,128,240,0].indexOf(limit));
+        threshold.oninput();
+        assert.strictEqual(applyIdle(recording, from/16, to/16, 0, 0, 11526/16), expected/16);
+    }
+}
+for (const [i, label] of ['1/16s','1/8s','1/4s','1/2s','1s','2s','4s','8s','15s','Off'].entries()) {
+    threshold.value = String(i);
+    threshold.oninput();
+    assert.strictEqual(idleValue.value, label);
+}
 console.log('check_jog: PASS');

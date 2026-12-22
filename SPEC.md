@@ -464,3 +464,14 @@ A decimal sequence starts at zero per spool recording and increments once
 per published file, independently of early closure or idle intervals.
 This distinguishes file order from time. The suffix adds a hyphen and the
 decimal digits of the index to the filename. Archive and wire bytes are unchanged.
+
+### IdleSkip during automatic playback
+
+The slider offers 1/16, 1/8, 1/4, 1/2, 1, 2, 4, 8, 15 seconds and Off.
+Off preserves the original timing. Compare the distance between update beats.
+Skip all intervening empty beats when that distance strictly exceeds the
+threshold. Retain both active beats, including their sub-beat progression.
+The same rule applies in reverse. Direct seeks keep original timestamps.
+The native th_play_idle_target helper adjusts an automatic playback target
+without adding any wire or archive bytes. Its optional per-chunk index uses
+two bytes of element storage per active beat (up to 7,680 bytes per chunk).

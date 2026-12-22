@@ -35,13 +35,12 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     let duration = Math.max(0, segTo - segFrom), clipped = false;
     let loopPlayback = Boolean(head.loop);
     const autoplay = Boolean(head.autoplay), advanceClock = thJog.clock();
-
     let recording, source, liveSource = null, livePinot = null, liveSession = null, shown, elapsed = 0, playing = false;
     let rafId = 0, lastFrameTime = null, scrub = 0, lastFitCols = 0, textCols = 0, textRows = 0;
     let lastCursorBox = null, lastCursorShown = false;
     let padBounds = [0, 0, 1, 1], lastLayoutKey = '';
     let orchestrator = null;
-
+    const skipIdle = thJog.idle($);
     root._thCellAt = (clientX, clientY, targetF) => {
         const f = targetF || (source && source.f), box = f && frame.getBoundingClientRect();
         if (!box || !box.width || !box.height) return null;
@@ -342,7 +341,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
                 if (rate === 0) {
                     stop();
                 } else {
-                    elapsed = advanceClock(elapsed, duration, rate, dt ? previousTime : now, now);
+                    const target = advanceClock(elapsed, duration, rate, dt ? previousTime : now, now);
+                    elapsed = skipIdle(recording, elapsed, target, timeline.offset, segFrom, segTo);
                     if (recording?.seekBeat) recording.playRate = Math.abs(rate);
                     update(dt);
                     if (rate > 0 ? elapsed === duration : elapsed === 0) {

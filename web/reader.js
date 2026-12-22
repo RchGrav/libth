@@ -47,6 +47,30 @@ const thRecording = inflate => {
             return c;
         }
 
+        // Decode move boundaries once per cached chunk without playing the moves.
+        activity(index) {
+            const c = this.chunk(index);
+            if (c.activity) return c.activity;
+            const times = [];
+            for (let s = 0; s < c.offsets.length; s++) {
+                const rd = new Rd(c.raw, c.offsets[s], c.offsets[s + 1] ?? c.bodyLength);
+                let time = index + s * SLICE * BEAT_NS;
+                keyframe(rd, null, true);
+                while (rd.i < rd.end) {
+                    const op = rd.byte();
+                    if (op === 243) break;
+                    if (op === 224) time += BEAT_NS;
+                    else if (op === 225) time += rd.var() * BEAT_NS;
+                    else {
+                        if (op !== 237 && op !== 244 && op !== 249 && times[times.length - 1] !== time)
+                            times.push(time);
+                        skipOp(rd, op);
+                    }
+                }
+            }
+            return c.activity = times;
+        }
+
         // Terminal width at `seconds`, caching each chunk's keyframes and
         // resize moves on first read without seeking or altering state.
         width(seconds = 0) {

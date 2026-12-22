@@ -163,6 +163,10 @@ th_status th_play_select_run(th_reader *r, th_play *p, uint64_t run, uint64_t *s
 /* Pass the time from th_reader_beat_time. Set spread for both playback
  * and pause inside a beat. Clear it to select the complete beat at the end. */
 th_status th_play_seek(th_play *p, uint64_t time_ns, bool spread);
+/* Adjust an automatic playback step for IdleSkip. Threshold in beats, 0 off.
+ * Time arguments and result are recording nanoseconds. On error return target. */
+uint64_t th_play_idle_target(th_play *p, uint64_t at, uint64_t target,
+                             uint64_t low, uint64_t high, uint16_t threshold);
 th_status th_play_get_screen(const th_play *p, th_play_screen *out);
 /* The cell's text is borrowed: good until the next seek on `p`. */
 th_status th_play_get_cell(const th_play *p, uint16_t row, uint16_t col, th_rec_cell *out);
