@@ -13,6 +13,7 @@ use super::logical::LineRecord;
 use super::recorder::PinotRecorder;
 use super::vt_modes::{mode, VtModes};
 use super::vt_sgr::Pen;
+use super::vt_repaint::Repaint;
 use unicode_width::UnicodeWidthChar;
 use vte::Parser;
 
@@ -35,6 +36,7 @@ pub struct PinotVt {
     pub(super) pinned_bottom: bool,
     pub(super) max_touched_row: u16,
     pub(super) row_lines: Vec<Option<u64>>,
+    pub(super) repaint: Repaint,
     pub(super) prefix_dirty: bool,
     pub(super) prefix_edited: bool,
     pub(super) redraw_reach: Option<u16>,
@@ -75,6 +77,7 @@ impl PinotVt {
             pinned_bottom: false,
             max_touched_row: 0,
             row_lines: vec![None; rows as usize],
+            repaint: Repaint::Idle,
             prefix_dirty: false,
             prefix_edited: false,
             redraw_reach: None,
@@ -124,7 +127,9 @@ impl PinotVt {
         if !super::valid_terminal_size(rows, cols) {
             return;
         }
+        if (rows, cols) == (self.primary.rows, self.primary.cols) { return; }
         self.resolve_before_barrier(rec);
+        self.repaint = Repaint::Idle;
         if self.resize_inline(rec, rows, cols) { return; }
         self.row_lines = vec![None; rows as usize];
         self.prefix_dirty = false;
@@ -164,6 +169,7 @@ impl PinotVt {
             };
             return;
         }
+        self.end_repaint(rec);
         if let Some((top, h_sp)) = self.band() {
             self.publish_prefix(rec, top);
             let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
@@ -303,6 +309,7 @@ impl Performer<'_> {
     }
 
     pub(super) fn put_char(&mut self, ch: char) {
+        self.vt.repaint.printed();
         let w = ch.width().unwrap_or(0);
         if w == 0 || self.cols() == 0 || self.rows() == 0 {
             return;

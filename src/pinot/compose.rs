@@ -254,7 +254,7 @@ pub fn compose_viewport(
     }
 }
 
-pub(super) fn render_wrapped_row(out: &mut Screen, row: u16, wr: &WrappedRow<'_>, glyphs: &mut GlyphTable) {
+fn render_wrapped_row(out: &mut Screen, row: u16, wr: &WrappedRow<'_>, glyphs: &mut GlyphTable) {
     let w = out.cols;
     let mut col = 0u16;
     for (rel, ch) in wr.text.char_indices() {
@@ -425,33 +425,20 @@ pub fn rows_to_line_record(
     rec
 }
 
-/// Zero-heap 64-bit FNV-1a row-hash shift check returning `Some(k_up)` if rows
-/// `0 .. bot` shifted upward by `k_up` (`1..=bot/2`).
+/// Find the nearest three consecutive rows matching the previous console
+/// tail. Verify the cells after hashing, including the wrap boundary.
 pub fn detect_fnv_shift(prev: &Screen, curr: &Screen, bot: u16) -> Option<u16> {
-    let h = usize::from(bot.min(prev.rows.saturating_sub(1)).min(curr.rows.saturating_sub(1))) + 1;
-    if h < 2 {
-        return None;
-    }
-    let max_k = (h / 2).max(1);
-    for k in 1..=max_k {
-        let mut matched = 0usize;
-        let mut moved = false;
-        let mut non_blank = 0usize;
-        for r in 0..(h - k) {
-            let src_r = (r + k) as u16;
-            if prev.row_is_blank(src_r) {
-                continue;
-            }
-            non_blank += 1;
-            let src = prev.row_hash64(src_r);
-            if src == curr.row_hash64(r as u16) {
-                // Repeated stationary lines match a shifted copy too.
-                moved = moved || src != prev.row_hash64(r as u16);
-                matched += 1;
-            }
-        }
-        if moved && matched * 4 >= non_blank * 3 {
-            return Some(k as u16);
+    if prev.cols != curr.cols || bot < 3 || bot >= prev.rows || bot >= curr.rows { return None; }
+    let hashes = [prev.row_hash64(bot), prev.row_hash64(bot - 1), prev.row_hash64(bot - 2)];
+    for shift in 0..=bot - 2 {
+        if (0..3).all(|i| {
+            let old = bot - i;
+            let new = old - shift;
+            hashes[i as usize] == curr.row_hash64(new)
+                && prev.wraps[old as usize] == curr.wraps[new as usize]
+                && (0..prev.cols).all(|c| prev.get_cell(old, c) == curr.get_cell(new, c))
+        }) {
+            return (shift != 0).then_some(shift);
         }
     }
     None

@@ -85,6 +85,7 @@ impl PinotVt {
     pub(super) fn on_sync_mode(&mut self, rec: &mut PinotRecorder, on: bool) {
         if !self.sync_held() || !on { self.redraw_reach = None; }
         if on {
+            if self.max_touched_row == 0 { self.repaint.follow(); }
             if self.clear_held {
                 if self.clear_drawn {
                     self.release_clear_hold(rec);

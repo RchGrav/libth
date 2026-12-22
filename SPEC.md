@@ -359,8 +359,8 @@ current row. Return movements within that update keep the earlier reach.
 The VT emulator uses row coordinates to copy the affected cells. No absolute
 top position is stored for an inline widget. Publish the preceding text
 on that update, joining soft wraps, even before physical screen eviction.
-A terminal resize rebuilds the visible suffix from existing text and copies
-the widget separately. Explicit scroll margins retain their pinned behavior.
+An inline resize retains overlapping live cells. The program supplies
+replacement text through its terminal output. Explicit scroll margins retain their pinned behavior.
 
 Hybrid playback fixes the column count at the recorded width. It uses the
 available viewing height. Alternate-screen playback fixes both dimensions.
@@ -377,3 +377,28 @@ was empty. They now use 1, 2, 1, 14 and 1 rows. Both transcript lines are
 in history at the second picture. The archive increased from 418 to 448
 bytes with the additional logical records and reversible geometry changes.
 No wire format, file version or C interface change.
+
+
+### Amendment — Inline terminal redraw after a resize
+
+The application receives both terminal dimensions and can rebuild the
+primary terminal history. Playback uses the new width for wrapping.
+Recorded history never populates live terminal cells. The first console
+row for comparison is immediately above the active spatial rows, even
+when unused screen space remains below the prompt.
+
+After an inline resize followed by ED2 and ED3, process the redraw in the
+emulator and preserve the previous unwrapped transcript. For comparison,
+wrap the recorded tail at the new width. Search upward from the widget for
+the nearest three consecutive matching rows. Verify text after FNV-1a.
+Join soft wraps below that match and append the new output once. Without
+a three-row match, preserve the existing transcript during the repaint.
+This can miss concurrent new output if the overlap is too short. Ordinary
+ED3 still clears history. No archive layout or wire change.
+
+A 100-line fixture resized from 20 to 12 columns retained 100 lines through
+a screen repaint and a full replay, then 101 after new output. Repeating
+the same replay produced no additional beat. With three synthetic prior
+lines and a four-row widget, five captured redraw passes at 252 and 77
+columns produced zero appended lines. This checks suppression without a
+matching tail. The fixture separately exercises successful matching.

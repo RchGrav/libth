@@ -3,6 +3,7 @@
 use super::compose::{detect_fnv_shift, rows_to_line_record};
 use super::recorder::PinotRecorder;
 use super::vt::{Performer, PinotVt};
+use super::vt_repaint::{Repaint, REPAINTED};
 
 impl PinotVt {
     // Only the VT emulator uses screen coordinates. Inline capture stores
@@ -15,10 +16,9 @@ impl PinotVt {
         Some((used - height, height))
     }
 
-    // Rebuild the emulator's visible suffix from the existing unwrapped
-    // lines. A resize does not append, edit or discard any scrollback.
+    // Keep only cells already in the terminal. The application fills new
+    // space through PTY output. Recorded lines never feed the emulator.
     pub(super) fn resize_inline(&mut self, rec: &mut PinotRecorder, rows: u16, cols: u16) -> bool {
-        use super::compose::{render_wrapped_row, wrap_line};
         use super::layers::Screen;
         if self.active != 0 || self.pinned_bottom { return false; }
         let Some((start, height)) = self.band() else { return false };
@@ -26,30 +26,19 @@ impl PinotVt {
         self.publish_prefix(rec, start);
         let mut screen = Screen::new(rows, cols);
         let mut ids = vec![None; usize::from(rows)];
-        let take = usize::from(rows.saturating_sub(height));
-        let mut suffix = vec![];
-        for (id, line) in rec.logical.lines.iter().enumerate().rev() {
-            if suffix.len() == take { break; }
-            if line.truncated { continue; }
-            suffix.extend(wrap_line(id as u64, line, cols, None).into_iter().rev().take(take - suffix.len()));
-        }
-        let base = suffix.len() as u16;
-        for (index, row) in suffix.iter().rev().enumerate() {
-            render_wrapped_row(&mut screen, index as u16, row, &mut rec.glyphs);
-            ids[index] = Some(row.line_id);
-            if index > 0 { screen.wraps[index - 1] = ids[index] == ids[index - 1]; }
-        }
-        let keep = height.min(rows);
-        let from = start + height - keep;
+        let used = start + height;
+        let from = used.saturating_sub(rows);
+        let keep = used - from;
         for r in 0..keep {
             for c in 0..cols.min(self.primary.cols) {
-                screen.set_cell(base + r, c, self.primary.get_cell(from + r, c));
+                screen.set_cell(r, c, self.primary.get_cell(from + r, c));
             }
-            screen.wraps[(base + r) as usize] = self.primary.wraps[(from + r) as usize];
+            screen.wraps[r as usize] = self.primary.wraps[(from + r) as usize];
+            ids[r as usize] = self.row_lines[(from + r) as usize];
         }
-        self.cursor_row = base + self.cursor_row.saturating_sub(from).min(keep - 1);
+        self.cursor_row = self.cursor_row.saturating_sub(from).min(keep - 1);
         self.cursor_col = self.cursor_col.min(cols - 1);
-        self.max_touched_row = base + keep - 1;
+        self.max_touched_row = keep - 1;
         self.wrap_next &= self.primary.cols == cols;
         self.row_lines = ids;
         self.primary = screen;
@@ -58,6 +47,7 @@ impl PinotVt {
         self.scroll_top = 0;
         self.scroll_bot = rows - 1;
         self.flush_spatial_sync(rec);
+        self.repaint = Repaint::Resized(height);
         true
     }
 
@@ -67,26 +57,27 @@ impl PinotVt {
         self.prefix_dirty = false;
         let edited = std::mem::take(&mut self.prefix_edited);
         let stop = usize::from(top);
-        if let Some(id) = self.row_lines[stop..].iter().flatten().next().copied() {
+        if let Some(id) = self.row_lines[stop..].iter().flatten().copied().find(|id| *id != REPAINTED) {
             rec.logical_truncate(id);
             for slot in &mut self.row_lines {
-                if slot.is_some_and(|n| n >= id) { *slot = None; }
+                if slot.is_some_and(|n| n != REPAINTED && n >= id) { *slot = None; }
             }
         }
         if stop == 0 { return; }
+        let mut start = 0;
         if edited && !self.pinned_bottom && self.row_lines[..stop].iter().all(Option::is_some) {
             if let Some(k) = detect_fnv_shift(&self.prev_primary_snap, &self.primary, top - 1) {
                 self.row_lines.copy_within(usize::from(k)..stop, 0);
-                self.row_lines[stop - usize::from(k)..stop].fill(None);
+                start = stop - usize::from(k);
+                self.row_lines[start..stop].fill(None);
             }
         }
-        let mut start = 0;
         while start < stop {
             let mut end = start;
             while end + 1 < stop && self.primary.wraps[end] { end += 1; }
             // A previously published row can start mid-line after scrolling.
             // Never replace its complete text with just the part still visible.
-            if !edited && self.row_lines[start].is_some() && self.row_lines[start] == self.row_lines[end] {
+            if self.row_lines[start] == Some(REPAINTED) || !edited && self.row_lines[start].is_some() && self.row_lines[start] == self.row_lines[end] {
                 start = end + 1;
                 continue;
             }
@@ -116,6 +107,8 @@ impl Performer<'_> {
     // signal that the rows painted above it have become transcript.
     pub(super) fn address_above_tail(&mut self) {
         if self.vt.active != 0 || self.vt.pinned_bottom { return; }
+        if self.vt.cursor_row == 0 && self.vt.sync_held() { self.vt.repaint.follow(); }
+        if self.vt.repaint.drawing() { return; }
         let reach = self.vt.max_touched_row.saturating_sub(self.vt.cursor_row) + 1;
         self.vt.redraw_reach = self.vt.redraw_reach.max(Some(reach));
         self.enter_inline_spatial(self.vt.redraw_reach.unwrap_or(reach));
@@ -140,11 +133,16 @@ impl Performer<'_> {
     }
 
     pub(super) fn shift_history(&mut self, top: u16, bot: u16, k: i32) {
-        if self.vt.active != 0 { return; }
+        if self.vt.active != 0 || self.vt.repaint.drawing() { return; }
         let count = (k.unsigned_abs() as u16).min(bot - top + 1);
         if let Some((split, _)) = self.vt.band() {
             if k > 0 && top == 0 {
-                self.vt.publish_prefix(self.rec, split);
+                // Only a previously unpublished row leaving the emulator
+                // needs immediate graduation. The rest may still be part
+                // of the widget when the next relative jump arrives.
+                if self.vt.row_lines[..count.min(split) as usize].iter().any(Option::is_none) {
+                    self.vt.publish_prefix(self.rec, split);
+                }
                 let mut r = split;
                 while r < count {
                     let mut end = r;

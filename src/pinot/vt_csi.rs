@@ -184,6 +184,7 @@ impl Perform for Performer<'_> {
                 let m = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
                 let (r, c, rows, cols) = (self.vt.cursor_row, self.vt.cursor_col, self.rows(), self.cols());
                 let replaces_all = m == 2 || (m == 0 && r == 0 && c == 0) || (m == 1 && r + 1 >= rows && c + 1 >= cols);
+                if m == 2 && self.vt.active == 0 { self.vt.repaint.clear(); }
                 if replaces_all {
                     self.vt.begin_clear_hold(self.rec);
                     self.enter_spatial_preserving_logical();
@@ -199,7 +200,7 @@ impl Perform for Performer<'_> {
                     1 => { for rr in 0..r { self.erase_row_range(rr, 0, cols); } self.erase_row_range(r, 0, c.saturating_add(1)); }
                     2 => { for rr in 0..rows { self.erase_row_range(rr, 0, cols); } }
                     3 => {
-                        self.rec.logical_truncate(0);
+                        if !self.vt.repaint.erase_history() { self.rec.logical_truncate(0); }
                         self.vt.row_lines.fill(None);
                         self.vt.tail_line_id = None;
                         self.vt.tail_byte_col = 0;
