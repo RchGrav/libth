@@ -7,6 +7,7 @@ use super::{
     scroll_index::ScrollRef,
 };
 use crate::{state::State, Error, Result};
+use std::collections::BTreeMap;
 
 mod layout;
 mod marker;
@@ -22,8 +23,14 @@ struct Row {
     time: u64,
     op: u32,
     y: u16,
+    cols: u16,
     wrapped: bool,
     end: Option<u16>,
+}
+
+fn frame_blank(f: &Frame) -> bool {
+    let s = &f.screens[usize::from(f.active)];
+    s.layers[0].iter().all(|v| v == 0) && s.layers[2].iter().all(|v| v == 0)
 }
 
 impl Row {
@@ -83,8 +90,11 @@ struct Anchor {
 #[derive(Default)]
 pub struct History {
     rows: Vec<Row>,
+    chunk_events: BTreeMap<u64, Vec<ScrollRef>>,
+    built_from_chunk: Option<u64>,
+    built_to_chunk: Option<u64>,
+    built_cut: Option<Cut>,
     events: Vec<ScrollRef>,
-    loaded: usize,
     count: Option<usize>,
     anchor: Option<Anchor>,
     terminal: bool,
@@ -94,15 +104,40 @@ pub struct History {
     layout: layout::Layout,
     layout_key: Option<(Cut, u32, u32)>,
     projected: Option<(usize, usize)>,
+    projected_windowed: Option<(u32, u32)>,
 }
 
 impl History {
     pub fn refresh(&mut self) {
-        self.loaded = 0;
+        self.chunk_events.clear();
+        self.built_from_chunk = None;
+        self.built_to_chunk = None;
+        self.built_cut = None;
         self.events.clear();
         self.count = None;
         self.layout_key = None;
         self.layout = Default::default();
+        self.projected_windowed = None;
+    }
+
+    pub(crate) fn refresh_tail(&mut self, stale_from: Option<u64>) {
+        let Some(lim) = stale_from else {
+            self.refresh();
+            return;
+        };
+        self.chunk_events.retain(|&s, _| s < lim);
+        if self.built_to_chunk.is_some_and(|s| s >= lim) {
+            self.built_from_chunk = None;
+            self.built_to_chunk = None;
+            self.events.clear();
+        }
+        if self.built_cut.is_some_and(|c| c.0 >= lim) {
+            self.built_cut = None;
+            self.count = None;
+            self.layout_key = None;
+            self.layout = Default::default();
+            self.projected_windowed = None;
+        }
     }
 
     pub fn select(&mut self, rec: &mut Recording, ph: &Playhead) -> Result<()> {
@@ -111,24 +146,66 @@ impl History {
         self.terminal = metadata(f).0;
         if !self.terminal {
             self.projected = None;
+            self.projected_windowed = None;
             self.rows.clear();
+            self.built_cut = None;
             self.count = None;
             self.layout_key = None;
             self.layout = Default::default();
             return Ok(());
         }
         let starts = rec.starts();
-        for &start in starts.iter().skip(self.loaded).take_while(|&&s| s <= cut.0) {
-            rec.prepare_chunk(start)?;
-            self.events
-                .extend_from_slice(rec.chunk(start).ok_or(Error::Corrupt)?.scrolls());
-            self.loaded += 1;
+        let cut_len = starts.partition_point(|&s| s <= cut.0);
+        if cut_len == 0 {
+            return Ok(());
+        }
+        let target_starts = &starts[..cut_len];
+        let mut from_idx = 0usize;
+        for i in (0..cut_len).rev() {
+            let s = target_starts[i];
+            if let std::collections::btree_map::Entry::Vacant(e) = self.chunk_events.entry(s) {
+                rec.prepare_chunk(s)?;
+                let refs = rec.chunk(s).ok_or(Error::Corrupt)?.scrolls().to_vec();
+                e.insert(refs);
+            }
+            if self.chunk_events[&s]
+                .iter()
+                .any(|e| e.screen == 0 && e.k == 0 && e.bottom == u16::MAX && visible(e, cut))
+            {
+                from_idx = i;
+                break;
+            }
+        }
+        let from_ns = target_starts[from_idx];
+        let last_ns = target_starts[cut_len - 1];
+        if self.built_from_chunk != Some(from_ns)
+            || self.built_to_chunk.is_some_and(|t| t > last_ns)
+        {
+            self.events.clear();
+            for &s in &target_starts[from_idx..] {
+                if let Some(refs) = self.chunk_events.get(&s) {
+                    self.events.extend_from_slice(refs);
+                }
+            }
+            self.built_from_chunk = Some(from_ns);
+            self.built_to_chunk = Some(last_ns);
+            self.count = None;
+        } else if let Some(prev_to) = self.built_to_chunk {
+            if prev_to < last_ns {
+                for &s in target_starts[from_idx..].iter().filter(|&&s| s > prev_to) {
+                    if let Some(refs) = self.chunk_events.get(&s) {
+                        self.events.extend_from_slice(refs);
+                    }
+                }
+                self.built_to_chunk = Some(last_ns);
+            }
         }
         if rec.shown() != Some(cut.0) {
             rec.prepare_chunk(cut.0)?;
         }
         let count = self.events.partition_point(|e| visible(e, cut));
         if self.count == Some(count) {
+            self.built_cut = Some(cut);
             return Ok(());
         }
         let events = &self.events[..count];
@@ -151,26 +228,36 @@ impl History {
         }
         self.layout_key = None;
         self.layout = Default::default();
+        self.projected_windowed = None;
         for e in &events[first..] {
             if e.k == 0 && e.bottom == 65534 && e.screen == 0 {
-                self.resized = true;
                 let start = *self.prefix.get_or_insert(self.rows.len());
+                let new_rows = u32::from(e.top);
+                let new_cols = e.wrap_bits as u32;
                 let mut prior = Playhead::default();
                 let f = prior.seek_move(rec, e.time_ns, e.move_index as usize)?;
                 if metadata(f).0 {
+                    if new_cols == u32::from(f.cols) && new_rows >= u32::from(f.rows) {
+                        continue;
+                    }
+                    if self.rows[start..].is_empty() && f.cursor == (0, 0) && frame_blank(f) {
+                        continue;
+                    }
+                    self.resized = true;
                     let mut layout = layout::Layout::default();
                     layout.build(
                         &self.rows[start..],
                         rec,
                         &prior,
-                        u32::from(e.top),
-                        e.wrap_bits as u32,
+                        new_rows,
+                        new_cols,
                         true,
                     )?;
                     let clipped = layout.clipped(&self.rows[start..], e);
                     self.rows.truncate(start);
                     self.rows.extend_from_slice(&clipped);
                 }
+                continue;
             }
             // Only rows leaving the top edge join terminal history. A change
             // within the grid is visible in playback but creates no history.
@@ -189,6 +276,7 @@ impl History {
                     time: e.time_ns,
                     op: e.move_index,
                     y,
+                    cols: e.cols,
                     end: None,
                     wrapped: y < 64 && e.wrap_bits & (1 << y) != 0,
                 });
@@ -198,6 +286,7 @@ impl History {
             rec.prepare_chunk(cut.0)?;
         }
         self.count = Some(count);
+        self.built_cut = Some(cut);
         Ok(())
     }
 
@@ -229,6 +318,11 @@ impl History {
         delta: i32,
     ) -> Result<bool> {
         self.select(rec, ph)?;
+        if let Some((rows, cols)) = self.projected_windowed.take() {
+            let max = self.size(rec, ph, rows, cols)? as usize;
+            let up = self.projected.map_or(0, |(_, u)| u).min(max);
+            self.projected = Some((max, up));
+        }
         if let Some((limit, up)) = self.projected.as_mut() {
             let prev = *up;
             *up = up.saturating_add_signed(delta as isize).min(*limit);
@@ -316,6 +410,7 @@ impl History {
 
     pub(crate) fn reset_view(&mut self) {
         self.projected = None;
+        self.projected_windowed = None;
     }
 
     pub(crate) fn project(
@@ -327,6 +422,22 @@ impl History {
         out: &mut State,
     ) -> Result<()> {
         self.select(rec, ph)?;
+        if self.projected.is_none_or(|(_, up)| up == 0) && !self.active() {
+            let f = ph.frame().ok_or(Error::NotFound)?;
+            let same_cols = cols == u32::from(f.cols)
+                && self.rows.iter().all(|r| u32::from(r.cols) == cols && r.end.is_none());
+            let window = (rows as usize).saturating_mul(8).max(256);
+            if !same_cols && self.rows.len() > window {
+                let tail_start = self.rows.len() - window;
+                let mut view = layout::Layout::default();
+                view.build(&self.rows[tail_start..], rec, ph, rows, cols, self.resized)?;
+                self.projected = Some((view.limit, 0));
+                self.projected_windowed = Some((rows, cols));
+                self.anchor = None;
+                return view.render(&self.rows[tail_start..], rec, ph, 0, out);
+            }
+        }
+        self.projected_windowed = None;
         let max = self.size(rec, ph, rows, cols)? as usize;
         let up = match self.projected {
             Some((_, 0)) => 0,

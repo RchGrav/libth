@@ -70,7 +70,10 @@ impl Layout {
         self.history_rows = rows.len();
         let f = live.frame().ok_or(Error::NotFound)?;
         self.reflow = metadata(f).0;
-        self.direct = !self.reflow || (!resized && width == u32::from(f.cols));
+        let _ = resized;
+        let same_cols = width == u32::from(f.cols)
+            && rows.iter().all(|r| u32::from(r.cols) == width && r.end.is_none());
+        self.direct = !self.reflow || same_cols;
         self.cursor = (
             rows.len() + usize::from(f.cursor.0),
             f.cursor.1.min(f.cols - 1),
@@ -107,6 +110,23 @@ impl Layout {
         let mut end = 0;
         let w = width as u16;
         for src in 0..rows.len() + usize::from(f.rows) {
+            if let Some(&r) = rows.get(src) {
+                if !r.wrapped && r.end.is_none() && col == 0 && u32::from(r.cols) <= width {
+                    self.parts.push(Part {
+                        src,
+                        start: 0,
+                        len: r.cols,
+                        row,
+                        col: 0,
+                        continues: false,
+                        wrapped: false,
+                    });
+                    end = row + 1;
+                    row += 1;
+                    col = 0;
+                    continue;
+                }
+            }
             let (s, y, wrap) = source(rows, src, &mut reader, rec, live)?;
             if y >= s.rows {
                 return Err(Error::Corrupt);
@@ -193,6 +213,7 @@ impl Layout {
                 time: e.time_ns,
                 op: e.move_index,
                 y: (first.src - source.len()) as u16,
+                cols: e.cols,
                 wrapped: last.wrapped,
                 end: None,
             });

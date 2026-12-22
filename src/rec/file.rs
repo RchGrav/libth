@@ -14,15 +14,20 @@
 //! list a reader finds the same by reading each chunk's lead-in.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::fs::{self, File};
+use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::SystemTime;
 
 use super::chunk::{Chunk, LeadIn, LEAD_IN, MAX_RAW};
+pub(crate) use super::file_refresh::RefreshState;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use super::file_refresh::beside;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use super::file_refresh::sidecar;
+#[cfg(not(target_arch = "wasm32"))]
+use super::file_refresh::{stat_all, try_refresh_incremental, FileStamp};
 use super::frame::Frame;
 use super::play::Note;
 use super::CHUNK_BEATS;
@@ -77,19 +82,25 @@ impl Calls {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn sidecar(path: &Path) -> Result<Option<Vec<u8>>> {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Error::Io),
-    };
-    let mut data = Vec::new();
-    let limit = MAX_RAW + LEAD_IN;
-    if io(file.metadata())?.len() > limit as u64 { return Err(Error::BudgetExceeded); }
-    io(file.take(limit as u64 + 1).read_to_end(&mut data))?;
-    if data.len() > limit { return Err(Error::BudgetExceeded); }
-    Ok(Some(data))
+pub(crate) fn load_with_seed(src: &mut Src, e: &Entry, seed: &mut Option<Vec<u8>>) -> Result<Chunk> {
+    let mut lead = [0u8; LEAD_IN];
+    src.read_at(e.offset, &mut lead)?;
+    let l = LeadIn::parse(&lead)?;
+    if src.len()?.saturating_sub(e.offset) < l.len() as u64 { return Err(Error::Corrupt); }
+    let mut rec = vec![0u8; l.len()];
+    src.read_at(e.offset, &mut rec)?;
+    if l.codec == super::seed::SEEDED {
+        if seed.is_none() {
+            *seed = Some(super::seed::first(src)?);
+        }
+        rec = super::seed::expand(&rec, seed.as_deref().expect("seed loaded"))?;
+    }
+    Ok(Chunk::parse(&rec)?.0)
+}
+
+pub(crate) fn load(src: &mut Src, e: &Entry) -> Result<Chunk> {
+    let mut seed = None;
+    load_with_seed(src, e, &mut seed)
 }
 
 /// Where a recording's bytes are: a file, calls, or memory.
@@ -129,49 +140,6 @@ impl Src {
             }
         }
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    exists: bool,
-    len: u64,
-    mtime: Option<SystemTime>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl FileStamp {
-    fn of(path: &Path) -> FileStamp {
-        match fs::metadata(path) {
-            Ok(m) => FileStamp { exists: true, len: m.len(), mtime: m.modified().ok() },
-            Err(_) => FileStamp { exists: false, len: 0, mtime: None },
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn stat_all(path: &Path) -> [FileStamp; 3] {
-    [FileStamp::of(path), FileStamp::of(&beside(path, ".closing")), FileStamp::of(&beside(path, ".tail"))]
-}
-
-pub(crate) fn load(src: &mut Src, e: &Entry) -> Result<Chunk> {
-    let mut lead = [0u8; LEAD_IN];
-    src.read_at(e.offset, &mut lead)?;
-    let l = LeadIn::parse(&lead)?;
-    if src.len()?.saturating_sub(e.offset) < l.len() as u64 { return Err(Error::Corrupt); }
-    let mut rec = vec![0u8; l.len()];
-    src.read_at(e.offset, &mut rec)?;
-    if l.codec == super::seed::SEEDED {
-        rec = super::seed::expand(&rec, &super::seed::first(src)?)?;
-    }
-    Ok(Chunk::parse(&rec)?.0)
 }
 
 /// Reads a tail file's bytes. `find`: the chunk it leans on, by its time.
@@ -228,6 +196,8 @@ pub struct Recording {
     live: Vec<Chunk>,
     /// The chunks read last: the one played, and the one it leans on.
     cache: Vec<Chunk>,
+    /// Cached 32 KiB Zstd seed dictionary from chunk 0 for codec 2 (`SEEDED`).
+    seed: Option<Vec<u8>>,
     /// The chunk of the last seek: its code page gives the screen its text.
     shown: Option<u64>,
     /// The file's name, to read it again when it has grown.
@@ -271,25 +241,49 @@ impl Recording {
     }
 
     /// Reads the file again if `NAME`, `NAME.closing`, or `NAME.tail` changed.
-    /// Returns `true` when reloaded, `false` when unchanged (keeping `cache`).
+    /// Returns a `RefreshState` distinguishing unchanged, tail/append-only, and full reload.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn refresh_changed(&mut self) -> Result<bool> {
+    pub(crate) fn refresh_state(&mut self) -> Result<RefreshState> {
         if let Some(path) = self.path.clone() {
-            if self.stamps == Some(stat_all(&path)) {
-                return Ok(false);
+            let new_stamps = stat_all(&path);
+            if self.stamps == Some(new_stamps) {
+                return Ok(RefreshState::Unchanged);
+            }
+            if let Some(old_stamps) = self.stamps {
+                if let Some(sealed_chunks) = try_refresh_incremental(
+                    &path,
+                    old_stamps,
+                    new_stamps,
+                    self.end_ns,
+                    &mut self.src,
+                    &mut self.entries,
+                    &mut self.kept,
+                    &mut self.live,
+                    &mut self.cache,
+                )? {
+                    self.stamps = Some(new_stamps);
+                    return Ok(RefreshState::TailOnly { sealed_chunks });
+                }
             }
             let window = self.window;
             *self = Recording::open(&path)?;
             self.window = window;
-            return Ok(true);
+            return Ok(RefreshState::Reloaded);
         }
         if let Some(calls) = self.calls {
             let window = self.window;
             *self = Recording::from_calls(calls)?;
             self.window = window;
-            return Ok(true);
+            return Ok(RefreshState::Reloaded);
         }
-        Ok(false)
+        Ok(RefreshState::Unchanged)
+    }
+
+    /// Reads the file again if `NAME`, `NAME.closing`, or `NAME.tail` changed.
+    /// Returns `true` when reloaded, `false` when unchanged (keeping `cache`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn refresh_changed(&mut self) -> Result<bool> {
+        Ok(!matches!(self.refresh_state()?, RefreshState::Unchanged))
     }
 
     /// Reads the file again when it has grown.
@@ -315,6 +309,7 @@ impl Recording {
             entries,
             live,
             cache: Vec::new(),
+            seed: None,
             shown: None,
             #[cfg(not(target_arch = "wasm32"))]
             path: None,
@@ -398,7 +393,10 @@ impl Recording {
         let mut record = vec![0u8; l.len()];
         self.src.read_at(e.offset, &mut record)?;
         if l.codec == super::seed::SEEDED {
-            return super::seed::expand(&record, &super::seed::first(&mut self.src)?);
+            if self.seed.is_none() {
+                self.seed = Some(super::seed::first(&mut self.src)?);
+            }
+            return super::seed::expand(&record, self.seed.as_deref().expect("seed loaded"));
         }
         Ok(record)
     }
@@ -424,8 +422,8 @@ impl Recording {
             return Ok(());
         }
         let e = *self.entries.iter().find(|e| e.start_ns == start_ns).ok_or(Error::NotFound)?;
-        let c = load(&mut self.src, &e)?;
-        if self.cache.len() >= 4 {
+        let c = load_with_seed(&mut self.src, &e, &mut self.seed)?;
+        if self.cache.len() >= 32 {
             self.cache.remove(0);
         }
         self.cache.push(c);

@@ -29,9 +29,9 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32],
         rd.i = off as usize;
         let init_flags = body.get(off as usize).copied().unwrap_or(0);
         let mut screen = (init_flags >> 1) & 1;
-        if Frame::skip(&mut rd).is_err() {
+        let Ok(mut cur_cols) = Frame::skip(&mut rd) else {
             break;
-        }
+        };
         let slice_ns = start_ns + slice as u64 * u64::from(SLICE_BEATS) * BEAT_NS;
         let mut beat = 0u32;
         let mut move_idx = 0u32;
@@ -75,6 +75,7 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32],
                         screen,
                         top,
                         bottom,
+                        cols: cur_cols,
                         k,
                         explicit: true,
                         wrap_bits: if op == OP_SCROLL_ROWS { let Ok(bits) = rd.var() else { break }; bits } else { 0 },
@@ -93,6 +94,7 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32],
                         screen,
                         top: 0,
                         bottom: 0,
+                        cols: cur_cols,
                         k: 0,
                         explicit: true,
                         wrap_bits: 0,
@@ -127,7 +129,7 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32],
                             time_ns: slice_ns.saturating_add(u64::from(beat) * BEAT_NS),
                             move_index: if inside { (1 << 31) | pos as u32 } else { move_idx },
                             screen, top: u16::from_le_bytes([*lo, *hi]), bottom: u16::MAX,
-                            k: 0, explicit: false, wrap_bits: 0,
+                            cols: cur_cols, k: 0, explicit: false, wrap_bits: 0,
                         });
                     }
                     if !inside {
@@ -140,8 +142,9 @@ pub(crate) fn scan_chunk_scrolls(start_ns: u64, body: &[u8], offsets: &[u32],
                         emit(ScrollRef {
                             time_ns: slice_ns.saturating_add(u64::from(beat) * BEAT_NS),
                             move_index: (1 << 31) | pos as u32,
-                            screen, top: row as u16, bottom: 65534, k: 0, explicit: true, wrap_bits: cols,
+                            screen, top: row as u16, bottom: 65534, cols: cur_cols, k: 0, explicit: true, wrap_bits: cols,
                         });
+                        cur_cols = cols as u16;
                     }
                     if !inside {
                         move_idx = move_idx.saturating_add(1);
@@ -179,6 +182,11 @@ pub struct SpatialScrollback {
 
 impl SpatialScrollback {
     pub fn reset(&mut self) { self.history.refresh(); }
+
+    pub fn refresh_tail(&mut self, sealed_chunks: usize, stale_from: Option<u64>) {
+        let _ = sealed_chunks;
+        self.history.refresh_tail(stale_from);
+    }
 
     pub fn select(&mut self, position: Option<u64>) { self.position = position; }
 

@@ -14,6 +14,8 @@ pub struct ScrollRef {
     pub top: u16,
     /// Bottom row of the scrolling region (inclusive).
     pub bottom: u16,
+    /// Terminal width in columns when this operation ran (pre-resize for resize markers).
+    pub cols: u16,
     /// Displacement in rows (`k > 0` scrolls up, `k < 0` scrolls down).
     pub k: i32,
     /// True for a terminal operation. False for a launch marker.

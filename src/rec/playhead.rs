@@ -57,6 +57,12 @@ impl Playhead {
         self.state.as_ref().map(|s| &s.frame)
     }
 
+    /// Start timestamp of the chunk currently held by this playhead, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn chunk_start(&self) -> Option<u64> {
+        self.state.as_ref().map(|s| s.chunk_start)
+    }
+
     /// Exclusive read position of the displayed frame. A partial repeat
     /// cannot contain a scroll. An atomic change advances in one step.
     #[cfg(not(target_arch = "wasm32"))]

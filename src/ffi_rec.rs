@@ -337,11 +337,39 @@ pub unsafe extern "C" fn th_play_seek(p: *mut th_play, time_ns: u64, spread: boo
 pub unsafe extern "C" fn th_play_refresh(p: *mut th_play) -> c_int {
     code((|| {
         let p = unique(p)?;
-        if p.recording.refresh_changed()? {
-            p.playhead.reset();
-            p.scrollback.reset();
-            p.history.refresh();
-            p.filled = None;
+        match p.recording.refresh_state()? {
+            crate::rec::file::RefreshState::Unchanged => {}
+            crate::rec::file::RefreshState::TailOnly { sealed_chunks } => {
+                let stale_from = if sealed_chunks == 0 {
+                    Some(0)
+                } else {
+                    p.recording
+                        .chunks()
+                        .get(sealed_chunks)
+                        .map(|e| e.start_ns)
+                        .or_else(|| {
+                            p.recording
+                                .chunks()
+                                .last()
+                                .map(|e| e.start_ns.saturating_add(1))
+                        })
+                };
+                if p.playhead
+                    .chunk_start()
+                    .is_none_or(|s| stale_from.is_none_or(|lim| s >= lim))
+                {
+                    p.playhead.reset();
+                }
+                p.scrollback.refresh_tail(sealed_chunks, stale_from);
+                p.history.refresh_tail(stale_from);
+                p.filled = None;
+            }
+            crate::rec::file::RefreshState::Reloaded => {
+                p.playhead.reset();
+                p.scrollback.reset();
+                p.history.refresh();
+                p.filled = None;
+            }
         }
         Ok(())
     })())

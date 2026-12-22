@@ -103,6 +103,42 @@ pub(crate) fn scan(src: &mut Src) -> Result<Scan> {
     Ok(Scan { origin_ns, entries, end: pos, end_ns: None })
 }
 
+/// Scan only newly appended `THK6` chunks starting at `from`.
+/// Returns `None` if a `THIX` footer or non-monotonic chunk is encountered,
+/// signaling the caller to fall back to a full scan.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn scan_appended(
+    src: &mut Src,
+    from: u64,
+    last_start_ns: Option<u64>,
+) -> Option<(Vec<Entry>, u64)> {
+    let len = src.len().ok()?;
+    if len < from {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut pos = from;
+    let mut prev = last_start_ns;
+    let mut lead = [0u8; LEAD_IN];
+    while pos + LEAD_IN as u64 <= len {
+        src.read_at(pos, &mut lead).ok()?;
+        if &lead[..4] == INDEX_MAGIC {
+            return None;
+        }
+        if &lead[..4] != super::chunk::MAGIC_V6 {
+            break;
+        }
+        let l = LeadIn::parse(&lead).ok()?;
+        if pos.checked_add(l.len() as u64)? > len || prev.is_some_and(|p| p >= l.start_ns) {
+            return None;
+        }
+        entries.push(Entry { start_ns: l.start_ns, offset: pos, map: l.map });
+        prev = Some(l.start_ns);
+        pos += l.len() as u64;
+    }
+    Some((entries, pos))
+}
+
 pub(crate) fn check_chunk(bytes: &[u8]) -> Result<()> {
     if bytes.len() >= 4 && bytes.starts_with(b"THK") && !bytes.starts_with(super::chunk::MAGIC_V6) {
         return Err(Error::Unsupported);
