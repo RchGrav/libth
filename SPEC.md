@@ -338,3 +338,14 @@ On the five locked captures (9,480,667 VT bytes), single runs of
 1,075,428 Stored bytes and 628,960 → 626,696 Zstd bytes. Encode CPU was
 2,316.34 → 2,309.16 ms, decode CPU 22.72 → 22.79 ms and seek p50/p99
 26.25/389.08 → 25.37/385.00 µs. Timing differences include run noise.
+
+### 2026-12-22 — Inline scroll detection
+
+A match between repeated stationary rows does not establish upward movement.
+At least one matching destination must have changed from its previous contents.
+Explicit VT scrolls advance the comparison baseline when they move the rows
+above the inline widget. This prevents counting the same displacement twice.
+With three identical rows above a prompt, editing one character and repeating
+the resulting prompt previously produced 3, 5, then 7 active lines. The same
+input now retains 3 and emits no record on the unchanged final beat. No archive
+layout, version, or C interface changes.

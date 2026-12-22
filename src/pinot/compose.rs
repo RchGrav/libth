@@ -435,6 +435,7 @@ pub fn detect_fnv_shift(prev: &Screen, curr: &Screen, bot: u16) -> Option<u16> {
     let max_k = (h / 2).max(1);
     for k in 1..=max_k {
         let mut matched = 0usize;
+        let mut moved = false;
         let mut non_blank = 0usize;
         for r in 0..(h - k) {
             let src_r = (r + k) as u16;
@@ -442,11 +443,14 @@ pub fn detect_fnv_shift(prev: &Screen, curr: &Screen, bot: u16) -> Option<u16> {
                 continue;
             }
             non_blank += 1;
-            if prev.row_hash64(src_r) == curr.row_hash64(r as u16) {
+            let src = prev.row_hash64(src_r);
+            if src == curr.row_hash64(r as u16) {
+                // Repeated stationary lines match a shifted copy too.
+                moved = moved || src != prev.row_hash64(r as u16);
                 matched += 1;
             }
         }
-        if non_blank >= 1 && matched * 4 >= non_blank * 3 {
+        if moved && matched * 4 >= non_blank * 3 {
             return Some(k as u16);
         }
     }

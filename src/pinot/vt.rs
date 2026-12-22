@@ -157,7 +157,16 @@ impl PinotVt {
         }
         if let Some(top) = self.spatial_top_row {
             // Check for upward shift in non-DECSTBM inline mode (BubbleTea v2).
-            if !self.pinned_bottom && top > 0 {
+            let n = usize::from(top) * usize::from(cols);
+            let old = &self.prev_primary_snap;
+            let changed = !self.pinned_bottom && top > 0 && (
+                old.wraps.get(..usize::from(top)) != self.primary.wraps.get(..usize::from(top)) ||
+                old.layers.iter().zip(&self.primary.layers).any(|(a, b)| {
+                    a.planes.len() != b.planes.len() ||
+                    a.planes.iter().zip(&b.planes).any(|(x, y)| x.get(..n) != y.get(..n))
+                })
+            );
+            if changed {
                 if let Some(k) = detect_fnv_shift(&self.prev_primary_snap, &self.primary, top.saturating_sub(1)) {
                     let mut r = 0u16;
                     while r < k {
@@ -186,8 +195,8 @@ impl PinotVt {
                 col: self.cursor_col.min(cols.saturating_sub(1)),
                 flags: self.cursor_flags,
             };
-            if !self.pinned_bottom && top > 0 {
-                self.prev_primary_snap = self.primary.clone();
+            if changed {
+                self.prev_primary_snap.copy_from(&self.primary);
                 self.snap_epoch = self.primary_epoch;
             }
         } else {
@@ -330,6 +339,11 @@ impl Performer<'_> {
                 self.rec.logical_append(lr);
                 r = end + 1;
             }
+        }
+        // An explicit scroll was already handled above. Keep the comparison
+        // baseline aligned so the inline detector cannot count it again.
+        if self.vt.active == 0 && !self.vt.pinned_bottom && self.vt.spatial_top_row.is_some_and(|r| r > top) {
+            self.vt.prev_primary_snap.shift_rows(top, bot, k);
         }
         self.vt.active_screen_mut().shift_rows(top, bot, k);
         let bg = self.vt.pen.bg;
