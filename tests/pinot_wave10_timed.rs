@@ -294,3 +294,61 @@ fn web_server_ws_bootstraps_timed_resync_ignores_spool_and_streams_while_detache
     write_live_player_section(&mut sec, "/ws?key=k", false, false, false).unwrap();
     assert!(String::from_utf8(sec).unwrap().contains("\"resizeOwner\":false"));
 }
+
+#[test]
+fn fragmented_up_paste_over_1mib_and_atomic_queue_limit() {
+    use th::pinot::pty_ring::{PtyInputRing, PTY_INPUT_OVERFLOW_CAP, PTY_INPUT_RING_CAP};
+    use th::pinot::wire_frag::MAX_PASTE_BYTES;
+
+    let n = MAX_WIRE_PAYLOAD + 1;
+    let frame = WireFrame::UpPaste(vec![b'a'; n]);
+    let mut tid = 7u32;
+    let pkts = frame.encode_packets(&mut tid);
+    assert_eq!(pkts.len(), 2);
+    for p in &pkts {
+        assert_eq!(p[0], tag::DN_FRAG);
+        let (tag_b, total) = WireFrame::peek_packet_header(p).unwrap().unwrap();
+        assert_eq!(tag_b, tag::DN_FRAG);
+        assert_eq!(total, p.len());
+    }
+    let mut rx = Vec::new();
+    for p in pkts {
+        rx.extend_from_slice(&p);
+    }
+    let mut reasm = WireReassembler::new();
+    let got = reasm.decode_next(&mut rx).unwrap().unwrap();
+    assert_eq!(got, frame);
+
+    // Oversized UP_PASTE > MAX_PASTE_BYTES is rejected cleanly.
+    let too_big = WireFrame::UpPaste(vec![b'x'; MAX_PASTE_BYTES + 1]);
+    let mut rx_big = Vec::new();
+    for p in too_big.encode_packets(&mut tid) {
+        rx_big.extend_from_slice(&p);
+    }
+    let mut reasm_big = WireReassembler::new();
+    assert!(reasm_big.decode_next(&mut rx_big).is_err());
+
+    // Atomic enqueue_all_or_none never truncates ?2004h closing bracket at queue cliff.
+    let mut ring = PtyInputRing::default();
+    let fill = vec![b'Z'; PTY_INPUT_RING_CAP + PTY_INPUT_OVERFLOW_CAP - 10];
+    let (ok_fill, _) = ring.enqueue_all_or_none(&fill);
+    assert!(ok_fill);
+    let (ok_paste, warn) = ring.enqueue_all_or_none(b"\x1b[200~hello\x1b[201~");
+    assert!(!ok_paste);
+    assert!(warn.is_some());
+    assert_eq!(ring.total_pending(), fill.len(), "partial paste must not be queued");
+
+    // HolderCore routes 1,048,577 B ?2004h paste into exact 1,048,589 B with brackets intact.
+    let mut core = HolderCore::new(24, 80, Codec::Stored, ());
+    core.on_pty_output(b"\x1b[?2004h");
+    let res = core.handle_client_frame(caps::ROLE_CONTROL, &mut 0, frame);
+    assert!(res.backpressure.is_some());
+    let mut out = Vec::new();
+    core.input_ring.flush_with(|chunk| {
+        out.extend_from_slice(chunk);
+        chunk.len() as isize
+    });
+    assert_eq!(out.len(), n + 12);
+    assert!(out.starts_with(b"\x1b[200~"));
+    assert!(out.ends_with(b"\x1b[201~"));
+}

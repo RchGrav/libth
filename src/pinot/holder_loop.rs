@@ -191,10 +191,18 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
             if stdio_in_idx.is_some_and(|i| (fds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0) {
                 s.read_ready(&mut buf);
                 let mut replies = Vec::new();
-                while let Ok(Some((frame, used))) = WireFrame::decode(&s.rx) {
-                    s.rx.drain(..used);
-                    let res = core.handle_client_frame_with_drag(s.caps(), &mut s.scroll_up, &mut s.drag, frame);
-                    tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), s.caps(), true, res, &mut s.detached, &mut replies);
+                loop {
+                    match s.reasm.decode_next(&mut s.rx) {
+                        Ok(Some(frame)) => {
+                            let res = core.handle_client_frame_with_drag(s.caps(), &mut s.scroll_up, &mut s.drag, frame);
+                            tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), s.caps(), true, res, &mut s.detached, &mut replies);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            s.closed = true;
+                            break;
+                        }
+                    }
                 }
                 for rf in replies { s.queue_frame(&rf); }
                 s.flush_tx();
@@ -210,7 +218,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 if let Some(l) = &listener {
                     while let Ok((stream, _)) = l.accept() {
                         let _ = set_nonblocking(stream.as_raw_fd());
-                        clients.push(UnixClient { stream, rx: Vec::new(), tx: Vec::new(), client_caps: None, scroll_up: 0, drag: MouseDragState::default(), next_frag_id: 1, detached: false, closed: false });
+                        clients.push(UnixClient { stream, rx: Vec::new(), reasm: super::wire_frag::WireReassembler::new(), tx: Vec::new(), client_caps: None, scroll_up: 0, drag: MouseDragState::default(), next_frag_id: 1, detached: false, closed: false });
                     }
                 }
             }
@@ -250,10 +258,18 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 }
                 if let Some(cb) = c.client_caps {
                     let mut replies = Vec::new();
-                    while let Ok(Some((frame, used))) = WireFrame::decode(&c.rx) {
-                        c.rx.drain(..used);
-                        let res = core.handle_client_frame_with_drag(cb, &mut c.scroll_up, &mut c.drag, frame);
-                        tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), cb, true, res, &mut c.detached, &mut replies);
+                    loop {
+                        match c.reasm.decode_next(&mut c.rx) {
+                            Ok(Some(frame)) => {
+                                let res = core.handle_client_frame_with_drag(cb, &mut c.scroll_up, &mut c.drag, frame);
+                                tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), cb, true, res, &mut c.detached, &mut replies);
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                c.closed = true;
+                                break;
+                            }
+                        }
                     }
                     for rf in replies { c.queue_frame(&rf); }
                     flush_hook_input(&mut core, &child);

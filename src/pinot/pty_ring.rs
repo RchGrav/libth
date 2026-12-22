@@ -66,6 +66,29 @@ impl PtyInputRing {
     }
 
     #[inline]
+    pub fn free_capacity(&self) -> usize {
+        if self.overflow_len() == 0 {
+            self.remaining().saturating_add(PTY_INPUT_OVERFLOW_CAP)
+        } else {
+            PTY_INPUT_OVERFLOW_CAP.saturating_sub(self.overflow_len())
+        }
+    }
+
+    /// Atomically enqueue all bytes or none, so framed sequences like `?2004h`
+    /// bracketed paste never lose their closing `\x1b[201~` at queue saturation.
+    pub fn enqueue_all_or_none(&mut self, data: &[u8]) -> (bool, Option<u16>) {
+        if data.is_empty() {
+            return (true, None);
+        }
+        if data.len() > self.free_capacity() {
+            self.warned = true;
+            return (false, Some(self.total_pending().min(u16::MAX as usize) as u16));
+        }
+        let (_, warn) = self.enqueue(data);
+        (true, warn)
+    }
+
+    #[inline]
     pub fn needs_pollout(&self) -> bool {
         !self.is_empty()
     }

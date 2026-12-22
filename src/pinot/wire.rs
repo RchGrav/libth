@@ -321,11 +321,11 @@ impl WireFrame {
         super::wire_frag::encode_tag_packets(t, &p, next_transfer_id)
     }
 
-    pub fn decode(src: &[u8]) -> Result<Option<(Self, usize)>> {
+    /// Peek `(tag, total_packet_len)` if a complete `PNSTRM01` packet is buffered at `src[0..]`.
+    pub fn peek_packet_header(src: &[u8]) -> Result<Option<(u8, usize)>> {
         if src.len() < 2 {
             return Ok(None);
         }
-        let t = src[0];
         let Some((len, n)) = get_varint(&src[1..]) else {
             return if src.len() > 12 { Err(Error::Corrupt) } else { Ok(None) };
         };
@@ -333,12 +333,20 @@ impl WireFrame {
         if len > MAX_WIRE_PAYLOAD {
             return Err(Error::BudgetExceeded);
         }
-        let start = 1 + n;
-        let end = start.checked_add(len).ok_or(Error::BudgetExceeded)?;
-        if end > src.len() {
-            return Ok(None);
+        let total = (1 + n).checked_add(len).ok_or(Error::BudgetExceeded)?;
+        if src.len() < total {
+            Ok(None)
+        } else {
+            Ok(Some((src[0], total)))
         }
-        let frame = Self::decode_payload(t, &src[start..end])?;
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Option<(Self, usize)>> {
+        let Some((t, end)) = Self::peek_packet_header(src)? else {
+            return Ok(None);
+        };
+        let (_, n) = get_varint(&src[1..]).ok_or(Error::Corrupt)?;
+        let frame = Self::decode_payload(t, &src[1 + n..end])?;
         Ok(Some((frame, end)))
     }
 
@@ -374,6 +382,9 @@ impl WireFrame {
                 mods: p[2],
                 kind: KeyKind::from_u8(p[3]).ok_or(Error::Corrupt)?,
             },
+            tag::UP_PASTE if p.len() > super::wire_frag::MAX_PASTE_BYTES => {
+                return Err(Error::BudgetExceeded);
+            }
             tag::UP_PASTE => Self::UpPaste(p.to_vec()),
             tag::UP_MOUSE => Self::UpMouse(MouseEvent::decode(p).ok_or(Error::Corrupt)?),
             tag::CTRL_RESIZE if p.len() == 8 => Self::CtrlResize {

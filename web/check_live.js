@@ -342,6 +342,38 @@ function makeAppendBeatBytes(lineText) {
     const pPkt = encodeUpPaste('ok\x1b[201~evil');
     assert.strictEqual(new TextDecoder().decode(pPkt.subarray(2)), 'okevil');
 
+    // >1 MiB UP_PASTE fragments cleanly via DN_FRAG and round-trips via createDecoder();
+    // >MAX_PASTE_BYTES is rejected explicitly before sending.
+    const bigN = wireMod.MAX_WIRE_PAYLOAD + 1;
+    const bigPkts = wireMod.encodeUpPastePackets('a'.repeat(bigN));
+    assert(Array.isArray(bigPkts) && bigPkts.length === 2, '1 MiB+1 paste must split into 2 DN_FRAG packets');
+    const bigCat = wireMod.encodeUpPaste('a'.repeat(bigN));
+    const pasteDec = wireMod.createDecoder();
+    const gotBig = pasteDec.feed(bigCat);
+    assert.strictEqual(gotBig.length, 1);
+    assert.strictEqual(gotBig[0].type, 'paste');
+    assert.strictEqual(gotBig[0].bytes.length, bigN);
+    assert.strictEqual(wireMod.encodeUpPaste('a'.repeat(wireMod.MAX_PASTE_BYTES + 1)), null);
+    assert.strictEqual(wireMod.encodeUpPastePackets('a'.repeat(wireMod.MAX_PASTE_BYTES + 1)), null);
+    // Live UI rejects oversized paste without emitting, keeping next key working.
+    sent.length = 0;
+    const bigStr = 'b'.repeat(wireMod.MAX_PASTE_BYTES + 1);
+    const rootEl = ps.root || null;
+    void rootEl;
+    const pTestEl = makeEl('div');
+    const ps2 = psandbox.thLive(
+        { root: pTestEl, frame: makeEl('div'), crt: { on: false }, hooks: { currentFrame: () => ps2.pinot.displaySource().f, setLiveSource: () => {}, renderLive: () => {} } },
+        { protocol: 'pinot', rows: 24, cols: 80, onInput: (p) => sent.push(p) },
+        () => {}
+    );
+    pTestEl.dispatch('paste', { clipboardData: { getData: () => bigStr }, preventDefault() {} });
+    assert.strictEqual(sent.length, 0, 'oversized paste must not emit');
+    ps2.ime.dispatch('compositionend', { data: '!' });
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0][0], TAG.UP_TEXT);
+    assert.strictEqual(sent[0][2], '!'.charCodeAt(0));
+    ps2.detach();
+
     // resizeOwner gating: false emits NOTHING; true emits CTRL_RESIZE when live, blocks when detached.
     sent.length = 0;
     ps.sendResize(30, 100);

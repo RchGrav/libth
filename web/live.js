@@ -61,7 +61,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 : encodePinotUpMouseFallback(kind, col, row, button, mods, q4);
         const encText = (txt) => (usePinot ? wire.encodeUpText(txt) : thStream.encodeRawInput(txt));
         const encKey = (key, mods) => (usePinot ? wire.encodeKeyOrText(key, mods) : thStream.encodeKeyInput(key, mods));
-        const encPaste = (txt) => (usePinot ? wire.encodeUpPaste(txt) : thStream.encodePasteInput(txt));
+        const encPaste = (txt) => (usePinot ? wire.encodeUpPastePackets(txt) : thStream.encodePasteInput(txt));
 
         function flush() {
             if (!link) return;

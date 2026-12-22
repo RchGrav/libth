@@ -18,12 +18,19 @@ pub const FRAG_HEADER_LEN: usize = 13;
 pub const MAX_FRAG_DATA: usize = MAX_WIRE_PAYLOAD - FRAG_HEADER_LEN;
 /// Hard cap on total reassembled frame payload size (`32 MiB`).
 pub const MAX_REASSEMBLED_PAYLOAD: usize = 32 * 1024 * 1024;
+/// Hard cap on `UP_PASTE` payload bytes (`8 MiB`, safely under `16 MiB` queue caps).
+pub const MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
 
 #[inline]
 pub const fn is_chunkable_tag(orig_tag: u8) -> bool {
     matches!(
         orig_tag,
-        tag::DN_FRAME | tag::DN_DICT | tag::DN_HISTORY | tag::DN_SPOOL_CHUNK | tag::DN_TIMED_FRAME
+        tag::DN_FRAME
+            | tag::DN_DICT
+            | tag::DN_HISTORY
+            | tag::DN_SPOOL_CHUNK
+            | tag::DN_TIMED_FRAME
+            | tag::UP_PASTE
     )
 }
 
@@ -102,7 +109,7 @@ impl WireReassembler {
             return Err(Error::Corrupt);
         }
         let total = usize::try_from(total_len).map_err(|_| Error::BudgetExceeded)?;
-        if total == 0 || total > MAX_REASSEMBLED_PAYLOAD {
+        if total == 0 || total > MAX_REASSEMBLED_PAYLOAD || (orig_tag == tag::UP_PASTE && total > MAX_PASTE_BYTES) {
             self.active = None;
             return Err(Error::BudgetExceeded);
         }

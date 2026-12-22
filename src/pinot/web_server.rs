@@ -18,6 +18,8 @@ pub struct WebClient {
     pub id: u64,
     pub stream: TcpStream,
     pub rx: Vec<u8>,
+    pub wire_rx: Vec<u8>,
+    pub reasm: super::wire_frag::WireReassembler,
     pub tx: Vec<u8>,
     pub upgraded: bool,
     pub client_caps: u8,
@@ -108,6 +110,8 @@ impl WebServer {
                 id,
                 stream,
                 rx: Vec::new(),
+                wire_rx: Vec::new(),
+                reasm: super::wire_frag::WireReassembler::new(),
                 tx: Vec::new(),
                 upgraded: false,
                 client_caps: 0,
@@ -252,24 +256,33 @@ impl WebServer {
             c.rx.drain(..used);
             match opcode {
                 0x2 => {
-                    let mut p = payload.as_slice();
-                    while let Ok(Some((wf, n))) = WireFrame::decode(p) {
-                        p = &p[n..];
-                        // Browser WS clients must never inject spool replication/reap frames.
-                        if matches!(
-                            wf,
-                            WireFrame::SpoolChunk { .. }
-                                | WireFrame::CtrlSpoolAck(_)
-                                | WireFrame::CtrlTombstoneReap(_)
-                        ) {
-                            continue;
+                    c.wire_rx.extend_from_slice(&payload);
+                    loop {
+                        match c.reasm.decode_next(&mut c.wire_rx) {
+                            Ok(Some(wf)) => {
+                                // Browser WS clients must never inject spool replication/reap frames.
+                                if matches!(
+                                    wf,
+                                    WireFrame::SpoolChunk { .. }
+                                        | WireFrame::CtrlSpoolAck(_)
+                                        | WireFrame::CtrlTombstoneReap(_)
+                                ) {
+                                    continue;
+                                }
+                                if matches!(wf, WireFrame::CtrlResize { .. })
+                                    && self.resize_owner_id != Some(c.id)
+                                {
+                                    continue;
+                                }
+                                frames.push(wf);
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                c.wire_rx.clear();
+                                c.reasm.reset();
+                                break;
+                            }
                         }
-                        if matches!(wf, WireFrame::CtrlResize { .. })
-                            && self.resize_owner_id != Some(c.id)
-                        {
-                            continue;
-                        }
-                        frames.push(wf);
                     }
                 }
                 0x8 => {

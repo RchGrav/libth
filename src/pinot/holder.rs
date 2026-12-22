@@ -162,26 +162,34 @@ impl<H: HolderHooks> HolderCore<H> {
         }
         match frame {
             WireFrame::UpText(bytes) => {
-                self.hooks.on_user_input(&bytes);
-                let (_, bp) = self.input_ring.enqueue(&bytes);
+                let (ok, bp) = self.input_ring.enqueue_all_or_none(&bytes);
                 out.backpressure = bp;
-                *client_scroll_up = 0;
+                if ok {
+                    self.hooks.on_user_input(&bytes);
+                    *client_scroll_up = 0;
+                }
             }
             WireFrame::UpKey { code, mods, kind } => {
                 let seq = encode_key(&self.vt.modes, code, mods, kind);
                 if !seq.is_empty() {
-                    self.hooks.on_user_input(&seq);
-                    let (_, bp) = self.input_ring.enqueue(&seq);
+                    let (ok, bp) = self.input_ring.enqueue_all_or_none(&seq);
                     out.backpressure = bp;
+                    if ok {
+                        self.hooks.on_user_input(&seq);
+                        *client_scroll_up = 0;
+                    }
+                } else {
+                    *client_scroll_up = 0;
                 }
-                *client_scroll_up = 0;
             }
             WireFrame::UpPaste(raw) => {
                 let seq = encode_paste(&self.vt.modes, &raw);
-                self.hooks.on_user_input(&seq);
-                let (_, bp) = self.input_ring.enqueue(&seq);
+                let (ok, bp) = self.input_ring.enqueue_all_or_none(&seq);
                 out.backpressure = bp;
-                *client_scroll_up = 0;
+                if ok {
+                    self.hooks.on_user_input(&seq);
+                    *client_scroll_up = 0;
+                }
             }
             WireFrame::UpMouse(ev) => {
                 self.rec.push_mouse(ev);
@@ -203,7 +211,7 @@ impl<H: HolderHooks> HolderCore<H> {
                         out.local_scroll = Some(*client_scroll_up);
                     }
                     MouseRoute::ForwardPty(seq) => {
-                        let (_, bp) = self.input_ring.enqueue(&seq);
+                        let (_, bp) = self.input_ring.enqueue_all_or_none(&seq);
                         out.backpressure = bp;
                     }
                     MouseRoute::RecordOnly => {}

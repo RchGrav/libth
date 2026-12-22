@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 pub(super) struct UnixClient {
     pub stream: UnixStream,
     pub rx: Vec<u8>,
+    pub reasm: super::wire_frag::WireReassembler,
     pub tx: Vec<u8>,
     pub client_caps: Option<u8>,
     pub scroll_up: usize,

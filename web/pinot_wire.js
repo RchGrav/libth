@@ -8,6 +8,10 @@
 
     const MAX_WIRE_PAYLOAD = 1024 * 1024;
     const MAX_REASSEMBLED = 32 * 1024 * 1024;
+    const FRAG_HEADER_LEN = 13;
+    const MAX_FRAG_DATA = MAX_WIRE_PAYLOAD - FRAG_HEADER_LEN;
+    const MAX_PASTE_BYTES = 8 * 1024 * 1024;
+    let nextFragId = 1;
 
     const TAG = {
         DN_WELCOME: 0x01,
@@ -42,7 +46,7 @@
     for (let i = 1; i <= 12; i++) KEY_CODE['F' + i] = 0x0200 + i;
 
     const CHUNKABLE = new Set([
-        TAG.DN_FRAME, TAG.DN_DICT, TAG.DN_HISTORY, TAG.DN_SPOOL_CHUNK, TAG.DN_TIMED_FRAME,
+        TAG.DN_FRAME, TAG.DN_DICT, TAG.DN_HISTORY, TAG.DN_SPOOL_CHUNK, TAG.DN_TIMED_FRAME, TAG.UP_PASTE,
     ]);
 
     function packEnv(tag, payload) {
@@ -111,8 +115,38 @@
         return null;
     }
 
+    function encodeUpPastePackets(strOrBytes) {
+        const clean = stripPasteEnd(toBytes(strOrBytes));
+        if (clean.length > MAX_PASTE_BYTES) return null;
+        if (clean.length <= MAX_WIRE_PAYLOAD) return [packEnv(TAG.UP_PASTE, clean)];
+        const tid = nextFragId >>> 0;
+        nextFragId = (nextFragId + 1) >>> 0;
+        const pkts = [];
+        for (let off = 0; off < clean.length; off += MAX_FRAG_DATA) {
+            const slice = clean.subarray(off, Math.min(off + MAX_FRAG_DATA, clean.length));
+            const hdr = [];
+            hdr.push(TAG.UP_PASTE);
+            putU32(hdr, tid);
+            putU32(hdr, clean.length);
+            putU32(hdr, off);
+            const payload = new Uint8Array(FRAG_HEADER_LEN + slice.length);
+            payload.set(hdr, 0);
+            payload.set(slice, FRAG_HEADER_LEN);
+            pkts.push(packEnv(TAG.DN_FRAG, payload));
+        }
+        return pkts;
+    }
+
     function encodeUpPaste(strOrBytes) {
-        return packEnv(TAG.UP_PASTE, stripPasteEnd(toBytes(strOrBytes)));
+        const pkts = encodeUpPastePackets(strOrBytes);
+        if (!pkts) return null;
+        if (pkts.length === 1) return pkts[0];
+        let total = 0;
+        for (const p of pkts) total += p.length;
+        const out = new Uint8Array(total);
+        let pos = 0;
+        for (const p of pkts) { out.set(p, pos); pos += p.length; }
+        return out;
     }
 
     function encodeUpMouse(kind, col, row, button, mods, subcellQ4) {
@@ -202,6 +236,10 @@
                 frameBytes: p.subarray(dend),
             };
         }
+        if (t === TAG.UP_PASTE) {
+            if (p.length > MAX_PASTE_BYTES) throw new Error('UP_PASTE exceeds 8 MiB cap');
+            return { type: 'paste', bytes: p };
+        }
         if (t === TAG.DN_FRAG && p.length > 13) {
             return {
                 type: 'frag',
@@ -232,6 +270,10 @@
             if (fr.totalLen === 0 || fr.totalLen > MAX_REASSEMBLED) {
                 active = null;
                 throw new Error('DN_FRAG exceeds 32 MiB cap');
+            }
+            if (fr.origTag === TAG.UP_PASTE && fr.totalLen > MAX_PASTE_BYTES) {
+                active = null;
+                throw new Error('UP_PASTE DN_FRAG exceeds 8 MiB cap');
             }
             if (fr.offset + fr.data.length > fr.totalLen) {
                 active = null;
@@ -330,8 +372,14 @@
         };
         return {
             send(pkt) {
-                if (pkt && ws.readyState === 1) { ws.send(pkt); return true; }
-                return false;
+                if (!pkt || ws.readyState !== 1) return false;
+                if (Array.isArray(pkt)) {
+                    if (!pkt.length) return false;
+                    for (const p of pkt) ws.send(p);
+                    return true;
+                }
+                ws.send(pkt);
+                return true;
             },
             close() { ws.close(); },
             readyState: () => ws.readyState,
@@ -339,9 +387,9 @@
     }
 
     const api = {
-        TAG, TIMED_KIND, KEY_CODE, KEY_MOD, MAX_WIRE_PAYLOAD, MAX_REASSEMBLED,
+        TAG, TIMED_KIND, KEY_CODE, KEY_MOD, MAX_WIRE_PAYLOAD, MAX_REASSEMBLED, MAX_FRAG_DATA, MAX_PASTE_BYTES,
         packEnv, stripPasteEnd,
-        encodeUpText, encodeUpKey, encodeKeyOrText, encodeUpPaste, encodeUpMouse,
+        encodeUpText, encodeUpKey, encodeKeyOrText, encodeUpPaste, encodeUpPastePackets, encodeUpMouse,
         encodeCtrlResize, encodeCtrlFocus, encodeCtrlSignal, encodeCtrlSeek,
         encodeCtrlHistory, encodeCtrlLive, encodeCtrlExport, encodeTimedFrame,
         createDecoder, createPinotLiveClient,
