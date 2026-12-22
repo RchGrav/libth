@@ -44,9 +44,10 @@ function thLive({root, frame, hooks, crt}, options, clear) {
         const decoder = usePinot ? wire.createDecoder() : null;
         const client = usePinot ? null : thStream.createClient(fzstd.decompress);
         const link = usePinot ? null : thStream.createMouseLink();
-        const emit = (pkt, meta) => { if (pkt && typeof opts.onInput === 'function') opts.onInput(pkt, meta); };
+        const emit = (pkt, meta) => (pkt && typeof opts.onInput === 'function') ? opts.onInput(pkt, meta) !== false : false;
 
         let queued = 0, lastMove, last, liveDetached = false;
+        let canResize = Boolean(opts.resizeOwner), pendingResize = null;
         let lastSentRows = 0, lastSentCols = 0;
         const held = new Set(), localHeld = new Set(), disposers = [];
         const listen = (el, ev, fn, cfg) => {
@@ -105,6 +106,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 emit(wire.encodeCtrlLive(), {type: 'ctrl_live'});
                 pinotRec.exitPreview();
                 if (!skipRender) hooks.renderLive(pinotRec.displaySource());
+                flushPendingResize();
             }
             if (typeof opts.onLiveSnap === 'function') opts.onLiveSnap();
         }
@@ -291,8 +293,9 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 } else if (ev.type === 'frame' && !liveDetached) {
                     pinotRec.ingestTimedFrame({kind: 0, absTick: pinotRec.liveBeat * 64, snapshotGen: pinotRec.liveSnapshotGen, dictBytes: new Uint8Array(0), frameBytes: ev.bytes});
                     needRender = true;
-                } else if (ev.type === 'event' && typeof opts.onEvent === 'function') {
-                    opts.onEvent(ev);
+                } else if (ev.type === 'event') {
+                    if (ev.event === 'resize_owner') setResizeOwner(ev.owner);
+                    if (typeof opts.onEvent === 'function') opts.onEvent(ev);
                 }
             }
             if (needRender) hooks.renderLive(pinotRec.displaySource());
@@ -302,14 +305,29 @@ function thLive({root, frame, hooks, crt}, options, clear) {
 
         function sendResize(rows, cols, xpx = 0, ypx = 0) {
             if (usePinot) {
-                if (opts.readonly || !opts.resizeOwner || liveDetached) return;
+                pendingResize = {rows, cols, xpx, ypx};
+                if (opts.readonly || !canResize || liveDetached) return;
                 if (rows === lastSentRows && cols === lastSentCols) return;
-                lastSentRows = rows;
-                lastSentCols = cols;
-                emit(wire.encodeCtrlResize(rows, cols, xpx, ypx), {type: 'resize', rows, cols});
+                if (emit(wire.encodeCtrlResize(rows, cols, xpx, ypx), {type: 'resize', rows, cols})) {
+                    lastSentRows = rows;
+                    lastSentCols = cols;
+                }
                 return;
             }
             emit(thStream.encodeResizeInput(rows, cols), {type: 'resize', rows, cols});
+        }
+        function flushPendingResize() {
+            if (pendingResize) sendResize(pendingResize.rows, pendingResize.cols, pendingResize.xpx, pendingResize.ypx);
+        }
+        function setResizeOwner(on) {
+            const next = Boolean(on);
+            if (canResize === next) return;
+            canResize = next;
+            if (canResize) {
+                lastSentRows = 0;
+                lastSentCols = 0;
+                flushPendingResize();
+            }
         }
 
         streamSession = {
@@ -349,6 +367,8 @@ function thLive({root, frame, hooks, crt}, options, clear) {
             sendMouse,
             sendPaste: (text) => forwardInput(encPaste(text), {type: 'paste', text}),
             sendResize,
+            flushPendingResize,
+            setResizeOwner,
             sendRaw: (raw) => forwardInput(encText(raw), {type: 'raw', text: raw}),
             detach() {
                 flush();
@@ -390,7 +410,7 @@ function thConnectLive(api, head, statusEl) {
     let session = null;
     const ws = thPinotWire.createPinotLiveClient({
         wsUrl: head.wsUrl,
-        onOpen() { if (statusEl) statusEl.hidden = true; },
+        onOpen() { if (statusEl) statusEl.hidden = true; if (session) session.flushPendingResize(); },
         onClose() { if (statusEl) { statusEl.hidden = false; statusEl.textContent = 'Stream closed.'; } },
         onError() { if (statusEl) { statusEl.hidden = false; statusEl.textContent = 'Stream error.'; } },
         onBytes(bytes) { if (session) session.feed(bytes); },

@@ -270,9 +270,11 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 let rev = fds[web_client_base + idx].revents;
                 let (upgraded, incoming) = w.service_client(idx, rev, &mut buf);
                 if upgraded {
+                    let is_owner = w.resize_owner_id == Some(w.clients[idx].id);
                     let wc = &mut w.clients[idx];
                     wc.queue_wire(&WireFrame::Welcome(core.welcome()));
                     wc.queue_wire(&core.timed_resync_frame(TimedFrameKind::LiveResync));
+                    wc.queue_wire(&WireFrame::Event(DnEvent::ResizeOwner(is_owner)));
                     wc.flush_tx();
                 }
                 let mut replies = Vec::new();
@@ -288,7 +290,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                     beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
                 }
             }
-            w.clients.retain(|c| !c.closed);
+            w.prune_closed();
         }
 
         if tombstoned {

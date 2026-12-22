@@ -72,10 +72,15 @@ vm.runInNewContext(js.split('// Unified live')[0],ctx);\n\
 const a=ctx.thPinotWire.encodeUpText('x'.repeat(127)), b=ctx.thPinotWire.encodeUpText('y'.repeat(128));\n\
 console.log(JSON.stringify({{a:[a[0],a[1],a.length], b:[b[0],b[1],b[2],b.length]}}));"
     );
-    let out = std::process::Command::new("node")
-        .args(["-e", &script])
-        .output()
+    use std::io::Write;
+    let mut child = std::process::Command::new("node")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("node required to verify bundled thPinotWire.encodeUpText");
+    child.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let txt = String::from_utf8(out.stdout).unwrap();
     assert!(txt.contains("\"a\":[32,127,129]"), "127B varint mismatch: {txt}");

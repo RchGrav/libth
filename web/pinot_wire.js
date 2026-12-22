@@ -163,6 +163,7 @@
         }
         if (k === 4 && rest.length === 2) return { event: 'backpressure', queued: u16(rest, 0) };
         if (k === 5) return { event: 'export_ready', path: dec.decode(rest) };
+        if (k === 6 && rest.length === 1) return { event: 'resize_owner', owner: rest[0] !== 0 };
         throw new Error('bad event kind ' + k);
     }
 
@@ -329,7 +330,8 @@
         };
         return {
             send(pkt) {
-                if (pkt && ws.readyState === 1) ws.send(pkt);
+                if (pkt && ws.readyState === 1) { ws.send(pkt); return true; }
+                return false;
             },
             close() { ws.close(); },
             readyState: () => ws.readyState,

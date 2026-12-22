@@ -9,12 +9,13 @@ use super::pty_unix::set_nonblocking;
 use super::web_http::{
     http_ws_response, parse_http_upgrade, query_param, ws_decode_frame, ws_encode_binary, WebKeys,
 };
-use super::wire::{caps, WireFrame};
+use super::wire::{caps, DnEvent, WireFrame};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 
 pub struct WebClient {
+    pub id: u64,
     pub stream: TcpStream,
     pub rx: Vec<u8>,
     pub tx: Vec<u8>,
@@ -67,6 +68,8 @@ pub struct WebServer {
     pub addr: SocketAddr,
     pub keys: WebKeys,
     pub clients: Vec<WebClient>,
+    pub resize_owner_id: Option<u64>,
+    next_client_id: u64,
 }
 
 /// Normalize `--web` argument (`"8080"` -> `"127.0.0.1:8080"`, `"0.0.0.0:0"` -> `"0.0.0.0:0"`).
@@ -90,6 +93,8 @@ impl WebServer {
             addr,
             keys,
             clients: Vec::new(),
+            resize_owner_id: None,
+            next_client_id: 1,
         })
     }
 
@@ -97,7 +102,10 @@ impl WebServer {
         while let Ok((stream, _)) = self.listener.accept() {
             let _ = stream.set_nodelay(true);
             let _ = set_nonblocking(stream.as_raw_fd());
+            let id = self.next_client_id;
+            self.next_client_id = self.next_client_id.saturating_add(1);
             self.clients.push(WebClient {
+                id,
                 stream,
                 rx: Vec::new(),
                 tx: Vec::new(),
@@ -215,6 +223,9 @@ impl WebServer {
                 c.tx.extend_from_slice(&http_ws_response(&wk));
                 c.upgraded = true;
                 c.client_caps = if is_control {
+                    if self.resize_owner_id.is_none() {
+                        self.resize_owner_id = Some(c.id);
+                    }
                     caps::ROLE_CONTROL
                         | caps::WANT_SUBBEAT
                         | caps::WANT_MOUSE_OVERLAY
@@ -253,6 +264,11 @@ impl WebServer {
                         ) {
                             continue;
                         }
+                        if matches!(wf, WireFrame::CtrlResize { .. })
+                            && self.resize_owner_id != Some(c.id)
+                        {
+                            continue;
+                        }
                         frames.push(wf);
                     }
                 }
@@ -275,6 +291,26 @@ impl WebServer {
             }
         }
         (upgraded_now, frames)
+    }
+
+    /// Drop closed clients and promote the first surviving control client to resize owner.
+    pub fn prune_closed(&mut self) {
+        self.clients.retain(|c| !c.closed);
+        let owner_alive = self
+            .resize_owner_id
+            .is_some_and(|oid| self.clients.iter().any(|c| c.id == oid));
+        if !owner_alive {
+            self.resize_owner_id = None;
+            if let Some(next) = self
+                .clients
+                .iter_mut()
+                .find(|c| c.upgraded && (c.client_caps & caps::ROLE_CONTROL) != 0)
+            {
+                self.resize_owner_id = Some(next.id);
+                next.queue_wire(&WireFrame::Event(DnEvent::ResizeOwner(true)));
+                next.flush_tx();
+            }
+        }
     }
 }
 

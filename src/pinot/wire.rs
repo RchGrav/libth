@@ -135,6 +135,7 @@ pub enum DnEvent {
     ChildExit(i32),
     InputBackpressure(u16),
     ExportReady(String),
+    ResizeOwner(bool),
 }
 
 impl DnEvent {
@@ -147,6 +148,7 @@ impl DnEvent {
             Self::ChildExit(code) => { out.push(3); out.extend_from_slice(&code.to_le_bytes()); }
             Self::InputBackpressure(queued) => { out.push(4); out.extend_from_slice(&queued.to_le_bytes()); }
             Self::ExportReady(path) => { out.push(5); out.extend_from_slice(path.as_bytes()); }
+            Self::ResizeOwner(on) => { out.push(6); out.push(u8::from(*on)); }
         }
         out
     }
@@ -161,6 +163,7 @@ impl DnEvent {
             3 if rest.len() == 4 => Ok(Self::ChildExit(i32::from_le_bytes(rest.try_into().unwrap()))),
             4 if rest.len() == 2 => Ok(Self::InputBackpressure(u16::from_le_bytes(rest.try_into().unwrap()))),
             5 => Ok(Self::ExportReady(std::str::from_utf8(rest).map_err(|_| Error::Corrupt)?.to_owned())),
+            6 if rest.len() == 1 => Ok(Self::ResizeOwner(rest[0] != 0)),
             _ => Err(Error::Corrupt),
         }
     }

@@ -126,7 +126,7 @@ impl BeatRecord {
     }
 
     /// Keep live frames self-contained, but retain only PNLG references in blocks.
-    pub(super) fn archived_copy(&self) -> Self {
+    pub fn archived_copy(&self) -> Self {
         // A keyframe already names its post-beat head and tail. Keep the
         // advances at resize barriers, where reverse execution needs them.
         let checkpoint = self.keyframe.is_some()

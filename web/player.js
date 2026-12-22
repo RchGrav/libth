@@ -169,7 +169,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     function update(dtSec) {
         if (liveSource) {
             pointer?.paint(null);
-            source = liveSource;
+            source = livePinot && typeof livePinot.displaySource === 'function' ? livePinot.displaySource() : liveSource;
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
             thTerminalModes(root, source.f.extra, originalAgent, originalMouse);
             thScrollBar(root);
@@ -264,6 +264,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             },
             renderLive: (src) => {
                 source = src;
+                shown = null;
                 if (src && livePinot && src !== livePinot && src.liveBeat !== undefined) {
                     elapsed = src.liveBeat / 16;
                 }
