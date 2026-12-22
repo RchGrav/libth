@@ -36,7 +36,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     let loopPlayback = Boolean(head.loop);
     const autoplay = Boolean(head.autoplay);
 
-    let recording, source, liveSource = null, shown, elapsed = 0, playing = false;
+    let recording, source, liveSource = null, livePinot = null, liveSession = null, shown, elapsed = 0, playing = false;
     let rafId = 0, lastFrameTime = null, scrub = 0, lastFitCols = 0, textCols = 0, textRows = 0;
     let lastCursorBox = null, lastCursorShown = false;
     let padBounds = [0, 0, 1, 1], lastLayoutKey = '';
@@ -141,16 +141,30 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         return true;
     }
     const search = typeof thSearch === 'undefined' ? thNoSearch() : thSearch(root, stage, frame, () => ({
-        f: source.f, rec: recording, at: segFrom + (elapsed - timeline.offset), start: segFrom, end: segTo,
-        smooth: elapsed < duration || clipped,
+        f: source.f, rec: recording, at: livePinot ? elapsed : segFrom + (elapsed - timeline.offset),
+        start: livePinot ? 0 : segFrom, end: livePinot ? duration : segTo,
+        smooth: livePinot ? false : (elapsed < duration || clipped),
+        liveSnapshot: () => (livePinot ? livePinot.exportSearchSnapshot() : null),
     }), () => update(0), (at) => {
         stop();
+        if (liveSession && livePinot) {
+            elapsed = Math.max(0, Math.min(duration, at));
+            liveSession.seek(elapsed);
+            update(0);
+            return;
+        }
         elapsed = Math.max(0, Math.min(duration, timeline.offset + (at - segFrom)));
         update(0);
     }, fail);
     let originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
     const surface=thSurface(stage,root,lens,()=>[source,liveSource||root.hasAttribute('data-search')?null:
         recording?.history],()=>{search.resume();update(0);},fail);
+
+    function syncLiveTimeline(endSec) {
+        if (!livePinot || typeof thSyncLiveTimeline !== 'function') return;
+        const r = thSyncLiveTimeline({seek, jog, time}, endSec, liveSession && liveSession.isLive(), elapsed, duration, jog.rate());
+        duration = r.duration; elapsed = r.elapsed;
+    }
 
     function update(dtSec) {
         if (liveSource) {
@@ -159,8 +173,12 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
             thTerminalModes(root, source.f.extra, originalAgent, originalMouse);
             thScrollBar(root);
+            const original = source;
+            source = search.paint(source);
             drawCursor(dtSec || 0, draw());
-            time.value = 'LIVE';
+            source = original;
+            if (livePinot) syncLiveTimeline(livePinot.endNs / 1e9);
+            else time.value = 'LIVE';
             return;
         }
         const next=timeline.single?timeline.index:timeline.locate(elapsed), changed=next!==timeline.index;
@@ -235,11 +253,23 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             timeline,goToChapter,pointer,lcd,surface,lens,
             monitor: monitorCtl, scene: c => controls.scene(c), views: () => controls.choices.slice(),
             setLiveSource: (src) => {
-                liveSource = src; root.dataset.live = src ? 'yes' : '';
-                if (src) { stop(); status.hidden = true; source = src; update(0); ensureLoop(); }
-                else if (recording) update(0);
+                liveSource = src;
+                livePinot = src && typeof src.exportSearchSnapshot === 'function' ? src : null;
+                root.dataset.live = src ? 'yes' : '';
+                if (src) {
+                    stop(); status.hidden = true; source = src;
+                    if (livePinot) syncLiveTimeline(livePinot.endNs / 1e9);
+                    update(0); ensureLoop();
+                } else if (recording) update(0);
             },
-            renderLive: (src) => { source = src; update(0); ensureLoop(); },
+            renderLive: (src) => {
+                source = src;
+                if (src && livePinot && src !== livePinot && src.liveBeat !== undefined) {
+                    elapsed = src.liveBeat / 16;
+                }
+                update(0); ensureLoop();
+            },
+            onLiveTimeline: (endSec) => syncLiveTimeline(endSec),
             getPlaybackState: () => ({
                 chapter:timeline.index,playing, elapsed, duration, speed: jog.rate(), loop: loopPlayback,
                 orchestrating: Boolean(orchestrator && orchestrator.isActive()),
@@ -322,10 +352,12 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         start();
     };
     seek.oninput = () => {
-        if (liveSource) return;
+        if (liveSource && !liveSession) return;
         search.resume();
         stop();
         elapsed = Number(seek.value);
+        const r = liveSession && livePinot;
+        if (r) { liveSession.seek(elapsed); syncLiveTimeline(livePinot.endNs / 1e9); return; }
         if (!scrub) scrub = requestAnimationFrame(() => {
             scrub = 0;
             try { update(0); } catch (error) { fail(error); }
@@ -356,12 +388,16 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const fit = size.value === 'fit' ? fitCols() : 0;
         lastFitCols = fit;
         const height = cellHeight(), width = height * cellRatio;
-        const cols = fit && !fixedTube
+        const cols = fit && !fixedTube && !livePinot
             ? Math.max(1, Math.min(fit, Math.floor(vw / width + 1e-6)))
             : Math.max(1, Math.floor(vw / width + 1e-6));
         const rows = Math.max(1, Math.floor(vh / height));
         textCols = cols;
         textRows = rows;
+        if (livePinot && liveSession && typeof liveSession.sendResize === 'function') {
+            livePinot.resizeViewport(cols, rows);
+            liveSession.sendResize(rows, cols, Math.round(vw), Math.round(vh));
+        }
     }
     size.onchange = () => { resize(); try { update(0); } catch (e) { fail(e); } };
     document.addEventListener('fullscreenchange', () => {
@@ -422,6 +458,11 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         crtCtl.initFromHead();
         if (source) update(0);
         crtCtl.registerPublicApi(crtCtl.createPublicApi());
+        if (head.live && head.wsUrl && typeof thConnectLive === 'function') {
+            controls.scene({view: 'terminal'});
+            const conn = thConnectLive(root.thPlayer, head, status);
+            if (conn) { liveSession = conn.session; livePinot = conn.session.pinot; resize(); }
+        }
         const presEl = root.querySelector('[data-th-presentation]');
         const presCfg = presEl ? JSON.parse(presEl.textContent) : (head.presentation || null);
         if (hasStatic && presCfg && typeof thOrchestrator !== 'undefined') {

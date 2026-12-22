@@ -15,7 +15,7 @@ function thFold(text, offsets) {
 function thSearchWorker() {
     const beat = 62500000, decode = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
     const channel = new MessageChannel();
-    let rec, pinot, scope, scan, done, bounds, generation = 0, query = '', edge = 0;
+    let rec, pinot, liveSnap, scope, scan, done, bounds, generation = 0, sessionGen = 0, query = '', edge = 0;
     let stages = [[]], matches = [], target, examples = [], nextExId = 0, height = 20;
     let floor=0, scanned=0, scans=0, issue='', requestedLine;
     function profile(text) {
@@ -98,7 +98,7 @@ function thSearchWorker() {
         const index = selected();
         if (done && matches[index]) target = matches[index];
         const first = Math.max(0, Math.min(index - Math.floor(height / 2), matches.length - height));
-        postMessage({generation, done, issue, bounds, rows: matches.slice(first, first + height), index: index - first,
+        postMessage({generation, sessionGen, done, issue, bounds, rows: matches.slice(first, first + height), index: index - first,
             count: matches.length, examples: examples.length,
             excluded: examples.map(e => ({id: e.id, text: e.text})),
             center: scope.center, retained: retained(), scans, prefixChars: Array.from(query.slice(0,floor)).length});
@@ -314,8 +314,26 @@ function thSearchWorker() {
             }
         }
     }
+    function* liveSnapshotScreens() {
+        if (!liveSnap) return;
+        const lines = liveSnap.lines || [];
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
+            if (l && l.text) {
+                yield {text: l.text, at: l.at || 0, op: l.id ?? i, line: l.id ?? i, time: l.at || 0};
+            }
+        }
+        const spatial = liveSnap.spatial || [];
+        for (let i = 0; i < spatial.length; i++) {
+            const s = spatial[i];
+            if (s && s.text) {
+                yield {text: s.text, at: s.at || 0, op: Number.MAX_SAFE_INTEGER - 1, line: s.line ?? i, time: s.at || 0};
+            }
+        }
+    }
     function* discover() {
-        if (pinot) yield* pinotScreens();
+        if (liveSnap) yield* liveSnapshotScreens();
+        else if (pinot) yield* pinotScreens();
         else if (scope.region) yield* region();
         else yield* screens();
     }
@@ -350,19 +368,26 @@ function thSearchWorker() {
     channel.port1.onmessage=()=>{scheduled=false;batch();};
     self.onmessage=({data:d})=>{
         generation=d.generation;
+        if (d.sessionGen!==undefined) sessionGen=d.sessionGen;
         height=d.height;
         if (d.key || d.scope || d.query!==query) {
             issue='';
             requestedLine=undefined;
         }
         if (d.source) {
-            const {chunks, pinot: pinotB64} = d.source;
-            if (pinotB64 && typeof thPinotRecording === 'function') {
+            const {chunks, pinot: pinotB64, liveSnapshot} = d.source;
+            if (liveSnapshot) {
+                liveSnap = liveSnapshot;
+                pinot = null;
+                rec = null;
+            } else if (pinotB64 && typeof thPinotRecording === 'function') {
                 pinot = new (thPinotRecording(fzstd.decompress))(decode(pinotB64));
+                liveSnap = null;
                 rec = null;
             } else if (chunks && chunks.length) {
                 const map=new Map(chunks);
                 rec=new (thRecording(fzstd.decompress))([...map.keys()].sort((a,b)=>a-b),k=>decode(map.get(k)));
+                liveSnap = null;
                 pinot = null;
             }
         }

@@ -58,18 +58,24 @@ fn paste_65536_bytes_bracketed_drains_all_65548_bytes_over_partial_pollout() {
 #[test]
 fn web_server_inline_html_encodes_127_and_128_byte_up_text_varint() {
     let html = render_live_player_html("k", true);
-    let start = html.find("function upText(s){").expect("missing upText helper");
-    let end = html[start..].find("document.getElementById").unwrap() + start;
-    let helper = &html[start..end];
+    let marker = "const packed='";
+    let start = html.find(marker).expect("missing packed bundle in unified HTML") + marker.len();
+    let end = html[start..].find('\'').unwrap() + start;
+    let packed = &html[start..end];
     let script = format!(
-        "{helper}\n\
-const a=upText('x'.repeat(127)), b=upText('y'.repeat(128));\n\
+        "const fzstd=require('./web/fzstd.js');\n\
+const vm=require('node:vm');\n\
+const js=new TextDecoder().decode(fzstd.decompress(Uint8Array.from(atob('{packed}'),c=>c.charCodeAt(0))));\n\
+const ctx={{TextDecoder,TextEncoder,Uint8Array,BigInt,DataView,ArrayBuffer,console,WebSocket:function(){{}}}};\n\
+ctx.globalThis=ctx;ctx.window=ctx;\n\
+vm.runInNewContext(js.split('// Unified live')[0],ctx);\n\
+const a=ctx.thPinotWire.encodeUpText('x'.repeat(127)), b=ctx.thPinotWire.encodeUpText('y'.repeat(128));\n\
 console.log(JSON.stringify({{a:[a[0],a[1],a.length], b:[b[0],b[1],b[2],b.length]}}));"
     );
     let out = std::process::Command::new("node")
         .args(["-e", &script])
         .output()
-        .expect("node required to verify inline JS upText");
+        .expect("node required to verify bundled thPinotWire.encodeUpText");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let txt = String::from_utf8(out.stdout).unwrap();
     assert!(txt.contains("\"a\":[32,127,129]"), "127B varint mismatch: {txt}");

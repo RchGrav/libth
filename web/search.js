@@ -9,7 +9,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
     const meta=JSON.parse(root.querySelector('[data-th-head]').textContent);
     meta.segments??=Array.from(root.querySelectorAll('[data-th-head]'),n=>JSON.parse(n.textContent));
     let quote=false;
-    let worker, region, open=false, query='', generation=0, page, exact, height=18, segment=0, pending;
+    let worker, region, open=false, query='', generation=0, sessionGen=0, page, exact, height=18, segment=0, pending;
     let numbers=false, stamp=0, zone=0, wrap=false, source=false, going=null;
     let mapping=[], box, resizeObs;
 
@@ -80,18 +80,22 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
     }
     function send(data) {
         if (!worker) return;
-        worker.postMessage({...data,height,generation:++generation,query:thFold(query)});
+        worker.postMessage({...data,height,sessionGen,generation:++generation,query:thFold(query)});
     }
     function begin(cell) {
-        if (!worker || cell) {
+        const snap=typeof state().liveSnapshot==='function'?state().liveSnapshot():null;
+        const staleLive=snap && snap.sessionGen!==sessionGen;
+        if (!worker || cell || staleLive) {
             reset(segment);
             region=cell;
+            if (snap) sessionGen=snap.sessionGen;
             const url=URL.createObjectURL(new Blob([script,'\nthSearchWorker();})({});'],{type:'text/javascript'}));
             worker=new Worker(url);
             URL.revokeObjectURL(url);
             worker.onerror=e=>fail(Error(e.message));
             worker.onmessage=({data})=>{
                 if (data.generation!==generation) return;
+                if (data.sessionGen!==undefined && data.sessionGen!==sessionGen) return;
                 page=data;
                 if (pending && page.done) {
                     const next=pending;pending=null;
@@ -104,7 +108,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             const chunks=Array.from(root.querySelectorAll('[data-th-chunk]'+selector),b=>[Number(b.dataset.thChunk),b.textContent]);
             const pinotEl=root.querySelector('[data-pinot-archive]');
             height=measureHeight();
-            send({scope:scope(),source:{chunks,pinot:pinotEl?pinotEl.textContent:null}});
+            send({scope:scope(),source:snap?{liveSnapshot:snap}:{chunks,pinot:pinotEl?pinotEl.textContent:null}});
         }
         open=true;
         ui.hidden=false;
@@ -360,7 +364,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
     frame.addEventListener('contextmenu',e=>{
         const pos=cell(e);
         e.preventDefault();
-        if(pos.x>=0&&pos.y>=0&&!root.dataset.live) begin(pos);
+        if(pos.x>=0&&pos.y>=0&&(!root.dataset.live||state().liveSnapshot?.())) begin(pos);
     });
     frame.addEventListener('click',()=>{if(!open) root.focus({preventScroll:true});});
     root.addEventListener('keydown',e=>{

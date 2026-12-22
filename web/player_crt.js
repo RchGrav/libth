@@ -337,7 +337,7 @@ function thPlayerController(env) {
     return {
         getAspect: () => currentAspect,
         getProfile: () => currentProfileId,
-        disable() { manualTween=null; crt.set(false); crtBox.checked=false; syncChrome(); hooks.onLayoutChanged(); },
+        disable() { manualTween=null; if (crt) crt.set(false); if (crtBox) crtBox.checked=false; syncChrome(); hooks.onLayoutChanged(); },
         hasMonitorBody: () => Boolean(monitorBody && crt && crt.on && currentAspect !== 'fit-browser'),
         setAspect,
         setMonitorBody,

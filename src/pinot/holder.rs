@@ -15,7 +15,7 @@ use super::recorder::PinotRecorder;
 use super::rle::encode_spatial_keyframe;
 use super::vt::PinotVt;
 use super::web_http::WebKeys;
-use super::wire::{caps, encode_history_slice, ExportFormat, Welcome, WireFrame};
+use super::wire::{caps, encode_history_slice, ExportFormat, TimedFrameKind, Welcome, WireFrame};
 use super::Codec;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -71,6 +71,7 @@ pub struct HolderCore<H: HolderHooks = ()> {
     pub input_ring: PtyInputRing,
     pub hooks: H,
     pub beat_seq: u64,
+    pub snapshot_gen: u64,
     pub beat_dirty: bool,
     pub start_time: Instant,
     has_committed: bool,
@@ -86,6 +87,7 @@ impl<H: HolderHooks> HolderCore<H> {
             input_ring: PtyInputRing::default(),
             hooks,
             beat_seq: 0,
+            snapshot_gen: 1,
             beat_dirty: false,
             start_time: Instant::now(),
             has_committed: false,
@@ -210,6 +212,7 @@ impl<H: HolderHooks> HolderCore<H> {
             WireFrame::CtrlResize { rows, cols, xpx, ypx } => {
                 if super::valid_terminal_size(rows, cols) {
                     self.vt.on_resize(&mut self.rec, rows, cols);
+                    self.snapshot_gen = self.snapshot_gen.saturating_add(1);
                     self.beat_dirty = true;
                     out.resize = Some((rows, cols, xpx, ypx));
                 }
@@ -236,6 +239,7 @@ impl<H: HolderHooks> HolderCore<H> {
             | WireFrame::Dict(_)
             | WireFrame::History(_)
             | WireFrame::Event(_)
+            | WireFrame::TimedFrame { .. }
             | WireFrame::SpoolChunk { .. }
             | WireFrame::Frag { .. } => {}
         }
@@ -307,6 +311,52 @@ impl<H: HolderHooks> HolderCore<H> {
         ]
     }
 
+    pub fn current_abs_tick(&self) -> u64 {
+        super::Tick::from_beat(self.rec.beat).0
+    }
+
+    pub fn timed_resync_frame(&self, kind: TimedFrameKind) -> WireFrame {
+        let mut dict_bytes = Vec::new();
+        self.rec.glyphs.snapshot().encode(&mut dict_bytes);
+        let tail_bytes = self.rec.current_tail_bytes();
+        let frame_bytes = Self::build_frame_keyframe_bytes(
+            &self.rec.spatial_curr,
+            &self.rec.glyphs,
+            &self.rec.logical,
+            self.rec.logical.len() as u64,
+            tail_bytes,
+            self.rec.mouse_mode,
+        );
+        WireFrame::TimedFrame {
+            kind,
+            abs_tick: self.current_abs_tick(),
+            snapshot_gen: self.snapshot_gen,
+            dict_bytes,
+            frame_bytes,
+        }
+    }
+
+    pub fn timed_live_frame(&self, abs_beat: u64, rec_bytes: Vec<u8>) -> WireFrame {
+        WireFrame::TimedFrame {
+            kind: TimedFrameKind::Live,
+            abs_tick: super::Tick::from_beat(abs_beat).0,
+            snapshot_gen: self.snapshot_gen,
+            dict_bytes: Vec::new(),
+            frame_bytes: rec_bytes,
+        }
+    }
+
+    pub fn timed_seek_frame(&self, tick: u64) -> crate::Result<WireFrame> {
+        let sf = super::live_seek::seek_recorder_tick(&self.rec, super::Tick(tick))?;
+        Ok(WireFrame::TimedFrame {
+            kind: TimedFrameKind::SeekPreview,
+            abs_tick: tick,
+            snapshot_gen: self.snapshot_gen,
+            dict_bytes: sf.dict_bytes,
+            frame_bytes: sf.frame_bytes,
+        })
+    }
+
     /// Build a real `DN_HISTORY` slice from `LOGICAL_ARENA`.
     pub fn history_frame(&self, before_line: u64, count: u16) -> WireFrame {
         let skip = usize::from(self.rec.logical.inherited_rows).min(self.rec.logical.len());
@@ -357,8 +407,12 @@ impl<H: HolderHooks> HolderCore<H> {
             self.beat_seq = target_beat.saturating_add(1);
             return None;
         };
+        let prev_epoch = self.rec.glyphs.epoch;
         let rec = self.rec.commit_beat(beat);
         self.beat_dirty = false;
+        if self.rec.glyphs.epoch != prev_epoch {
+            self.snapshot_gen = self.snapshot_gen.saturating_add(1);
+        }
         if rec.is_some() {
             self.has_committed = true;
             self.beat_seq = beat.saturating_add(1);

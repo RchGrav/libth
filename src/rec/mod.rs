@@ -25,6 +25,8 @@ pub mod html;
 mod player;
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "player")))]
 pub(crate) use player::write_scripts as player_write_scripts;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use player::write_live_scripts as player_write_live_scripts;
 pub mod moves;
 pub mod play;
 pub mod playhead;

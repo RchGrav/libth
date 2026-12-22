@@ -128,6 +128,28 @@ impl WebServer {
         }
     }
 
+    /// Send `DN_TIMED_FRAME` packets to all `WANT_TIMED_FRAMES` WS clients even
+    /// while detached (so live baseline + timeline keep advancing), and legacy
+    /// `DN_FRAME` packets only to non-timed attached clients.
+    pub fn broadcast_timed_packets(&mut self, timed_packets: &[Vec<u8>], legacy_packets: &[Vec<u8>]) {
+        let timed_ws: Vec<Vec<u8>> = timed_packets.iter().map(|p| ws_encode_binary(p)).collect();
+        let legacy_ws: Vec<Vec<u8>> = legacy_packets.iter().map(|p| ws_encode_binary(p)).collect();
+        for c in &mut self.clients {
+            if !c.upgraded {
+                continue;
+            }
+            if (c.client_caps & caps::WANT_TIMED_FRAMES) != 0 {
+                for ws in &timed_ws {
+                    c.tx.extend_from_slice(ws);
+                }
+            } else if !c.detached {
+                for ws in &legacy_ws {
+                    c.tx.extend_from_slice(ws);
+                }
+            }
+        }
+    }
+
     pub fn has_pending_tx(&self) -> bool {
         self.clients.iter().any(|c| !c.tx.is_empty() && !c.closed)
     }
@@ -193,9 +215,12 @@ impl WebServer {
                 c.tx.extend_from_slice(&http_ws_response(&wk));
                 c.upgraded = true;
                 c.client_caps = if is_control {
-                    caps::ROLE_CONTROL | caps::WANT_SUBBEAT | caps::WANT_MOUSE_OVERLAY
+                    caps::ROLE_CONTROL
+                        | caps::WANT_SUBBEAT
+                        | caps::WANT_MOUSE_OVERLAY
+                        | caps::WANT_TIMED_FRAMES
                 } else {
-                    caps::WANT_SUBBEAT
+                    caps::WANT_SUBBEAT | caps::WANT_TIMED_FRAMES
                 };
                 upgraded_now = true;
             } else {
@@ -218,8 +243,17 @@ impl WebServer {
                 0x2 => {
                     let mut p = payload.as_slice();
                     while let Ok(Some((wf, n))) = WireFrame::decode(p) {
-                        frames.push(wf);
                         p = &p[n..];
+                        // Browser WS clients must never inject spool replication/reap frames.
+                        if matches!(
+                            wf,
+                            WireFrame::SpoolChunk { .. }
+                                | WireFrame::CtrlSpoolAck(_)
+                                | WireFrame::CtrlTombstoneReap(_)
+                        ) {
+                            continue;
+                        }
+                        frames.push(wf);
                     }
                 }
                 0x8 => {
@@ -254,31 +288,113 @@ fn http_response(code: u16, reason: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Render the embedded live WebGL player HTML page (exposed for wire-framing tests).
+/// Write the shared unified flat-terminal live player `<section>` for both
+/// `pinotcord --web` and `backmux web`. Works in both `PLAYER=1` and `PLAYER=0`.
+pub fn write_live_player_section(
+    out: &mut dyn std::io::Write,
+    ws_url: &str,
+    is_control: bool,
+    is_resize_owner: bool,
+    include_crt_views: bool,
+) -> crate::Result<()> {
+    use crate::rec::html::{
+        json_string, write_markup, HtmlOptions, Theme, HTML_CTRL_ALL, HTML_CTRL_CRT,
+        HTML_NO_POINTER, HTML_STREAM, VIEW_CLASSIC, VIEW_LCD, VIEW_STUDIO, VIEW_TERMINAL,
+        VIEW_WIDE,
+    };
+    use crate::rec::player_write_live_scripts;
+    use crate::Error;
+
+    let use_crt = include_crt_views && cfg!(feature = "player");
+    let visible_controls = if use_crt {
+        HTML_CTRL_ALL
+    } else {
+        HTML_CTRL_ALL & !HTML_CTRL_CRT
+    };
+    let opts = HtmlOptions {
+        views: if use_crt {
+            VIEW_TERMINAL | VIEW_CLASSIC | VIEW_STUDIO | VIEW_WIDE | VIEW_LCD
+        } else {
+            VIEW_TERMINAL
+        },
+        controls: visible_controls | HTML_STREAM | HTML_NO_POINTER,
+        initial_font: Some(0),
+        control_visibility: Some("button".to_owned()),
+        aspect_ratio: Some("fit-browser".to_owned()),
+        embed_filter: true,
+        ..HtmlOptions::default()
+    };
+    write_markup(out, false, &opts)?;
+    let theme_b64 = super::web_http::base64_encode(&Theme::default().pack_bytes());
+    writeln!(
+        out,
+        "<script type=\"application/json\" data-th-head>{{\"theme\":{},\"from\":0,\"to\":0,\"format\":\"pinot002\",\"live\":true,\"wsUrl\":{},\"control\":{},\"resizeOwner\":{},\"controlVisibility\":\"button\",\"controls\":{visible_controls},\"font\":\"fit\",\"aspect\":\"fit-browser\"}}</script>",
+        json_string(&theme_b64),
+        json_string(ws_url),
+        if is_control { "true" } else { "false" },
+        if is_resize_owner { "true" } else { "false" },
+    )
+    .map_err(|_| Error::Io)?;
+    player_write_live_scripts(out, use_crt)
+}
+
+/// Render the embedded unified live player HTML page (exposed for wire-framing tests).
 pub fn render_live_player_html(key: &str, is_control: bool) -> String {
     live_player_html(key, is_control)
 }
 
 fn live_player_html(key: &str, is_control: bool) -> String {
     let mode_label = if is_control { "CONTROL" } else { "WATCH" };
-    let esc_key = key.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>pinotcord · {mode_label}</title>\
-<style>body{{margin:0;background:#080a0c;color:#e5e7eb;font:13px monospace}}\
-header{{display:flex;gap:12px;align-items:center;padding:6px 12px;background:#11151d;border-bottom:1px solid #263042}}\
-#live{{background:#1b2434;color:#6ee7b7;border:1px solid #334155;padding:2px 8px;cursor:pointer}}\
-#ime{{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0}}\
-#stage{{padding:12px;white-space:pre}}</style></head>\
-<body><header><strong>pinotcord</strong><span>{mode_label}</span><button id=\"live\">● LIVE</button><span id=\"st\">connecting…</span></header>\
-<div id=\"stage\"></div><textarea id=\"ime\" aria-label=\"Terminal input\"></textarea>\
-<script>const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws?key={esc_key}');\
-ws.binaryType='arraybuffer';const st=document.getElementById('st'),ime=document.getElementById('ime');\
-ws.onopen=()=>{{st.textContent='connected ({mode_label})';}};\
-ws.onclose=()=>{{st.textContent='closed';}};\
-function upText(s){{const b=new TextEncoder().encode(s);const h=[0x20];let n=b.length;while(n>=128){{h.push((n&0x7f)|0x80);n>>>=7;}}h.push(n);const p=new Uint8Array(h.length+b.length);p.set(h,0);p.set(b,h.length);return p;}}\
-document.getElementById('live').onclick=()=>{{if(ws.readyState===1)ws.send(new Uint8Array([0x45,0x00]));}};\
-if({}){{document.addEventListener('keydown',e=>{{if(e.key.length===1&&!e.ctrlKey&&!e.metaKey&&ws.readyState===1){{ws.send(upText(e.key));}}}});\
-ime.addEventListener('compositionend',e=>{{if(e.data&&ws.readyState===1){{ws.send(upText(e.data));ime.value='';}}}});}}</script></body></html>\n",
-        if is_control { "true" } else { "false" }
-    )
+    let ws_url = format!("/ws?key={key}");
+    let mut out = Vec::new();
+    let _ = writeln!(
+        out,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>pinotcord · {mode_label}</title>\
+<style>html,body{{margin:0;padding:0;width:100vw;height:100dvh;overflow:hidden;background:#080a0c}}\
+body>[data-th-recording]{{width:100vw;height:100dvh;max-height:none}}</style></head>\
+<body data-th-standalone>"
+    );
+    let _ = write_live_player_section(
+        &mut out,
+        &ws_url,
+        is_control,
+        is_control,
+        cfg!(feature = "player"),
+    );
+    let _ = writeln!(out, "</body></html>");
+    String::from_utf8(out).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_live_player_section_emits_unified_markup_and_head() {
+        for include_crt in [false, true] {
+            let mut buf = Vec::new();
+            write_live_player_section(&mut buf, "/ws?key=abc", true, false, include_crt).unwrap();
+            let html = String::from_utf8(buf).unwrap();
+            assert!(html.contains("<section data-th-recording"));
+            assert!(html.contains("\"format\":\"pinot002\""));
+            assert!(html.contains("\"live\":true"));
+            assert!(html.contains("\"wsUrl\":\"/ws?key=abc\""));
+            assert!(html.contains("\"control\":true"));
+            assert!(html.contains("\"resizeOwner\":false"));
+            assert!(html.contains("const packed='"));
+            assert!(html.contains("</section>"));
+        }
+    }
+
+    #[cfg(not(feature = "player"))]
+    #[test]
+    fn player_disabled_keeps_export_html_unsupported_while_live_works() {
+        let arch = super::super::archive::PinotArchive::new(4, 16, super::super::Codec::Stored);
+        assert_eq!(
+            super::super::export::export_html(&arch, "t").unwrap_err(),
+            crate::Error::Unsupported
+        );
+    }
 }

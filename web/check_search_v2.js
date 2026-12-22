@@ -12,7 +12,7 @@ if (!htmlPath || !pinotPath) {
     process.exit(0);
 }
 
-const modules = ['mouse', 'chunk', 'reader', 'pinot_reader', 'history', 'search_worker'];
+const modules = ['mouse', 'chunk', 'reader', 'pinot_codec', 'pinot_reader', 'history', 'search_worker'];
 const js = modules.map(n => fs.readFileSync(path.join(__dirname, n + '.js'), 'utf8')).join('\n');
 
 function runWorker(source, scope, query) {

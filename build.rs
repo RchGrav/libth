@@ -1,9 +1,7 @@
 // Keep independent Zstandard frames so exports can omit optional code without
 // decompressing it. Only these build inputs become executable browser code.
-#[cfg(feature = "player")]
 use std::{env, fs, path::PathBuf};
 
-#[cfg(feature = "player")]
 fn bundle(name: &str, sources: &[&str]) {
     let mut js = String::new();
     for source in sources {
@@ -35,20 +33,27 @@ fn bundle(name: &str, sources: &[&str]) {
 }
 
 fn main() {
-    #[cfg(feature = "player")]
-    {
-        bundle("reader", &["mouse", "chunk", "reader", "pinot_reader", "history"]);
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
+        bundle(
+            "reader",
+            &["mouse", "chunk", "reader", "pinot_codec", "pinot_wire", "pinot_reader", "history"],
+        );
         bundle("filter", &["search_worker", "search"]);
         bundle(
             "core",
             &["jog", "shapes", "timeline", "orchestrator", "lens", "controls", "player_crt"],
         );
         bundle("live", &["mouse_link", "stream", "live"]);
-        bundle("pointer", &["trajectory", "pointer"]);
-        bundle("crt", &["crt_profiles", "crt", "monitor", "monitor_svg"]);
-        for name in ["buttons", "classic", "studio", "wide", "lcd"] {
-            bundle(name, &[name]);
-        }
         bundle("player", &["canvas_draw", "player"]);
+
+        #[cfg(feature = "player")]
+        {
+            bundle("pointer", &["trajectory", "pointer"]);
+            bundle("crt", &["crt_profiles", "crt", "monitor", "monitor_svg"]);
+            for name in ["buttons", "classic", "studio", "wide", "lcd"] {
+                bundle(name, &[name]);
+            }
+        }
     }
 }

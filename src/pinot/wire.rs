@@ -13,6 +13,7 @@ pub mod caps {
     pub const ROLE_CONTROL: u8 = 1 << 0;
     pub const WANT_MOUSE_OVERLAY: u8 = 1 << 1;
     pub const WANT_SUBBEAT: u8 = 1 << 2;
+    pub const WANT_TIMED_FRAMES: u8 = 1 << 3;
 }
 
 /// Wire frame tags.
@@ -24,6 +25,7 @@ pub mod tag {
     pub const DN_EVENT: u8 = 0x05;
     pub const DN_SPOOL_CHUNK: u8 = 0x06;
     pub const DN_FRAG: u8 = 0x07;
+    pub const DN_TIMED_FRAME: u8 = 0x08;
 
     pub const UP_TEXT: u8 = 0x20;
     pub const UP_KEY: u8 = 0x21;
@@ -172,6 +174,25 @@ pub enum ExportFormat {
     Log = 2,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimedFrameKind {
+    Live = 0,
+    SeekPreview = 1,
+    LiveResync = 2,
+}
+
+impl TimedFrameKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Live),
+            1 => Some(Self::SeekPreview),
+            2 => Some(Self::LiveResync),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireFrame {
     Welcome(Welcome),
@@ -179,6 +200,13 @@ pub enum WireFrame {
     Dict(Vec<u8>),
     History(Vec<u8>),
     Event(DnEvent),
+    TimedFrame {
+        kind: TimedFrameKind,
+        abs_tick: u64,
+        snapshot_gen: u64,
+        dict_bytes: Vec<u8>,
+        frame_bytes: Vec<u8>,
+    },
     UpText(Vec<u8>),
     UpKey { code: u16, mods: u8, kind: KeyKind },
     UpPaste(Vec<u8>),
@@ -219,6 +247,16 @@ impl WireFrame {
             Self::Dict(b) => (tag::DN_DICT, b.clone()),
             Self::History(b) => (tag::DN_HISTORY, b.clone()),
             Self::Event(e) => (tag::DN_EVENT, e.encode()),
+            Self::TimedFrame { kind, abs_tick, snapshot_gen, dict_bytes, frame_bytes } => {
+                let mut p = Vec::with_capacity(22 + dict_bytes.len() + frame_bytes.len());
+                p.push(*kind as u8);
+                p.extend_from_slice(&abs_tick.to_le_bytes());
+                p.extend_from_slice(&snapshot_gen.to_le_bytes());
+                put_varint(&mut p, dict_bytes.len() as u64);
+                p.extend_from_slice(dict_bytes);
+                p.extend_from_slice(frame_bytes);
+                (tag::DN_TIMED_FRAME, p)
+            }
             Self::UpText(b) => (tag::UP_TEXT, b.clone()),
             Self::UpKey { code, mods, kind } => {
                 let c = code.to_le_bytes();
@@ -308,6 +346,25 @@ impl WireFrame {
             tag::DN_DICT => Self::Dict(p.to_vec()),
             tag::DN_HISTORY => Self::History(p.to_vec()),
             tag::DN_EVENT => Self::Event(DnEvent::decode(p)?),
+            tag::DN_TIMED_FRAME if p.len() >= 18 => {
+                let kind = TimedFrameKind::from_u8(p[0]).ok_or(Error::Corrupt)?;
+                let abs_tick = u64::from_le_bytes(p[1..9].try_into().unwrap());
+                let snapshot_gen = u64::from_le_bytes(p[9..17].try_into().unwrap());
+                let (dlen, n) = get_varint(&p[17..]).ok_or(Error::Corrupt)?;
+                let dlen = usize::try_from(dlen).map_err(|_| Error::Corrupt)?;
+                let dstart = 17 + n;
+                let dend = dstart.checked_add(dlen).ok_or(Error::Corrupt)?;
+                if dend > p.len() {
+                    return Err(Error::Corrupt);
+                }
+                Self::TimedFrame {
+                    kind,
+                    abs_tick,
+                    snapshot_gen,
+                    dict_bytes: p[dstart..dend].to_vec(),
+                    frame_bytes: p[dend..].to_vec(),
+                }
+            }
             tag::UP_TEXT => Self::UpText(p.to_vec()),
             tag::UP_KEY if p.len() == 4 => Self::UpKey {
                 code: u16::from_le_bytes([p[0], p[1]]),

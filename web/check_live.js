@@ -219,4 +219,175 @@ assert.strictEqual(snapped, 1);
 assert.strictEqual(inputs[inputs.length - 1].meta.text, '日本語');
 
 session.detach();
+
+// === Wave 10 Unified Pinot Live Player Tests ===
+const codecMod = require('./pinot_codec.js');
+const wireMod = require('./pinot_wire.js');
+const pinotMod = require('./pinot_reader.js');
+const { encodeTimedFrame, encodeUpPaste, encodeCtrlLive, encodeCtrlSeek, encodeCtrlResize, createDecoder, TIMED_KIND, TAG, MAX_REASSEMBLED } = wireMod;
+
+// 1) DN_FRAG (0x07) multi-fragment reassembly + interleaved DN_EVENT + >32 MiB reject.
+{
+    const dec = createDecoder();
+    const full = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
+    const mkFrag = (origTag, tid, total, off, slice) => {
+        const p = new Uint8Array(13 + slice.length);
+        const dv = new DataView(p.buffer);
+        p[0] = origTag;
+        dv.setUint32(1, tid, true);
+        dv.setUint32(5, total, true);
+        dv.setUint32(9, off, true);
+        p.set(slice, 13);
+        return wireMod.packEnv(TAG.DN_FRAG, p);
+    };
+    const f0 = mkFrag(TAG.DN_FRAME, 9, 8, 0, full.subarray(0, 4));
+    const bell = wireMod.packEnv(TAG.DN_EVENT, new Uint8Array([0]));
+    const f1 = mkFrag(TAG.DN_FRAME, 9, 8, 4, full.subarray(4, 8));
+    const m1 = dec.feed(f0);
+    assert.strictEqual(m1.length, 0);
+    assert.strictEqual(dec.hasPendingFrag(), true);
+    const m2 = dec.feed(bell);
+    assert.strictEqual(m2.length, 1);
+    assert.strictEqual(m2[0].type, 'event');
+    assert.strictEqual(m2[0].event, 'bell');
+    const m3 = dec.feed(f1);
+    assert.strictEqual(m3.length, 1);
+    assert.strictEqual(m3[0].type, 'frame');
+    assert.deepStrictEqual(Array.from(m3[0].bytes), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert.strictEqual(dec.hasPendingFrag(), false);
+
+    // Oversized >32 MiB fragment header MUST throw.
+    const bad = mkFrag(TAG.DN_TIMED_FRAME, 10, MAX_REASSEMBLED + 1, 0, new Uint8Array([1]));
+    assert.throws(() => dec.feed(bad), /32 MiB/);
+}
+
+// 2) DN_TIMED_FRAME Live, SeekPreview isolation, LiveResync atomic restore, silent gap abs_tick, lineCreatedBeat.
+function makeKfBytes(lineText, lh = 1) {
+    const t = new TextEncoder().encode(lineText);
+    const hdr = [0x01, lh, t.length, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    const ops = [0x02, 0x01, 0x01, (t.length << 2) | 0x01, ...t, 0x12, 0x00, t.length];
+    return Uint8Array.from([...hdr, ...ops]);
+}
+function makeAppendBeatBytes(lineText) {
+    const t = new TextEncoder().encode(lineText);
+    return Uint8Array.from([0x00, 0x01, 0x01, 0x01, (t.length << 2) | 0x01, ...t]);
+}
+{
+    const psandbox = {
+        fzstd: { decompress: (b) => b },
+        thPinotCodec: codecMod,
+        thPinotWire: wireMod,
+        thPinotRecording: pinotMod,
+        thStream: sandbox.thStream,
+        document: { body: makeEl('body'), createElement: makeEl },
+        window: makeEl('window'),
+        requestAnimationFrame: (fn) => { fn(); return 1; },
+        cancelAnimationFrame: () => {},
+        setTimeout, clearTimeout,
+    };
+    vm.createContext(psandbox);
+    vm.runInContext(fs.readFileSync(__dirname + '/live.js', 'utf8'), psandbox);
+
+    const pRoot = makeEl('div'), pFrame = makeEl('div');
+    const sent = [], renderedSrcs = [], timelineEnds = [];
+    const ps = psandbox.thLive(
+        {
+            root: pRoot, frame: pFrame, crt: { on: false },
+            hooks: {
+                currentFrame: () => ps.pinot.displaySource().f,
+                setLiveSource: () => {},
+                renderLive: (src) => renderedSrcs.push(src),
+                onLiveTimeline: (endSec) => timelineEnds.push(endSec),
+            },
+        },
+        { protocol: 'pinot', resizeOwner: false, rows: 4, cols: 20, onInput: (p, m) => sent.push({ p: Array.from(p), m }) },
+        () => {}
+    );
+
+    // Resync at beat 0 with "INIT".
+    ps.feed(encodeTimedFrame(TIMED_KIND.LIVE_RESYNC, 0, 1, new Uint8Array(0), makeKfBytes('INIT', 1)));
+    assert.strictEqual(ps.pinot.getLine(0).text, 'INIT');
+    assert.strictEqual(ps.pinot.lineCreatedBeat.get(0), 0);
+
+    // Live beat after 10s silent gap (beat 160 -> tick 10240).
+    ps.feed(encodeTimedFrame(TIMED_KIND.LIVE, 160 * 64, 1, new Uint8Array(0), makeAppendBeatBytes('AFTER_GAP')));
+    assert.strictEqual(ps.pinot.getLine(1).text, 'AFTER_GAP');
+    assert.strictEqual(ps.pinot.lineCreatedBeat.get(1), 160);
+    assert(ps.pinot.endNs >= 161 * codecMod.BEAT_NS);
+
+    // SeekPreview must stay isolated & NOT mutate live baseline or endNs.
+    const endBefore = ps.pinot.endNs;
+    ps.feed(encodeTimedFrame(TIMED_KIND.SEEK_PREVIEW, 0, 1, new Uint8Array(0), makeKfBytes('OLD_PREVIEW', 1)));
+    assert.strictEqual(ps.isLive(), false);
+    assert.strictEqual(ps.pinot.displaySource().getLine(0).text, 'OLD_PREVIEW');
+    assert.strictEqual(ps.pinot.getLine(0).text, 'INIT', 'SeekPreview mutated live baseline');
+    assert.strictEqual(ps.pinot.getLine(1).text, 'AFTER_GAP', 'SeekPreview erased live line');
+    assert.strictEqual(ps.pinot.endNs, endBefore);
+
+    // Live beat while detached still advances live baseline + timeline!
+    ps.feed(encodeTimedFrame(TIMED_KIND.LIVE, 200 * 64, 1, new Uint8Array(0), makeAppendBeatBytes('WHILE_DETACHED')));
+    assert.strictEqual(ps.pinot.getLine(2).text, 'WHILE_DETACHED');
+    assert.strictEqual(ps.pinot.lineCreatedBeat.get(2), 200);
+    assert(timelineEnds[timelineEnds.length - 1] >= (201 * codecMod.BEAT_NS) / 1e9);
+
+    // Detached-to-LIVE single-forward rule: typing IME text emits CTRL_LIVE + EXACTLY 1x UP_TEXT.
+    sent.length = 0;
+    ps.ime.dispatch('compositionend', { data: 'hi' });
+    assert.strictEqual(ps.isLive(), true);
+    assert.strictEqual(sent.length, 2, 'detached IME must emit CTRL_LIVE + 1x UP_TEXT only');
+    assert.deepStrictEqual(sent[0].p, Array.from(encodeCtrlLive()));
+    assert.strictEqual(sent[1].p[0], TAG.UP_TEXT);
+
+    // ?2004h paste sanitization strips embedded ESC[201~.
+    const pPkt = encodeUpPaste('ok\x1b[201~evil');
+    assert.strictEqual(new TextDecoder().decode(pPkt.subarray(2)), 'okevil');
+
+    // resizeOwner gating: false emits NOTHING; true emits CTRL_RESIZE when live, blocks when detached.
+    sent.length = 0;
+    ps.sendResize(30, 100);
+    assert.strictEqual(sent.length, 0, 'resizeOwner=false must never emit CTRL_RESIZE');
+    ps.detach();
+
+    const rSent = [];
+    const rs = psandbox.thLive(
+        { root: makeEl('div'), frame: makeEl('div'), crt: { on: false }, hooks: { currentFrame: () => rs.pinot.displaySource().f, setLiveSource: () => {}, renderLive: () => {} } },
+        { protocol: 'pinot', resizeOwner: true, rows: 24, cols: 80, onInput: (p) => rSent.push(Array.from(p)) },
+        () => {}
+    );
+    rs.sendResize(30, 100);
+    assert.strictEqual(rSent.length, 1);
+    assert.deepStrictEqual(rSent[0], Array.from(encodeCtrlResize(30, 100)));
+    rs.sendResize(30, 100);
+    assert.strictEqual(rSent.length, 1, 'duplicate resize must be suppressed');
+    rs.seek(1.0);
+    assert.deepStrictEqual(rSent[1], Array.from(encodeCtrlSeek(1024)));
+    rs.sendResize(40, 120);
+    assert.strictEqual(rSent.length, 2, 'detached client must not emit CTRL_RESIZE');
+    rs.detach();
+
+    // Live search snapshot carries lineCreatedBeat timestamps & sessionGen increments on live frames.
+    const snap = ps.pinot.exportSearchSnapshot();
+    assert.strictEqual(snap.lines.find(l => l.text === 'AFTER_GAP').at, 160 * codecMod.BEAT_NS);
+    assert.strictEqual(snap.lines.find(l => l.text === 'WHILE_DETACHED').at, 200 * codecMod.BEAT_NS);
+    assert(snap.sessionGen >= 4);
+
+    // Search worker (sessionGen, queryGen) cancellation test.
+    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_codec', 'pinot_reader', 'history', 'search_worker']
+        .map(n => fs.readFileSync(__dirname + '/' + n + '.js', 'utf8')).join('\n');
+    const swSelf = {}, posted = [];
+    let swChan;
+    class TestChan extends require('node:worker_threads').MessageChannel { constructor() { super(); swChan = this; } }
+    vm.runInNewContext(swSrc + '\nthSearchWorker()', {
+        self: swSelf, TextDecoder, TextEncoder, atob, MessageChannel: TestChan,
+        fzstd: require('./fzstd.js'), postMessage: (v) => posted.push(v),
+    });
+    swSelf.onmessage({ data: { generation: 7, sessionGen: snap.sessionGen, height: 10, query: 'aftergap', scope: { start: 0, end: snap.endNs, center: 0 }, source: { liveSnapshot: snap } } });
+    swChan.port1.close(); swChan.port2.close();
+    const last = posted[posted.length - 1];
+    assert.strictEqual(last.generation, 7);
+    assert.strictEqual(last.sessionGen, snap.sessionGen);
+    assert.strictEqual(last.count, 1);
+    assert.strictEqual(last.rows[0].at, 160 * codecMod.BEAT_NS);
+}
+
 console.log('check_live: PASS');

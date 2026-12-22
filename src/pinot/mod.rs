@@ -40,6 +40,8 @@ pub mod attach;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod holder;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
+mod holder_io;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 mod holder_loop;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod pty_unix;

@@ -14,10 +14,7 @@ use super::chunk::{pack, Chunk, LeadIn};
 use super::file::Recording;
 use crate::{Error, Result};
 
-#[cfg(feature = "player")]
 const MARKUP: &str = include_str!("../../web/player.html");
-#[cfg(not(feature = "player"))]
-const MARKUP: &str = "";
 pub use super::player::{parse_views, ALL as VIEWS_ALL, CLASSIC as VIEW_CLASSIC, STUDIO as VIEW_STUDIO,
                         TERMINAL as VIEW_TERMINAL, WIDE as VIEW_WIDE, LCD as VIEW_LCD};
 use super::player::{views, write_scripts};

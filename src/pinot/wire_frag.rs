@@ -23,7 +23,7 @@ pub const MAX_REASSEMBLED_PAYLOAD: usize = 32 * 1024 * 1024;
 pub const fn is_chunkable_tag(orig_tag: u8) -> bool {
     matches!(
         orig_tag,
-        tag::DN_FRAME | tag::DN_DICT | tag::DN_HISTORY | tag::DN_SPOOL_CHUNK
+        tag::DN_FRAME | tag::DN_DICT | tag::DN_HISTORY | tag::DN_SPOOL_CHUNK | tag::DN_TIMED_FRAME
     )
 }
 

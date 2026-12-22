@@ -1,87 +1,22 @@
 //! Event-driven Unix domain socket + zero-Tokio HTTP/WS `poll` loop for `pinotcord`.
 
-use super::holder::{ClientOutcome, HolderConfig, HolderCore, HolderReady};
+use super::holder::{HolderConfig, HolderCore, HolderReady};
+use super::holder_io::{
+    apply_outcome, bootstrap_unix_client, broadcast_beat, broadcast_event, broadcast_spool,
+    flush_all_clients, UnixClient,
+};
 use super::hooks::HolderHooks;
 use super::input_encode::MouseDragState;
-use super::live_seek::seek_recorder_tick;
 use super::pty_unix::{set_nonblocking, PtyChild};
 use super::recorder::PinotRecorder;
-use super::stdio_cord::{drain_pty_final, drain_wake_fd, export_with_format, reap_child, SpoolTracker, StdioCord};
+use super::stdio_cord::{drain_pty_final, drain_wake_fd, reap_child, SpoolTracker, StdioCord};
 use super::web_server::WebServer;
-use super::wire::{decode_handshake, DnEvent, WireFrame};
-use super::{Tick, BEAT_NS};
+use super::wire::{decode_handshake, DnEvent, TimedFrameKind, WireFrame};
+use super::BEAT_NS;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::time::{Duration, Instant};
-
-struct UnixClient {
-    stream: UnixStream,
-    rx: Vec<u8>,
-    tx: Vec<u8>,
-    client_caps: Option<u8>,
-    scroll_up: usize,
-    drag: MouseDragState,
-    next_frag_id: u32,
-    detached: bool,
-    closed: bool,
-}
-
-impl UnixClient {
-    fn queue_frame(&mut self, f: &WireFrame) {
-        for pkt in f.encode_packets(&mut self.next_frag_id) {
-            self.tx.extend_from_slice(&pkt);
-        }
-    }
-}
-
-fn apply_outcome<H: HolderHooks>(
-    core: &mut HolderCore<H>,
-    child: &PtyChild,
-    cfg: &HolderConfig,
-    spool: Option<&mut SpoolTracker>,
-    res: ClientOutcome,
-    detached: &mut bool,
-    out_frames: &mut Vec<WireFrame>,
-) -> bool {
-    if let Some((r, cols, x, y)) = res.resize {
-        child.resize(r, cols, x, y);
-    }
-    if let Some(sig) = res.signal {
-        child.signal(i32::from(sig));
-    }
-    if let Some(off) = res.spool_ack {
-        if let Some(sp) = spool {
-            let _ = sp.dir.ack_durable(off);
-        }
-    }
-    let reap = res.tombstone_reap.is_some();
-    if let Some(tick) = res.seek {
-        if let Ok(sf) = seek_recorder_tick(&core.rec, Tick(tick)) {
-            *detached = true;
-            out_frames.push(WireFrame::Dict(sf.dict_bytes));
-            out_frames.push(WireFrame::Frame(sf.frame_bytes));
-        }
-    }
-    if res.live {
-        *detached = false;
-        let [_, dict_f, kf_f] = core.bootstrap_frames();
-        out_frames.push(dict_f);
-        out_frames.push(kf_f);
-    }
-    if let Some((before, count)) = res.history {
-        out_frames.push(core.history_frame(before, count));
-    }
-    if let Some(fmt) = res.export {
-        if let Some(base) = &cfg.out_path {
-            if let Ok(path) = export_with_format(core, base, fmt) {
-                out_frames.push(WireFrame::Event(DnEvent::ExportReady(path)));
-            }
-        }
-    }
-    core.input_ring.flush_with(|chunk| child.write_nonblocking(chunk));
-    reap
-}
 
 /// Run the standalone event-driven Unix domain socket (+ optional `--stdio`,
 /// `--spool-dir`, `--orphan-ttl`, `--web`) PTY holder.
@@ -237,11 +172,11 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 Ok(Some(0)) => {}
                 Ok(Some(n)) => {
                     if let Some(bp) = core.on_pty_output(&buf[..n]) {
-                        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::InputBackpressure(bp)), false);
+                        broadcast_event(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::InputBackpressure(bp)));
                     }
                     if core.vt.modes.pending_bell {
                         core.vt.modes.pending_bell = false;
-                        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::Bell), false);
+                        broadcast_event(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::Bell));
                     }
                     core.input_ring.flush_with(|chunk| child.write_nonblocking(chunk));
                 }
@@ -259,7 +194,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 while let Ok(Some((frame, used))) = WireFrame::decode(&s.rx) {
                     s.rx.drain(..used);
                     let res = core.handle_client_frame_with_drag(s.caps(), &mut s.scroll_up, &mut s.drag, frame);
-                    tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), res, &mut s.detached, &mut replies);
+                    tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), s.caps(), true, res, &mut s.detached, &mut replies);
                 }
                 for rf in replies { s.queue_frame(&rf); }
                 s.flush_tx();
@@ -307,10 +242,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                         Ok(Some(cb)) => {
                             c.rx.drain(..9);
                             c.client_caps = Some(cb);
-                            for bf in core.bootstrap_frames() { c.queue_frame(&bf); }
-                            if let Some(sp) = &spool {
-                                for sf in sp.pending_frames() { c.queue_frame(&sf); }
-                            }
+                            bootstrap_unix_client(&core, c, cb, spool.as_ref());
                         }
                         Ok(None) => {}
                         Err(_) => c.closed = true,
@@ -321,7 +253,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                     while let Ok(Some((frame, used))) = WireFrame::decode(&c.rx) {
                         c.rx.drain(..used);
                         let res = core.handle_client_frame_with_drag(cb, &mut c.scroll_up, &mut c.drag, frame);
-                        tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), res, &mut c.detached, &mut replies);
+                        tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), cb, true, res, &mut c.detached, &mut replies);
                     }
                     for rf in replies { c.queue_frame(&rf); }
                     flush_hook_input(&mut core, &child);
@@ -338,18 +270,17 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 let rev = fds[web_client_base + idx].revents;
                 let (upgraded, incoming) = w.service_client(idx, rev, &mut buf);
                 if upgraded {
-                    for bf in core.bootstrap_frames() { w.clients[idx].queue_wire(&bf); }
-                    if let Some(sp) = &spool {
-                        for sf in sp.pending_frames() { w.clients[idx].queue_wire(&sf); }
-                    }
-                    w.clients[idx].flush_tx();
+                    let wc = &mut w.clients[idx];
+                    wc.queue_wire(&WireFrame::Welcome(core.welcome()));
+                    wc.queue_wire(&core.timed_resync_frame(TimedFrameKind::LiveResync));
+                    wc.flush_tx();
                 }
                 let mut replies = Vec::new();
                 let cb = w.clients[idx].client_caps;
                 for frame in incoming {
                     let wc = &mut w.clients[idx];
                     let res = core.handle_client_frame_with_drag(cb, &mut wc.scroll_up, &mut wc.drag, frame);
-                    tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), res, &mut wc.detached, &mut replies);
+                    tombstoned |= apply_outcome(&mut core, &child, cfg, spool.as_mut(), cb, false, res, &mut wc.detached, &mut replies);
                 }
                 for rf in replies { w.clients[idx].queue_wire(&rf); }
                 w.clients[idx].flush_tx();
@@ -373,11 +304,11 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
             if let Some(rec) = core.try_commit_beat() {
                 let mut enc = Vec::new();
                 rec.encode(&mut enc);
-                broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Frame(enc), true);
+                broadcast_beat(&core, &mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, enc);
             }
             if let Some(sp) = &mut spool {
                 for sf in sp.sync(&core, false) {
-                    broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &sf, false);
+                    broadcast_spool(&mut clients, stdio.as_mut(), &mut next_frag_id, &sf);
                 }
             }
             flush_hook_input(&mut core, &child);
@@ -390,7 +321,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
     if let Some(rec) = core.try_commit_beat() {
         let mut enc = Vec::new();
         rec.encode(&mut enc);
-        broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Frame(enc), true);
+        broadcast_beat(&core, &mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, enc);
     }
     if tombstoned {
         if let Some(sp) = &spool {
@@ -398,11 +329,11 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
         }
     } else if let Some(sp) = &mut spool {
         for sf in sp.sync(&core, true) {
-            broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &sf, false);
+            broadcast_spool(&mut clients, stdio.as_mut(), &mut next_frag_id, &sf);
         }
     }
     core.hooks.on_child_exit(exit_code);
-    broadcast(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::ChildExit(exit_code)), false);
+    broadcast_event(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &WireFrame::Event(DnEvent::ChildExit(exit_code)));
     flush_all_clients(&mut clients, web.as_mut(), stdio.as_mut(), Duration::from_millis(250));
     if let Some(path) = &cfg.socket_path {
         let _ = std::fs::remove_file(path);
@@ -415,57 +346,4 @@ fn flush_hook_input<H: HolderHooks>(core: &mut HolderCore<H>, child: &PtyChild) 
         let _ = core.input_ring.enqueue(&queued);
     }
     core.input_ring.flush_with(|chunk| child.write_nonblocking(chunk));
-}
-
-fn broadcast(clients: &mut [UnixClient], web: Option<&mut WebServer>, stdio: Option<&mut StdioCord>, next_frag_id: &mut u32, frame: &WireFrame, skip_detached: bool) {
-    let packets = frame.encode_packets(next_frag_id);
-    for c in clients {
-        if c.client_caps.is_some() && !(skip_detached && c.detached) {
-            for pkt in &packets { c.tx.extend_from_slice(pkt); }
-        }
-    }
-    if let Some(w) = web {
-        w.broadcast_packets(&packets, skip_detached);
-    }
-    if let Some(s) = stdio {
-        if !s.closed && !(skip_detached && s.detached) {
-            for pkt in &packets { s.tx.extend_from_slice(pkt); }
-            s.flush_tx();
-        }
-    }
-}
-
-fn flush_all_clients(clients: &mut [UnixClient], mut web: Option<&mut WebServer>, mut stdio: Option<&mut StdioCord>, budget: Duration) {
-    let deadline = Instant::now() + budget;
-    loop {
-        let mut pending = false;
-        for c in clients.iter_mut() {
-            if !c.closed && !c.tx.is_empty() {
-                match c.stream.write(&c.tx) {
-                    Ok(n) => { c.tx.drain(..n); }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => c.closed = true,
-                }
-                if !c.closed && !c.tx.is_empty() { pending = true; }
-            }
-        }
-        if let Some(w) = web.as_deref_mut() {
-            for c in &mut w.clients {
-                if !c.closed && !c.tx.is_empty() {
-                    c.flush_tx();
-                    if !c.closed && !c.tx.is_empty() { pending = true; }
-                }
-            }
-        }
-        if let Some(s) = stdio.as_deref_mut() {
-            if !s.closed && !s.tx.is_empty() {
-                s.flush_tx();
-                if !s.closed && !s.tx.is_empty() { pending = true; }
-            }
-        }
-        if !pending || Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
