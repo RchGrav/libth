@@ -153,7 +153,8 @@ function bootPlayer(resizeOwner) {
             return { padBounds: [0, 0, 1, 1], layoutKey: 'k', shown: {}, dirty: true };
         },
     };
-    sandbox.globalThis = sandbox;
+    // Exported HTML runs inside a private globalThis, with no Node require.
+    sandbox.globalThis = {};
     vm.createContext(sandbox);
     for (const f of ['pinot_codec.js', 'pinot_wire.js', 'pinot_reader.js', 'live.js', 'player_crt.js', 'player.js']) {
         vm.runInContext(fs.readFileSync(__dirname + '/' + f, 'utf8'), sandbox, { filename: f });

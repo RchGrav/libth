@@ -35,11 +35,11 @@ function thLive({root, frame, hooks, crt}, options, clear) {
     function attachStream(optsIn) {
         const opts = optsIn || {};
         const usePinot = opts.protocol === 'pinot' && !opts.useLegacyStream &&
-            typeof thPinotWire !== 'undefined' && typeof thPinotRecording === 'function';
+            typeof globalThis.thPinotWire !== 'undefined' && typeof thPinotRecording === 'function';
         if (!usePinot && typeof thStream === 'undefined') throw new Error('thStream module unavailable');
 
         let streamSession;
-        const wire = usePinot ? thPinotWire : null;
+        const wire = usePinot ? globalThis.thPinotWire : null;
         const pinotRec = usePinot ? thPinotRecording(fzstd.decompress).createLive(opts.rows || 24, opts.cols || 80) : null;
         const decoder = usePinot ? wire.createDecoder() : null;
         const client = usePinot ? null : thStream.createClient(fzstd.decompress);
@@ -406,9 +406,9 @@ function thSyncLiveTimeline(ui, endSec, isLive, elapsed, duration, rate) {
 }
 
 function thConnectLive(api, head, statusEl) {
-    if (!head || !head.live || !head.wsUrl || typeof thPinotWire === 'undefined') return null;
+    if (!head || !head.live || !head.wsUrl || typeof globalThis.thPinotWire === 'undefined') return null;
     let session = null;
-    const ws = thPinotWire.createPinotLiveClient({
+    const ws = globalThis.thPinotWire.createPinotLiveClient({
         wsUrl: head.wsUrl,
         onOpen() { if (statusEl) statusEl.hidden = true; if (session) session.flushPendingResize(); },
         onClose() { if (statusEl) { statusEl.hidden = false; statusEl.textContent = 'Stream closed.'; } },

@@ -2,7 +2,7 @@
 // Depends on web/pinot_codec.js (thPinotCodec).
 const thPinotRecording = inflate => {
     'use strict';
-    const C = typeof thPinotCodec !== 'undefined' ? thPinotCodec : require('./pinot_codec.js');
+    const C = globalThis.thPinotCodec || require('./pinot_codec.js');
     const {
         BLOCK_BEATS, LAYERS, BEAT_NS, ASCII, dec, enc,
         bmPrev, bmNext, decodeUndoEntries, decodeBeatRecord, decodeDictSnapshot,
@@ -310,7 +310,9 @@ const thPinotRecording = inflate => {
         }
 
         compose() {
-            const w = this.wPlay, h = this.hPlay, cells = w * h;
+            // Keep the requested viewport separate so seeking to pure console
+            // restores reflow. Scale the entire grid, including the last column.
+            const w = this.width(), h = (this.spFl & 1) ? this.grid.rows : this.hPlay, cells = w * h;
             const scr = Array.from({length: LAYERS}, () => new Uint32Array(cells));
             const alt = (this.spFl & 1) !== 0, pinned = (this.spFl & 2) !== 0;
             const cFlags = this.cursor.flags !== undefined ? this.cursor.flags : 1;
@@ -356,7 +358,7 @@ const thPinotRecording = inflate => {
                 }
             }
             const yBase = pinned ? hLog : Math.min(rWrapped, hLog);
-            const ySp = yBase + this.scrollUp, visSp = Math.max(0, this.spH - this.scrollUp);
+            const ySp = yBase + this.scrollUp, visSp = Math.min(h, Math.max(0, this.spH - this.scrollUp));
             if (visSp > 0 && ySp < h) this.blitSpatial(scr, ySp, visSp, w);
             this._wrapped = allWrapped;
             this._topRow = startIdx;
@@ -374,7 +376,7 @@ const thPinotRecording = inflate => {
         }
 
         blitSpatial(scr, yDst, maxRows, wPlay) {
-            const cr = Math.min(maxRows, this.grid.rows, this.hPlay - yDst);
+            const cr = Math.min(maxRows, this.grid.rows, scr[0].length / wPlay - yDst);
             const cc = Math.min(wPlay, this.grid.cols);
             for (let r = 0; r < cr; r++) {
                 for (let c = 0; c < cc; c++) {
@@ -404,7 +406,7 @@ const thPinotRecording = inflate => {
                     const l = this.getLine(id);
                     if (!l || l.truncated) continue;
                     const clamp = id === this.logicalHead - 1 ? this.tailBytes : undefined;
-                    for (const wr of this.wrapCached(id, l, this.wPlay, clamp)) rebuilt.push(wr);
+                    for (const wr of this.wrapCached(id, l, this.width(), clamp)) rebuilt.push(wr);
                 }
                 let hit = 0;
                 for (let i = 0; i < rebuilt.length; i++) {
@@ -447,7 +449,7 @@ const thPinotRecording = inflate => {
             const tick = Math.max(0, Math.floor(seconds * 1024));
             this.seekSubbeat(Math.floor(tick / 64), tick % 64);
         }
-        width() { return this.wPlay; }
+        width() { return this.spH ? this.grid.cols : this.wPlay; }
     }
     return PinotRecording;
 };

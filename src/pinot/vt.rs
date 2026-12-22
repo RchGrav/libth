@@ -2,13 +2,12 @@
 //!
 //! - Pure console beats emit `0 B` in `SPATIAL_ARENA` (`H_spatial == 0`).
 //! - Explicit `DECSTBM` (`CSI 1 ; H r`, `H < rows`) sets `pinned_bottom = 1`.
-//! - Relative upward cursor jumps (`CUU` / `CPL` / `RI` / `CUP` to `r < max_touched_row`)
+//! - Relative upward cursor jumps (`CUU` / `CPL` / `RI`)
 //!   track inline `agy` BubbleTea v2 widgets without requiring `DECSTBM` or `?1049h`,
 //!   graduating scrolled/above-ceiling rows into unwrapped `LOGICAL_ARENA` lines.
 //! - `?1049h` freezes `LOGICAL_ARENA` untouched until `?1049l`.
 
 use super::color::attr;
-use super::compose::{detect_fnv_shift, rows_to_line_record};
 use super::layers::{spatial_flags, CursorState, Screen};
 use super::logical::LineRecord;
 use super::recorder::PinotRecorder;
@@ -32,9 +31,13 @@ pub struct PinotVt {
     pub(super) scroll_bot: u16,
     pub(super) saved: [(u16, u16, Pen); 2],
     pub(super) saved_primary_spatial: (Option<u16>, bool, u16),
-    pub(super) spatial_top_row: Option<u16>,
+    pub(super) band_rows: Option<u16>,
     pub(super) pinned_bottom: bool,
     pub(super) max_touched_row: u16,
+    pub(super) row_lines: Vec<Option<u64>>,
+    pub(super) prefix_dirty: bool,
+    pub(super) prefix_edited: bool,
+    pub(super) redraw_reach: Option<u16>,
     pub(super) prev_primary_snap: Screen,
     pub(super) primary_epoch: u32,
     pub(super) alt_epoch: u32,
@@ -68,9 +71,13 @@ impl PinotVt {
             scroll_bot: rows.saturating_sub(1),
             saved: [(0, 0, Pen::default()); 2],
             saved_primary_spatial: (None, false, 0),
-            spatial_top_row: None,
+            band_rows: None,
             pinned_bottom: false,
             max_touched_row: 0,
+            row_lines: vec![None; rows as usize],
+            prefix_dirty: false,
+            prefix_edited: false,
+            redraw_reach: None,
             prev_primary_snap: Screen::new(rows, cols),
             primary_epoch: 0,
             alt_epoch: 0,
@@ -118,6 +125,11 @@ impl PinotVt {
             return;
         }
         self.resolve_before_barrier(rec);
+        if self.resize_inline(rec, rows, cols) { return; }
+        self.row_lines = vec![None; rows as usize];
+        self.prefix_dirty = false;
+        self.prefix_edited = false;
+        self.redraw_reach = None;
         self.primary = Screen::new(rows, cols);
         self.alt = Screen::new(rows, cols);
         self.prev_primary_snap = Screen::new(rows, cols);
@@ -130,10 +142,7 @@ impl PinotVt {
         self.max_touched_row = self.cursor_row;
         if self.active != 0 {
             rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, false);
-        } else if let Some(top) = self.spatial_top_row {
-            let new_top = top.min(rows.saturating_sub(1));
-            self.spatial_top_row = Some(new_top);
-            let h = rows.saturating_sub(new_top);
+        } else if let Some((_, h)) = self.band() {
             let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
             rec.resize_spatial(cols, h, rows, fl, false);
         } else {
@@ -155,37 +164,8 @@ impl PinotVt {
             };
             return;
         }
-        if let Some(top) = self.spatial_top_row {
-            // Check for upward shift in non-DECSTBM inline mode (BubbleTea v2).
-            let n = usize::from(top) * usize::from(cols);
-            let old = &self.prev_primary_snap;
-            let changed = !self.pinned_bottom && top > 0 && (
-                old.wraps.get(..usize::from(top)) != self.primary.wraps.get(..usize::from(top)) ||
-                old.layers.iter().zip(&self.primary.layers).any(|(a, b)| {
-                    a.planes.len() != b.planes.len() ||
-                    a.planes.iter().zip(&b.planes).any(|(x, y)| x.get(..n) != y.get(..n))
-                })
-            );
-            if changed {
-                if let Some(k) = detect_fnv_shift(&self.prev_primary_snap, &self.primary, top.saturating_sub(1)) {
-                    let mut r = 0u16;
-                    while r < k {
-                        let mut end = r;
-                        while end + 1 < k && self.prev_primary_snap.wraps.get(usize::from(end)).copied().unwrap_or(false) {
-                            end += 1;
-                        }
-                        let lr = rows_to_line_record(&self.prev_primary_snap, &rec.glyphs, r, end, true);
-                        rec.logical_append(lr);
-                        r = end + 1;
-                    }
-                }
-            }
-            let bot = if self.pinned_bottom || top == 0 {
-                rows.saturating_sub(1)
-            } else {
-                self.max_touched_row.max(top).min(rows.saturating_sub(1))
-            };
-            let h_sp = bot.saturating_sub(top).saturating_add(1);
+        if let Some((top, h_sp)) = self.band() {
+            self.publish_prefix(rec, top);
             let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
             rec.resize_spatial(cols, h_sp, rows, fl, false);
             rec.sync_spatial_from(&self.primary, top, h_sp);
@@ -195,10 +175,6 @@ impl PinotVt {
                 col: self.cursor_col.min(cols.saturating_sub(1)),
                 flags: self.cursor_flags,
             };
-            if changed {
-                self.prev_primary_snap.copy_from(&self.primary);
-                self.snap_epoch = self.primary_epoch;
-            }
         } else {
             let byte_off = self.tail_byte_col as u32;
             rec.spatial_curr.cursor = CursorState::Logical {
@@ -239,55 +215,14 @@ impl Performer<'_> {
         id
     }
 
-    pub(super) fn enter_inline_spatial(&mut self, top: u16) {
-        if self.vt.active != 0 || self.vt.pinned_bottom {
-            return;
-        }
-        let new_top = top.min(self.rows().saturating_sub(1));
-        if self.vt.spatial_top_row.is_none() {
-            // Snapshot any existing logical lines above `new_top` cleanly and keep
-            // the live screen region `[new_top ..= max_touched_row]` in SPATIAL_ARENA.
-            let len = self.rec.logical.lines.len();
-            let below = usize::from(self.rows().saturating_sub(new_top));
-            let lines_to_keep = usize::from(new_top).min(len).max(len.saturating_sub(below));
-            if len > lines_to_keep {
-                // Only truncate lines that were written purely in-place below `new_top`.
-                self.rec.logical_truncate(lines_to_keep as u64);
-            }
-            self.vt.tail_line_id = None;
-            self.vt.tail_byte_col = 0;
-            self.vt.spatial_top_row = Some(new_top);
-            let h = if new_top == 0 { self.rows() } else { self.vt.max_touched_row.max(new_top).saturating_sub(new_top) + 1 };
-            self.rec.resize_spatial(self.cols(), h, self.rows(), 0, false);
-        } else if let Some(cur) = self.vt.spatial_top_row {
-            if new_top < cur && !self.vt.pinned_bottom {
-                self.vt.spatial_top_row = Some(new_top);
-                if self.rec.logical.lines.len() <= usize::from(self.rows())
-                    && self.rec.logical.lines.len() > usize::from(new_top)
-                {
-                    self.rec.logical_truncate(u64::from(new_top));
-                }
-            }
-        }
-    }
-
-    /// Transition pure console into full-screen spatial mode without truncating `LOGICAL_ARENA`
-    /// (used by `CSI 2 J` / full `ED` / `RIS`, which clear visible display while preserving history).
-    pub(super) fn enter_spatial_preserving_logical(&mut self) {
-        if self.vt.active != 0 || self.vt.pinned_bottom || self.vt.spatial_top_row.is_some() {
-            return;
-        }
-        self.vt.tail_line_id = None;
-        self.vt.tail_byte_col = 0;
-        self.vt.spatial_top_row = Some(0);
-        let h = self.rows();
-        self.rec.resize_spatial(self.cols(), h, self.rows(), 0, false);
-    }
-
     pub(super) fn erase_row_range(&mut self, row: u16, c0: u16, c1: u16) {
         let cols = self.cols();
         let blank = self.vt.pen.blank();
         self.vt.active_screen_mut().fill_row_range(row, c0, c1, blank);
+        if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| row < top) {
+            self.vt.prefix_dirty = true;
+            self.vt.prefix_edited = true;
+        }
         if self.vt.active == 0 && c1 >= cols {
             if let Some(w) = self.vt.primary.wraps.get_mut(usize::from(row)) {
                 *w = false;
@@ -295,6 +230,7 @@ impl Performer<'_> {
         }
         if self.pure_console() && row == self.vt.cursor_row && c1 >= cols {
             let tid = self.ensure_tail_line();
+            self.vt.row_lines[self.vt.cursor_row as usize] = Some(tid);
             if c0 == 0 {
                 self.rec.snapshot_for_patch(tid);
                 if let Some(l) = self.rec.logical.lines.get_mut(tid as usize) {
@@ -324,27 +260,7 @@ impl Performer<'_> {
         if k == 0 || top > bot || bot >= self.rows() {
             return;
         }
-        // On primary screen, graduate evicted top rows into LOGICAL_ARENA when in hybrid/DECSTBM.
-        if self.vt.active == 0 && k > 0 && top == 0 && self.vt.spatial_top_row.is_some() {
-            let span = (bot - top + 1) as usize;
-            let count = (k.unsigned_abs() as u16).min(span as u16);
-            let mut r = top;
-            let limit = top + count;
-            while r < limit {
-                let mut end = r;
-                while end + 1 < limit && self.vt.primary.wraps.get(usize::from(end)).copied().unwrap_or(false) {
-                    end += 1;
-                }
-                let lr = rows_to_line_record(&self.vt.primary, &self.rec.glyphs, r, end, true);
-                self.rec.logical_append(lr);
-                r = end + 1;
-            }
-        }
-        // An explicit scroll was already handled above. Keep the comparison
-        // baseline aligned so the inline detector cannot count it again.
-        if self.vt.active == 0 && !self.vt.pinned_bottom && self.vt.spatial_top_row.is_some_and(|r| r > top) {
-            self.vt.prev_primary_snap.shift_rows(top, bot, k);
-        }
+        self.shift_history(top, bot, k);
         self.vt.active_screen_mut().shift_rows(top, bot, k);
         let bg = self.vt.pen.bg;
         if bg != 0 {
@@ -366,6 +282,7 @@ impl Performer<'_> {
     pub(super) fn line_feed(&mut self, hard_nl: bool) {
         if self.pure_console() && hard_nl {
             let tid = self.ensure_tail_line();
+            self.vt.row_lines[self.vt.cursor_row as usize] = Some(tid);
             if let Some(l) = self.rec.logical.lines.get_mut(tid as usize) {
                 l.hard_newline = true;
             }
@@ -379,6 +296,7 @@ impl Performer<'_> {
         } else if self.vt.cursor_row + 1 < self.rows() {
             self.vt.cursor_row += 1;
             if self.vt.active == 0 && self.vt.cursor_row > self.vt.max_touched_row {
+                self.vt.prefix_dirty |= self.vt.band_rows.is_some();
                 self.vt.max_touched_row = self.vt.cursor_row;
             }
         }
@@ -426,11 +344,17 @@ impl Performer<'_> {
             let gid = self.rec.glyphs.intern(s);
             self.vt.active_screen_mut().set_cell(r, c, pen.with_glyph(gid, 0));
         }
+        if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| r < top) {
+            self.vt.prefix_dirty = true;
+            self.vt.prefix_edited = true;
+        }
         if self.vt.active == 0 && r > self.vt.max_touched_row {
+            self.vt.prefix_dirty |= self.vt.band_rows.is_some();
             self.vt.max_touched_row = r;
         }
         if self.pure_console() {
             let tid = self.ensure_tail_line();
+            self.vt.row_lines[self.vt.cursor_row as usize] = Some(tid);
             let style = pen.as_style();
             let byte_pos = self.vt.tail_byte_col;
             if self.vt.tail_dirty_cr || byte_pos < self.rec.logical.lines[tid as usize].text.len() {

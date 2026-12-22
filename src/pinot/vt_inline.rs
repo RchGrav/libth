@@ -1,0 +1,173 @@
+//! Link the visible primary rows to their unwrapped history lines.
+//! The mapping expires as rows leave the screen. History does not.
+use super::compose::{detect_fnv_shift, rows_to_line_record};
+use super::recorder::PinotRecorder;
+use super::vt::{Performer, PinotVt};
+
+impl PinotVt {
+    // Only the VT emulator uses screen coordinates. Inline capture stores
+    // a distance from the text tail. Translate it to a slice at copy time.
+    pub(super) fn band(&self) -> Option<(u16, u16)> {
+        let depth = self.band_rows?;
+        let used = if self.pinned_bottom { self.primary.rows }
+            else { (self.max_touched_row.max(self.cursor_row) + 1).min(self.primary.rows) };
+        let height = depth.min(used);
+        Some((used - height, height))
+    }
+
+    // Rebuild the emulator's visible suffix from the existing unwrapped
+    // lines. A resize does not append, edit or discard any scrollback.
+    pub(super) fn resize_inline(&mut self, rec: &mut PinotRecorder, rows: u16, cols: u16) -> bool {
+        use super::compose::{render_wrapped_row, wrap_line};
+        use super::layers::Screen;
+        if self.active != 0 || self.pinned_bottom { return false; }
+        let Some((start, height)) = self.band() else { return false };
+        self.sync_glyph_epoch(&mut rec.glyphs);
+        self.publish_prefix(rec, start);
+        let mut screen = Screen::new(rows, cols);
+        let mut ids = vec![None; usize::from(rows)];
+        let take = usize::from(rows.saturating_sub(height));
+        let mut suffix = vec![];
+        for (id, line) in rec.logical.lines.iter().enumerate().rev() {
+            if suffix.len() == take { break; }
+            if line.truncated { continue; }
+            suffix.extend(wrap_line(id as u64, line, cols, None).into_iter().rev().take(take - suffix.len()));
+        }
+        let base = suffix.len() as u16;
+        for (index, row) in suffix.iter().rev().enumerate() {
+            render_wrapped_row(&mut screen, index as u16, row, &mut rec.glyphs);
+            ids[index] = Some(row.line_id);
+            if index > 0 { screen.wraps[index - 1] = ids[index] == ids[index - 1]; }
+        }
+        let keep = height.min(rows);
+        let from = start + height - keep;
+        for r in 0..keep {
+            for c in 0..cols.min(self.primary.cols) {
+                screen.set_cell(base + r, c, self.primary.get_cell(from + r, c));
+            }
+            screen.wraps[(base + r) as usize] = self.primary.wraps[(from + r) as usize];
+        }
+        self.cursor_row = base + self.cursor_row.saturating_sub(from).min(keep - 1);
+        self.cursor_col = self.cursor_col.min(cols - 1);
+        self.max_touched_row = base + keep - 1;
+        self.wrap_next &= self.primary.cols == cols;
+        self.row_lines = ids;
+        self.primary = screen;
+        self.prev_primary_snap.copy_from(&self.primary);
+        self.alt = Screen::new(rows, cols);
+        self.scroll_top = 0;
+        self.scroll_bot = rows - 1;
+        self.flush_spatial_sync(rec);
+        true
+    }
+
+    // Publish only when a write, a scroll or a moving boundary touched the prefix.
+    pub(super) fn publish_prefix(&mut self, rec: &mut PinotRecorder, top: u16) {
+        if !self.prefix_dirty { return; }
+        self.prefix_dirty = false;
+        let edited = std::mem::take(&mut self.prefix_edited);
+        let stop = usize::from(top);
+        if let Some(id) = self.row_lines[stop..].iter().flatten().next().copied() {
+            rec.logical_truncate(id);
+            for slot in &mut self.row_lines {
+                if slot.is_some_and(|n| n >= id) { *slot = None; }
+            }
+        }
+        if stop == 0 { return; }
+        if edited && !self.pinned_bottom && self.row_lines[..stop].iter().all(Option::is_some) {
+            if let Some(k) = detect_fnv_shift(&self.prev_primary_snap, &self.primary, top - 1) {
+                self.row_lines.copy_within(usize::from(k)..stop, 0);
+                self.row_lines[stop - usize::from(k)..stop].fill(None);
+            }
+        }
+        let mut start = 0;
+        while start < stop {
+            let mut end = start;
+            while end + 1 < stop && self.primary.wraps[end] { end += 1; }
+            // A previously published row can start mid-line after scrolling.
+            // Never replace its complete text with just the part still visible.
+            if !edited && self.row_lines[start].is_some() && self.row_lines[start] == self.row_lines[end] {
+                start = end + 1;
+                continue;
+            }
+            let line = rows_to_line_record(&self.primary, &rec.glyphs, start as u16, end as u16, true);
+            let id = if let Some(id) = self.row_lines[start] {
+                let old = &rec.logical.lines[id as usize];
+                if old.text != line.text || old.spans != line.spans || !old.hard_newline {
+                    rec.logical_patch(id, line);
+                }
+                id
+            } else {
+                rec.logical_append(line)
+            };
+            self.row_lines[start..=end].fill(Some(id));
+            start = end + 1;
+        }
+        if !self.pinned_bottom {
+            self.prev_primary_snap.copy_from(&self.primary);
+            self.snap_epoch = self.primary_epoch;
+        }
+    }
+}
+
+impl Performer<'_> {
+    // Use the furthest upward address in this update, independent of how
+    // the PTY divides it into reads. A later return to the input is not a
+    // signal that the rows painted above it have become transcript.
+    pub(super) fn address_above_tail(&mut self) {
+        if self.vt.active != 0 || self.vt.pinned_bottom { return; }
+        let reach = self.vt.max_touched_row.saturating_sub(self.vt.cursor_row) + 1;
+        self.vt.redraw_reach = self.vt.redraw_reach.max(Some(reach));
+        self.enter_inline_spatial(self.vt.redraw_reach.unwrap_or(reach));
+    }
+
+    pub(super) fn enter_inline_spatial(&mut self, depth: u16) {
+        if self.vt.active != 0 || self.vt.pinned_bottom { return; }
+        if self.vt.band_rows != Some(depth) {
+            self.vt.prefix_dirty = true;
+            self.vt.band_rows = Some(depth);
+        }
+        self.vt.tail_line_id = None;
+        self.vt.tail_byte_col = 0;
+    }
+
+    pub(super) fn enter_spatial_preserving_logical(&mut self) {
+        if self.vt.active != 0 || self.vt.pinned_bottom { return; }
+        self.vt.redraw_reach = None;
+        self.vt.row_lines.fill(None);
+        self.vt.max_touched_row = 0;
+        self.enter_inline_spatial(1);
+    }
+
+    pub(super) fn shift_history(&mut self, top: u16, bot: u16, k: i32) {
+        if self.vt.active != 0 { return; }
+        let count = (k.unsigned_abs() as u16).min(bot - top + 1);
+        if let Some((split, _)) = self.vt.band() {
+            if k > 0 && top == 0 {
+                self.vt.publish_prefix(self.rec, split);
+                let mut r = split;
+                while r < count {
+                    let mut end = r;
+                    while end + 1 < count && self.vt.primary.wraps[end as usize] { end += 1; }
+                    let lr = rows_to_line_record(&self.vt.primary, &self.rec.glyphs, r, end, true);
+                    self.rec.logical_append(lr);
+                    r = end + 1;
+                }
+            }
+            if split > top {
+                self.vt.prefix_dirty = true;
+                self.vt.prev_primary_snap.shift_rows(top, bot, k);
+            }
+        }
+        let ids = &mut self.vt.row_lines[usize::from(top)..=usize::from(bot)];
+        let n = usize::from(count);
+        let len = ids.len();
+        if k > 0 {
+            ids.copy_within(n.., 0);
+            ids[len-n..].fill(None);
+        } else {
+            ids.copy_within(..len-n, n);
+            ids[..n].fill(None);
+        }
+    }
+}

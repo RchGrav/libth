@@ -161,7 +161,7 @@ impl PinotVt {
                     if param == 1049 {
                         self.saved[0] = (self.cursor_row, self.cursor_col, self.pen);
                     }
-                    self.saved_primary_spatial = (self.spatial_top_row, self.pinned_bottom, self.max_touched_row);
+                    self.saved_primary_spatial = (self.band_rows, self.pinned_bottom, self.max_touched_row);
                     self.active = 1;
                     self.modes.set(mode::ALT_SCREEN, true);
                     self.alt.clear();
@@ -174,8 +174,8 @@ impl PinotVt {
                     self.resolve_before_barrier(rec);
                     self.active = 0;
                     self.modes.set(mode::ALT_SCREEN, false);
-                    let (top, pinned, max_t) = self.saved_primary_spatial;
-                    self.spatial_top_row = top;
+                    let (depth, pinned, max_t) = self.saved_primary_spatial;
+                    self.band_rows = depth;
                     self.pinned_bottom = pinned;
                     self.max_touched_row = max_t;
                     if param == 1049 {
@@ -186,13 +186,13 @@ impl PinotVt {
                     }
                     self.scroll_top = 0;
                     self.scroll_bot = rows.saturating_sub(1);
-                    let (h_sp, fl) = match top {
-                        Some(t) => (rows.saturating_sub(t), if pinned { spatial_flags::PINNED_BOTTOM } else { 0 }),
+                    let (h_sp, fl) = match self.band() {
+                        Some((_, h)) => (h, if pinned { spatial_flags::PINNED_BOTTOM } else { 0 }),
                         None => (0, 0),
                     };
                     rec.resize_spatial(cols, h_sp, rows, fl, true);
                     self.sync_glyph_epoch(&mut rec.glyphs);
-                    if let Some(t) = top {
+                    if let Some((t, _)) = self.band() {
                         rec.sync_spatial_from(&self.primary, t, h_sp);
                     }
                 }

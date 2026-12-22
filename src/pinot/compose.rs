@@ -220,7 +220,7 @@ pub fn compose_viewport(
         (r_wrapped.min(h_logical)) as u16
     };
     let y_spatial = y_base.saturating_add(scroll_up.min(u16::MAX as usize) as u16);
-    let visible_spatial = spatial.h_spatial.saturating_sub(scroll_up.min(u16::MAX as usize) as u16);
+    let visible_spatial = spatial.h_spatial.saturating_sub(scroll_up.min(u16::MAX as usize) as u16).min(h_play);
     if visible_spatial > 0 && y_spatial < h_play {
         blit_spatial(&mut out, &spatial.grid, y_spatial, visible_spatial, x_pan);
     }
@@ -254,7 +254,7 @@ pub fn compose_viewport(
     }
 }
 
-fn render_wrapped_row(out: &mut Screen, row: u16, wr: &WrappedRow<'_>, glyphs: &mut GlyphTable) {
+pub(super) fn render_wrapped_row(out: &mut Screen, row: u16, wr: &WrappedRow<'_>, glyphs: &mut GlyphTable) {
     let w = out.cols;
     let mut col = 0u16;
     for (rel, ch) in wr.text.char_indices() {

@@ -349,3 +349,31 @@ With three identical rows above a prompt, editing one character and repeating
 the resulting prompt previously produced 3, 5, then 7 active lines. The same
 input now retains 3 and emits no record on the unchanged final beat. No archive
 layout, version, or C interface changes.
+
+### 2026-12-22 — Relative inline capture and playback width
+
+Console output is an ordered stream of unwrapped lines. Its length is
+independent of the viewport. For primary inline redraws, track the greatest
+upward reach from the active text tail during the update, including the
+current row. Return movements within that update keep the earlier reach.
+The VT emulator uses row coordinates to copy the affected cells. No absolute
+top position is stored for an inline widget. Publish the preceding text
+on that update, joining soft wraps, even before physical screen eviction.
+A terminal resize rebuilds the visible suffix from existing text and copies
+the widget separately. Explicit scroll margins retain their pinned behavior.
+
+Hybrid playback fixes the column count at the recorded width. It uses the
+available viewing height. Alternate-screen playback fixes both dimensions.
+Pure console text wraps at the requested width. The lower-level fixed-cell
+viewport still supports clipping. For legacy Format 6 browser exports, agent
+and hybrid frames retain recorded columns because the stream lacks an
+inline extent. This cannot reconstruct an absent widget history.
+
+A five-picture Stored probe on a 14 by 12 terminal wrote two lines following
+ED2 and home, drew input and status then moved up one row, erased below
+and wrote a short prompt, entered the alternate screen and returned.
+Previously all five pictures used 14 spatial rows and the logical stream
+was empty. They now use 1, 2, 1, 14 and 1 rows. Both transcript lines are
+in history at the second picture. The archive increased from 418 to 448
+bytes with the additional logical records and reversible geometry changes.
+No wire format, file version or C interface change.

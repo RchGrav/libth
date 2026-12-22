@@ -30,6 +30,7 @@ pub mod undo;
 pub mod vt;
 mod vt_csi;
 mod vt_hold;
+mod vt_inline;
 pub mod vt_modes;
 mod vt_sgr;
 pub mod wire;

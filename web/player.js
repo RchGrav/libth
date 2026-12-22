@@ -104,7 +104,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (crt) crt.setExternalHousing(crtCtl.hasMonitorBody());
         const res = thDrawCanvas({
             ctx, canvas, frame, source, bounds: bounds(), cols: f.cols, rows: f.rows,
-            cellRatio, maxCellH: isFullscreenTerminal() ? Infinity : (recording?.history?.terminal() ? cellHeight() : Infinity),
+            cellRatio, maxCellH: isFullscreenTerminal() ? Infinity : (recording?.history?.terminal() && !size.disabled ? cellHeight() : Infinity),
             crtOn, aspect, baseRatio: window.devicePixelRatio || 1, scale: isFullscreenTerminal() ? 1 : lens.scale,
             background, foreground, color, fonts, drawShape, colorEmoji,
             everything, shown, lastLayoutKey,
@@ -166,10 +166,18 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         duration = r.duration; elapsed = r.elapsed;
     }
 
+    function fitSpatial(src) {
+        if (!src?.spH || (src.spFl & 1) || !src.resizeViewport) return;
+        const [width, height] = stageViewport();
+        if (!width || !height) return;
+        const rows = Math.max(1, Math.floor(height * src.grid.cols * cellRatio / width));
+        if (rows !== src.f.rows) src.resizeViewport(src.wPlay, rows);
+    }
     function update(dtSec) {
         if (liveSource) {
             pointer?.paint(null);
             source = livePinot && typeof livePinot.displaySource === 'function' ? livePinot.displaySource() : liveSource;
+            if (source !== livePinot) fitSpatial(source);
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
             thTerminalModes(root, source.f.extra, originalAgent, originalMouse);
             thScrollBar(root);
@@ -185,6 +193,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (changed&&!loadSegmentData(next,null,true)) throw Error('Missing chapter');
         const at = segFrom + (elapsed - timeline.offset);
         source = search.show(recording, at, elapsed < duration || clipped);
+        fitSpatial(recording);
         size.disabled = true;
         if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
         thTerminalModes(root, recording.f.extra, originalAgent, originalMouse);
@@ -195,13 +204,18 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         recording.history.select(root.dataset.mouseReporting === 'on');
         const [width, height] = stageViewport();
         const rows = Math.floor(height * source.f.cols * cellRatio / Math.max(1, width));
-        if (recording.history.terminal()) {
+        // Format 6 has no per-widget extent. Preserve the recorded columns
+        // on agent and hybrid frames, even when a font preference is wider.
+        const grid = recording.history.terminal() &&
+            (root.dataset.agentHarness === 'yes' || (thFrameFlags(recording.f) & 64));
+        if (recording.history.terminal() && !grid) {
             size.disabled = false;
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', false);
             if (!textCols || (size.value === 'fit' && fitCols() !== lastFitCols)) resize();
         }
         if (!search.exact()) source = root.hasAttribute('data-search')
-            ? recording.history.view() : recording.history.view(textRows || rows, textCols || source.f.cols);
+            ? recording.history.view() : grid ? recording.history.view(Math.max(1, rows), recording.f.cols)
+            : recording.history.view(textRows || rows, textCols || source.f.cols);
         thScrollBar(root);
         const original = source;
         source = search.paint(source);

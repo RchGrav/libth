@@ -358,8 +358,8 @@ fn csi_ech_erases_cells_with_bce_without_moving_cursor() {
 fn inline_top_zero_avoids_spatial_resize_and_emits_reversible_spatial_rotate() {
     let mut rec = PinotRecorder::new(14, 60, Codec::Stored);
     let mut vt = PinotVt::new(14, 60);
-    // Start inline spatial at row 0 via CSI J, then grow line-by-line and scroll.
-    vt.feed(&mut rec, b"\r\x1b[Jrow-00 alpha beta gamma delta epsilon\r\nrow-01 alpha beta gamma delta epsilon");
+    // Draw a real footer at row 14 to exercise steady full-height rotation.
+    vt.feed(&mut rec, b"\r\x1b[J\x1b[14;1Hfooter\x1b[Hrow-00 alpha beta gamma delta epsilon\r\nrow-01 alpha beta gamma delta epsilon");
     vt.on_beat_boundary(&mut rec);
     rec.commit_beat(0).unwrap();
     assert_eq!(rec.spatial_curr.h_spatial, 14);

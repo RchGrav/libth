@@ -132,7 +132,7 @@ impl<H: HolderHooks> HolderCore<H> {
         if self.rec.spatial_curr.pinned_bottom() {
             h_log
         } else {
-            self.vt.spatial_top_row.unwrap_or(h_log).min(h_log)
+            self.vt.band().map_or(h_log, |(start, _)| start).min(h_log)
         }
     }
 

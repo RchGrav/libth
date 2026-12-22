@@ -83,6 +83,7 @@ impl PinotVt {
 
     /// Handle `CSI ? 2026 h/l` synchronized update transitions.
     pub(super) fn on_sync_mode(&mut self, rec: &mut PinotRecorder, on: bool) {
+        if !self.sync_held() || !on { self.redraw_reach = None; }
         if on {
             if self.clear_held {
                 if self.clear_drawn {
@@ -135,6 +136,7 @@ impl PinotVt {
             }
             self.release_clear_hold(rec);
         }
+        self.redraw_reach = None;
         true
     }
 }

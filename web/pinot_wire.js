@@ -3,7 +3,7 @@
 (function (root) {
     'use strict';
 
-    const C = typeof thPinotCodec !== 'undefined' ? thPinotCodec : require('./pinot_codec.js');
+    const C = globalThis.thPinotCodec || require('./pinot_codec.js');
     const { u16, u32, u64, u64Big, putU16, putU32, putU64, putVar, readVar, dec, enc } = C;
 
     const MAX_WIRE_PAYLOAD = 1024 * 1024;

@@ -399,6 +399,10 @@ impl PinotPlayer {
 
     pub fn compose(&mut self, w_play: u16, h_play: u16) -> ComposedView {
         let view = SafeLogicalView { base: &self.archive.logical, lines: &self.line_overlay };
+        // A hybrid picture scales as one unit. Only pure text reflows to an
+        // arbitrary column count. Fixed-cell clients can use compose_viewport.
+        let w_play = if self.spatial.h_spatial > 0 { self.spatial.term_cols } else { w_play };
+        let h_play = if self.spatial.alt_screen() { self.spatial.term_rows } else { h_play };
         compose_viewport(
             &view,
             self.logical_head,
