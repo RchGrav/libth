@@ -55,6 +55,7 @@ impl PinotVt {
     /// resolved old-screen picture (redraw or bare blank) as a sub-beat before the
     /// barrier overwrites `spatial_curr`.
     pub(super) fn resolve_before_barrier(&mut self, rec: &mut PinotRecorder) {
+        self.flush_ed3_prelude(rec);
         if !self.sync_held() && self.clear_held {
             self.release_clear_hold(rec);
             rec.capture_subbeat(super::subbeat::UNTIMED);
@@ -63,6 +64,7 @@ impl PinotVt {
 
     /// Resolve any pending Clear Hold or unclosed `?2026h` sync hold at EOF.
     pub fn finish(&mut self, rec: &mut PinotRecorder) {
+        self.flush_ed3_prelude(rec);
         let had_sync = self.sync_held();
         let had_clear = self.clear_held;
         if had_sync {
@@ -85,8 +87,35 @@ impl PinotVt {
             self.redraw_reach = None;
         }
         if on {
-            if self.max_touched_row == 0 {
-                self.repaint.follow();
+            use super::vt_repaint::Repaint;
+            if let Repaint::Ed3Prelude {
+                depth,
+                had_band,
+                from_idle,
+                hint,
+            } = self.repaint
+            {
+                self.repaint = Repaint::Drawing {
+                    depth,
+                    had_band,
+                    from_idle,
+                    saw_ed3: true,
+                    hint,
+                };
+                self.walk_lines = Some(Vec::new());
+            } else if let Repaint::Follow(d) = self.repaint {
+                if self.max_touched_row == 0 || self.cursor_row == 0 {
+                    self.repaint = Repaint::Drawing {
+                        depth: d,
+                        had_band: d > 0,
+                        from_idle: false,
+                        saw_ed3: false,
+                        hint: 0,
+                    };
+                    if self.walk_lines.is_none() {
+                        self.walk_lines = Some(Vec::new());
+                    }
+                }
             }
             if self.clear_held {
                 if self.clear_drawn {
@@ -105,6 +134,7 @@ impl PinotVt {
             self.clear_held = false;
             self.clear_drawn = false;
             self.clear_beats_held = 0;
+            self.end_repaint_with(rec, true);
             self.flush_spatial_sync(rec);
             self.redraw_reach=None;
         }

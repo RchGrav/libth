@@ -104,7 +104,13 @@ pub(super) fn bootstrap_unix_client<H: HolderHooks>(
     cb: u8,
     spool: Option<&SpoolTracker>,
 ) {
-    if (cb & caps::WANT_TIMED_FRAMES) != 0 {
+    if (cb & (caps::WANT_TIMED_FRAMES | caps::WANT_CATCHUP))
+        == (caps::WANT_TIMED_FRAMES | caps::WANT_CATCHUP)
+    {
+        for cf in core.catchup_frames() {
+            client.queue_frame(&cf);
+        }
+    } else if (cb & caps::WANT_TIMED_FRAMES) != 0 {
         client.queue_frame(&WireFrame::Welcome(core.welcome()));
         client.queue_frame(&core.timed_resync_frame(TimedFrameKind::LiveResync));
     } else {

@@ -215,6 +215,7 @@ impl WebServer {
                 c.closed = true;
                 return (false, frames);
             };
+            let want_catchup = query_param(&target, "catchup") == Some("1");
             let route = target.split('?').next().unwrap_or("/");
             c.rx.clear();
             if route == "/ws" {
@@ -226,7 +227,8 @@ impl WebServer {
                 };
                 c.tx.extend_from_slice(&http_ws_response(&wk));
                 c.upgraded = true;
-                c.client_caps = if is_control {
+                let extra = if want_catchup { caps::WANT_CATCHUP } else { 0 };
+                c.client_caps = extra | if is_control {
                     if self.resize_owner_id.is_none() {
                         self.resize_owner_id = Some(c.id);
                     }

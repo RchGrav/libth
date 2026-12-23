@@ -66,7 +66,9 @@ fn main() {
         let mut full = vec![];
         f.encode(&mut full);
         let mut dict = vec![];
-        f.glyphs.unwrap().encode(&mut dict);
+        if let Some(g) = f.glyphs {
+            g.encode(&mut dict);
+        }
         (
             full.len(),
             f.keyframe.unwrap().spatial_snapshot.len(),

@@ -1,10 +1,9 @@
-//! The recorder owns a working picture (`spatial_curr`) and one comparison grid
-//! (`spatial_kf`) that holds the immediately preceding committed spatial state
-//! between beats. Sub-beat writes borrow that same grid until the group closes.
-//! The active Full Keyframe is decoded in place into `spatial_kf` only when the
-//! §4.1 two-step cascade actually needs a direct differential (`kf ^ curr`).
+//! Two-buffer spatial state (`spatial_curr` + `spatial_kf`) cascade and
+//! intra-beat sub-beat / logical collection for `PinotRecorder`.
 use super::{
     block::{opcode, SubBeatEntry},
+    glyphs::{GlyphTable, GLYPH_FIRST_NON_ASCII},
+    layers::L_GLYPH,
     recorder::PinotRecorder,
     rle::{apply_spatial_xor, encode_cell_xor, encode_spatial_keyframe, read_full},
     undo::UndoEntry,
@@ -18,55 +17,69 @@ pub(super) struct CascadeDecision {
 }
 
 impl PinotRecorder {
-    /// Apply one non-destructive `ED 3` scrollback reflow hunk in place and
-    /// queue its self-inverse wire op, keeping `committed_logical_len` aligned.
+    pub(super) fn flush_pending_logical_ops(&mut self) {
+        let cur_len = self.logical.lines.len() as u64;
+        let stage = self.collect_logical_ops(cur_len);
+        if !stage.is_empty() {
+            self.pending_logical_ops.extend(stage);
+        }
+        self.committed_logical_len = cur_len;
+        self.committed_tail_bytes = self.current_tail_bytes();
+        self.committed_tail_hard_nl = self.logical.lines.last().is_none_or(|l| l.hard_newline);
+    }
+
     pub(super) fn apply_reflow(&mut self, hunk: super::logical_reflow::LogicalReflowOp) {
         let start = hunk.start_line as usize;
         let old_end = start + hunk.old_lines as usize;
         if old_end > self.logical.lines.len() {
             return;
         }
+        self.flush_pending_logical_ops();
         let Ok(replaced) = hunk.apply(&self.logical.lines[start..old_end], false) else {
             return;
         };
-        let delta = i64::from(hunk.new_lines) - i64::from(hunk.old_lines);
         self.logical.lines.splice(start..old_end, replaced);
-        self.committed_logical_len = self.committed_logical_len.saturating_add_signed(delta);
+        let undo_off = self.undo.push(&UndoEntry::LogicalReflow(hunk.inverted()));
+        self.undo_gen = self.undo_gen.wrapping_add(1);
+        self.pending_logical_ops
+            .push(super::block::BeatOp::LogicalReflow { undo_off, op: hunk });
+        self.committed_logical_len = self.logical.lines.len() as u64;
+        self.committed_tail_bytes = self.current_tail_bytes();
+        self.committed_tail_hard_nl = self.logical.lines.last().is_none_or(|l| l.hard_newline);
         self.logical_gen = self.logical_gen.wrapping_add(1);
-        self.pending_reflows.push(hunk);
     }
 
     pub(super) fn previous_height(&self) -> u16 {
         match &self.pending_spatial_resize {
             Some(UndoEntry::SpatialResize { old_h_spatial, .. }) => *old_h_spatial,
-            _ if self.cur_block.records.is_empty() => 0,
+            _ if !self.committed_any => 0,
             _ => self.spatial_kf.h_spatial,
         }
     }
 
     pub(super) fn keyframe_geometry_differs(&self) -> bool {
-        let Some(&(_, kf_b, kf_i)) = self.full_locations.last() else {
+        if self.full_locations.is_empty() {
             return true;
-        };
-        let blk = self.blocks.get(kf_b).unwrap_or(&self.cur_block);
-        let Some(kf) = blk.records[kf_i].keyframe.as_ref() else {
-            return true;
-        };
-        self.spatial_curr.h_spatial != kf.spatial_h
-            || self.spatial_curr.term_cols != kf.term_cols
-            || self.spatial_curr.flags != kf.spatial_flags
+        }
+        (
+            self.spatial_curr.term_cols,
+            self.spatial_curr.h_spatial,
+            self.spatial_curr.flags,
+        ) != self.kf_meta
     }
 
-    /// Evaluate the §4.1 two-step cascade without allocating a third grid.
+    /// Evaluate the RLE cascade using only the two owned `Screen` grids:
+    /// 1. Promote to a Full Keyframe iff `2 * diff_rle > kf_rle` (`> 50%`).
+    /// 2. Otherwise emit a Diff Frame iff `diff_rle < stream_since_last_diff`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn evaluate_cascade(
         &mut self,
-        beat: u64,
         force_kf: bool,
         geometry: bool,
         hold: bool,
         spatial_changed: bool,
         step_bytes: usize,
+        sub_bytes: usize,
         next_stream: usize,
         diff_cells: usize,
         rotated: bool,
@@ -80,42 +93,28 @@ impl PinotRecorder {
         if out.promote || hold || self.spatial_curr.h_spatial == 0 || self.diff_bounds.is_none() {
             return out;
         }
-        // Start each new 4-minute chunk window with a Direct Differential Anchor
-        // so chunks depend only on `header.base` and survive missing neighbors.
-        let cross_window = self.last_spatial_window.is_some_and(|w| w != beat / 3840);
-        // First spatial step directly after a Full Keyframe: `prev == kf`,
-        // so the direct differential length equals `step_bytes` (zero decode).
-        if !cross_window
-            && self.steps_since_anchor == 0
+        if self.steps_since_anchor == 0
             && self.last_direct_len == 0
-            && !self.epoch_changed_since_kf
-            && !self.epoch_remapped_this_beat
+            && sub_bytes == 0
             && !rotated
             && !spatial_changed
         {
             self.last_direct_len = step_bytes;
             self.cells_since_direct = 0;
-            if self.base_bytes > 0
-                && next_stream > self.base_bytes / 2
-                && step_bytes > self.base_bytes / 2
-            {
+            if self.base_bytes > 0 && 2 * step_bytes > self.base_bytes {
                 out.promote = true;
             }
             return out;
         }
 
         self.cells_since_direct = self.cells_since_direct.saturating_add(diff_cells);
-        let near_half = self.base_bytes > 0 && next_stream > self.base_bytes / 2;
-        let min_possible_direct = self
-            .last_direct_len
-            .saturating_sub(16usize.saturating_mul(self.cells_since_direct));
-        let can_beat_direct = cross_window
-            || self.epoch_remapped_this_beat
-            || self.epoch_changed_since_kf
-            || rotated
-            || spatial_changed
-            || next_stream > min_possible_direct;
-        if !near_half && !can_beat_direct {
+        let swing = 24usize.saturating_mul(self.cells_since_direct);
+        let min_possible_direct = self.last_direct_len.saturating_sub(swing);
+        let max_possible_direct = self.last_direct_len.saturating_add(swing);
+        let could_promote =
+            self.base_bytes > 0 && 2usize.saturating_mul(max_possible_direct) > self.base_bytes;
+        let can_beat_direct = rotated || spatial_changed || next_stream > min_possible_direct;
+        if !could_promote && !can_beat_direct {
             return out;
         }
 
@@ -137,15 +136,14 @@ impl PinotRecorder {
         );
         self.last_direct_len = d.len();
         self.cells_since_direct = 0;
-        self.last_rotate_kf =
-            (d.first() == Some(&opcode::SPATIAL_ROTATE)).then(|| d.clone());
-        if near_half && d.len() > self.base_bytes / 2 {
+        self.last_rotate_kf = (d.first() == Some(&opcode::SPATIAL_ROTATE)).then(|| d.clone());
+        if self.base_bytes > 0 && 2 * d.len() > self.base_bytes {
             out.promote = true;
-        } else if cross_window || next_stream > d.len() {
+        } else if d.len() < next_stream {
             out.emit_direct_anchor = true;
             out.direct = d;
         }
-        self.spatial_kf.copy_from(&self.spatial_curr);
+        self.sync_prev_grid(self.diff_bounds);
         out.prev_synced = true;
         out
     }
@@ -165,6 +163,77 @@ impl PinotRecorder {
             }
         }
         k.grid.copy_from(&s.grid);
+    }
+
+    /// Snapshot the exact committed state for mid-beat `LiveResync` / `bootstrap_frames`
+    /// so the very next committed beat's XOR delta aligns cell-for-cell.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    pub(crate) fn committed_resync_state(&self) -> (super::layers::SpatialState, GlyphTable, u64, u32, u8) {
+        if !self.committed_any {
+            return (
+                self.spatial_curr.clone(),
+                self.glyphs.clone(),
+                self.logical.len() as u64,
+                self.current_tail_bytes(),
+                self.mouse_mode,
+            );
+        }
+        let mut sp = self.spatial_kf.clone();
+        for step in self.pending_subbeats.iter().rev() {
+            let _ = apply_spatial_xor(&mut sp.grid, &step.payload);
+        }
+        let mut gl = self.glyphs.clone();
+        if self.committed_glyph_len < gl.len() {
+            let mut snap = gl.snapshot();
+            snap.entries.truncate(self.committed_glyph_len);
+            gl.restore_snapshot(&snap);
+        }
+        (
+            sp,
+            gl,
+            self.committed_logical_len,
+            self.committed_tail_bytes,
+            self.last_mouse_mode,
+        )
+    }
+
+    /// Re-encode a `SubBeatEntry` group ending at `end_grid` when `repack_from_grid`
+    /// renumbered substitutes on a promoted Full Keyframe.
+    pub(super) fn remap_subbeat_group(
+        &mut self,
+        mut end_grid: super::layers::Screen,
+        old_glyphs: &GlyphTable,
+        subbeats: &mut [SubBeatEntry],
+        transients: &mut Vec<String>,
+    ) {
+        if subbeats.is_empty() {
+            return;
+        }
+        let mut frames = Vec::with_capacity(subbeats.len() + 1);
+        frames.push(end_grid.clone());
+        for step in subbeats.iter().rev() {
+            let _ = apply_spatial_xor(&mut end_grid, &step.payload);
+            frames.push(end_grid.clone());
+        }
+        frames.reverse();
+        for frame in &mut frames {
+            for cell in &mut frame.data {
+                let id = cell[L_GLYPH];
+                if id >= GLYPH_FIRST_NON_ASCII {
+                    let text = old_glyphs.resolve(id);
+                    if !text.is_empty() {
+                        let before = self.glyphs.len();
+                        cell[L_GLYPH] = self.glyphs.intern_silent(text);
+                        if self.glyphs.len() > before {
+                            transients.push(text.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        for (i, step) in subbeats.iter_mut().enumerate() {
+            step.payload = encode_cell_xor(&frames[i], &frames[i + 1], None);
+        }
     }
 
     pub fn pending_subbeat_count(&self) -> usize {
@@ -191,25 +260,19 @@ impl PinotRecorder {
     }
 
     pub(super) fn collect_logical_ops(&mut self, cur_len: u64) -> Vec<super::block::BeatOp> {
-        use super::{
-            block::BeatOp,
-            logical::StyleSpan,
-            undo::UndoEntry,
-        };
+        use super::{block::BeatOp, logical::StyleSpan, undo::UndoEntry};
         let mut ops: Vec<BeatOp> = Vec::new();
-        // 0. Non-destructive ED3 scrollback reflow ops (self-inverse on wire).
-        for reflow in self.pending_reflows.drain(..) {
-            let undo_off = self.undo.push(&UndoEntry::LogicalReflow(reflow.inverted()));
-            self.undo_gen = self.undo_gen.wrapping_add(1);
-            ops.push(BeatOp::LogicalReflow { undo_off, op: reflow });
-        }
-
-        // 1. Collect coalesced logical patches (skipping A -> 0 -> A no-op rewrites).
         let patches = std::mem::take(&mut self.pending_patches);
         for (line_id, orig) in patches {
-            let Some(curr) = self.logical.lines.get_mut(line_id as usize) else { continue };
-            let is_prev_open_tail = line_id + 1 == self.committed_logical_len && !self.committed_tail_hard_nl;
-            if curr.text == orig.text && curr.spans == orig.spans && curr.hard_newline == orig.hard_newline {
+            let Some(curr) = self.logical.lines.get_mut(line_id as usize) else {
+                continue;
+            };
+            let is_prev_open_tail =
+                line_id + 1 == self.committed_logical_len && !self.committed_tail_hard_nl;
+            if curr.text == orig.text
+                && curr.spans == orig.spans
+                && curr.hard_newline == orig.hard_newline
+            {
                 continue;
             }
             if is_prev_open_tail
@@ -221,14 +284,23 @@ impl PinotRecorder {
                 let utf8 = curr.text[orig.text.len()..].to_owned();
                 let spans: Vec<StyleSpan> = curr.spans[orig.spans.len()..]
                     .iter()
-                    .map(|sp| StyleSpan { offset: sp.offset.saturating_sub(base), ..*sp })
+                    .map(|sp| StyleSpan {
+                        offset: sp.offset.saturating_sub(base),
+                        ..*sp
+                    })
                     .collect();
-                ops.push(BeatOp::LogicalExtend { utf8, spans, hard_newline: curr.hard_newline });
+                ops.push(BeatOp::LogicalExtend {
+                    utf8,
+                    spans,
+                    hard_newline: curr.hard_newline,
+                });
                 continue;
             }
             if orig.spans == curr.spans && orig.hard_newline == curr.hard_newline {
                 let next_uo = self.undo.byte_len() + 1;
-                if let Some((p, old_mid, new_mid)) = super::logical::compact_splice(line_id, next_uo, &orig, curr) {
+                if let Some((p, old_mid, new_mid)) =
+                    super::logical::compact_splice(line_id, next_uo, &orig, curr)
+                {
                     let (old_bytes, new_bytes) = (old_mid.to_owned(), new_mid.to_owned());
                     let undo_off = self.undo.push(&UndoEntry::LogicalSplice {
                         target_line_id: line_id,
@@ -266,8 +338,10 @@ impl PinotRecorder {
             });
         }
 
-        // 2. Append-only growth on committed open tail line (if not already in patches).
-        if !self.committed_tail_hard_nl && self.committed_logical_len > 0 && cur_len >= self.committed_logical_len {
+        if !self.committed_tail_hard_nl
+            && self.committed_logical_len > 0
+            && cur_len >= self.committed_logical_len
+        {
             let tid = (self.committed_logical_len - 1) as usize;
             let tail = &self.logical.lines[tid];
             let already_handled = ops.iter().any(|o| match o {
@@ -276,37 +350,52 @@ impl PinotRecorder {
                 | BeatOp::LogicalSplice { target_line_id, .. } => *target_line_id == tid as u64,
                 _ => false,
             });
-            if !already_handled && (tail.text.len() as u32 > self.committed_tail_bytes || tail.hard_newline) {
+            if !already_handled
+                && (tail.text.len() as u32 > self.committed_tail_bytes || tail.hard_newline)
+            {
                 let base = self.committed_tail_bytes;
                 let utf8 = tail.text[base as usize..].to_owned();
-                let spans: Vec<StyleSpan> = tail.spans.iter()
+                let spans: Vec<StyleSpan> = tail
+                    .spans
+                    .iter()
                     .filter_map(|s| {
                         let start = s.offset.max(base);
                         let end = s.offset.saturating_add(s.byte_len);
-                        (end > start).then(|| StyleSpan { offset: start - base, byte_len: end - start, ..*s })
+                        (end > start).then(|| StyleSpan {
+                            offset: start - base,
+                            byte_len: end - start,
+                            ..*s
+                        })
                     })
                     .collect();
-                ops.push(BeatOp::LogicalExtend { utf8, spans, hard_newline: tail.hard_newline });
+                ops.push(BeatOp::LogicalExtend {
+                    utf8,
+                    spans,
+                    hard_newline: tail.hard_newline,
+                });
             }
         }
 
-        // 3. Newly appended lines (`committed_logical_len .. cur_len`).
         if cur_len > self.committed_logical_len {
             let start = self.committed_logical_len as usize;
             ops.push(BeatOp::LogicalAppend(self.logical.lines[start..].to_vec()));
         }
 
-        // 4. Truncation marker (if any).
         for (new_count, old_count) in self.erased.drain(..) {
-            let undo_off = self.undo.push(&UndoEntry::LogicalTruncate { old_head: old_count, new_head: new_count });
+            let undo_off = self.undo.push(&UndoEntry::LogicalTruncate {
+                old_head: old_count,
+                new_head: new_count,
+            });
             self.undo_gen = self.undo_gen.wrapping_add(1);
-            ops.push(BeatOp::LogicalTruncate { old_count, new_count, undo_off });
+            ops.push(BeatOp::LogicalTruncate {
+                old_count,
+                new_count,
+                undo_off,
+            });
         }
         ops
     }
 
-    /// Restore the comparison grid (`prev`) before discarding an untimed first
-    /// transition. The returned group is reversible from its end picture.
     pub(super) fn close_steps(&mut self, resizing: bool) -> Vec<SubBeatEntry> {
         let mut steps = std::mem::take(&mut self.pending_subbeats);
         if steps.is_empty() {
@@ -329,13 +418,12 @@ impl PinotRecorder {
 }
 
 impl super::block::BeatRecord {
-    // A storage promotion leaves the receiver's picture intact. Carry
-    // the original cell instructions and just the new glyphs. A changed
-    // dictionary generation still requires the matching remap.
-    pub(super) fn live_transition(&mut self, adds: Vec<(u32, String)>, epoch_changed: bool) {
+    pub(super) fn live_transition(&mut self, adds: Vec<(u32, String)>, repacked: bool) {
         use super::block::{flags, Differential};
         let k = self.keyframe.take().expect("promoted picture");
-        self.flags = flags::DIFFERENTIAL | flags::LIVE_STEP;
+        self.flags = flags::DIFFERENTIAL
+            | flags::LIVE_STEP
+            | if repacked { flags::REPACK_GLYPHS } else { 0 };
         self.mouse_mode = (k.mouse_mode != 0).then_some(k.mouse_mode);
         self.differential = Some(Differential {
             spatial_w: k.term_cols,
@@ -346,9 +434,7 @@ impl super::block::BeatRecord {
             undo_arena_offset: k.undo_arena_offset,
             diff_from_kf: Vec::new(),
         });
-        if !epoch_changed {
-            self.glyphs = None;
-            self.glyph_adds = adds;
-        }
+        self.glyphs = None;
+        self.glyph_adds = adds;
     }
 }

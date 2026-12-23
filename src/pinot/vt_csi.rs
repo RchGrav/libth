@@ -184,9 +184,14 @@ impl Perform for Performer<'_> {
                 // Moving over transcript must not withdraw it on read boundaries.
                 self.vt.pending_address |= self.vt.active==0 && !self.vt.pinned_bottom
                     && self.vt.row_lines.iter().any(Option::is_some);
-                if (r != old_r || (c != old_c && c != 0)) && (r != 0 || c != 0 || self.vt.band_rows.is_some()) {
+                if (r != old_r || (c != old_c && c != 0))
+                    && (r != 0
+                        || c != 0
+                        || self.vt.band_rows.is_some()
+                        || matches!(self.vt.repaint, super::vt_repaint::Repaint::Ed3Prelude { .. }))
+                {
                     if r <= self.vt.max_touched_row {self.address_above_tail();}
-                    else {self.enter_inline_spatial(self.rows());}
+                    else {self.enter_inline_spatial((r + 1).max(self.vt.band_rows.unwrap_or(0)));}
                 }
             }
             (false, [], 'K') => {
@@ -203,7 +208,7 @@ impl Perform for Performer<'_> {
                 let m = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
                 let (r, c, rows, cols) = (self.vt.cursor_row, self.vt.cursor_col, self.rows(), self.cols());
                 let replaces_all = m == 2 || (m == 0 && r == 0 && c == 0) || (m == 1 && r + 1 >= rows && c + 1 >= cols);
-                if m == 2 && self.vt.active == 0 { self.vt.repaint.clear(); }
+                if m == 2 && self.vt.active == 0 { self.vt.repaint.on_ed2(self.vt.band_rows); }
                 if replaces_all {
                     self.vt.begin_clear_hold(self.rec);
                     self.enter_spatial_preserving_logical();
@@ -216,11 +221,10 @@ impl Perform for Performer<'_> {
                     3 => {
                         // `ED 3` is a non-destructive walk: preserve `LOGICAL_ARENA`
                         // and collect any repopulated lines during this frame to diff
-                        // against existing scrollback on close (0 B if nothing changed
-                        // or if this was a bare `clear`).
+                        // against existing scrollback on close (`0 B` if unchanged or bare `clear`).
                         self.vt.cleared_lines = None;
-                        if self.vt.active == 0 {
-                            self.vt.repaint.clear();
+                        if self.vt.active == 0 && !self.vt.pinned_bottom && !self.rec.logical.lines.is_empty() {
+                            self.vt.repaint.on_ed3(self.vt.band_rows);
                             if self.vt.repaint.drawing() {
                                 self.vt.walk_lines = Some(Vec::new());
                                 self.vt.row_lines.fill(None);

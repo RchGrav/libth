@@ -119,19 +119,26 @@ fn parse_ext_color<'a>(sub: &[u16], iter: &mut impl Iterator<Item = &'a [u16]>) 
 }
 
 impl PinotVt {
-    pub fn sync_glyph_epoch(&mut self, glyphs: &mut super::glyphs::GlyphTable) {
-        if self.active == 0 {
-            if self.primary_epoch != glyphs.epoch {
-                self.synced=None;
-                glyphs.remap_screen_from_epoch(self.primary_epoch, &mut self.primary);
-                self.primary_epoch = glyphs.epoch;
-            }
-        } else if self.alt_epoch != glyphs.epoch {
-            self.synced=None;
-            glyphs.remap_screen_from_epoch(self.alt_epoch, &mut self.alt);
-            self.alt_epoch = glyphs.epoch;
+    fn restore_saved_primary_glyphs(&mut self, glyphs: &mut super::glyphs::GlyphTable) {
+        use super::glyphs::GLYPH_FIRST_NON_ASCII;
+        use super::layers::L_GLYPH;
+        if self.saved_primary_glyphs.is_empty() {
+            return;
         }
-        glyphs.screen_epochs = [self.primary_epoch, self.alt_epoch];
+        let saved = std::mem::take(&mut self.saved_primary_glyphs);
+        let mut cache = vec![u32::MAX; saved.len()];
+        for cell in &mut self.primary.data {
+            let id = cell[L_GLYPH];
+            if id >= GLYPH_FIRST_NON_ASCII {
+                let idx = (id - GLYPH_FIRST_NON_ASCII) as usize;
+                if let Some(text) = saved.get(idx) {
+                    if cache[idx] == u32::MAX {
+                        cache[idx] = glyphs.intern_silent(text);
+                    }
+                    cell[L_GLYPH] = cache[idx];
+                }
+            }
+        }
     }
 
     pub(super) fn apply_private_mode(
@@ -163,10 +170,11 @@ impl PinotVt {
                         self.saved[0] = (self.cursor_row, self.cursor_col, self.pen);
                     }
                     self.saved_primary_spatial = (self.band_rows, self.pinned_bottom, self.max_touched_row);
+                    self.saved_primary_glyphs = rec.glyphs.entries().to_vec();
                     self.active = 1;
                     self.modes.set(mode::ALT_SCREEN, true);
                     self.alt=super::layers::Screen::new(rows,cols);
-                    self.alt_epoch = rec.glyphs.epoch;
+                    self.screen_epoch[1] = rec.glyphs.epoch;
                     self.scroll_top = 0;
                     self.scroll_bot = rows.saturating_sub(1);
                     rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, true);
@@ -193,7 +201,8 @@ impl PinotVt {
                         None => (0, 0),
                     };
                     rec.resize_spatial(cols, h_sp, rows, fl, true);
-                    self.sync_glyph_epoch(&mut rec.glyphs);
+                    self.restore_saved_primary_glyphs(&mut rec.glyphs);
+                    self.screen_epoch[0] = rec.glyphs.epoch;
                     if let Some((t, _)) = self.band() {
                         rec.sync_spatial_from(&self.primary, t, h_sp);
                     }

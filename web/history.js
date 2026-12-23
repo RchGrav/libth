@@ -245,8 +245,6 @@ function thSurface(stage, root, lens, current, render, fail) {
         try {
             const h=current()[1];
             if(h?.bar()?.count) return scrollAt(0,0,-Math.sign(e.deltaY)*3);
-            const delta=e.deltaY*(e.deltaMode?0.06:.002);
-            lens.set(lens.zoom-Math.max(-.5,Math.min(.5,delta)),0,e);
         }catch(error){fail(error);}
     },{passive:false});
     return {
@@ -276,7 +274,10 @@ function thPinotHistory(rec) {
     const terminal = () => !(rec.spFl & 1);
     const bar = () => {
         if (!terminal()) return null;
-        const count = Math.max(0, (rec.f.rWrapped || 0) - Math.max(0, rec.f.rows - rec.spH));
+        const pinned = (rec.spFl & 2) !== 0;
+        const total = (rec.f.rWrapped || 0) + (pinned ? 0 : rec.spH);
+        const avail = pinned ? Math.max(0, rec.f.rows - rec.spH) : rec.f.rows;
+        const count = Math.max(0, total - avail);
         return {count, up: Math.min(count, rec.scrollUp)};
     };
     return {

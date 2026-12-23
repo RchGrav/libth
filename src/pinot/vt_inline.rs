@@ -22,7 +22,7 @@ impl PinotVt {
         use super::layers::Screen;
         if self.active != 0 || self.pinned_bottom { return false; }
         let Some((start, height)) = self.band() else { return false };
-        self.sync_glyph_epoch(&mut rec.glyphs);
+        self.sync_active_glyphs(&mut rec.glyphs);
         self.publish_prefix(rec, start);
         let mut screen = Screen::empty(rows, cols);
         let mut ids = vec![None; usize::from(rows)];
@@ -100,7 +100,17 @@ impl Performer<'_> {
     // signal that the rows painted above it have become transcript.
     pub(super) fn address_above_tail(&mut self) {
         if self.vt.active != 0 || self.vt.pinned_bottom { return; }
-        if self.vt.cursor_row == 0 && self.vt.sync_held() { self.vt.repaint.follow(); }
+        if self.vt.cursor_row == 0 && self.vt.sync_held() {
+            let was_prelude = matches!(self.vt.repaint, Repaint::Ed3Prelude { .. });
+            self.vt.repaint.follow();
+            if was_prelude || (self.vt.repaint.drawing() && self.vt.walk_lines.is_none()) {
+                self.vt.walk_lines = Some(Vec::new());
+            }
+            if was_prelude {
+                self.vt.max_touched_row = 0;
+                return;
+            }
+        }
         let reach = self.vt.max_touched_row.saturating_sub(self.vt.cursor_row) + 1;
         self.vt.redraw_reach = self.vt.redraw_reach.max(Some(reach));
         if !self.vt.repaint.drawing(){ self.enter_inline_spatial(self.vt.redraw_reach.unwrap_or(reach).max(self.vt.band_rows.unwrap_or(0))); }

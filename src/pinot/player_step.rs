@@ -54,19 +54,18 @@ impl PinotPlayer {
             let start = blocks.partition_point(|b| u64::from(b.block_index) < first / u64::from(BLOCK_BEATS));
             let end = blocks.partition_point(|b| u64::from(b.block_index) <= hi / u64::from(BLOCK_BEATS));
             for j in 0..end - start {
-                let blk = &blocks[if reverse { end - 1 - j } else { start + j }];
+                let blk_pos = if reverse { end - 1 - j } else { start + j };
+                let blk = &blocks[blk_pos];
                 let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
                 let begin = blk.records.partition_point(|r| base + u64::from(r.beat_in_block) <= lo);
                 let stop = blk.records.partition_point(|r| base + u64::from(r.beat_in_block) <= hi);
                 for i in 0..stop - begin {
                     let rec = &blk.records[if reverse { stop - 1 - i } else { begin + i }];
-                    if rec.is_keyframe() || rec.is_barrier() {
-                        return Ok(false);
-                    }
                     if reverse {
-                        if rec.glyphs.is_some()
-                            || !rec.glyph_adds.is_empty()
+                        if rec.is_keyframe()
+                            || rec.is_barrier()
                             || (rec.flags & super::block::flags::LIVE_STEP) == 0
+                            || (rec.flags & super::block::flags::REPACK_GLYPHS) != 0
                         {
                             return Ok(false);
                         }
@@ -74,7 +73,16 @@ impl PinotPlayer {
                             p.apply_op_backward(op)?;
                         }
                     } else {
-                        p.apply_forward(rec)?;
+                        let kf_ord = rec
+                            .is_keyframe()
+                            .then(|| p.kf_ordinals.get(&(blk_pos, rec.beat_in_block)).copied())
+                            .flatten();
+                        if rec.is_keyframe() && !p.archive.undo.is_empty() && !p.archive.logical.lines.is_empty() {
+                            if let Some(k) = &rec.keyframe {
+                                p.unwind_logical_to_undo(k.undo_arena_offset)?;
+                            }
+                        }
+                        p.apply_picture_with_ord(rec, kf_ord)?;
                     }
                     p.last_seek_ops += 1;
                 }

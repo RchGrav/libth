@@ -29,6 +29,7 @@ impl PinotPlayer {
         &mut self,
         op: &super::logical_reflow::LogicalReflowOp,
         reverse: bool,
+        unwind_head: Option<&mut usize>,
     ) -> Result<()> {
         let start = op.start_line as usize;
         let old_count = if reverse { op.new_lines } else { op.old_lines } as usize;
@@ -42,8 +43,10 @@ impl PinotPlayer {
                 self.line_overlay.insert(start + i, line);
             }
         } else {
-            // Shift tail overlay entries cleanly across length-changing reflow hunks.
-            let old_head = self.logical_head as usize;
+            let old_head = unwind_head
+                .as_deref()
+                .copied()
+                .unwrap_or(self.logical_head as usize);
             let tail: Vec<_> = (start + old_count..old_head)
                 .map(|id| self.get_line(id).cloned().unwrap_or_default())
                 .collect();
@@ -53,16 +56,20 @@ impl PinotPlayer {
             for (i, line) in tail.into_iter().enumerate() {
                 self.line_overlay.insert(start + new_count + i, line);
             }
-            let new_head = start + new_count + (old_head.saturating_sub(start + old_count));
+            let new_head = start + new_count + old_head.saturating_sub(start + old_count);
             for id in new_head..old_head {
                 self.line_overlay.remove(&id);
             }
-            self.logical_head = new_head as u64;
-            self.logical_tail_bytes = self
-                .logical_head
-                .checked_sub(1)
-                .and_then(|id| self.get_line(id as usize))
-                .map_or(0, |l| l.text.len() as u32);
+            if let Some(vh) = unwind_head {
+                *vh = new_head;
+            } else {
+                self.logical_head = new_head as u64;
+                self.logical_tail_bytes = self
+                    .logical_head
+                    .checked_sub(1)
+                    .and_then(|id| self.get_line(id as usize))
+                    .map_or(0, |l| l.text.len() as u32);
+            }
         }
         Ok(())
     }
@@ -140,7 +147,7 @@ impl PinotPlayer {
                 }
             }
             BeatOp::LogicalReflow { op, .. } => {
-                self.apply_reflow_overlay(op, false)?;
+                self.apply_reflow_overlay(op, false, None)?;
             }
             BeatOp::SpatialResize {
                 new_w,
@@ -262,7 +269,7 @@ impl PinotPlayer {
                 }
             }
             BeatOp::LogicalReflow { op, .. } => {
-                self.apply_reflow_overlay(op, true)?;
+                self.apply_reflow_overlay(op, true, None)?;
             }
             BeatOp::SpatialResize {
                 prev_spatial_undo_off, ..

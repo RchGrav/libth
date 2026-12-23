@@ -70,6 +70,144 @@ function checkSpec133() {
 
 checkSpec133();
 
+// Verify bottom-tail preservation when hPlay < spH and smooth scrollback into logical history.
+function checkTailAndSearch() {
+    const r = thPinotRecording(fzstd.decompress).createLive(8, 12);
+    r.arch.logical.lines = [
+        {text: 'LOG_A', spans: [], hardNl: true, truncated: false},
+        {text: 'LOG_B', spans: [], hardNl: true, truncated: false},
+    ];
+    r.logicalHead = 2;
+    r.tailBytes = 5;
+    r.spH = 20;
+    r.spFl = 0;
+    r.grid = {rows: 20, cols: 12, data: new Uint32Array(20 * 12 * 6)};
+    for (let y = 0; y < 20; y++) {
+        const label = 'ROW_' + String(y).padStart(2, '0');
+        for (let x = 0; x < label.length; x++) {
+            r.grid.data[(y * 12 + x) * 6] = r.internGlyph(label[x]);
+        }
+    }
+    r.cursor = {domain: 1, row: 19, col: 2, flags: 1};
+    const rowStr = (y) => {
+        let s = '';
+        for (let x = 0; x < r.f.cols; x++) s += r.glyphs[r.f.s[0][0][y * r.f.cols + x]] || ' ';
+        return s.trimEnd();
+    };
+    r.compose();
+    assert.strictEqual(rowStr(0), 'ROW_12');
+    assert.strictEqual(rowStr(7), 'ROW_19');
+    assert.deepStrictEqual(r.f.cursor, [7, 2, 1]);
+    r.scrollUp = 14;
+    r.compose();
+    assert.strictEqual(rowStr(0), 'LOG_A');
+    assert.strictEqual(rowStr(1), 'LOG_B');
+    assert.strictEqual(rowStr(2), 'ROW_00');
+    assert.strictEqual(r.f.flags, 0);
+
+    // Verify thPinotFocusHit centers a logical hit on screen.
+    const {thPinotFocusHit} = require('./search_render.js');
+    r.hPlay = 2;
+    r.compose();
+    thPinotFocusHit(r, {op: 0, line: 0});
+    assert.strictEqual(rowStr(0), 'LOG_A');
+
+    // Verify search_worker reads g.data (no g.layers crash), computes logical-line timestamps, and keeps spans.
+    const vm = require('vm');
+    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_cells', 'pinot_codec', 'pinot_step', 'pinot_reader', 'history', 'search_worker']
+        .map(n => fs.readFileSync(__dirname + '/' + n + '.js', 'utf8')).join('\n');
+    const swSelf = {}, posted = [];
+    let swChan;
+    class TestChan extends require('node:worker_threads').MessageChannel { constructor() { super(); swChan = this; } }
+    vm.runInNewContext(swSrc + '\nthSearchWorker()', {
+        self: swSelf, TextDecoder, TextEncoder, atob, MessageChannel: TestChan,
+        fzstd, postMessage: (v) => posted.push(v),
+    });
+    swSelf.onmessage({data: {generation: 1, height: 10, query: 'late', scope: {start: 0, end: 11 * 62500000, center: 0}, source: {liveSnapshot: {sessionGen: 1, endNs: 11 * 62500000, lines: [{id: 1, text: 'LATE_LOG', spans: [{offset: 0, byteLen: 4, fg: 3, bg: 0, attrs: 1, ul: 0}], at: 10 * 62500000}], spatial: []}}}});
+    swChan.port1.close(); swChan.port2.close();
+    const res = posted[posted.length - 1];
+    assert.strictEqual(res.count, 1);
+    assert.strictEqual(res.rows[0].at, 10 * 62500000);
+    assert.strictEqual(res.rows[0].spans[0].fg, 3);
+}
+checkTailAndSearch();
+
+function checkInlineGlyphsAndReverseStep() {
+    const codec = require('./pinot_codec.js');
+    const applySpatialXor = require('./pinot_cells.js');
+    const stepMod = require('./pinot_step.js');
+    const grid = {rows: 1, cols: 4, data: new Uint32Array(4 * 6)};
+    const glyphs = ['', ...codec.ASCII];
+    // 0xF5 + 3-byte UTF-8 '★' (0xe2 0x98 0x85) at cell 0, repeat 1 (0xc0) at cell 1, 0xFF end.
+    const snap = new Uint8Array([0xf5, 0xe2, 0x98, 0x85, 0xc0, 0xff]);
+    applySpatialXor(grid, snap, (s) => { glyphs.push(s); return glyphs.length - 1; });
+    assert.strictEqual(glyphs[96], '★');
+    assert.strictEqual(grid.data[0], 96);
+    assert.strictEqual(grid.data[6], 96);
+
+    // Live player with KF at beat 0 ('★') and LIVE_STEP newcomer ('⚡', slot 1 -> L_GLYPH 97) at beat 1.
+    const r = thPinotRecording(fzstd.decompress).createLive(2, 4);
+    r.playRate = 1;
+    r.arch.kfNewcomers = [['⚡']];
+    const kfRec = {
+        beatInBlock: 0, flags: 1, kfOrd: 0, cursor: {domain: 1, row: 0, col: 1, flags: 1},
+        kf: {lh: 0, tb: 0, uo: 1, termRows: 2, termCols: 4, spH: 1, spFl: 0, mm: 0, snap},
+        differential: null, glyphs: null, glyphAdds: [], ops: [],
+    };
+    // Beat 1 skips 2 cells (0x81 = 127 + 2), XORs cell 2 to slot 1 (0xf0, 0x01), 0xff end.
+    const diffRec = {
+        beatInBlock: 1, flags: 2 | 128, cursor: {domain: 1, row: 0, col: 3, flags: 1},
+        kf: null, differential: {lh: 0, tb: 0, uo: 1, spW: 4, spH: 1, spFl: 0, diffKf: new Uint8Array(0)},
+        glyphs: null, glyphAdds: [[97, '⚡']],
+        ops: [{op: 17, payload: new Uint8Array([0x81, 0xf0, 0x01, 0xff])}],
+    };
+    const activeBm = new Uint8Array(30), kfBm = new Uint8Array(30);
+    activeBm[0] = 0x03; kfBm[0] = 0x01;
+    const blk = {index: 0, previousFull: -1, activeBm, kfBm, records: [kfRec, diffRec], map: new Map([[0, kfRec], [1, diffRec]])};
+    r.arch.blocks = [blk];
+    r.byBlock.set(0, blk);
+    r.arch.totalBeats = 2;
+    r.seekBeat(1);
+    assert.strictEqual(r.glyphs[r.f.s[0][0][0]], '★');
+    assert.strictEqual(r.glyphs[r.f.s[0][0][2]], '⚡');
+    assert.strictEqual(stepMod.step(r, 0), true, 'reverse step across glyphAdds must succeed in O(1)');
+    assert.strictEqual(r.glyphs[r.f.s[0][0][0]], '★');
+    assert.strictEqual(r.f.s[0][0][2], 0);
+}
+checkInlineGlyphsAndReverseStep();
+
+function checkCatchupSpinnerDeSpamAndTimeWidth() {
+    const thJog = require('./jog.js');
+    // 1. Fixed-width tabular timecode formatting never changes length across 0s..999m.
+    const t0 = thJog.formatTimePair(4, 232 * 60 + 16, 1);
+    const t1 = thJog.formatTimePair(232 * 60 + 16, 232 * 60 + 16, 1);
+    assert.strictEqual(t0.length, t1.length, `timecode width jittered: "${t0}" vs "${t1}"`);
+
+    // 2. Primary/inline-hybrid spatial spinner updates overwrite in-place instead of accumulating 200 search rows.
+    const r = thPinotRecording(fzstd.decompress).createLive(4, 20);
+    r.spH = 1; r.spFl = 0;
+    r.grid = {rows: 1, cols: 20, data: new Uint32Array(20 * 6)};
+    for (let b = 0; b < 200; b++) {
+        const label = 'Working ' + (b % 10) + 's';
+        for (let x = 0; x < label.length; x++) r.grid.data[x * 6] = r.internGlyph(label[x]);
+        r.recordSpatialSearch(b);
+    }
+    const snap = r.exportSearchSnapshot();
+    assert.strictEqual(snap.spatial.length, 1, `expected 1 inline spatial row, got ${snap.spatial.length}`);
+    assert.strictEqual(snap.spatial[0].text, 'Working 9s');
+
+    // 3. 1024x + 1/16s IdleSkip catch-up steps across a 10-hour idle gap in O(active beats).
+    r.received = [
+        {r: {ops: []}, at: 0, lines: new Map(), replace: {rows: 1, cols: 20, data: new Uint32Array(20 * 6)}, oldH: 1, oldW: 20, oldFl: 0, cursor: r.cursor, mouse: 0, head: 0, tail: 0, dict: r.glyphs.slice(), adds: [], len: r.glyphs.length},
+        {r: {ops: [], kf: null, differential: {lh: 0, tb: 0, uo: 1, spW: 20, spH: 1, spFl: 0, diffKf: new Uint8Array(0)}, flags: 130, cursor: r.cursor, glyphAdds: []}, at: 576000, lines: new Map(), replace: null, oldH: 1, oldW: 20, oldFl: 0, cursor: r.cursor, mouse: 0, head: 0, tail: 0, dict: null, adds: [], len: r.glyphs.length},
+    ];
+    r.liveBeat = 576000;
+    const step = thJog.catchupStep(r, 0, 0.016);
+    assert(step && step.done, '1024x + 1/16s IdleSkip must skip 10-hour idle gap in one frame');
+    assert.strictEqual(step.sec, 576000 / 16);
+}
+checkCatchupSpinnerDeSpamAndTimeWidth();
+
 const path = process.argv[2];
 if (!path) {
     console.log('check_pinot: PASS (spec 13.3)');

@@ -46,8 +46,8 @@ pub struct PinotVt {
     pub(super) prefix_edited: bool,
     pub(super) redraw_reach: Option<u16>,
     pub(super) row_bytes:Vec<usize>,
-    pub(super) primary_epoch: u32,
-    pub(super) alt_epoch: u32,
+    pub(super) screen_epoch: [u32; 2],
+    pub(super) saved_primary_glyphs: Vec<String>,
     pub(super) overwrite: bool,
     pub(super) wrap_next: bool,
     /// Tracks active logical tail line edited in pure console mode.
@@ -96,8 +96,8 @@ impl PinotVt {
             prefix_edited: false,
             redraw_reach: None,
             row_bytes:vec![0;rows as usize],
-            primary_epoch: 0,
-            alt_epoch: 0,
+            screen_epoch: [0; 2],
+            saved_primary_glyphs: Vec::new(),
             overwrite: false,
             wrap_next: false,
             tail_line_id: None,
@@ -134,8 +134,19 @@ impl PinotVt {
         if self.active == 0 { &mut self.primary } else { &mut self.alt }
     }
 
+    pub(super) fn sync_active_glyphs(&mut self, glyphs: &mut super::glyphs::GlyphTable) {
+        let changed = if self.active == 0 {
+            glyphs.sync_vt_screen(&mut self.screen_epoch[0], &mut self.primary)
+        } else {
+            glyphs.sync_vt_screen(&mut self.screen_epoch[1], &mut self.alt)
+        };
+        if changed {
+            self.synced = None;
+        }
+    }
+
     pub fn feed(&mut self, rec: &mut PinotRecorder, bytes: &[u8]) {
-        self.sync_glyph_epoch(&mut rec.glyphs);
+        self.sync_active_glyphs(&mut rec.glyphs);
         let mut parser = std::mem::take(&mut self.parser);
         let mut perf = Performer { vt: self, rec };
         parser.advance(&mut perf, bytes);
@@ -168,7 +179,7 @@ impl PinotVt {
         self.primary = Screen::empty(rows, cols);
         self.alt = if self.active!=0 {Screen::new(rows,cols)} else {Screen::empty(rows,cols)};
         self.row_bytes=vec![0;rows as usize];
-        self.primary_epoch = rec.glyphs.epoch; self.alt_epoch = rec.glyphs.epoch;
+        self.screen_epoch = [rec.glyphs.epoch; 2];
         self.scroll_top = 0;
         self.scroll_bot = rows.saturating_sub(1);
         if self.lr.is_some() { self.lr = Some((0,cols)); }
@@ -189,7 +200,7 @@ impl PinotVt {
     /// Reconcile `SPATIAL_ARENA`, inline `agy` FNV shift graduation, and cursor domain.
     pub fn flush_spatial_sync(&mut self, rec: &mut PinotRecorder) {
         self.pending_address=false;
-        self.sync_glyph_epoch(&mut rec.glyphs);
+        self.sync_active_glyphs(&mut rec.glyphs);
         let rows = self.primary.rows;
         let cols = self.primary.cols;
         if self.active != 0 {
@@ -358,6 +369,7 @@ impl Performer<'_> {
 
     pub(super) fn put_char(&mut self, ch: char) {
         self.vt.pending_address=false;
+        if !self.vt.sync_held() { self.vt.flush_ed3_prelude(self.rec); }
         self.vt.repaint.printed();
         let w = ch.width().unwrap_or(0);
         if self.cols() == 0 || self.rows() == 0 { return; }

@@ -266,8 +266,9 @@ function thMonitor(root, stage, frame, lens, resize) {
     }
     let drag;
     stage.addEventListener('pointerdown', (e) => {
-        if (root.dataset.live || !model || e.button || root.hasAttribute('data-search') || !body.contains(e.target))
+        if (!model || e.button || root.hasAttribute('data-search') || !body.contains(e.target))
             return;
+        if (root.dataset.live && e.target.closest('[data-frame]') && !e.altKey) return;
         if (e.target.closest('[data-hw]')) return;
         // Let zoomed/panned screen drags pan 2D via thLens; bezel drags still yaw/tilt.
         if (e.target.closest('[data-frame]') && (lens.isZoomedOrPanned?.() || e.shiftKey)) return;
@@ -372,7 +373,7 @@ function thHardware(root,body) {
         case 'brighter': case 'dimmer':
             api.setParams({brightness:Math.max(0,Math.min(2,s.crtParams.brightness+(id==='dimmer'?-.1:.1)))}); break;
         case 'play': s.playing?api.pause():api.play();break;
-        case 'fit':api.setScene({zoom:s.zoom?0:1,duration:.35});break;
+        case 'fit': if (api.cycleZoom) api.cycleZoom(); else api.setScene({zoom:s.zoom?0:1,duration:.35}); break;
         case 'reset':api.setProfile(s.profile);break;
         case 'previous':case 'next':{
             const d=id==='next'?1:-1;

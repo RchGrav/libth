@@ -6,7 +6,7 @@ use super::glyphs::GlyphTable;
 use super::layers::SpatialState;
 use super::logical::{LineRecord, LogicalArena};
 use super::recorder::PinotRecorder;
-use super::rle::{apply_spatial_xor, encode_spatial_keyframe};
+use super::rle::{apply_spatial_xor, encode_spatial_keyframe, read_full_with_glyphs};
 use super::undo::{UndoArena, UndoEntry};
 use super::{Tick, BLOCK_BEATS};
 use crate::{Error, Result};
@@ -175,7 +175,8 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
     if end == 0 {
         return Ok((cur_state, None));
     }
-    let (_, kf_pos, kf_i) = rec.full_locations[end - 1];
+    let kf_ord = end - 1;
+    let (_, kf_pos, kf_i) = rec.full_locations[kf_ord];
     let sealed = rec.sealed_blocks();
     let current = rec.current_block();
     let block = |i: usize| sealed.get(i).unwrap_or(current);
@@ -214,9 +215,15 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
             .map_or(k.undo_arena_offset, |d| d.undo_arena_offset),
     )?;
     if let Some(snap) = &kf_rec.glyphs {
-        cur_state.glyphs.restore_snapshot(snap)
+        cur_state.glyphs.restore_snapshot(snap);
+        apply_spatial_xor(&mut cur_state.spatial.grid, &k.spatial_snapshot)?;
+    } else {
+        cur_state.glyphs.clear_for_keyframe();
+        read_full_with_glyphs(&mut cur_state.spatial.grid, &k.spatial_snapshot, &mut cur_state.glyphs)?;
+        if let Some(list) = rec.kf_newcomers.get(kf_ord) {
+            cur_state.glyphs.append_newcomers(list);
+        }
     }
-    apply_spatial_xor(&mut cur_state.spatial.grid, &k.spatial_snapshot)?;
     if let Some(d) = &target.differential {
         // Jump to latest direct differential anchor in `(kf ..= target]`, then
         // replay only the remaining compact `LIVE_STEP` transport transitions.
@@ -237,19 +244,6 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
         }
         let mut step_from = (kf_pos, kf_i + 1);
         if let Some((ap, ai)) = anchor {
-            let dstart = rec.dict_events.partition_point(|&(b, i)| (b, i) <= (kf_pos, kf_i));
-            for &(b, i) in &rec.dict_events[dstart..] {
-                if b > ap || (b == ap && i > ai) {
-                    break;
-                }
-                let r = &block(b).records[i];
-                if let Some(snap) = &r.glyphs {
-                    cur_state.glyphs.restore_snapshot(snap);
-                }
-                for (id, text) in &r.glyph_adds {
-                    cur_state.glyphs.apply_additions(*id, std::slice::from_ref(text));
-                }
-            }
             if let Some(ad) = &block(ap).records[ai].differential {
                 if !ad.diff_from_kf.is_empty() && cur_state.spatial.h_spatial > 0 {
                     super::rotation::apply(&mut cur_state.spatial.grid, &ad.diff_from_kf, false)?;
@@ -262,9 +256,6 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
             let hi = if b == pos { slot } else { block(b).records.len() };
             for r in block(b).records.get(lo..hi).unwrap_or(&[]) {
                 if let Some(snap) = &r.glyphs {
-                    if (r.flags & flags::LIVE_STEP) != 0 {
-                        cur_state.glyphs.remap_to(snap, &mut cur_state.spatial.grid)?;
-                    }
                     cur_state.glyphs.restore_snapshot(snap);
                 } else if !r.glyph_adds.is_empty() {
                     for (id, text) in &r.glyph_adds {
@@ -290,6 +281,9 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
                         }
                         _ => {}
                     }
+                }
+                if (r.flags & flags::REPACK_GLYPHS) != 0 {
+                    cur_state.glyphs.repack_from_grid(&mut cur_state.spatial.grid);
                 }
             }
         }

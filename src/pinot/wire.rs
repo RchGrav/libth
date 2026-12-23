@@ -14,6 +14,7 @@ pub mod caps {
     pub const WANT_MOUSE_OVERLAY: u8 = 1 << 1;
     pub const WANT_SUBBEAT: u8 = 1 << 2;
     pub const WANT_TIMED_FRAMES: u8 = 1 << 3;
+    pub const WANT_CATCHUP: u8 = 1 << 4;
 }
 
 /// Wire frame tags.

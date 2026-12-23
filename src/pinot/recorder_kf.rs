@@ -71,6 +71,7 @@ impl PinotRecorder {
         }
         archive.logical = self.logical.clone();
         archive.undo = self.undo.clone();
+        archive.kf_newcomers = self.kf_newcomers.clone();
         archive
     }
 }

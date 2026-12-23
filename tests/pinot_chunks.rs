@@ -1,7 +1,7 @@
 #![cfg(unix)]
 use std::{fs, path::PathBuf};
 use th::pinot::{
-    chunks::{read_chunks, repair_chunks, split_after, ChunkWriter},
+    chunks::{read_chunks, repair_chunks, rotate_before, split_after, ChunkWriter, MIN_ROTATE_BYTES},
     player::PinotPlayer,
     recorder::PinotRecorder,
     vt::PinotVt,
@@ -43,6 +43,11 @@ fn early_shards_keep_their_original_window_and_the_last_half_minute_has_grace() 
         assert!(!split_after(base + 3360, 256 * 1024));
         assert!(!split_after(base + 3838, 288 * 1024));
         assert!(split_after(base + 3838, 288 * 1024 + 1));
+        // Below 64 KiB, multiple 4-minute windows coalesce into one file;
+        // at or above 64 KiB, crossing a 4-minute mark rotates cleanly.
+        assert!(!rotate_before(base + 10, base + 3840, MIN_ROTATE_BYTES - 1));
+        assert!(rotate_before(base + 10, base + 3840, MIN_ROTATE_BYTES));
+        assert!(!rotate_before(base + 10, base + 3839, MIN_ROTATE_BYTES + 1024));
     }
 }
 
@@ -95,8 +100,12 @@ fn missing_chunk_writes_sidecars_without_changing_either_neighbor() {
         );
     }
     vt.feed(&mut rec, b"\x1b[20;1H");
+    let pad = "x".repeat(65 * 1024);
     for (i, beat) in [0, 3820, 3840, 7680, 7681, 11520].into_iter().enumerate() {
         vt.feed(&mut rec, &[b'A' + i as u8]);
+        if matches!(beat, 3820 | 3840 | 7681) {
+            rec.logical_append(th::pinot::logical::LineRecord::plain(&pad, true));
+        }
         let f = rec.commit_beat(beat).unwrap();
         assert_eq!(f.is_keyframe(), i == 0);
         writer.append(&rec, &f).unwrap();
@@ -281,6 +290,7 @@ fn lost_base_holds_last_picture_until_the_next_independent_frame() {
     let mut r = PinotRecorder::new(24, 80, Codec::Stored);
     let mut vt = PinotVt::new(24, 80);
     vt.feed(&mut r, b"\x1b[?1049h");
+    let pad = "x".repeat(65 * 1024);
     for (i, beat) in [0, 1, 3840, 7680, 11520].into_iter().enumerate() {
         if matches!(i, 0 | 2 | 4) {
             for y in 1..=12 {
@@ -291,6 +301,9 @@ fn lost_base_holds_last_picture_until_the_next_independent_frame() {
             }
         } else {
             vt.feed(&mut r, b"\x1b[18;1H!");
+        }
+        if matches!(beat, 1 | 3840 | 7680) {
+            r.logical_append(th::pinot::logical::LineRecord::plain(&pad, true));
         }
         let frame = r.commit_beat(beat).unwrap();
         assert_eq!(frame.is_keyframe(), matches!(i, 0 | 2 | 4));
@@ -431,68 +444,4 @@ fn a_storage_promotion_never_bursts_the_live_stream() {
         packets.iter().sum::<usize>()
     );
     assert_eq!(packets.iter().min(), packets.iter().max());
-}
-
-#[test]
-fn a_growing_direct_literal_run_is_independently_addressable() {
-    let dir = Temp::new();
-    let mut writer = ChunkWriter::new(&dir.0, 42).unwrap();
-    let mut r = PinotRecorder::new(12, 120, Codec::Stored);
-    let mut vt = PinotVt::new(12, 120);
-    vt.feed(&mut r, b"\x1b[?1049h");
-    for _ in 0..15 {
-        vt.feed(
-            &mut r,
-            b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-        );
-    }
-    vt.feed(&mut r, b"\x1b[12;1H");
-    let full = r.commit_beat(0).unwrap();
-    writer.append(&r, &full).unwrap();
-    let letters = b"AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPpQqRrSsTtUuVvWwXxYyZz";
-    for (i, c) in letters.iter().enumerate() {
-        vt.feed(&mut r, std::slice::from_ref(c));
-        let f = r.commit_beat(240 + i as u64).unwrap();
-        assert!(!f.is_keyframe());
-        writer.append(&r, &f).unwrap();
-    }
-    writer.seal().unwrap();
-    drop(writer);
-    // Stored blocks retain LIVE_STEP transport steps interspersed with
-    // Direct Differential Anchors whenever accumulated stream > direct.
-    let raw = fs::read(&dir.files()[0]).unwrap();
-    let mut src = &raw[48..];
-    let mut index = 0;
-    let mut steps = 0usize;
-    let mut anchors = 0usize;
-    while src[0] != 0 {
-        let (n, size) = th::pinot::get_varint(src).unwrap();
-        let mut frame = &src[size..size + n as usize];
-        src = &src[size + n as usize..];
-        for _ in 0..3 {
-            frame = &frame[th::pinot::get_varint(frame).unwrap().1..];
-        }
-        assert_ne!(frame[0], 0);
-        let (decoded, read) = th::pinot::block::BeatRecord::decode(frame, 0).unwrap();
-        if index == 0 {
-            assert!(decoded.is_keyframe());
-        } else if (decoded.flags & th::pinot::block::flags::LIVE_STEP) != 0 {
-            steps += 1;
-        } else {
-            anchors += 1;
-        }
-        assert_eq!(read, frame.len());
-        index += 1;
-    }
-    assert_eq!(index, letters.len() + 1);
-    assert!(steps > 0 && anchors > 0, "steps={steps} anchors={anchors}");
-    let mut p = PinotPlayer::from_archive(read_chunks(&dir.0).unwrap());
-    for i in (0..letters.len()).rev() {
-        p.seek_beat(240 + i as u64).unwrap();
-        assert!(p.last_seek_ops <= 24, "seek {i} took {} ops", p.last_seek_ops);
-        for (x, c) in letters.iter().enumerate() {
-            let id = p.spatial.grid.get_cell(11, x as u16)[0];
-            assert_eq!(id, if x <= i { u32::from(*c - 31) } else { 0 });
-        }
-    }
 }

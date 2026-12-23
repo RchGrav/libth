@@ -11,7 +11,8 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
     let quote=false;
     let worker, region, open=false, query='', generation=0, sessionGen=0, page, exact, height=18, segment=0, pending;
     let numbers=false, stamp=0, zone=0, wrap=false, source=false, going=null;
-    let mapping=[], box, resizeObs;
+    let mapping=[], box, resizeObs, lastListW=0;
+    const rowRenderer=typeof thSearchRowRenderer==='function'?thSearchRowRenderer(state):null;
 
     // Browser-fitted Search overlay mounted on figure so LCD/CRT/zoom transforms never clip it.
     const host=stage.parentElement;
@@ -29,27 +30,34 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         '<div data-search-bar>'+
           '<label for="th-q">Search:</label>'+
           '<input id="th-q" type="text" data-search-input placeholder="Type to search entire recording…" autocomplete="off" spellcheck="false">'+
+          '<button type="button" data-search-top title="Jump to top (Home)">Top</button>'+
+          '<button type="button" data-search-end title="Jump to bottom (End)">End</button>'+
           '<button type="button" data-search-clear>Clear</button>'+
           '<button type="button" data-search-go>Jump (Enter)</button>'+
         '</div>'+
-        '<div data-search-list tabindex="0" role="listbox" aria-label="Search results"></div>'+
+        '<div data-search-body>'+
+          '<div data-search-list tabindex="0" role="listbox" aria-label="Search results"></div>'+
+          '<div data-search-scroll aria-hidden="true"><div data-search-thumb></div></div>'+
+        '</div>'+
         '<div data-search-pop hidden role="dialog" aria-label="Excluded lines"></div>';
     host.append(ui);
     const $u=s=>ui.querySelector(s);
     const statusEl=$u('[data-search-status]'), hintEl=$u('[data-search-hint]');
     const wholeBtn=$u('[data-search-whole]'), exBtn=$u('[data-search-exbtn]'), closeBtn=$u('[data-search-close]');
-    const inputEl=$u('[data-search-input]'), clearBtn=$u('[data-search-clear]'), goBtn=$u('[data-search-go]');
-    const listEl=$u('[data-search-list]'), popEl=$u('[data-search-pop]');
+    const inputEl=$u('[data-search-input]'), topBtn=$u('[data-search-top]'), endBtn=$u('[data-search-end]');
+    const clearBtn=$u('[data-search-clear]'), goBtn=$u('[data-search-go]');
+    const listEl=$u('[data-search-list]'), scrollEl=$u('[data-search-scroll]'), thumbEl=$u('[data-search-thumb]'), popEl=$u('[data-search-pop]');
 
     function measureHeight() {
         const h=listEl.clientHeight || Math.max(160,(host.clientHeight||480)-96);
-        return Math.max(4,Math.floor(h/22));
+        return Math.max(4,Math.floor(h/(rowRenderer?rowRenderer.rowHeight:18)));
     }
     if (typeof ResizeObserver==='function') {
         resizeObs=new ResizeObserver(()=>{
             if (!open || !worker) return;
-            const next=measureHeight();
-            if (next!==height) {height=next;send({});}
+            const next=measureHeight(), nextW=listEl.clientWidth||0;
+            if (next!==height) {height=next;lastListW=nextW;send({});}
+            else if (nextW!==lastListW) {lastListW=nextW;renderUi();}
         });
         resizeObs.observe(listEl);
     }
@@ -190,16 +198,24 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
     function renderUi() {
         if (!open) return;
         const absent=region && page?.done && !page?.bounds;
+        const curPos=page?.count ? ((page.first||0)+(page.index||0)+1)+' / '+page.count+' matches' : 'No matches';
         const status=pending?'Seeking':!page?.done||page.generation!==generation?'Searching…':
-            absent?'No region':page.count?page.count+' matches':'No matches';
+            absent?'No region':curPos;
         const issue=page?.generation===generation && page.done && !absent && page.issue;
         statusEl.textContent=(region?'Region · ':'Whole recording · ')+status+(issue?' · '+issue:'');
         const inList=document.activeElement===listEl;
         hintEl.textContent=inList
-            ?'↑↓ move · Space/Click exclude · Bksp undo exclude · Enter jump · Tab edit · Esc terminal'
-            :'Tab browse results · Enter jump · Esc terminal';
+            ?'↑↓/PgUp/PgDn/Home/End move · Space exclude · Bksp undo · Enter/DblClick jump · Esc terminal'
+            :'PgUp/PgDn/↑↓ browse · Tab results · Enter jump · Esc terminal';
         wholeBtn.hidden=!region;
         exBtn.textContent='Excluded ('+(page?.examples||0)+')';
+        const total=page?.count||0;
+        if (total<=height) {thumbEl.style.top='0%';thumbEl.style.height='100%';}
+        else {
+            const pctH=Math.max(6,Math.min(100,100*height/total));
+            const pctT=(100-pctH)*Math.min(1,Math.max(0,(page.first||0)/Math.max(1,total-height)));
+            thumbEl.style.height=pctH+'%';thumbEl.style.top=pctT+'%';
+        }
         listEl.replaceChildren();
         const rows=page?.rows||[];
         if (!rows.length) {
@@ -209,6 +225,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             listEl.append(empty);
         } else {
             const needle=thFold(query);
+            const availW=Math.max(120,(listEl.clientWidth||(host.clientWidth||720))-152);
             for (let i=0;i<rows.length;i++) {
                 const r=rows[i], sel=i===page.index;
                 const el=document.createElement('div');
@@ -224,13 +241,17 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
                 ts.onclick=e=>{e.stopPropagation();exact=r;close();jump(playTime(r));};
                 const txt=document.createElement('span');
                 txt.dataset.searchText='';
-                appendHighlighted(txt,r.text,needle);
+                if (rowRenderer) rowRenderer.render(txt,r,needle,wrap,availW);
+                else appendHighlighted(txt,r.text,needle);
                 txt.title=r.text;
+                txt.setAttribute('aria-label',r.text);
                 const ex=document.createElement('span');
-                ex.style.cssText='font-size:11px;color:#8fa0aa';
-                ex.textContent=sel?'Space:hide':'';
+                ex.style.cssText='font-size:11px;color:#8fa0aa;align-self:center;padding:0 4px';
+                ex.textContent=sel?'Hide':'';
+                ex.title='Exclude similar lines (Space)';
+                ex.onclick=e=>{e.stopPropagation();listEl.focus({preventScroll:true});key('Insert',r);};
                 el.append(ts,txt,ex);
-                el.onclick=()=>{key('Insert',r);};
+                el.onclick=()=>{listEl.focus({preventScroll:true});if(i!==page.index) send({step:i-page.index});};
                 el.ondblclick=()=>{exact=r;close();jump(playTime(r));};
                 listEl.append(el);
             }
@@ -308,10 +329,16 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         else key(c.key===' '?'Insert':c.key);
     }
     wholeBtn.onclick=()=>{region=null;send({scope:scope()});inputEl.focus({preventScroll:true});};
+    topBtn.onclick=()=>{listEl.focus({preventScroll:true});key('Home');};
+    endBtn.onclick=()=>{listEl.focus({preventScroll:true});key('End');};
     exBtn.onclick=()=>togglePop();
     closeBtn.onclick=()=>close();
     clearBtn.onclick=()=>{query='';inputEl.value='';send({key:'literal'});inputEl.focus({preventScroll:true});};
     goBtn.onclick=()=>key('Enter');
+    const scrubTo=e=>{const b=scrollEl.getBoundingClientRect();if(b.height>0) send({seekRatio:Math.max(0,Math.min(1,(e.clientY-b.top)/b.height))});};
+    scrollEl.addEventListener('pointerdown',e=>{e.preventDefault();scrollEl.dataset.dragging='1';scrollEl.setPointerCapture(e.pointerId);listEl.focus({preventScroll:true});scrubTo(e);});
+    scrollEl.addEventListener('pointermove',e=>{if(scrollEl.dataset.dragging) scrubTo(e);});
+    scrollEl.onpointerup=scrollEl.onpointercancel=scrollEl.onlostpointercapture=()=>{delete scrollEl.dataset.dragging;};
 
     inputEl.addEventListener('input',()=>{
         query=inputEl.value;
@@ -324,6 +351,9 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         if (e.metaKey||e.altKey) return;
         const k=e.ctrlKey?'Ctrl-'+e.key.toLowerCase():e.key;
         if (k==='Tab') {e.preventDefault();listEl.focus({preventScroll:true});renderUi();return;}
+        if ((k==='Home'||k==='End') && inputEl.value && !e.ctrlKey) return;
+        if (k==='Ctrl-home') {e.preventDefault();e.stopPropagation();key('Home');return;}
+        if (k==='Ctrl-end') {e.preventDefault();e.stopPropagation();key('End');return;}
         if (k==='Escape'||k==='Ctrl-c'||k==='Enter'||k==='Insert'||k==='Delete'||
             k==='ArrowUp'||k==='ArrowDown'||k==='PageUp'||k==='PageDown'||k==='Home'||k==='End'||
             k==='Ctrl-z'||k==='Ctrl-r'||k==='Ctrl-f'||k==='Ctrl-g'||k==='Ctrl-w'||(k==='Backspace'&&!inputEl.value)) {
@@ -332,11 +362,19 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         }
     });
     listEl.addEventListener('focus',renderUi);
-    listEl.addEventListener('wheel',e=>{
-        if (!open) return;
+    ui.addEventListener('wheel',e=>{
+        if (!open || popEl.contains(e.target)) return;
         e.preventDefault();e.stopPropagation();
-        key(e.deltaY<0?'ArrowUp':'ArrowDown');
+        const step=(e.deltaY<0?-1:1)*Math.max(3,Math.round(Math.abs(e.deltaY)/24));
+        send({step});
     },{passive:false});
+    ui.addEventListener('keydown',e=>{
+        if (!open || e.target===inputEl || e.target===listEl || e.metaKey || e.altKey) return;
+        const k=e.ctrlKey?'Ctrl-'+e.key.toLowerCase():e.key;
+        if (['Escape','Ctrl-c','PageUp','PageDown','Home','End','ArrowUp','ArrowDown'].includes(k)) {
+            e.preventDefault();e.stopPropagation();key(k);
+        }
+    });
     listEl.addEventListener('keydown',e=>{
         if (e.metaKey||e.altKey) return;
         const k=e.ctrlKey?'Ctrl-'+e.key.toLowerCase():e.key;
@@ -391,6 +429,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
             }
         } else if (exact.live) rec.show(at,smooth);
         else rec.show(exact.time/1e9,false);
+        if (rec?.f?.pinot && typeof thPinotFocusHit==='function') thPinotFocusHit(rec,exact);
         return rec;
     }
     function paint(src) {
@@ -435,5 +474,12 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         }
         return {f,glyphs,all:true,rows:new Uint8Array(f.rows)};
     }
-    return {reset,show,paint,action,exact:()=>exact,resume:()=>{exact=null;}};
+    function onLiveHistory() {
+        if (!open || !worker || typeof state().liveSnapshot!=='function') return;
+        const snap=state().liveSnapshot();
+        if (!snap) return;
+        sessionGen=snap.sessionGen;
+        send({scope:scope(),source:{liveSnapshot:snap}});
+    }
+    return {reset,show,paint,action,onLiveHistory,exact:()=>exact,resume:()=>{exact=null;}};
 }

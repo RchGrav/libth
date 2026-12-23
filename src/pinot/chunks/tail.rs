@@ -44,13 +44,13 @@ impl Tail {
     fn append(&mut self, p: &mut PinotPlayer, f: Frame) -> io::Result<()> {
         let a = &mut p.archive;
         let hold = f.record.holds_picture();
-        recover::apply(a, &f, true)?;
+        recover::apply(a, &f, true, false)?;
         let b = a.blocks.len() - 1;
         let idx = a.blocks[b].records.len() - 1;
         if f.record.is_keyframe() {
+            let ord = a.kf_newcomers.len().saturating_sub(1);
+            p.kf_ordinals.insert((b, f.record.beat_in_block), ord);
             self.full = (b, idx);
-        } else if !f.record.glyph_adds.is_empty() || f.record.glyphs.is_some() {
-            p.dict_events.push((b, idx));
         }
         if hold {
             let prior = a.blocks[self.spatial.0].records[self.spatial.1].beat_in_block;
@@ -103,10 +103,22 @@ impl Tail {
                 if h.index != self.header.index + 1 || h.session != self.header.session {
                     return Err(Error::Corrupt);
                 }
+                let mut header_end = HEADER;
+                if (h.flags & FLAG_KF_NEWCOMERS) != 0 {
+                    let Some((list, n)) = decode_string_list(&src[HEADER..]) else {
+                        break;
+                    };
+                    header_end += n;
+                    if let Some(last_list) = p.archive.kf_newcomers.last_mut() {
+                        if last_list.len() < list.len() {
+                            *last_list = list;
+                        }
+                    }
+                }
                 self.header = h;
                 self.footer = Footer::default();
-                src = &src[HEADER..];
-                self.next = offset + HEADER as u64;
+                src = &src[header_end..];
+                self.next = offset + header_end as u64;
             }
             while !src.is_empty() {
                 let Ok(payload) = counted(&mut src) else {
@@ -124,7 +136,7 @@ impl Tail {
                     self.next = end;
                     break;
                 }
-                let last = (self.next != self.start + 8 + HEADER as u64)
+                let last = (self.footer.frames > 0)
                     .then_some(p.archive.total_beats.saturating_sub(1));
                 let f = Frame::parse(payload, &self.header, last, &mut self.footer)
                     .map_err(|_| Error::Corrupt)?;

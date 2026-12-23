@@ -31,7 +31,7 @@ pub struct PinotPlayer {
     pub(super) base: Option<(u16, u16, Vec<u8>, Screen)>,
     undo_index: super::undo::LogicalIndex,
     pub(super) held: HashMap<(usize,u16),(usize,u16)>,
-    pub(super) dict_events: Vec<(usize, usize)>,
+    pub(super) kf_ordinals: HashMap<(usize, u16), usize>,
     /// Per-line CoW overlay (`line_id -> LineRecord`) so random seeks never clone `archive.logical`.
     pub line_overlay: HashMap<usize, LineRecord>,
     pub logical_head: u64,
@@ -51,19 +51,16 @@ impl PinotPlayer {
     pub fn from_archive(archive: PinotArchive) -> Self {
         let rows = archive.initial_rows;
         let cols = archive.initial_cols;
-        let dict_events = archive
-            .blocks
-            .iter()
-            .enumerate()
-            .flat_map(|(b, block)| {
-                block
-                    .records
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| !r.glyph_adds.is_empty() || (!r.is_keyframe() && r.glyphs.is_some()))
-                    .map(move |(i, _)| (b, i))
-            })
-            .collect();
+        let mut kf_ordinals = HashMap::new();
+        let mut ord = 0usize;
+        for (b, block) in archive.blocks.iter().enumerate() {
+            for rec in &block.records {
+                if rec.is_keyframe() {
+                    kf_ordinals.insert((b, rec.beat_in_block), ord);
+                    ord += 1;
+                }
+            }
+        }
         let mut held=HashMap::new();
         let mut last=None;
         for (b,block) in archive.blocks.iter().enumerate(){
@@ -77,7 +74,7 @@ impl PinotPlayer {
             held,
             archive,
             base: None,
-            dict_events,
+            kf_ordinals,
             undo_index: Default::default(),
             line_overlay: HashMap::new(),
             logical_head: 0,
@@ -117,6 +114,7 @@ impl PinotPlayer {
     /// so `LOGICAL_ARENA` matches checkpoint state without cloning the entire arena.
     pub(super) fn unwind_logical_to_undo(&mut self, min_undo_off: u64) -> Result<()> {
         self.line_overlay.clear();
+        let mut head = self.archive.logical.lines.len();
         let offsets = self.undo_index.offsets(&self.archive.undo, min_undo_off)?;
         for off in offsets.into_iter().rev() {
             let entry = self.archive.undo.get(off)?;
@@ -129,6 +127,7 @@ impl PinotPlayer {
                     self.line_overlay.insert(target_line_id as usize, old_line);
                 }
                 UndoEntry::LogicalTruncate { old_head, new_head } => {
+                    head = head.max(old_head as usize);
                     for id in new_head..old_head {
                         self.set_line_truncated(id as usize, false);
                     }
@@ -145,7 +144,7 @@ impl PinotPlayer {
                     }
                 }
                 UndoEntry::LogicalReflow(inv) => {
-                    self.apply_reflow_overlay(&inv, false)?;
+                    self.apply_reflow_overlay(&inv, false, Some(&mut head))?;
                 }
                 UndoEntry::SpatialResize { .. } => {}
             }
@@ -160,17 +159,15 @@ impl PinotPlayer {
                 self.unwind_logical_to_undo(k.undo_arena_offset)?;
             }
         }
-        self.apply_picture(rec)
+        self.apply_picture_with_ord(rec, None)
     }
 
-    pub(super) fn apply_picture(&mut self, rec: &BeatRecord) -> Result<()> {
+    pub(super) fn apply_picture_with_ord(&mut self, rec: &BeatRecord, kf_ord: Option<usize>) -> Result<()> {
         self.at_beat = false;
         self.spatial.cursor = rec.cursor;
         self.mouse_mode = rec.mouse_mode.unwrap_or(0);
+        let explicit_snap = rec.glyphs.is_some();
         if let Some(snap) = &rec.glyphs {
-            if rec.flags & flags::LIVE_STEP != 0 {
-                self.glyphs.remap_to(snap, &mut self.spatial.grid)?;
-            }
             self.glyphs.restore_snapshot(snap);
         } else if !rec.glyph_adds.is_empty() {
             for (id, text) in &rec.glyph_adds {
@@ -185,18 +182,29 @@ impl PinotPlayer {
             self.spatial.term_rows = kf.term_rows;
             self.spatial.flags = kf.spatial_flags;
             self.spatial.h_spatial = kf.spatial_h;
-            if !self
+            let cached = self
                 .base
                 .as_ref()
-                .is_some_and(|(w, h, data, _)| (*w, *h) == (kf.term_cols, kf.spatial_h) && *data == kf.spatial_snapshot)
-            {
-                // Release the old base before decoding its replacement.
-                // Reuse the encoded storage across jumps in either direction.
+                .is_some_and(|(w, h, data, _)| (*w, *h) == (kf.term_cols, kf.spatial_h) && *data == kf.spatial_snapshot);
+            if !cached || !explicit_snap {
                 let mut data = self.base.take().map(|(_, _, bytes, _)| bytes).unwrap_or_default();
                 let mut grid = Screen::new(kf.spatial_h, kf.term_cols);
-                super::rle::read_full(&mut grid, &kf.spatial_snapshot)?;
+                if explicit_snap {
+                    super::rle::read_full(&mut grid, &kf.spatial_snapshot)?;
+                } else {
+                    self.glyphs.clear_for_keyframe();
+                    super::rle::read_full_with_glyphs(&mut grid, &kf.spatial_snapshot, &mut self.glyphs)?;
+                }
                 data.clone_from(&kf.spatial_snapshot);
                 self.base = Some((kf.term_cols, kf.spatial_h, data, grid));
+            }
+            if !explicit_snap {
+                if let Some(list) = kf_ord.and_then(|m| self.archive.kf_newcomers.get(m)) {
+                    self.glyphs.append_newcomers(list);
+                }
+                for (id, text) in &rec.glyph_adds {
+                    self.glyphs.apply_additions(*id, std::slice::from_ref(text));
+                }
             }
             self.spatial.grid.copy_from(&self.base.as_ref().unwrap().3);
             // A full spatial picture still carries logical transitions.
@@ -229,6 +237,8 @@ impl PinotPlayer {
         }
         if rec.flags & flags::LIVE_STEP == 0 {
             self.restore_spatial(rec)?;
+        } else if (rec.flags & flags::REPACK_GLYPHS) != 0 {
+            self.glyphs.repack_from_grid(&mut self.spatial.grid);
         }
         Ok(())
     }

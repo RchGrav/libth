@@ -4,7 +4,11 @@
 use super::block::PinotBlock;
 use super::logical::LogicalArena;
 use super::undo::UndoArena;
-use super::{Codec, MAGIC_ARCHIVE, MAGIC_INDEX, MAGIC_LOGICAL, MAGIC_UNDO};
+use super::{
+    get_varint,
+    glyphs::{decode_string_list, encode_string_list},
+    put_varint, Codec, MAGIC_ARCHIVE, MAGIC_GLYPHS, MAGIC_INDEX, MAGIC_LOGICAL, MAGIC_UNDO,
+};
 use crate::{Error, Result};
 
 /// PINOT002 header byte at offset 8. Version 4 adds reversible cursor metadata.
@@ -29,6 +33,8 @@ pub struct PinotArchive {
     pub blocks: Vec<PinotBlock>,
     pub logical: LogicalArena,
     pub undo: UndoArena,
+    /// Per-Full-Keyframe post-keyframe newcomer glyph lists (`PNGL` section).
+    pub kf_newcomers: Vec<Vec<String>>,
     pub index: Vec<IndexEntry>,
 }
 
@@ -43,6 +49,7 @@ impl PinotArchive {
             blocks: Vec::new(),
             logical: LogicalArena::default(),
             undo: UndoArena::new(),
+            kf_newcomers: Vec::new(),
             index: Vec::new(),
         }
     }
@@ -118,6 +125,21 @@ impl PinotArchive {
         out.extend_from_slice(&(un_payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&un_payload);
 
+        // Write optional `PNGL` per-keyframe newcomer glyph array before `PNIX`.
+        if self.kf_newcomers.iter().any(|v| !v.is_empty()) {
+            let mut gl_raw = Vec::new();
+            put_varint(&mut gl_raw, self.kf_newcomers.len() as u64);
+            for list in &self.kf_newcomers {
+                encode_string_list(list, &mut gl_raw);
+            }
+            let (gl_codec, gl_payload) = compress_section(&gl_raw, self.codec, dict, zstd_level)?;
+            out.extend_from_slice(MAGIC_GLYPHS);
+            out.push(gl_codec as u8);
+            out.extend_from_slice(&(gl_raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(gl_payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&gl_payload);
+        }
+
         // Write `PNIX` footer index.
         let index_offset = out.len() as u64;
         out.extend_from_slice(MAGIC_INDEX);
@@ -163,8 +185,31 @@ impl PinotArchive {
         }
         let lg_raw = decode_tagged_section(&src[lg_off..un_off], MAGIC_LOGICAL, dict)?;
         let logical = LogicalArena::decode(&lg_raw)?;
-        let un_raw = decode_tagged_section(&src[un_off..idx_off], MAGIC_UNDO, dict)?;
+        if un_off + 13 > idx_off {
+            return Err(Error::Corrupt);
+        }
+        let un_comp = u32::from_le_bytes(src[un_off + 9..un_off + 13].try_into().unwrap()) as usize;
+        let un_end = un_off.checked_add(13 + un_comp).ok_or(Error::Corrupt)?;
+        if un_end > idx_off {
+            return Err(Error::Corrupt);
+        }
+        let un_raw = decode_tagged_section(&src[un_off..un_end], MAGIC_UNDO, dict)?;
         let undo = UndoArena::decode(&un_raw)?;
+        let mut kf_newcomers = Vec::new();
+        if un_end < idx_off {
+            let gl_raw = decode_tagged_section(&src[un_end..idx_off], MAGIC_GLYPHS, dict)?;
+            let (kcnt, mut goff) = get_varint(&gl_raw).ok_or(Error::Corrupt)?;
+            let kcnt = usize::try_from(kcnt).map_err(|_| Error::Corrupt)?;
+            kf_newcomers.reserve(kcnt.min(1024));
+            for _ in 0..kcnt {
+                let (list, n) = decode_string_list(&gl_raw[goff..]).ok_or(Error::Corrupt)?;
+                goff += n;
+                kf_newcomers.push(list);
+            }
+            if goff != gl_raw.len() {
+                return Err(Error::Corrupt);
+            }
+        }
 
         if &src[idx_off..idx_off + 4] != MAGIC_INDEX {
             return Err(Error::Corrupt);
@@ -210,6 +255,7 @@ impl PinotArchive {
             blocks,
             logical,
             undo,
+            kf_newcomers,
             index,
         })
     }
@@ -235,6 +281,40 @@ impl PinotArchive {
         (0..=block_pos)
             .rev()
             .find(|&i| self.blocks[i].records.iter().any(|r| r.is_keyframe()))
+    }
+
+    /// Reconstruct or top up `kf_newcomers` from `blocks` (`0xF5` inline counts + `glyph_adds`).
+    pub fn rebuild_kf_newcomers(&mut self) {
+        use super::glyphs::GLYPH_FIRST_NON_ASCII;
+        let prev = std::mem::take(&mut self.kf_newcomers);
+        let mut ord = 0usize;
+        let mut inline_base = 0usize;
+        for blk in &self.blocks {
+            for rec in &blk.records {
+                if let Some(kf) = &rec.keyframe {
+                    inline_base = super::rle_decode::count_inline_glyphs(&kf.spatial_snapshot);
+                    let seed = prev.get(ord).cloned().unwrap_or_default();
+                    self.kf_newcomers.push(seed);
+                    ord += 1;
+                } else if !rec.glyph_adds.is_empty() {
+                    if let Some(list) = self.kf_newcomers.last_mut() {
+                        for (id, text) in &rec.glyph_adds {
+                            let Some(slot) = id.checked_sub(GLYPH_FIRST_NON_ASCII) else {
+                                continue;
+                            };
+                            let Some(rel) = (slot as usize).checked_sub(inline_base) else {
+                                continue;
+                            };
+                            if rel == list.len() {
+                                list.push(text.clone());
+                            } else if rel < list.len() && list[rel].is_empty() {
+                                list[rel].clone_from(text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

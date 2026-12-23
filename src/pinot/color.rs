@@ -1,9 +1,9 @@
-//! Section 3.1 Pinot color encoding:
+//! Section 5.1 Pinot color encoding:
 //! - `0` = default terminal color
 //! - `1..=255` = indexed xterm palette (`0..=254` -> `1..=255`; index `255`
-//!   `#eeeeee` folds to `254` `#e4e4e4` so indexed colors stay 1 byte plane)
-//! - `>= 256` = lazy 24-bit TrueColor `256 + ((r << 16) | (g << 8) | b)`
-//!   (exact matches to palette `0..=254` fold to `1..=255`).
+//!   folds to `254` -> `255` in the 1-byte indexed range)
+//! - `>= 256` = 24-bit TrueColor `256 + ((r << 16) | (g << 8) | b)` (literal
+//!   RGB identity is preserved independently of mutable terminal palettes).
 
 const ANSI16: [u32; 16] = [
     0x000000, 0x800000, 0x008000, 0x808000,
@@ -43,49 +43,11 @@ pub const fn encode_indexed(idx: u8) -> u32 {
     }
 }
 
-/// Encode a 24-bit RGB color, folding exact xterm palette hits to `1..=255`.
-pub fn encode_rgb(r: u8, g: u8, b: u8) -> u32 {
-    let rgb = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-    if let Some(idx) = find_exact_palette(rgb) {
-        return encode_indexed(idx);
-    }
-    256 + rgb
-}
-
-/// Fast exact palette lookup without allocating or scanning all 256 entries.
-pub fn find_exact_palette(rgb: u32) -> Option<u8> {
-    for (i, &c) in ANSI16.iter().enumerate() {
-        if c == rgb {
-            return Some(i as u8);
-        }
-    }
-    let r = ((rgb >> 16) & 0xff) as u8;
-    let g = ((rgb >> 8) & 0xff) as u8;
-    let b = (rgb & 0xff) as u8;
-    if let (Some(ri), Some(gi), Some(bi)) = (cube_idx(r), cube_idx(g), cube_idx(b)) {
-        return Some(16 + ri * 36 + gi * 6 + bi);
-    }
-    if r == g && g == b && (8..=238).contains(&r) && (r - 8).is_multiple_of(10) {
-        return Some(232 + (r - 8) / 10);
-    }
-    // Fold #eeeeee (xterm 255) to 254 (#e4e4e4).
-    if rgb == 0xeeeeee {
-        return Some(254);
-    }
-    None
-}
-
+/// Encode a literal 24-bit TrueColor RGB value without folding into mutable
+/// palette indices (`256 + ((r << 16) | (g << 8) | b)`).
 #[inline]
-const fn cube_idx(v: u8) -> Option<u8> {
-    match v {
-        0x00 => Some(0),
-        0x5f => Some(1),
-        0x87 => Some(2),
-        0xaf => Some(3),
-        0xd7 => Some(4),
-        0xff => Some(5),
-        _ => None,
-    }
+pub const fn encode_rgb(r: u8, g: u8, b: u8) -> u32 {
+    256 + (((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
 }
 
 /// Decoded color for rendering or ANSI emission.
@@ -103,19 +65,27 @@ pub const fn decode_color(encoded: u32) -> DecodedColor {
         1..=255 => DecodedColor::Indexed((encoded - 1) as u8),
         v => {
             let rgb = v - 256;
-            DecodedColor::Rgb(((rgb >> 16) & 0xff) as u8, ((rgb >> 8) & 0xff) as u8, (rgb & 0xff) as u8)
+            DecodedColor::Rgb(
+                ((rgb >> 16) & 0xff) as u8,
+                ((rgb >> 8) & 0xff) as u8,
+                (rgb & 0xff) as u8,
+            )
         }
     }
 }
 
-/// Convert any encoded Pinot color value to an RGB triple (None = default).
+/// Convert any encoded Pinot color value to an RGB triple (`None` = default).
 #[inline]
 pub fn color_to_rgb(encoded: u32) -> Option<(u8, u8, u8)> {
     match decode_color(encoded) {
         DecodedColor::Default => None,
         DecodedColor::Indexed(i) => {
             let rgb = xterm_palette_rgb(i);
-            Some((((rgb >> 16) & 0xff) as u8, ((rgb >> 8) & 0xff) as u8, (rgb & 0xff) as u8))
+            Some((
+                ((rgb >> 16) & 0xff) as u8,
+                ((rgb >> 8) & 0xff) as u8,
+                (rgb & 0xff) as u8,
+            ))
         }
         DecodedColor::Rgb(r, g, b) => Some((r, g, b)),
     }
@@ -131,7 +101,6 @@ pub mod attr {
     pub const REVERSE: u32 = 1 << 5;
     pub const HIDDEN: u32 = 1 << 6;
     pub const STRIKE: u32 = 1 << 7;
-    /// Plane 1 bits (allocated lazily only when wide chars or underline styles appear).
     pub const UL_STYLE_MASK: u32 = 0b111 << 8;
     pub const UL_SINGLE: u32 = 1 << 8;
     pub const UL_DOUBLE: u32 = 2 << 8;

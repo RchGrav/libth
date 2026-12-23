@@ -490,11 +490,11 @@ th_capture_* for timed relay frames and batched ACKs. See [version 5](PINOT5.md)
 byte layout, recovery boundaries and benchmark method.
 
 On a synthetic 200x50 terminal, one phone grid + 52 letters at 1-min intervals
-gave one 82,540 B keyframe, 618 B stored cell payloads (260 B live), and 89,677 B
-across 14 files. Chunks retain reversible `LIVE_STEP` transitions while stream
-bytes <= direct diff, emit a direct anchor on crossing (or opening a new 4-min
-chunk window for `header.base` independence), and promote a keyframe only on
-barriers or when both exceed 50% of base. `SubBeatEntry.subtick` bit 7 (`0x80`)
-marks progressive contiguous runs. `ED 3` is non-destructive and emits
-self-inverse `LogicalReflow` (`0x08`/`0x05`) on resize re-wraps. See
-[PINOT5.md](PINOT5.md) for byte layouts, recovery, and the 5-trace table.
+gave one 82,735 B inline-glyph (`0xF5`) keyframe, 408 B stored cell payloads
+(260 B live), 8 B frame-ordinal `PNBM` bitmaps, and 84,371 B across 2 files
+(`64 KiB` rotation floor; `256/288 KiB` split). Keyframes define active
+non-ASCII glyphs inline (`0xF5`), evict dead glyphs, and store post-keyframe
+newcomers in `PNGL` / `FLAG_KF_NEWCOMERS` (`REPACK_GLYPHS` on live promotions).
+TrueColor (`>= 256`) preserves literal 24-bit RGB; `ED 3` emits self-inverse
+`LogicalReflow` (`0x08`/`0x05`); `WANT_CATCHUP` streams history for `1024x` +
+`1/16s` `IdleSkip` connect catch-up. See [PINOT5.md](PINOT5.md) for layouts.

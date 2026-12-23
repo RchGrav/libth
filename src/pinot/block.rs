@@ -20,6 +20,9 @@ pub mod flags {
     pub const HAS_MOUSE_MODE: u8 = 1 << 3;
     pub const IS_RESIZE_BARRIER: u8 = 1 << 4;
     pub const IS_ALT_BARRIER: u8 = 1 << 5;
+    /// Paired only with `LIVE_STEP` (`0x80`): signals that storage promoted a
+    /// Full Keyframe and repacked substitutes `0..K-1` in row-major order.
+    pub const REPACK_GLYPHS: u8 = 1 << 6;
 }
 
 /// Full frame checkpoint header (post-op state snapshot of both arenas).
@@ -94,14 +97,28 @@ impl BeatRecord {
     pub(super) fn encode_chunk(&self, out: &mut Vec<u8>, ops: &[BeatOp], _stream: usize) {
         self.write_record(out, self.flags & flags::LIVE_STEP != 0, ops);
     }
-    pub(super) fn holds_picture(&self)->bool {
-        self.flags & flags::LIVE_STEP!=0 && self.differential.as_ref().is_some_and(|d|d.spatial_h!=0 && d.diff_from_kf.is_empty())
-            && !self.ops.iter().any(|op|matches!(op,BeatOp::SpatialXor(_)|BeatOp::SpatialRotate{..}|BeatOp::SpatialResize{..}))
+    pub(super) fn holds_picture(&self) -> bool {
+        self.flags & flags::LIVE_STEP != 0
+            && self.glyphs.is_none()
+            && self.glyph_adds.is_empty()
+            && (self.flags & flags::REPACK_GLYPHS) == 0
+            && self
+                .differential
+                .as_ref()
+                .is_some_and(|d| d.spatial_h != 0 && d.diff_from_kf.is_empty())
+            && !self.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    BeatOp::SpatialXor(_)
+                        | BeatOp::SpatialRotate { .. }
+                        | BeatOp::SpatialResize { .. }
+                )
+            })
     }
 
     fn write_record(&self, out: &mut Vec<u8>, live: bool, ops: &[BeatOp]) {
         let mut f = self.flags & (flags::KEYFRAME | flags::DIFFERENTIAL | flags::IS_RESIZE_BARRIER | flags::IS_ALT_BARRIER);
-        if live && self.differential.is_some() { f |= flags::LIVE_STEP; }
+        if live && self.differential.is_some() { f |= flags::LIVE_STEP | (self.flags & flags::REPACK_GLYPHS); }
         if self.glyphs.is_some() || !self.glyph_adds.is_empty() { f |= flags::HAS_GLYPHS; }
         if self.mouse_mode.is_some() { f |= flags::HAS_MOUSE_MODE; }
         // One closed PNLG line with the cursor at the start of the next.
@@ -205,7 +222,7 @@ impl BeatRecord {
         Self {
             beat_in_block: self.beat_in_block,
             cursor: self.cursor,
-            flags: if keep_step || self.holds_picture() { self.flags } else { self.flags & !flags::LIVE_STEP },
+            flags: if keep_step || self.holds_picture() { self.flags & !flags::REPACK_GLYPHS } else { self.flags & !(flags::LIVE_STEP | flags::REPACK_GLYPHS) },
             mouse_mode: self.mouse_mode.filter(|m| self.keyframe.as_ref().is_none_or(|k| k.mouse_mode != *m)),
             keyframe: self.keyframe.clone(),
             differential: self.differential.clone(),

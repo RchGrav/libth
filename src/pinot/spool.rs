@@ -313,6 +313,7 @@ impl SpoolDir {
         arch.total_beats = if arch.blocks.is_empty() { 0 } else { max_beat.saturating_add(1) };
         arch.logical = logical;
         arch.undo = undo;
+        arch.rebuild_kf_newcomers();
         Ok(arch)
     }
 

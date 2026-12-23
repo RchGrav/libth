@@ -39,7 +39,7 @@ fn main() {
             "reader",
             &["mouse", "chunk", "reader", "pinot_cells", "pinot_codec", "pinot_wire", "pinot_step", "pinot_reader", "history"],
         );
-        bundle("filter", &["search_worker", "search"]);
+        bundle("filter", &["search_worker", "search_render", "search"]);
         bundle(
             "core",
             &["jog", "shapes", "timeline", "orchestrator", "lens", "controls", "player_crt"],

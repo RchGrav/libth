@@ -6,14 +6,96 @@ use crate::pinot::{
     archive::PinotArchive,
     block::{flags, BeatOp, KeyframeHeader, PinotBlock},
     player::PinotPlayer,
-    rle::{encode_spatial_keyframe, encode_spatial_xor},
+    rle::{encode_combined_keyframe, encode_spatial_xor},
     Codec, BLOCK_BEATS,
 };
 use std::io;
 
-pub(super) fn apply(a: &mut PinotArchive, f: &Frame, available: bool) -> io::Result<()> {
+fn pad_missing_undo(undo: &mut crate::pinot::undo::UndoArena, mut rem: usize) -> io::Result<()> {
+    if matches!(rem, 1 | 2) {
+        return Err(invalid());
+    }
+    let mut pad = Vec::with_capacity(rem);
+    while rem > 136 {
+        let take = if rem <= 138 { 100 } else { 136 };
+        let plen = take - 9;
+        pad.extend_from_slice(&[0x03, 1, 0, 0, 0, 1, 0, 0, plen as u8]);
+        pad.resize(pad.len() + plen, 0);
+        rem -= take;
+    }
+    if rem >= 9 {
+        let plen = rem - 9;
+        pad.extend_from_slice(&[0x03, 1, 0, 0, 0, 1, 0, 0, plen as u8]);
+        pad.resize(pad.len() + plen, 0);
+    } else if rem >= 3 {
+        pad.push(0x02);
+        pad.resize(pad.len() + (rem - 3), 0x80);
+        pad.extend_from_slice(&[0x00, 0x00]);
+    }
+    undo.append_bytes(&pad);
+    Ok(())
+}
+
+pub(super) fn apply(
+    a: &mut PinotArchive,
+    f: &Frame,
+    available: bool,
+    after_gap: bool,
+) -> io::Result<()> {
     let r = &f.record;
+    let (w, h, head, off) = if let Some(k) = &r.keyframe {
+        (
+            k.term_cols,
+            k.spatial_h,
+            k.logical_line_head,
+            k.undo_arena_offset,
+        )
+    } else {
+        let d = r.differential.as_ref().ok_or_else(invalid)?;
+        (
+            d.spatial_w,
+            d.spatial_h,
+            d.logical_line_head,
+            d.undo_arena_offset,
+        )
+    };
     let l = &mut a.logical;
+    if after_gap {
+        let net_lines: i64 = r
+            .ops
+            .iter()
+            .map(|op| match op {
+                BeatOp::LogicalAppend(ls) => ls.len() as i64,
+                BeatOp::LogicalReflow { op, .. } => {
+                    i64::from(op.new_lines) - i64::from(op.old_lines)
+                }
+                _ => 0,
+            })
+            .sum();
+        let pre_head = i64::try_from(head)
+            .ok()
+            .and_then(|v| v.checked_sub(net_lines))
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(invalid)?;
+        if pre_head < l.len() {
+            return Err(invalid());
+        }
+        if pre_head > l.len() {
+            let mut stub = crate::pinot::logical::LineRecord::plain("", true);
+            stub.truncated = true;
+            l.lines.resize(pre_head, stub);
+        }
+        let pre_undo = off
+            .checked_sub(1 + f.undo.len() as u64)
+            .ok_or_else(invalid)?;
+        if pre_undo < a.undo.byte_len() {
+            return Err(invalid());
+        }
+        if pre_undo > a.undo.byte_len() {
+            let delta = usize::try_from(pre_undo - a.undo.byte_len()).map_err(|_| invalid())?;
+            pad_missing_undo(&mut a.undo, delta)?;
+        }
+    }
     for uri in &f.links {
         l.osc8.intern(uri);
     }
@@ -82,22 +164,6 @@ pub(super) fn apply(a: &mut PinotArchive, f: &Frame, available: bool) -> io::Res
             _ => {}
         }
     }
-    let (w, h, head, off) = if let Some(k) = &r.keyframe {
-        (
-            k.term_cols,
-            k.spatial_h,
-            k.logical_line_head,
-            k.undo_arena_offset,
-        )
-    } else {
-        let d = r.differential.as_ref().ok_or_else(invalid)?;
-        (
-            d.spatial_w,
-            d.spatial_h,
-            d.logical_line_head,
-            d.undo_arena_offset,
-        )
-    };
     if head != l.len() as u64 || off != a.undo.byte_len() + 1 {
         return Err(invalid());
     }
@@ -113,6 +179,15 @@ pub(super) fn apply(a: &mut PinotArchive, f: &Frame, available: bool) -> io::Res
     if a.blocks.last().is_none_or(|b| b.block_index != index) {
         a.blocks.push(PinotBlock::new(index, w, h, head))
     }
+    if r.is_keyframe() {
+        a.kf_newcomers.push(Vec::new());
+    } else if !r.glyph_adds.is_empty() {
+        if let Some(list) = a.kf_newcomers.last_mut() {
+            for (_, text) in &r.glyph_adds {
+                list.push(text.clone());
+            }
+        }
+    }
     a.blocks.last_mut().unwrap().push(r.archived_copy());
     a.total_beats = f.beat + 1;
     Ok(())
@@ -122,6 +197,9 @@ fn promote(p: &mut PinotPlayer, f: &mut Frame) -> io::Result<()> {
         return Ok(());
     }
     p.seek_beat(f.beat).map_err(|_| invalid())?;
+    let mut grid = p.spatial.grid.clone();
+    let mut glyphs = p.glyphs.clone();
+    glyphs.repack_from_grid(&mut grid);
     let s = &p.spatial;
     let r = &mut f.record;
     let d = r.differential.take().ok_or_else(invalid)?;
@@ -134,10 +212,10 @@ fn promote(p: &mut PinotPlayer, f: &mut Frame) -> io::Result<()> {
         spatial_h: s.h_spatial,
         spatial_flags: s.flags,
         mouse_mode: p.mouse_mode,
-        spatial_snapshot: encode_spatial_keyframe(&s.grid),
+        spatial_snapshot: encode_combined_keyframe(&grid, &glyphs),
     });
     r.glyph_adds.clear();
-    r.glyphs = Some(p.glyphs.snapshot());
+    r.glyphs = None;
     r.flags = flags::KEYFRAME;
     r.mouse_mode = None;
     Ok(())
@@ -245,25 +323,31 @@ pub(super) fn assemble(chunks: &mut [Chunk], repair: bool) -> io::Result<PinotAr
                 .take_while(|f| !f.record.is_keyframe())
                 .count();
         }
+        let chunk_gap = if i == 0 {
+            header.index > 0
+        } else {
+            chunks[i - 1].h.index + 1 != header.index
+        };
         if i > 0
-            && chunks[i - 1].h.index + 1 != header.index
+            && chunk_gap
             && skipped[i - 1] < chunks[i - 1].frames.len()
         {
             gaps.push(i);
         }
         let c = &mut chunks[i];
+        if !c.prior_newcomers.is_empty() && !c.frames[0].record.is_keyframe() {
+            if let Some(list) = a.kf_newcomers.last_mut() {
+                if list.len() < c.prior_newcomers.len() {
+                    *list = c.prior_newcomers.clone();
+                }
+            }
+        }
         for (j, f) in c.frames.iter_mut().enumerate() {
             if f.record.is_keyframe() {
                 base = Some(c.h.index);
             }
             let available = j >= skipped[i];
-            if let Some(g) = &f.record.glyphs {
-                dict.restore_snapshot(g);
-            }
-            for (id, t) in &f.record.glyph_adds {
-                dict.apply_additions(*id, std::slice::from_ref(t));
-            }
-            apply(&mut a, f, available)?;
+            apply(&mut a, f, available, chunk_gap && j == 0)?;
             if available && !f.record.holds_picture() {
                 let b = a.blocks.len() - 1;
                 prior = Some((b, a.blocks[b].records.len() - 1));
@@ -272,7 +356,7 @@ pub(super) fn assemble(chunks: &mut [Chunk], repair: bool) -> io::Result<PinotAr
                 }
             }
         }
-        let _ = (full, prior, &dict);
+        let _ = (full, prior, &mut dict);
     }
     if a.blocks.is_empty() {
         return Err(invalid());
@@ -296,9 +380,19 @@ pub(super) fn assemble(chunks: &mut [Chunk], repair: bool) -> io::Result<PinotAr
                 Codec::Stored,
             );
             archive.logical.inherited_rows = p.archive.logical.inherited_rows;
+            let mut prev_idx: Option<u32> = None;
             for (c, skip) in chunks.iter().zip(skipped) {
+                let chunk_gap = prev_idx.map_or(c.h.index > 0, |p| p + 1 != c.h.index);
+                prev_idx = Some(c.h.index);
+                if !c.prior_newcomers.is_empty() && !c.frames[0].record.is_keyframe() {
+                    if let Some(list) = archive.kf_newcomers.last_mut() {
+                        if list.len() < c.prior_newcomers.len() {
+                            *list = c.prior_newcomers.clone();
+                        }
+                    }
+                }
                 for (j, f) in c.frames.iter().enumerate() {
-                    apply(&mut archive, f, j >= skip)?;
+                    apply(&mut archive, f, j >= skip, chunk_gap && j == 0)?;
                 }
             }
             archive.undo = p.archive.undo;

@@ -74,7 +74,6 @@ fn lazy_glyph_lookup_tracks_append_replace_and_restore() {
     assert_eq!(glyphs.intern("甲"), 98);
     glyphs.restore_snapshot(&snap);
     assert_eq!(glyphs.intern("甲"), 96);
-    assert_eq!(glyphs.freq(96), 0, "no completed sample window");
 }
 
 #[test]

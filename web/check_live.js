@@ -428,6 +428,45 @@ function makeAppendBeatBytes(lineText) {
     assert.strictEqual(last.sessionGen, snap.sessionGen);
     assert.strictEqual(last.count, 1);
     assert.strictEqual(last.rows[0].at, 160 * codecMod.BEAT_NS);
+
+    // Live timecode readout formats elapsed/duration instead of literal 'LIVE'.
+    const liveUi = {seek: {max: 0, value: 0, disabled: false, style: {setProperty() {}}}, jog: {setDisabled() {}}, time: {value: ''}};
+    psandbox.thFormatTimePair = (a, b) => `${Math.floor(a)}s/${Math.floor(b)}s`;
+    const syncRes = psandbox.thSyncLiveTimeline(liveUi, 12.5, true, 0, 10, 1);
+    assert.strictEqual(syncRes.duration, 12.5);
+    assert.strictEqual(liveUi.time.value, '12s/12s');
+
+    // Live history backfill: LIVE_RESYNC with lh=100, 1 inline line -> emits CTRL_HISTORY(beforeLine=99).
+    const hSent = [];
+    const hs = psandbox.thLive(
+        {root: makeEl('div'), frame: makeEl('div'), crt: {on: false}, hooks: {currentFrame: () => hs.pinot.displaySource().f, setLiveSource: () => {}, renderLive: () => {}}},
+        {protocol: 'pinot', resizeOwner: false, rows: 4, cols: 20, onInput: (p) => hSent.push(Array.from(p))},
+        () => {}
+    );
+    hs.feed(encodeTimedFrame(TIMED_KIND.LIVE_RESYNC, 640, 1, new Uint8Array(0), makeKfBytes('TAIL', 100)));
+    assert.strictEqual(hs.pinot.minLoadedLine, 99);
+    assert.strictEqual(hSent.length, 1, 'initial LIVE_RESYNC with missing history must emit CTRL_HISTORY');
+    assert.strictEqual(hSent[0][0], TAG.CTRL_HISTORY);
+    hs.detach();
+
+    // Verify thControls flat-terminal lock + reset & thSurface wheel no longer hijacks zoom.
+    const lensMod = require('./lens.js');
+    const cPort = {style: {}, getBoundingClientRect: () => ({left: 0, top: 0, width: 1000, height: 600}), addEventListener() {}};
+    const cRoot = makeEl('div');
+    cRoot.dataset = {views: '1', viewMode: 'terminal'};
+    cRoot.hasAttribute = () => false;
+    cRoot.querySelector = (s) => (s === '[data-zoom]' ? {value: '0', setAttribute() {}} : s === '[data-fit-toggle]' ? {title: '', setAttribute() {}} : null);
+    const cLens = lensMod(cRoot, {parentElement: cPort, style: {}}, () => {});
+    cLens.set(1.2, 0);
+    assert.strictEqual(cLens.zoom, 0, 'flat terminal mode must stay locked at 1x');
+    cRoot.dataset.viewMode = 'monitor';
+    cLens.pose(0.6, 0.1, -0.05, 0);
+    assert(Math.abs(cLens.zoom - 0.6) < 1e-9 && Math.abs(cLens.x - 0.1) < 1e-9);
+    cRoot.dataset.viewMode = 'terminal';
+    cLens.pose(0.6, 0.1, -0.05, 0);
+    assert.strictEqual(cLens.zoom, 0);
+    assert.strictEqual(cLens.x, 0);
+    assert.strictEqual(cLens.y, 0);
 }
 
 console.log('check_live: PASS');

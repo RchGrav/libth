@@ -52,7 +52,7 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
         group = $('[data-crt-group]'),
         angle = $('[data-camera]');
     const choices = [...(terminal?['terminal']:[]),...names,...(lcd?['lcd']:[])];
-    let auto=false;
+    let auto=false, zoomStop=0;
 
     const visible = !$('label[data-crt]').hidden && !!(lcd||monitor);
     if(!visible) root.dataset.controls=0;
@@ -72,12 +72,48 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
                 opt.remove();
         }
     } else group.hidden = true;
+    function applyMonitorStop(stop, duration = 0.3) {
+        zoomStop = stop;
+        const mode = lcd?.active ? 'lcd' : crt?.on ? 'crt' : 'terminal';
+        if (stop === 0 || mode === 'terminal') {
+            delete root.dataset.presetTitle;
+            if (lens.pose) lens.pose(0, 0, 0, duration); else lens.set(0, duration);
+            return;
+        }
+        const port = root.querySelector('[data-stage]')?.parentElement?.getBoundingClientRect?.();
+        const targetEl = mode === 'lcd'
+            ? (stop === 1 ? root.querySelector('[data-lcd]') : root.querySelector('[data-frame]'))
+            : root.querySelector('[data-frame]');
+        const rect = targetEl?.getBoundingClientRect?.();
+        if (!port?.width || !port?.height || !rect?.width || !rect?.height) {
+            if (lens.pose) lens.pose(stop === 1 ? 0.35 : 0.65, 0, 0, duration);
+            return;
+        }
+        const [padW, padH, fill] = mode === 'lcd'
+            ? (stop === 1 ? [1.0, 1.0, 0.94] : [1.05, 1.08, 0.94])
+            : (stop === 1 ? [1.18, 1.22, 0.94] : [1.05, 1.07, 0.95]);
+        const sCur = lens.scale || 1;
+        const portCx = port.left + port.width / 2, portCy = port.top + port.height / 2;
+        const w0 = (rect.width / sCur) * padW, h0 = (rect.height / sCur) * padH;
+        const dx0 = ((rect.left + rect.width / 2 - portCx) - (lens.x || 0) * port.width) / sCur;
+        const dy0 = ((rect.top + rect.height / 2 - portCy) - (lens.y || 0) * port.height) / sCur;
+        const sNext = Math.max(1.06, Math.min(2.6, fill * Math.min(port.width / Math.max(1, w0), port.height / Math.max(1, h0))));
+        const zNext = Math.log2(sNext);
+        const tx = -(sNext * dx0) / port.width, ty = -(sNext * dy0) / port.height;
+        root.dataset.presetTitle = stop === 1
+            ? 'Zoom: Bezel fit (click for Screen fit, 0 reset)'
+            : 'Zoom: Screen fit (click for Full monitor, 0 reset)';
+        if (lens.pose) lens.pose(zNext, tx, ty, duration); else lens.set(zNext, duration);
+    }
+    lens.setCycle?.(() => applyMonitorStop((zoomStop + 1) % 3, 0.3));
     function sync() {
         const on = !!crt?.on, display=lcd?.active;
-        view.value = display?'lcd':on ? auto?'auto':monitor.view : 'terminal';
+        const mode = display?'lcd':on ? auto?'auto':monitor.view : 'terminal';
+        view.value = mode;
+        root.dataset.viewMode = mode === 'terminal' ? 'terminal' : 'monitor';
         angle.hidden = !visible || (!display && !ctl.hasMonitorBody());
         group.hidden = !visible || !on;
-        $('[data-fit-toggle]').hidden = !visible && !root.querySelector('[data-playback]') ? true : false;
+        $('[data-fit-toggle]').hidden = mode === 'terminal';
         open.hidden = $('[data-th-jog]').hidden && $('[data-size]').hidden && group.hidden && !display && root.querySelector('[data-mouse]')?.parentElement.hidden!==false;
     }
     let ratio=1;
@@ -101,7 +137,8 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
         if(name==='lcd'||(!name&&lcd?.active)){
             const entering=!lcd.active;
             if(c.preset&&!lcd.info().presets.includes(c.preset)) return false;
-            lens.set(zoom,duration);
+            if(name&&zoom===undefined){zoomStop=0;delete root.dataset.presetTitle;if(lens.pose) lens.pose(0,0,0,duration??0.28);else lens.set(0,duration??0.28);}
+            else lens.set(zoom,duration);
             if(crt?.on) ctl.disable();
             lcd.show(true);
             if(entering&&c.reveal&&ratio>=1&&(c.mode||lcd.info().mode).toLowerCase()==='transition'){
@@ -111,12 +148,20 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
             sync();
             return true;
         }
-        lens.set(zoom,duration);
-        if(name&&lcd?.active){lcd.show(false);refresh();}
         if (name === 'terminal') {
+            zoomStop = 0; delete root.dataset.presetTitle;
+            root.dataset.viewMode = 'terminal';
+            if (lcd?.active) lcd.show(false);
             if (crt?.on) ctl.disable();
-            if (typeof document !== 'undefined' && document.fullscreenElement === root) { lens.set(0, 0); refresh(); }
-        } else if (name&&monitor) {
+            if (lens.pose) lens.pose(0, 0, 0, duration ?? 0.28); else lens.set(0, duration ?? 0.28);
+            refresh();
+            sync();
+            return true;
+        }
+        if(name&&zoom===undefined){zoomStop=0;delete root.dataset.presetTitle;if(lens.pose) lens.pose(0,0,0,duration??0.28);else lens.set(0,duration??0.28);}
+        else lens.set(zoom,duration);
+        if(name&&lcd?.active){lcd.show(false);refresh();}
+        if (name&&monitor) {
             monitor.select(name);
             ctl.setAspect(name === 'wide' ? '16:9' : '4:3');
             ctl.setMonitorBody(true);
@@ -128,7 +173,7 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
     }
     view.onchange = () => scene({view:view.value,reveal:view.value==='lcd'&&!crt?.on});
     $('[data-angle]').oninput=e=>scene({angle:+e.target.value});
-    $('[data-home]').onclick=()=>scene({zoom:0,angle:0,tilt:0,duration:.36});
+    $('[data-home]').onclick=()=>{zoomStop=0;delete root.dataset.presetTitle;scene({zoom:0,angle:0,tilt:0,duration:.36});};
     function toggle(on) {
         panel.hidden = !on;
         open.setAttribute('aria-expanded', String(on));
@@ -164,7 +209,7 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
         );
     }
     sync();
-    return { geometry, sync, scene, choices, close: () => toggle(false) };
+    return { geometry, sync, scene, choices, cycleZoom: () => applyMonitorStop((zoomStop + 1) % 3, 0.3), resetZoom: () => { zoomStop = 0; delete root.dataset.presetTitle; }, close: () => toggle(false) };
 }
 
 function thNoSearch() {

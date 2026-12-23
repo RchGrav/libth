@@ -12,16 +12,18 @@ The run index pairs the process lifetime with a launch directory under
 passed to `pinotcord record -o`. Within the directory, each file is
 `<ordinal>_<elapsed_ns_hex>`. Ordinals start at zero. Elapsed time uses the
 monotonic clock and names the first changed beat, including any preceding
-silence. The file rotates after a whole beat at 256 KiB before beat 3360 of
-a 3840-beat window. From beat 3360 the ceiling is 288 KiB, with a split
-when exceeded. Early splits preserve the original window boundary.
+silence. Crossing a 3,840-beat (4-minute) mark rotates only once the open file
+reaches at least 64 KiB (`MIN_ROTATE_BYTES`), allowing quiet multi-window spans
+to coalesce into one file while idle intervals write zero bytes and zero files.
+Within a window, a file splits after a whole beat at 256 KiB before beat 3,360,
+or above 288 KiB (+32 KiB grace) in beats 3,360..3,840.
 
 The header uses little-endian integers.
 
 | Byte offset | Bytes | Field |
 |---|---:|---|
 | 0 | 7 | PNCH005 |
-| 7 | 1 | Flags, zero for new recordings |
+| 7 | 1 | Flags (`0x01 = FLAG_KF_NEWCOMERS` length-prefixed newcomer list follows header) |
 | 8 | 2 | Initial rows |
 | 10 | 2 | Initial columns |
 | 12 | 2 | Inherited rows |
@@ -35,13 +37,16 @@ The header uses little-endian integers.
 Each unsigned varint length encloses a beat offset from file start, a
 length-prefixed PNUN addition, a count of length-prefixed link additions
 and a beat record. A zero length introduces the end bitmap. The final six
-bytes give the bitmap length as u16 followed by PNBM. Bit zero in byte zero
-represents the first beat in this file. An interrupted tail can expose the
-last complete record. Use `pinotcord repair DIR` on a stopped recording.
+bytes give the bitmap length as u16 followed by PNBM. Bit `k` in PNBM marks
+whether recorded frame ordinal `k` in this file is a full keyframe (costing 0
+bits across multi-hour silent gaps). An interrupted tail exposes the last
+complete record. Use `pinotcord repair DIR` on a stopped recording.
 The exclusive directory lock prevents repair while a writer is active.
 
-Gap repair writes a .ekey next to the preceding file and a .skey next
-to the following file when those pictures can be reconstructed. Repair
+Gap repair writes a `.ekey` next to the preceding file and a `.skey` next
+to the following file when those pictures can be reconstructed, padding any
+missing `PNLG` lines with truncated stubs and `PNUN` byte offsets with valid
+no-op entries so surviving records play across the gap as idle. Repair
 preserves both neighboring files. A restored chunk takes precedence.
 
 ## Terminal transport
@@ -89,17 +94,16 @@ open line from the start of an unwritten line after a hard break.
 This matters when later output has already closed that line in PNLG. Every
 changed beat records a resting cursor independent of the damage offset.
 
-The sender uses the previous picture for the live XOR. For storage, the
-chunk writer retains sequential `LIVE_STEP` transitions while accumulated
-spatial stream bytes remain at most the size of the direct differential
-against the active full keyframe. When `stream > direct` (or when opening a
-new 4-minute 3,840-beat chunk window so every chunk depends only on
-`header.base`), it emits a Direct Differential Anchor (`!LIVE_STEP`,
-`diff_from_kf` populated, `SpatialXor`/`SpatialRotate` stripped) and resets
-the stream accumulator to zero. A strict greater-than-half test on both sizes
-promotes a new full keyframe. The first frame and geometry or screen changes
-establish a new base. A logical-only change keeps an unchanged spatial picture
-with no spatial payload.
+The sender uses the previous picture for the live XOR using strictly two
+`Screen` buffers (`spatial_curr` and `spatial_kf`). Full keyframes are the sole
+barrier where the XOR chain stems from: promote a new full keyframe on initial,
+resize, or alternate-screen barriers, or strictly when `2 * direct_rle > kf_rle`
+(`> 50%`). Below `50%`, emit a Direct Differential Anchor (`!LIVE_STEP`,
+`diff_from_kf` populated, `SpatialXor`/`SpatialRotate` stripped) when
+`direct_rle < stream_since_last_diff` (or on frame 0 of a newly rotated chunk
+file `index > 0` so every file depends only on `header.base`), resetting
+`stream_since_last_diff` to zero. Literal 24-bit TrueColor (`>= 256`) is
+preserved distinct from mutable palette indices `1..=255`.
 
 Bit 7 (`SUBBEAT_RUN_FLAG = 0x80`) of `SubBeatEntry.subtick` marks a single
 contiguous progressive cell run so initial intra-beat overstrikes (`a -> ab ->
@@ -107,18 +111,30 @@ abc`) cost one XOR payload instead of `N` per-cell packets while both Rust
 (`subbeat.rs`) and JS (`web/pinot_cells.js::peelRun`) peel individual glyphs
 (keeping wide lead+trail pairs atomic) in reverse sub-tick order.
 
-The sparse phone example (`examples/pinot_rainbow.rs`) records 52 live steps
-of 5 bytes each (260 live cell bytes). Retaining `LIVE_STEP` transitions with
-direct anchor resets reduces stored cell payloads from 1,586 bytes to **618
-bytes** and total 14-file chunk bytes to **89,677 bytes**, with 53 verified
-reverse seeks.
+The sparse phone example (`examples/pinot_rainbow.rs`) records one 82,735 B
+inline-glyph keyframe and 52 live steps of 5 bytes each (260 live cell bytes).
+With the `64 KiB` rotation floor and frame-ordinal `PNBM`, stored cell payloads
+drop to **408 bytes**, `PNBM` bitmaps drop from 6,660 B to **8 bytes**, file
+count drops from 14 to **2 files**, and total disk drops to **84,371 bytes**,
+with 53 verified reverse seeks. On a real `59.45 MiB` `d169215d8be4` multi-resize
+session (16 `ED 3` redumps), `PNCH005` disk usage drops from `23.64 MiB` across
+117 files to **`4.30 MiB` across 8 files (`-81.8%`)**, and the Zstd `.pinot`
+archive is **`864.5 KiB` (`70.4x` compression)** with `12,137` deduplicated
+lines.
 
-Glyph usage is sampled every eight beats. Bit 7 marks use, and bits 0–6
-hold the saturating score. At the minute boundary, first rank by score
-then by ascending old index. Decay the selected scores by old index
-before packing. Shift by one at 0–63, two at 64–127, and reset at 128–255.
-Current screen glyphs can be re-interned to keep visible characters valid.
-A dictionary snapshot communicates a changed epoch on publication.
+Full keyframes encode each distinct active non-ASCII glyph inline on first
+occurrence via `0xF5` + bit-packed UTF-8 (2–4 B single codepoints use their
+UTF-8 lead byte `0xC2..0xF4` with zero length overhead; multi-codepoint
+clusters use `0x01..0xC1` length or `0x00 + varint`). Loading a full keyframe
+populates `glyph #0, #1, ...` (`L_GLYPH = 96 + slot`) and writes integer
+substitutes into memory, evicting dead glyphs at each keyframe barrier.
+Post-keyframe newcomers append sequentially and are stored per full keyframe in
+the optional `PNGL` archive section (and `FLAG_KF_NEWCOMERS` chunk header
+prefix); zero-burst live storage promotions set `REPACK_GLYPHS` (`0x40`) with
+`LIVE_STEP` (`0x80`). Clients connecting with `WANT_CATCHUP` (`0x10` /
+`?catchup=1`) receive historical timed frames and fast-forward locally from the
+start at `1024x` with `1/16s` `IdleSkip` before handing over interactive `LIVE`
+control.
 
 The player supports integer speed shifts from −7 through 10 in each
 direction. IdleSkip operates in the original timeline. A seek into a

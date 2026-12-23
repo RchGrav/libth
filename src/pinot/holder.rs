@@ -298,22 +298,33 @@ impl<H: HolderHooks> HolderCore<H> {
         enc
     }
 
-    /// Bootstrap frames sent on mid-session attach: `DN_WELCOME`, `DN_DICT`, Keyframe `DN_FRAME`,
-    /// plus `DN_HISTORY` tail so attached clients render unwrapped console lines immediately.
+    /// Bootstrap frames sent on mid-session attach: `DN_WELCOME`, `DN_DICT`, Keyframe `DN_FRAME`.
+    /// Uses committed beat state whenever a mid-beat edit is in flight so the next
+    /// committed `SpatialXor` delta aligns cell-for-cell.
     pub fn bootstrap_frames(&self) -> [WireFrame; 3] {
+        let (sp, gl, lh, tb, mm) = if self.beat_dirty && !self.rec.will_force_keyframe() {
+            self.rec.committed_resync_state()
+        } else {
+            (
+                self.rec.spatial_curr.clone(),
+                self.rec.glyphs.clone(),
+                self.rec.logical.len() as u64,
+                self.rec.current_tail_bytes(),
+                self.rec.mouse_mode,
+            )
+        };
         let mut dict_bytes = Vec::new();
-        self.rec.glyphs.snapshot().encode(&mut dict_bytes);
-        let tail_bytes = self.rec.current_tail_bytes();
-        let frame_bytes = Self::build_frame_keyframe_bytes(
-            &self.rec.spatial_curr,
-            &self.rec.glyphs,
-            &self.rec.logical,
-            self.rec.logical.len() as u64,
-            tail_bytes,
-            self.rec.mouse_mode,
-        );
+        gl.snapshot().encode(&mut dict_bytes);
+        let frame_bytes =
+            Self::build_frame_keyframe_bytes(&sp, &gl, &self.rec.logical, lh, tb, mm);
+        let mut welcome = self.welcome();
+        welcome.rows = sp.term_rows;
+        welcome.cols = sp.term_cols;
+        welcome.h_spatial = sp.h_spatial;
+        welcome.logical_lines = lh;
+        welcome.epoch = gl.epoch;
         [
-            WireFrame::Welcome(self.welcome()),
+            WireFrame::Welcome(welcome),
             WireFrame::Dict(dict_bytes),
             WireFrame::Frame(frame_bytes),
         ]
@@ -324,17 +335,21 @@ impl<H: HolderHooks> HolderCore<H> {
     }
 
     pub fn timed_resync_frame(&self, kind: TimedFrameKind) -> WireFrame {
+        let (sp, gl, lh, tb, mm) = if self.beat_dirty && !self.rec.will_force_keyframe() {
+            self.rec.committed_resync_state()
+        } else {
+            (
+                self.rec.spatial_curr.clone(),
+                self.rec.glyphs.clone(),
+                self.rec.logical.len() as u64,
+                self.rec.current_tail_bytes(),
+                self.rec.mouse_mode,
+            )
+        };
         let mut dict_bytes = Vec::new();
-        self.rec.glyphs.snapshot().encode(&mut dict_bytes);
-        let tail_bytes = self.rec.current_tail_bytes();
-        let frame_bytes = Self::build_frame_keyframe_bytes(
-            &self.rec.spatial_curr,
-            &self.rec.glyphs,
-            &self.rec.logical,
-            self.rec.logical.len() as u64,
-            tail_bytes,
-            self.rec.mouse_mode,
-        );
+        gl.snapshot().encode(&mut dict_bytes);
+        let frame_bytes =
+            Self::build_frame_keyframe_bytes(&sp, &gl, &self.rec.logical, lh, tb, mm);
         WireFrame::TimedFrame {
             kind,
             abs_tick: self.current_abs_tick(),
@@ -342,6 +357,15 @@ impl<H: HolderHooks> HolderCore<H> {
             dict_bytes,
             frame_bytes,
         }
+    }
+
+    pub fn catchup_frames(&self) -> Vec<WireFrame> {
+        super::catchup::build_catchup_wire_frames(
+            &self.rec.finish(),
+            self.welcome(),
+            self.snapshot_gen,
+            self.timed_resync_frame(TimedFrameKind::LiveResync),
+        )
     }
 
     pub fn timed_live_frame(&self, abs_beat: u64, rec_bytes: Vec<u8>) -> WireFrame {

@@ -46,7 +46,9 @@ function thLive({root, frame, hooks, crt}, options, clear) {
         const link = usePinot ? null : thStream.createMouseLink();
         const emit = (pkt, meta) => (pkt && typeof opts.onInput === 'function') ? opts.onInput(pkt, meta) !== false : false;
 
-        let queued = 0, lastMove, last, liveDetached = false;
+        let queued = 0, lastMove, last, liveDetached = false, historyInFlight = false;
+        let catchupMode = usePinot && opts.catchup ? 'arming' : 'off';
+        let catchupIdx = 0, catchupTransferDone = catchupMode === 'off';
         let canResize = Boolean(opts.resizeOwner), pendingResize = null;
         let lastSentRows = 0, lastSentCols = 0;
         const held = new Set(), localHeld = new Set(), disposers = [];
@@ -96,14 +98,25 @@ function thLive({root, frame, hooks, crt}, options, clear) {
         function updateLiveBadge() {
             if (!liveBtn) return;
             liveBtn.dataset.liveState = liveDetached ? 'history' : 'live';
-            liveBtn.textContent = liveDetached ? '○ HISTORY · Go LIVE' : '● LIVE';
+            liveBtn.textContent = catchupMode === 'playing' ? '⏩ 1024× · Go LIVE' : liveDetached ? '○ HISTORY · Go LIVE' : '● LIVE';
+        }
+        function endCatchup(notifyServer) {
+            if (catchupMode === 'off') return;
+            const wasPlaying = catchupMode === 'playing';
+            catchupMode = 'off';
+            catchupTransferDone = true;
+            if (pinotRec) pinotRec.catchingUp = false;
+            if (wasPlaying) hooks.onCatchupState?.(false);
+            if (wasPlaying && notifyServer && usePinot) emit(wire.encodeCtrlLive(), {type: 'ctrl_live'});
         }
         function snapLive(skipRender) {
-            if (!liveDetached) return;
+            const wasCatchup = catchupMode === 'playing';
+            endCatchup(!catchupTransferDone);
+            if (!liveDetached && !wasCatchup) return;
             liveDetached = false;
             updateLiveBadge();
             if (usePinot) {
-                emit(wire.encodeCtrlLive(), {type: 'ctrl_live'});
+                if (!wasCatchup) emit(wire.encodeCtrlLive(), {type: 'ctrl_live'});
                 pinotRec.exitPreview();
                 if (!skipRender) hooks.renderLive(pinotRec.displaySource());
                 flushPendingResize();
@@ -176,24 +189,22 @@ function thLive({root, frame, hooks, crt}, options, clear) {
 
         if (!opts.readonly && opts.captureKeyboard !== false) {
             listen(root, 'keydown', (e) => {
+                if (root.hasAttribute?.('data-search')) return;
+                if (e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && /^[IJCKM]$/i.test(e.key))
+                    || (e.metaKey && e.altKey && /^[IJCKU]$/i.test(e.key))) return;
                 if (e.target !== root && e.target !== document.body && e.target !== ime) return;
                 if (e.isComposing || e.key === 'Process') return;
+                if (catchupMode === 'playing') { if (e.key === 'Escape') { e.preventDefault(); snapLive(false); } return; }
                 if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return;
                 const plainChar = !e.ctrlKey && !e.altKey && !e.metaKey && Array.from(String(e.key)).length === 1;
                 if (e.target === ime && plainChar) return;
                 const pkt = encKey(e.key, e);
-                if (pkt) {
-                    e.preventDefault();
-                    e.stopImmediatePropagation();
-                    forwardInput(pkt, {type: 'key', key: e.key});
-                }
+                if (pkt) { e.preventDefault(); e.stopImmediatePropagation(); forwardInput(pkt, {type: 'key', key: e.key}); }
             }, true);
             listen(root, 'paste', (e) => {
+                if (root.hasAttribute?.('data-search') || catchupMode === 'playing') return;
                 const txt = e.clipboardData && e.clipboardData.getData('text');
-                if (txt) {
-                    e.preventDefault();
-                    forwardInput(encPaste(txt), {type: 'paste', text: txt});
-                }
+                if (txt) { e.preventDefault(); forwardInput(encPaste(txt), {type: 'paste', text: txt}); }
             });
         }
 
@@ -245,7 +256,11 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 if (localHeld.size > 0 || (!opts.alwaysMouse && !isMouseReporting())) {
                     if (usePinot && e.deltaY && !e.ctrlKey && !root.hasAttribute('data-search')) {
                         const target = pinotRec.displaySource();
-                        const next = Math.max(0, Math.min(Math.max(0, (target.f.rWrapped || 0) - 1), target.scrollUp + (e.deltaY < 0 ? 3 : -3)));
+                        const pinned = (target.spFl & 2) !== 0;
+                        const total = (target.f.rWrapped || 0) + (pinned ? 0 : target.spH);
+                        const avail = pinned ? Math.max(0, target.f.rows - target.spH) : target.f.rows;
+                        const maxUp = Math.max(0, total - avail);
+                        const next = Math.max(0, Math.min(maxUp, target.scrollUp + (e.deltaY < 0 ? 3 : -3)));
                         if (next !== target.scrollUp) {
                             target.scrollUp = next;
                             target.compose();
@@ -273,17 +288,37 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 } else if (ev.type === 'dict') {
                     pinotRec.applyDictBytes(ev.bytes);
                 } else if (ev.type === 'history') {
+                    historyInFlight = false;
                     pinotRec.ingestHistory(ev.bytes);
+                    if (typeof hooks.onLiveHistory === 'function') hooks.onLiveHistory();
                     needRender = !liveDetached;
                 } else if (ev.type === 'timed_frame') {
                     pinotRec.ingestTimedFrame(ev);
                     if (ev.kind === wire.TIMED_KIND.SEEK_PREVIEW) {
+                        endCatchup(false);
                         liveDetached = true;
                         updateLiveBadge();
                         needRender = true;
                     } else if (ev.kind === wire.TIMED_KIND.LIVE_RESYNC) {
-                        liveDetached = false;
+                        historyInFlight = false;
+                        catchupTransferDone = true;
+                        if (catchupMode === 'arming') {
+                            catchupMode = 'off';
+                            pinotRec.catchingUp = false;
+                        }
+                        if (catchupMode !== 'playing') {
+                            liveDetached = false;
+                            updateLiveBadge();
+                            needRender = true;
+                        }
+                    } else if (catchupMode === 'arming' && (pinotRec.received?.length || 0) >= 2) {
+                        catchupMode = 'playing';
+                        pinotRec.catchingUp = true;
+                        liveDetached = true;
+                        catchupIdx = 0;
+                        pinotRec.localSeek(pinotRec.received[0].at * 64);
                         updateLiveBadge();
+                        hooks.onCatchupState?.(true);
                         needRender = true;
                     } else if (!liveDetached) {
                         needRender = true;
@@ -300,6 +335,12 @@ function thLive({root, frame, hooks, crt}, options, clear) {
             }
             if (needRender) hooks.renderLive(pinotRec.displaySource());
             if (typeof hooks.onLiveTimeline === 'function') hooks.onLiveTimeline(pinotRec.endNs / 1e9);
+            if (pinotRec.minLoadedLine > 0 && !historyInFlight) {
+                historyInFlight = true;
+                if (!emit(wire.encodeCtrlHistory(pinotRec.minLoadedLine, 512), {type: 'history', beforeLine: pinotRec.minLoadedLine, count: 512})) {
+                    historyInFlight = false;
+                }
+            }
             return evs;
         }
 
@@ -337,16 +378,27 @@ function thLive({root, frame, hooks, crt}, options, clear) {
             liveButton: liveBtn,
             cellFromPointer,
             isLive: () => !liveDetached,
+            isCatchingUp: () => catchupMode === 'playing',
+            tickCatchup(dtSec) {
+                if (catchupMode !== 'playing' || !usePinot || typeof thJog?.catchupStep !== 'function') return;
+                const step = thJog.catchupStep(pinotRec, catchupIdx, dtSec);
+                if (!step) { snapLive(false); return; }
+                catchupIdx = step.idx;
+                hooks.renderLive(pinotRec.displaySource());
+                if (step.done && catchupTransferDone) snapLive(false);
+            },
             detachLive() {
+                endCatchup(false);
                 liveDetached = true;
                 updateLiveBadge();
             },
             snapLive: () => snapLive(false),
-            seek(seconds) {
+            seek(seconds, commit = false) {
                 if (!usePinot) return;
+                endCatchup(false);
                 const tick = Math.max(0, Math.floor(seconds * 1024));
                 const endSec = pinotRec.endNs / 1e9;
-                if (endSec > 0 && seconds >= endSec - 0.0625) {
+                if (commit && endSec > 0 && seconds >= endSec - 0.0625) {
                     snapLive(false);
                     return;
                 }
@@ -394,13 +446,17 @@ function thLive({root, frame, hooks, crt}, options, clear) {
 
 function thSyncLiveTimeline(ui, endSec, isLive, elapsed, duration, rate) {
     const nextDur = Math.max(duration, endSec || 0);
+    if (ui.seek.dataset && ui.seek.dataset.dragging) {
+        ui.time.value = thFormatTimePair(elapsed, nextDur, rate);
+        return { duration: nextDur, elapsed };
+    }
     ui.seek.max = nextDur;
     ui.seek.disabled = nextDur <= 0;
     ui.jog.setDisabled(nextDur <= 0);
     if (isLive) {
         ui.seek.value = nextDur;
         ui.seek.style.setProperty('--pos', '100%');
-        ui.time.value = 'LIVE';
+        ui.time.value = thFormatTimePair(nextDur, nextDur, rate);
         return { duration: nextDur, elapsed: nextDur };
     }
     ui.seek.value = elapsed;
@@ -412,8 +468,12 @@ function thSyncLiveTimeline(ui, endSec, isLive, elapsed, duration, rate) {
 function thConnectLive(api, head, statusEl) {
     if (!head || !head.live || !head.wsUrl || typeof globalThis.thPinotWire === 'undefined') return null;
     let session = null;
+    const wantCatchup = head.catchup !== false;
+    const wsUrl = !wantCatchup || /[?&]catchup=/.test(head.wsUrl)
+        ? head.wsUrl
+        : head.wsUrl + (head.wsUrl.includes('?') ? '&' : '?') + 'catchup=1';
     const ws = globalThis.thPinotWire.createPinotLiveClient({
-        wsUrl: head.wsUrl,
+        wsUrl,
         onOpen() { if (statusEl) statusEl.hidden = true; if (session) session.flushPendingResize(); },
         onClose() { if (statusEl) { statusEl.hidden = false; statusEl.textContent = 'Stream closed.'; } },
         onError() { if (statusEl) { statusEl.hidden = false; statusEl.textContent = 'Stream error.'; } },
@@ -421,6 +481,7 @@ function thConnectLive(api, head, statusEl) {
     });
     session = api.attachStream({
         protocol: 'pinot',
+        catchup: wantCatchup,
         readonly: !head.control,
         resizeOwner: Boolean(head.resizeOwner),
         onInput: (pkt) => ws.send(pkt),

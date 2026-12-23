@@ -3,7 +3,8 @@
 (function(root) {
     'use strict';
     const rgb = [32,64,0,128,0];
-    function applySpatialXor(grid, payload) {
+    const utf8Dec = new TextDecoder('utf-8', { fatal: true });
+    function applySpatialXor(grid, payload, defGlyph) {
         if (!payload?.length) return;
         const cells = grid.rows * grid.cols, data = grid.data;
         let i = 0, at = 0, glyph = 0;
@@ -49,6 +50,27 @@
                     } else if (mask & (1 << l)) style[l] = number();
                 }
                 palette.unshift(style);
+            } else if (b === 245 && defGlyph) {
+                const lead = byte();
+                let s;
+                if (lead >= 0xc2 && lead <= 0xf4) {
+                    const n = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
+                    const bytes = new Uint8Array(n);
+                    bytes[0] = lead;
+                    for (let k = 1; k < n; k++) bytes[k] = byte();
+                    s = utf8Dec.decode(bytes);
+                } else if (lead >= 1 && lead <= 0xc1) {
+                    if (i + lead > payload.length) invalid();
+                    s = utf8Dec.decode(payload.subarray(i, i + lead));
+                    i += lead;
+                } else if (lead === 0) {
+                    const n = number();
+                    if (!n || i + n > payload.length) invalid();
+                    s = utf8Dec.decode(payload.subarray(i, i + n));
+                    i += n;
+                } else invalid();
+                glyph = defGlyph(s) + 32;
+                count = 1;
             } else if (b === 255 && i === payload.length) return;
             else invalid();
             if (at + count > cells) invalid();

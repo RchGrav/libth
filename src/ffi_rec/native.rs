@@ -320,13 +320,11 @@ impl Native {
             }
         }
         let trailing = self.trailing_row();
-        self.limit = self
-            .offsets
-            .last()
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(trailing)
-            .saturating_sub(usize::from(h.saturating_sub(p.spatial.h_spatial)));
+        let total = self.offsets.last().copied().unwrap_or(0).saturating_add(trailing);
+        let pinned = p.spatial.pinned_bottom();
+        let col_total = if pinned { total } else { total + usize::from(p.spatial.h_spatial) };
+        let avail = if pinned { usize::from(h.saturating_sub(p.spatial.h_spatial)) } else { usize::from(h) };
+        self.limit = col_total.saturating_sub(avail);
         Ok(self.limit)
     }
     pub(super) fn count(&mut self, d: Option<(u32, u32)>) -> Result<u64> {
@@ -364,10 +362,20 @@ impl Native {
             proj = p.compose(w, h);
             p.scroll_up = skip;
             let total = self.offsets.last().copied().unwrap_or(0) + trailing;
-            let start = total.saturating_sub(usize::from(h.saturating_sub(p.spatial.h_spatial)) + skip);
+            let (start, text_end, sp_src_top) = if p.spatial.pinned_bottom() {
+                let h_log = h.saturating_sub(p.spatial.h_spatial);
+                let s = total.saturating_sub(usize::from(h_log) + skip);
+                (s, h_log, p.spatial.h_spatial.saturating_sub(h))
+            } else {
+                let col_total = total + usize::from(p.spatial.h_spatial);
+                let v_end = col_total.saturating_sub(skip);
+                let v_start = if col_total <= usize::from(h) { 0 } else { v_end.saturating_sub(usize::from(h)) };
+                let log_end = v_end.min(total);
+                let log_start = v_start.min(total);
+                (log_start, log_end.saturating_sub(log_start) as u16, v_start.saturating_sub(total) as u16)
+            };
             let mut id = self.offsets.partition_point(|&v| v <= start).saturating_sub(1);
             let mut y = 0;
-            let text_end = if p.spatial.pinned_bottom() { h.saturating_sub(p.spatial.h_spatial) } else { h };
             while id + 1 < self.offsets.len() && y < text_end {
                 let line = p
                     .line_overlay
@@ -395,7 +403,7 @@ impl Native {
                 }
                 id += 1;
             }
-            let mut sy = 0;
+            let mut sy = sp_src_top;
             while y < h && sy < p.spatial.h_spatial {
                 for x in 0..w {
                     proj.screen.set_cell(y, x, p.spatial.grid.get_cell(sy, x));

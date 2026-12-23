@@ -289,8 +289,14 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 if upgraded {
                     let is_owner = w.resize_owner_id == Some(w.clients[idx].id);
                     let wc = &mut w.clients[idx];
-                    wc.queue_wire(&WireFrame::Welcome(core.welcome()));
-                    wc.queue_wire(&core.timed_resync_frame(TimedFrameKind::LiveResync));
+                    if (wc.client_caps & super::wire::caps::WANT_CATCHUP) != 0 {
+                        for cf in core.catchup_frames() {
+                            wc.queue_wire(&cf);
+                        }
+                    } else {
+                        wc.queue_wire(&WireFrame::Welcome(core.welcome()));
+                        wc.queue_wire(&core.timed_resync_frame(TimedFrameKind::LiveResync));
+                    }
                     wc.queue_wire(&WireFrame::Event(DnEvent::ResizeOwner(is_owner)));
                     wc.flush_tx();
                 }

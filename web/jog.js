@@ -102,7 +102,9 @@ function thFormatTimePair(cur, tot, rate = 1) {
         return fmt(Math.floor(us / 1e6), hours, false) + '.' + String(us % 1e6).padStart(6, '0');
     }
     const subsec = tot > 0 && tot < 60 && !hours;
-    return fmt(cur, hours, subsec) + ' / ' + fmt(tot, hours, subsec);
+    const totStr = fmt(tot, hours, subsec);
+    const curStr = fmt(cur, hours, subsec).padStart(totStr.length, ' ');
+    return curStr + ' / ' + totStr;
 }
 if (typeof module !== 'undefined') {
     thJog.formatTimePair = thFormatTimePair;
@@ -185,4 +187,17 @@ thJog.idle = function($) {
         return back ? Math.max(0, target - skipped / 1e9) : Math.min(target + skipped / 1e9,
             Math.max(target, offset + to - from));
     };
+};
+
+// Advance live catch-up playback at 1024x with 1/16s (1-beat) IdleSkip over
+// `pinotRec.received`, collapsing every silent gap > 1/16s to 1 active beat.
+thJog.catchupStep = function(pinotRec, curIdx, dtSec) {
+    const log = pinotRec && pinotRec.received;
+    if (!log || log.length <= 1) return null;
+    const stepBeats = Math.max(0.5, Math.min(0.1, Math.max(0, dtSec || 0)) * 1024 * 16);
+    const nextIdx = Math.min(log.length - 1, curIdx + stepBeats);
+    const slot = Math.min(log.length - 1, Math.floor(nextIdx));
+    const beat = log[slot].at;
+    pinotRec.localSeek(beat * 64);
+    return { idx: nextIdx, sec: beat / 16, done: slot >= log.length - 1 };
 };

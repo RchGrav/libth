@@ -4,13 +4,15 @@
 function thLens(root, stage, onSettle) {
     const slider = root.querySelector('[data-zoom]'), key = root.querySelector('[data-fit-toggle]');
     const port = stage.parentElement;
-    let zoom = 0, x = 0, y = 0, anim = 0, settleTimer = 0, panDrag = null;
+    let zoom = 0, x = 0, y = 0, anim = 0, settleTimer = 0, panDrag = null, onCycle = null;
 
     const isZoomedOrPanned = () =>
         Math.abs(zoom) > 1e-3 || Math.abs(x) > 1e-3 || Math.abs(y) > 1e-3;
     const isFullscreenLocked = () =>
         typeof document !== 'undefined' && document.fullscreenElement === root &&
         !root.hasAttribute?.('data-housing') && !root.hasAttribute?.('data-lcd-on');
+    const isFlatTerminalLocked = () =>
+        isFullscreenLocked() || root.dataset?.viewMode === 'terminal';
 
     function clampPan(nx, ny, scale) {
         const limit = Math.max(0.65, (scale - 1) * 0.5 + 0.65);
@@ -29,7 +31,7 @@ function thLens(root, stage, onSettle) {
         }
         if (key) {
             const active = isZoomedOrPanned();
-            key.title = active ? 'Reset zoom & pan (0)' : 'Zoom in';
+            key.title = root.dataset?.presetTitle || (active ? 'Reset zoom & pan (0)' : 'Zoom in');
             key.setAttribute?.('aria-label', key.title);
         }
         if (port && port.style) {
@@ -51,7 +53,7 @@ function thLens(root, stage, onSettle) {
 
     function set(z, duration, e) {
         if (!Number.isFinite(z)) return;
-        if (isFullscreenLocked()) { z = 0; duration = 0; e = undefined; }
+        if (isFlatTerminalLocked()) { z = 0; duration = 0; e = undefined; }
         cancelRaf(anim);
         z = Math.max(-1, Math.min(2, z));
         const start = typeof performance !== 'undefined' ? performance.now() : 0;
@@ -80,8 +82,33 @@ function thLens(root, stage, onSettle) {
         step(start);
     }
 
+    function pose(z, tx = 0, ty = 0, duration = 0.3) {
+        if (!Number.isFinite(z)) return;
+        if (isFlatTerminalLocked()) { z = 0; tx = 0; ty = 0; duration = 0; }
+        cancelRaf(anim);
+        z = Math.max(-1, Math.min(2, z));
+        const [gx, gy] = clampPan(tx, ty, 2 ** z);
+        const start = typeof performance !== 'undefined' ? performance.now() : 0;
+        const a = zoom, u = x, v = y;
+        const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const hasRaf = typeof requestAnimationFrame === 'function';
+        const dur = duration > 0 && !reduced && hasRaf ? duration : 0;
+        function step(now) {
+            const t = dur > 0 ? Math.min(1, Math.max(0, (now - start) / (1000 * dur))) : 1;
+            if (t < 1) anim = reqRaf(step);
+            else anim = 0;
+            const s = t * t * (3 - 2 * t);
+            zoom = t === 1 ? z : a + (z - a) * s;
+            x = t === 1 ? gx : u + (gx - u) * s;
+            y = t === 1 ? gy : v + (gy - v) * s;
+            paint();
+            if (t === 1) scheduleSettle(dur > 0 || Math.abs(zoom - a) > 0.25);
+        }
+        step(start);
+    }
+
     function panBy(dxPx, dyPx) {
-        if (isFullscreenLocked()) return;
+        if (isFlatTerminalLocked()) return;
         const box = port?.getBoundingClientRect?.();
         const bw = box?.width || 1, bh = box?.height || 1;
         [x, y] = clampPan(x + dxPx / bw, y + dyPx / bh, 2 ** zoom);
@@ -113,10 +140,11 @@ function thLens(root, stage, onSettle) {
 
     if (port && port.addEventListener) {
         port.addEventListener('pointerdown', (e) => {
-            if (isFullscreenLocked() || e._thClaimed || !e.isPrimary || e.button || root.dataset?.live || root.hasAttribute?.('data-search')) return;
+            if (isFlatTerminalLocked() || e._thClaimed || !e.isPrimary || e.button || root.hasAttribute?.('data-search')) return;
             if (isUiTarget(e.target)) return;
-            if (!isZoomedOrPanned() && !e.shiftKey) return;
             const inFrame = Boolean(e.target?.closest?.('[data-frame]'));
+            if (root.dataset?.live && inFrame && !e.altKey) return;
+            if (!isZoomedOrPanned() && !e.shiftKey) return;
             // Yield unshifted bezel/edge drags to monitor.js (CRT housing) and lcd.js (panel pivot/rig).
             const hasHousing = Boolean(root.hasAttribute?.('data-housing') || root.hasAttribute?.('data-lcd-on'));
             if (hasHousing && !inFrame && !e.shiftKey && zoom <= 1e-3) return;
@@ -145,7 +173,8 @@ function thLens(root, stage, onSettle) {
         port.addEventListener('pointercancel', endPan);
         port.addEventListener('lostpointercapture', endPan);
         port.addEventListener('dblclick', (e) => {
-            if (isFullscreenLocked() || root.dataset?.live || root.hasAttribute?.('data-search') || isUiTarget(e.target)) return;
+            const inFrame = Boolean(e.target?.closest?.('[data-frame]'));
+            if (isFlatTerminalLocked() || (root.dataset?.live && inFrame) || root.hasAttribute?.('data-search') || isUiTarget(e.target)) return;
             if (isZoomedOrPanned()) {
                 e.preventDefault();
                 set(0, 0.28);
@@ -159,12 +188,14 @@ function thLens(root, stage, onSettle) {
             set(+slider.value, 0, { clientX: b.x + b.width / 2, clientY: b.y + b.height / 2 });
         };
     }
-    if (key) key.onclick = () => set(isZoomedOrPanned() ? 0 : 1, 0.3);
+    if (key) key.onclick = () => (onCycle ? onCycle() : set(isZoomedOrPanned() ? 0 : 1, 0.3));
 
     return {
         set,
+        pose,
         panBy,
         recenter,
+        setCycle(fn) { onCycle = fn; },
         isZoomedOrPanned,
         get zoom() { return zoom; },
         get scale() { return 2 ** zoom; },

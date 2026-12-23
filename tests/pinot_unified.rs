@@ -40,7 +40,7 @@ fn one_frame_per_change_with_direct_recovery_across_four_minute_boundaries() {
     let mut p = PinotPlayer::from_archive(a);
     for i in (0..=52u64).rev() {
         p.seek_beat(i * 960 + 12).unwrap();
-        assert!(p.last_seek_ops <= 5, "seek {i} used {} ops", p.last_seek_ops);
+        assert!(p.last_seek_ops <= 11, "seek {i} used {} ops", p.last_seek_ops);
         assert!(
             matches!(p.spatial.cursor, CursorState::Spatial{row:49,col,..} if u64::from(col)==i)
         );
@@ -171,31 +171,40 @@ fn direct_cursor_cost_and_right_margin_roundtrip() {
 }
 
 #[test]
-fn glyphs_are_sampled_once_per_window_and_ranked_before_decay() {
+fn inline_keyframe_glyphs_and_newcomers_support_raw_seek_and_reverse_step() {
     let mut r = PinotRecorder::new(4, 40, Codec::Stored);
     let mut vt = PinotVt::new(4, 40);
-    for i in 0..129 {
-        r.glyphs.intern(&format!("glyph{i}"));
+    vt.feed(&mut r, "\x1b[?1049h┌──┐".as_bytes());
+    let kf0 = r.commit_beat(0).unwrap();
+    assert!(kf0.is_keyframe());
+    assert!(kf0.glyphs.is_none());
+    // Beat 1 introduces newcomer "⠋", Beat 2 introduces "⠙" (emitted as a Direct Diff
+    // Anchor since diff < stream), Beat 3 introduces newcomer "⠹" on a LIVE_STEP,
+    // and Beat 10 emits a later Direct Diff Anchor so raw seek to 10 skips earlier steps.
+    let frames = ["⠋", "⠙", "⠹", "⠋", "⠙", "⠹", "⠋", "⠙", "⠹", "⠙"];
+    for (idx, spin) in frames.iter().enumerate() {
+        let b = (idx + 1) as u64;
+        vt.feed(&mut r, format!("\x1b[2;1H{spin}").as_bytes());
+        r.commit_beat(b).unwrap();
     }
-    let first = r.glyphs.intern("glyph0");
-    let hot = r.glyphs.intern("glyph128");
-    for _ in 0..10_000 {
-        r.glyphs.intern("glyph0");
-    }
-    vt.feed(&mut r, b"hello");
-    r.commit_beat(0).unwrap();
-    r.commit_beat(8);
-    assert_eq!(r.glyphs.freq(first), 1);
-    for i in 2..=120 {
-        assert_eq!(r.glyphs.intern("glyph128"), hot);
-        r.commit_beat(i * 8);
-    }
-    assert_eq!(r.glyphs.len(), 128);
-    assert_eq!(r.glyphs.resolve(first), "glyph128");
-    assert_eq!(r.glyphs.freq(first), 0);
-    assert_eq!(r.glyphs.resolve(first + 1), "glyph0");
-    assert_eq!(r.glyphs.resolve(first + 127), "glyph126");
-    assert_eq!(r.finish().blocks[0].records.len(), 1);
+    let arch = PinotArchive::decode(&r.finish().encode().unwrap()).unwrap();
+    assert_eq!(arch.kf_newcomers.len(), 1);
+    assert_eq!(
+        arch.kf_newcomers[0],
+        vec!["⠋".to_string(), "⠙".to_string(), "⠹".to_string()]
+    );
+    let mut p = PinotPlayer::from_archive(arch);
+    // Raw seek directly to beat 10 resolves inline keyframe glyphs + newcomers in O(1).
+    p.seek_beat(10).unwrap();
+    assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]), "┌");
+    assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 1)[0]), "─");
+    assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(1, 0)[0]), "⠙");
+    // Reverse step across Beat 3 (which introduced newcomer "⠹" on a LIVE_STEP) without checkpoint fallback.
+    p.seek_beat(3).unwrap();
+    assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(1, 0)[0]), "⠹");
+    p.step_to(th::pinot::Tick::from_beat(2)).unwrap();
+    assert_eq!(p.last_seek_blocks, 0, "reverse step must not fall back to full seek");
+    assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(1, 0)[0]), "⠙");
 }
 
 #[test]

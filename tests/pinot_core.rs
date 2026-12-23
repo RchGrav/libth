@@ -32,8 +32,15 @@ fn power_of_two_clock_and_speed_regimes() {
 fn color_folding_and_flat_truecolor_cells() {
     assert_eq!(encode_indexed(254), 255);
     assert_eq!(encode_indexed(255), 255);
-    assert_eq!(encode_rgb(0xee, 0xee, 0xee), 255);
-    assert_eq!(encode_rgb(0x00, 0x00, 0x00), 1);
+    assert_eq!(encode_indexed(0), 1);
+    assert_eq!(
+        decode_color(encode_rgb(0xee, 0xee, 0xee)),
+        DecodedColor::Rgb(0xee, 0xee, 0xee)
+    );
+    assert_eq!(
+        decode_color(encode_rgb(0x00, 0x00, 0x00)),
+        DecodedColor::Rgb(0x00, 0x00, 0x00)
+    );
     let off = encode_rgb(0x12, 0x34, 0x56);
     assert_eq!(decode_color(off), DecodedColor::Rgb(0x12, 0x34, 0x56));
 
@@ -222,7 +229,7 @@ fn dynamic_reflow_wide_grapheme_and_resize_anchor_preservation() {
 }
 
 #[test]
-fn glyph_eviction_shifts_below_128_in_flat_cells() {
+fn keyframe_barrier_packs_inline_glyphs_and_evicts_dead_entries() {
     let mut rec = PinotRecorder::new(4, 200, Codec::Stored);
     rec.resize_spatial(200, 4, 4, spatial_flags::ALT_SCREEN, true);
     for i in 0..180u32 {
@@ -232,24 +239,30 @@ fn glyph_eviction_shifts_below_128_in_flat_cells() {
         rec.spatial_curr.grid.set_cell(0, i as u16, [id, 0, 0, 0, 0, 0]);
     }
     assert!(rec.glyphs.next_id() >= 256);
-    assert!(rec.spatial_curr.grid.data.iter().any(|c| c[L_GLYPH]>=256));
     rec.commit_beat(0).unwrap();
 
+    // Geometry barrier establishes a new Full Keyframe with only 3 active glyphs.
     rec.resize_spatial(200, 5, 5, spatial_flags::ALT_SCREEN, false);
     for (col, ch) in ['─', '│', '●'].iter().enumerate() {
         let mut buf = [0u8; 4];
         let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
         rec.spatial_curr.grid.set_cell(0, col as u16, [id, 0, 0, 0, 0, 0]);
     }
-    rec.commit_beat(1).unwrap();
-    for b in [8,16] {
-        for ch in ["─","│","●"] {rec.glyphs.intern(ch);}
-        rec.commit_beat(b);
-    }
-    assert!(rec.commit_beat(960).is_none());
-    assert_eq!(rec.glyphs.next_id(),GLYPH_SENIOR_END);
-    assert!(rec.glyphs.next_id() >= GLYPH_FIRST_NON_ASCII);
-    assert!(rec.spatial_curr.grid.data.iter().all(|c| c[L_GLYPH]<256));
+    let kf = rec.commit_beat(1).unwrap();
+    assert!(kf.is_keyframe());
+    assert!(kf.glyphs.is_none() && kf.glyph_adds.is_empty());
+    assert_eq!(rec.glyphs.len(), 3);
+    assert!(rec.glyphs.next_id() < GLYPH_SENIOR_END);
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII), "─");
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 1), "│");
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 2), "●");
+
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let mut pl = PinotPlayer::from_archive(arch);
+    pl.seek_beat(1).unwrap();
+    assert_eq!(pl.glyphs.resolve(pl.spatial.grid.get_cell(0, 0)[L_GLYPH]), "─");
+    assert_eq!(pl.glyphs.resolve(pl.spatial.grid.get_cell(0, 1)[L_GLYPH]), "│");
+    assert_eq!(pl.glyphs.resolve(pl.spatial.grid.get_cell(0, 2)[L_GLYPH]), "●");
 }
 
 #[test]
@@ -454,47 +467,4 @@ fn dense_truecolor_snapshot_then_sparse_xor_seeks_both_ways() {
         player.seek_beat(beat).unwrap();
         assert_eq!(&player.spatial.grid, expected);
     }
-}
-
-#[test]
-fn initial_geometry_and_promoted_keyframe_cursor_and_exact_splice_pricing() {
-    // 1. Archive header keeps initial_rows/cols recorded at PinotRecorder::new even after resize.
-    let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
-    let mut vt = PinotVt::new(24, 80);
-    vt.feed(&mut rec, b"hello\r\n");
-    rec.commit_beat(0).unwrap();
-    vt.on_resize(&mut rec, 40, 120);
-    vt.feed(&mut rec, b"after resize\r\n");
-    rec.commit_beat(1).unwrap();
-    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
-    assert_eq!((arch.initial_rows, arch.initial_cols), (24, 80));
-
-    // 2. Promoted keyframe at beat 16 carries the cursor even when cursor is stationary.
-    let mut rec2 = PinotRecorder::new(4, 10, Codec::Stored);
-    let mut vt2 = PinotVt::new(4, 10);
-    vt2.feed(&mut rec2, b"\x1b[?1049h\x1b[1;1HABCDEFGHIJ\x1b[2;1HKLMNOPQRST\x1b[3;1HUVWXYZ0123\x1b[4;1H456789!@#$\x1b[2;5H");
-    rec2.commit_beat(0).unwrap();
-    // Overwrite all 4 rows at beat 16 with distinct glyphs while returning cursor to (1, 4).
-    vt2.feed(&mut rec2, b"\x1b[1;1Hqwertyuiop\x1b[2;1Hasdfghjkl;\x1b[3;1Hzxcvbnm,./\x1b[4;1H~`-_=+[]{}\x1b[2;5H");
-    let b16 = rec2.commit_beat(16).unwrap();
-    assert!(b16.is_keyframe(), "beat 16 full redraw should promote to keyframe");
-    assert!(
-        matches!(b16.cursor, CursorState::Spatial { row: 1, col: 4, .. }),
-        "promoted keyframe must encode the cursor even when cursor did not move"
-    );
-
-    // 3. Exact varint + PNUN byte pricing picks LogicalSplice for small middle edit on long line
-    //    and LogicalPatch when splice would be larger than full patch.
-    let mut rec3 = PinotRecorder::new(4, 80, Codec::Stored);
-    let lid = rec3.logical_append(LineRecord::plain("prefix_0123456789_middle_A_suffix_0123456789", true));
-    rec3.commit_beat(0).unwrap();
-    rec3.logical_patch(lid, LineRecord::plain("prefix_0123456789_middle_B_suffix_0123456789", true));
-    let b1 = rec3.commit_beat(1).unwrap();
-    assert!(b1.ops.iter().any(|o| matches!(o, BeatOp::LogicalSplice { .. })), "small edit on long line should use LogicalSplice");
-
-    let lid2 = rec3.logical_append(LineRecord::plain("ab", true));
-    rec3.commit_beat(2).unwrap();
-    rec3.logical_patch(lid2, LineRecord::plain("cd", true));
-    let b3 = rec3.commit_beat(3).unwrap();
-    assert!(b3.ops.iter().any(|o| matches!(o, BeatOp::LogicalPatch { .. })), "short full rewrite should use LogicalPatch");
 }

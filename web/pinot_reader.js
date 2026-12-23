@@ -27,19 +27,20 @@ const thPinotRecording = inflate => {
                 this.endNs = this.arch.totalBeats * BEAT_NS;
             }
             this.byBlock = new Map(this.arch.blocks.map(b => [b.index, b]));
-            this.dictEvents = [];
             let lastFull = -1;
             for (const [i,b] of this.arch.blocks.entries()) {
                 b.previousFull = lastFull;
-                for (const [bit,r] of b.map) {
+                for (const [,r] of b.map) {
                     if (r.kf) lastFull = i;
-                    else if (r.glyphs || r.glyphAdds.length) this.dictEvents.push([b.index*BLOCK_BEATS+bit, r]);
                 }
             }
             this.pointerAt = playback.pointerTimeline(this.arch.blocks);
             this.wPlay = this.arch.cols;
             this.hPlay = this.arch.rows;
             this.scrollUp = 0;
+            this.minLoadedLine = 0;
+            this.resyncHead = 0;
+            this.resyncBeat = 0;
             this.lineCreatedBeat = new Map();
             this.liveBeat = 0;
             this.liveSnapshotGen = 0;
@@ -48,6 +49,7 @@ const thPinotRecording = inflate => {
             this.preview = null;
             this.spatialHistory = [];
             this._spatialLast = [];
+            this._inlineSpatial = [];
             this.resetPicture();
             this.f = { pinot: true, rows: this.hPlay, cols: this.wPlay, active: 0, cursor: [0, 0, 1], s: [[], []], ySpatial: 0, visibleSpatial: 0, mouseMode: 0 };
             this.all = true;
@@ -60,6 +62,7 @@ const thPinotRecording = inflate => {
             this.wrapIndex = this.wholeBeat = this.baseGrid = null;
             this.lineOv = new Map(); this.wrapCache = new Map();
             this.logicalHead = 0; this.tailBytes = 0; this.mouseMode = 0; this.spH = 0; this.spFl = 0;
+            this.minLoadedLine = 0; this.resyncHead = 0; this.resyncBeat = 0;
             this.grid = newGrid(0, this.arch.cols);
             this.cursor = { domain: 0, byteOffset: 0, row: 0, col: 0, flags: 1 };
             this.glyphs = ['', ...ASCII];
@@ -82,13 +85,15 @@ const thPinotRecording = inflate => {
         unwindUndo(minOff) {
             this.wrapIndex = null;
             this.lineOv.clear();
+            let vHead = this.arch.logical.lines.length;
             const entries = decodeUndoEntries(this.arch.undoRaw, minOff);
             for (let i = entries.length - 1; i >= 0; i--) {
                 const e = entries[i];
                 if (e.kind === 1) this.lineOv.set(e.lineId, e.line);
                 else if (e.kind === 2) {
+                    vHead = Math.max(vHead, e.oldHead);
                     for (let id = e.newHead; id < e.oldHead; id++) {
-                        const base = this.arch.logical.lines[id];
+                        const base = this.getLine(id);
                         if (base) this.lineOv.set(id, { ...base, truncated: false });
                     }
                 } else if (e.kind === 4) {
@@ -102,7 +107,7 @@ const thPinotRecording = inflate => {
                         this.lineOv.set(e.lineId, { ...cur, version: Math.max(0, (cur.version || 0) - 1), text: dec.decode(merged) });
                     }
                 } else if (e.kind === 5) {
-                    playback.applyReflow(this, e.reflow, false);
+                    vHead = playback.applyReflow(this, e.reflow, false, vHead);
                 }
             }
         }
@@ -126,29 +131,52 @@ const thPinotRecording = inflate => {
             this.wrapIndex = null;
             const sl = decodeHistorySlice(hBytes);
             if (sl.osc8.length > this.arch.logical.osc8.length) this.arch.logical.osc8 = sl.osc8;
+            this.minLoadedLine = sl.lines.length ? Math.min(this.minLoadedLine, sl.startLine) : 0;
             for (let i = 0; i < sl.lines.length; i++) {
                 const id = sl.startLine + i;
                 if (!this.lineOv.has(id)) this.lineOv.set(id, sl.lines[i]);
+                if (!this.lineCreatedBeat.has(id)) {
+                    const est = this.resyncHead > 0 ? Math.floor((id * this.resyncBeat) / this.resyncHead) : 0;
+                    this.lineCreatedBeat.set(id, est);
+                }
             }
             this.sessionGen++;
             this.compose();
         }
         recordSpatialSearch(absBeat) {
-            const g = this.grid, { rows, cols } = g;
-            if (!rows || !cols) return;
+            const g = this.grid, { rows, cols } = g, alt = (this.spFl & 1) !== 0;
+            if (!rows || !cols) { if (!alt) this._inlineSpatial.length = 0; return; }
             if (this._spatialLast.length !== rows) this._spatialLast = new Array(rows);
+            if (!alt && this._inlineSpatial.length > rows) this._inlineSpatial.length = rows;
             const at = absBeat * BEAT_NS;
             for (let y = 0; y < rows; y++) {
-                let s = '';
+                const spans = [];
+                let s = '', bytePos = 0;
                 for (let x = 0; x < cols; x++) {
-                    const idx = y * cols + x, id = g.data[idx*6];
-                    s += id ? (this.glyphs[id] || ' ') : ' ';
+                    const b6 = (y * cols + x) * 6, attrs = g.data[b6 + 3];
+                    if (attrs & 0x1000) continue;
+                    const id = g.data[b6], ch = id ? (this.glyphs[id] || ' ') : ' ';
+                    const bLen = enc.encode(ch).length, fg = g.data[b6 + 1], bg = g.data[b6 + 2], ul = g.data[b6 + 4], a = attrs & 0x7ff;
+                    if (fg || bg || a || ul) {
+                        const last = spans[spans.length - 1];
+                        if (last && last.offset + last.byteLen === bytePos && last.fg === fg && last.bg === bg && last.attrs === a && last.ul === ul) last.byteLen += bLen;
+                        else spans.push({ offset: bytePos, byteLen: bLen, fg, bg, attrs: a, ul });
+                    }
+                    bytePos += bLen;
+                    s += ch;
                 }
                 const text = s.replace(/ +$/, '');
                 if (text !== this._spatialLast[y]) {
                     this._spatialLast[y] = text;
-                    if (text) {
-                        this.spatialHistory.push({ text, at, line: y });
+                    if (!text) { if (!alt) this._inlineSpatial[y] = null; continue; }
+                    const maxB = bytePos - (s.length - text.length);
+                    while (spans.length && spans[spans.length - 1].offset >= maxB) spans.pop();
+                    const tail = spans[spans.length - 1];
+                    if (tail && tail.offset + tail.byteLen > maxB) tail.byteLen = maxB - tail.offset;
+                    const hit = { text, spans: spans.length ? spans : undefined, at, line: y };
+                    if (!alt) this._inlineSpatial[y] = hit;
+                    else {
+                        this.spatialHistory.push(hit);
                         if (this.spatialHistory.length > MAX_SPATIAL_HISTORY) this.spatialHistory.shift();
                     }
                 }
@@ -163,27 +191,57 @@ const thPinotRecording = inflate => {
             }
             this.cursor = rec.cursor;
             this.mouseMode = rec.kf?.mm ?? rec.mouseMode ?? 0;
-            if (rec.glyphs) {
-                const old=this.glyphs;
-                this.glyphs = ['', ...ASCII, ...rec.glyphs.entries];
-                this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
-                if (rec.flags & 128) playback.remap(this.grid,old,this.glyphIdx);
-            } else for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
+            if (!rec.kf) {
+                if (rec.glyphs) {
+                    this.glyphs = ['', ...ASCII, ...rec.glyphs.entries];
+                    this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
+                } else for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
+            }
             const trackBeat = absBeat !== undefined ? absBeat : this.liveBeat;
             if (rec.kf) {
                 if (!this.isLive && !skipUnwind && this.arch.undoRaw.length) this.unwindUndo(rec.kf.uo);
                 this.logicalHead = rec.kf.lh; this.tailBytes = rec.kf.tb;
                 this.spH = rec.kf.spH; this.spFl = rec.kf.spFl;
                 this.grid = newGrid(rec.kf.spH, rec.kf.termCols);
-                applySpatialXor(this.grid, rec.kf.snap);
+                if (rec.glyphs) {
+                    this.glyphs = ['', ...ASCII, ...rec.glyphs.entries];
+                    this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
+                    applySpatialXor(this.grid, rec.kf.snap);
+                } else {
+                    this.glyphs = ['', ...ASCII];
+                    this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
+                    applySpatialXor(this.grid, rec.kf.snap, s => {
+                        const id = this.glyphs.length;
+                        this.glyphs.push(s);
+                        this.glyphIdx.set(s, id);
+                        return id;
+                    });
+                    const newcomers = rec.kfOrd !== undefined ? this.arch.kfNewcomers?.[rec.kfOrd] : null;
+                    if (newcomers) {
+                        for (const s of newcomers) {
+                            const id = this.glyphs.length;
+                            this.glyphs.push(s);
+                            this.glyphIdx.set(s, id);
+                        }
+                    }
+                    for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
+                }
                 this.baseGrid = { rows: this.grid.rows, cols: this.grid.cols, data: this.grid.data.slice() };
                 if (!this.isLive) {
                     for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
                     return;
                 }
-                // Live full pictures can also patch or withdraw text.
-                const n = rec.ops.reduce((v, op) => v + (op.op === 1 ? op.lines.length : 0), 0);
-                this.logicalHead = Math.max(0, rec.kf.lh - n);
+                // Live full pictures can also patch, reflow, or withdraw text.
+                const n = rec.ops.reduce((v, op) => v + (op.op === 1 ? op.lines.length : op.op === 8 ? (op.reflow.newLines - op.reflow.oldLines) : 0), 0);
+                const startLine = Math.max(0, rec.kf.lh - n);
+                this.logicalHead = startLine;
+                if (this.resyncHead === 0) {
+                    this.minLoadedLine = startLine;
+                    this.resyncHead = rec.kf.lh;
+                    this.resyncBeat = trackBeat;
+                } else {
+                    this.minLoadedLine = Math.min(this.minLoadedLine, startLine);
+                }
             }
             for (const op of rec.ops) {
                 if (rec.kf && op.op >= 0x10 && op.op !== 0x12) continue;
@@ -231,6 +289,7 @@ const thPinotRecording = inflate => {
             }
             if (rec.kf) { this.logicalHead = rec.kf.lh; this.tailBytes = rec.kf.tb; }
             else if (!(rec.flags & 128)) playback.direct(this, rec);
+            else if ((rec.flags & 0xc0) === 0xc0) playback.repackFromGrid(this);
         }
 
         // Apply a DN_TIMED_FRAME (0x08). SeekPreview updates an isolated preview
@@ -254,8 +313,11 @@ const thPinotRecording = inflate => {
                 this.detached = true;
                 return pv;
             }
-            // A resync may bridge missing frames. Never interpolate over that gap.
-            if (tf.kind === 2) this.received = [];
+            // A resync may bridge missing frames. Keep contiguous catch-up history intact.
+            if (tf.kind === 2) {
+                const lastAt = this.received?.length ? this.received[this.received.length - 1].at : -1;
+                if (lastAt < 0 || absBeat > lastAt + 1) this.received = [];
+            }
             if (tf.frameBytes && tf.frameBytes.length) {
                 const [rec] = decodeBeatRecord(tf.frameBytes, 0, absBeat % BLOCK_BEATS);
                 playback.remember(this,rec,absBeat,tf.kind);
@@ -267,7 +329,7 @@ const thPinotRecording = inflate => {
             if (tf.snapshotGen) this.liveSnapshotGen = tf.snapshotGen;
             this.sessionGen++;
             this.recordSpatialSearch(absBeat);
-            if (tf.kind === 2) {
+            if (tf.kind === 2 && !this.catchingUp) {
                 this.preview = null;
                 this.detached = false;
             }
@@ -283,9 +345,10 @@ const thPinotRecording = inflate => {
             const lines = [];
             for (let id = 0; id < this.logicalHead; id++) {
                 const l = this.getLine(id);
-                if (l && !l.truncated && l.text) lines.push({ id, text: l.text, at: (this.lineCreatedBeat.get(id) ?? 0) * BEAT_NS });
+                if (l && !l.truncated && l.text) lines.push({ id, text: l.text, spans: l.spans?.length ? l.spans : undefined, at: (this.lineCreatedBeat.get(id) ?? 0) * BEAT_NS });
             }
-            return { sessionGen: this.sessionGen, endNs: this.endNs, rows: this.hPlay, cols: this.wPlay, lines, spatial: this.spatialHistory.slice() };
+            const spatial = this.spatialHistory.concat(this._inlineSpatial.filter(Boolean));
+            return { sessionGen: this.sessionGen, endNs: this.endNs, rows: this.hPlay, cols: this.wPlay, lines, spatial };
         }
 
         seekBeat(target) {
@@ -316,80 +379,15 @@ const thPinotRecording = inflate => {
             this.all = true;
         }
 
-        compose() {
-            this.paintScroll = this.scrollUp;
-            // Keep the requested viewport separate so seeking to pure console
-            // restores reflow. Scale the entire grid, including the last column.
-            const w = this.width(), h = (this.spFl & 1) ? this.grid.rows : this.hPlay, cells = w * h;
-            const scr = (this.spFl & 1 && this.grid.flat) || Array.from({length: LAYERS}, () => new Uint32Array(cells));
-            const alt = (this.spFl & 1) !== 0, pinned = (this.spFl & 2) !== 0;
-            const cFlags = this.cursor.flags !== undefined ? this.cursor.flags : 1;
-            if (alt) {
-                if (!this.grid.flat) { this.blitSpatial(scr, 0, h, w); this.grid.flat = scr; }
-                const cr = Math.min(Math.max(0, h - 1), this.cursor.row || 0);
-                const cc = Math.min(Math.max(0, w - 1), this.cursor.col || 0);
-                this.f = { pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, this.spH), mouseMode: this.mouseMode };
-                return this.f;
-            }
-            const hLog = Math.max(0, h - this.spH);
-            const {allWrapped, tailLine, tailWrapCount} = playback.wrapped(this, w);
-            // At zero offset bit 5 distinguishes a CR on the open line
-            // from the next unwritten row after a hard break.
-            const next = !this.spH && !this.cursor.domain && !this.cursor.byteOffset &&
-                !(cFlags & 32) && !!tailLine?.hardNl && this.tailBytes === enc.encode(tailLine.text).length;
-            const rWrapped = allWrapped.length + Number(next);
-            const displaced = pinned ? 0 : Math.min(h, this.spH, this.scrollUp);
-            const endIdx = Math.max(0, rWrapped - this.scrollUp + displaced);
-            const startIdx = Math.max(0, endIdx - hLog - displaced);
-            for (let r = startIdx; r < Math.min(endIdx, allWrapped.length); r++) {
-                const wr = allWrapped[r], rowBase = (r - startIdx) * w, spans = wr.spans || [];
-                let si = 0, col = 0;
-                for (const c of wr.cells) {
-                    if (col + c.cw > w) break;
-                    while (si < spans.length && spans[si].offset + spans[si].byteLen <= c.byteOff) si++;
-                    const sp = si < spans.length && c.byteOff >= spans[si].offset && c.byteOff < spans[si].offset + spans[si].byteLen ? spans[si] : null;
-                    const fg = sp ? sp.fg : 0, bg = sp ? sp.bg : 0, attrs = sp ? sp.attrs : 0, ul = sp ? sp.ul : 0, link = sp ? sp.linkId : 0;
-                    const gid = (c.ch === ' ' && bg === 0 && attrs === 0 && link === 0) ? 0 : this.internGlyph(c.ch);
-                    const idx = rowBase + col;
-                    scr[0][idx] = gid; scr[1][idx] = fg; scr[2][idx] = bg;
-                    scr[3][idx] = c.cw === 2 ? (attrs | 0x0800) : attrs; scr[4][idx] = ul; scr[5][idx] = link;
-                    if (c.cw === 2 && col + 1 < w) {
-                        scr[0][idx + 1] = 0; scr[1][idx + 1] = fg; scr[2][idx + 1] = bg;
-                        scr[3][idx + 1] = attrs | 0x1000; scr[4][idx + 1] = ul; scr[5][idx + 1] = link;
-                    }
-                    col += c.cw;
-                }
-            }
-            const yBase = pinned ? hLog : Math.min(rWrapped, hLog);
-            const ySp = yBase + displaced, visSp = Math.min(h - ySp, this.spH);
-            if (visSp > 0 && ySp < h) this.blitSpatial(scr, ySp, visSp, w);
-            this._wrapped = allWrapped;
-            this._topRow = startIdx;
-            let cr = 0, cc = 0;
-            if (this.cursor.domain === 1) {
-                cr = Math.min(Math.max(0, h - 1), ySp + (this.cursor.row || 0));
-                cc = Math.min(Math.max(0, w - 1), this.cursor.col || 0);
-            } else if (next) {
-                cr = Math.min(h - 1, allWrapped.length - startIdx);
-            } else if (tailLine) {
-                const [lr, lc] = logicalCursorPos(tailLine, this.cursor.byteOffset || 0, w);
-                cr = Math.min(Math.max(0, h - 1), Math.max(0, (rWrapped - tailWrapCount) + lr - startIdx));
-                cc = Math.min(Math.max(0, w - 1), lc);
-            }
-            const flags = this.cursor.domain === 1 && this.cursor.row >= visSp ? 0 : cFlags;
-            this.f = { pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: this.mouseMode };
-            return this.f;
-        }
+        compose() { return playback.composeViewport(this, LAYERS, enc, logicalCursorPos); }
 
-        blitSpatial(scr, yDst, maxRows, wPlay) {
-            const cr = Math.min(maxRows, this.grid.rows, scr[0].length / wPlay - yDst);
+        blitSpatial(scr, srcTop, yDst, maxRows, wPlay) {
+            const cr = Math.min(maxRows, Math.max(0, this.grid.rows - srcTop), scr[0].length / wPlay - yDst);
             const cc = Math.min(wPlay, this.grid.cols);
             for (let r = 0; r < cr; r++) {
                 for (let c = 0; c < cc; c++) {
-                    const si = r * this.grid.cols + c, di = (yDst + r) * wPlay + c;
-                    for (let l = 0; l < LAYERS; l++) {
-                        scr[l][di] = this.grid.data[si*6+l];
-                    }
+                    const si = (srcTop + r) * this.grid.cols + c, di = (yDst + r) * wPlay + c;
+                    for (let l = 0; l < LAYERS; l++) scr[l][di] = this.grid.data[si * 6 + l];
                 }
             }
         }

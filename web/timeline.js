@@ -57,7 +57,7 @@ function thSegments(root,bytes) {
     };
 }
 
-    const thFonts = '"Iosevka Term", "DejaVu Sans Mono", "Cascadia Mono", Consolas, Menlo, ' +
+    const thFonts = '"BackmuxMono", "Iosevka Term", "DejaVu Sans Mono", "Cascadia Mono", Consolas, Menlo, ' +
         '"Liberation Mono", "Noto Sans Mono", "Symbols Nerd Font Mono", "Noto Sans Symbols 2", ' +
         '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", monospace';
 function thColors(palette) {

@@ -98,29 +98,49 @@ function thSearchWorker() {
         const index = selected();
         if (done && matches[index]) target = matches[index];
         const first = Math.max(0, Math.min(index - Math.floor(height / 2), matches.length - height));
-        postMessage({generation, sessionGen, done, issue, bounds, rows: matches.slice(first, first + height), index: index - first,
+        postMessage({generation, sessionGen, done, issue, bounds, first, rows: matches.slice(first, first + height), index: index - first,
             count: matches.length, examples: examples.length,
             excluded: examples.map(e => ({id: e.id, text: e.text})),
             center: scope.center, retained: retained(), scans, prefixChars: Array.from(query.slice(0,floor)).length});
     }
-    function physical(y, end = Infinity) {
-        const f = rec.f, cells = f.s[f.active];
-        let text = '', wide = false;
-        if (y >= f.rows) return '';
-        for (let x = 0; x < end && x < f.cols; x++) {
-            const i = y*f.cols + x;
-            const glyph = rec.glyphs[cells[0][i]];
-            text += (cells[3][i]&32 ? '' : glyph) || (wide ? '' : ' ');
-            wide = !!glyph && (cells[3][i] >> 12 & 3) === 2;
-        }
-        return text;
+    function utf8Len(ch) { const cp = ch.codePointAt(0); return cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4; }
+    function utf8LenSum(s) { let n = 0; for (const ch of s) n += utf8Len(ch); return n; }
+    function pushSpan(spans, off, len, fg, bg, attrs, ul, f6) {
+        if (!fg && !bg && !attrs && !ul) return;
+        const last = spans[spans.length - 1];
+        if (last && last.offset + last.byteLen === off && last.fg === fg && last.bg === bg &&
+            last.attrs === attrs && last.ul === ul && !!last.f6 === !!f6) last.byteLen += len;
+        else spans.push(f6 ? {offset: off, byteLen: len, fg, bg, attrs, ul, f6: 1} : {offset: off, byteLen: len, fg, bg, attrs, ul});
     }
-    function row(y) {
-        if (thWraps(rec.f,y-1)) return '';
-        let text = '';
-        do text += physical(y);
-        while (thWraps(rec.f,y++) && y < rec.f.rows);
-        return text.replace(/ +$/, '');
+    function clipSpans(spans, maxBytes) {
+        while (spans.length && spans[spans.length - 1].offset >= maxBytes) spans.pop();
+        const last = spans[spans.length - 1];
+        if (last && last.offset + last.byteLen > maxBytes) last.byteLen = maxBytes - last.offset;
+        return spans.length ? spans : undefined;
+    }
+    function f6Attrs(a) { return (a & 7) | (((a >> 8) & 7) ? 8 : 0) | ((a & 16) ? 32 : 0) | ((a & 192) << 1); }
+    function physicalSpans(y, end = Infinity) {
+        const f = rec.f, cells = f.s[f.active], spans = [];
+        let text = '', wide = false, bytePos = 0;
+        if (y >= f.rows) return {text: '', spans};
+        for (let x = 0; x < end && x < f.cols; x++) {
+            const i = y * f.cols + x, rawAttr = cells[3][i], glyph = rec.glyphs[cells[0][i]];
+            const ch = (rawAttr & 32 ? '' : glyph) || (wide ? '' : ' '), bLen = ch ? utf8Len(ch) : 0;
+            if (bLen) { pushSpan(spans, bytePos, bLen, cells[1][i], cells[2][i], f6Attrs(rawAttr), cells[4][i], true); bytePos += bLen; }
+            text += ch; wide = !!glyph && (rawAttr >> 12 & 3) === 2;
+        }
+        return {text, spans};
+    }
+    function rowSpans(y) {
+        if (thWraps(rec.f, y - 1)) return {text: '', spans: undefined};
+        let text = '', spans = [], base = 0;
+        do {
+            const p = physicalSpans(y);
+            for (const sp of p.spans) spans.push({...sp, offset: sp.offset + base});
+            text += p.text; base += utf8LenSum(p.text);
+        } while (thWraps(rec.f, y++) && y < rec.f.rows);
+        const trimmed = text.replace(/ +$/, '');
+        return {text: trimmed, spans: clipSpans(spans, base - (text.length - trimmed.length))};
     }
     function* outward(n, pivot) {
         for (let d = 0; d < Math.max(n - pivot, pivot); d++) {
@@ -142,26 +162,30 @@ function thSearchWorker() {
         if (!r) return;
         bounds = [r.top,r.left,r.bottom,r.right];
         const count=r.rows.length+rec.f.rows;
-        let start=0, text='';
+        let start=0, text='', spans=[], base=0;
         for (let i=0;i<count;i++) {
             const entry=r.rows[i];
-            let wrap;
+            let wrap, part;
             if (entry) {
                 move(entry.e);
-                text+=physical(entry.n,entry.end);
+                part=physicalSpans(entry.n,entry.end);
                 wrap=entry.wrap;
             } else {
                 if (i===r.rows.length) rec.show(scope.place,scope.smooth);
                 const y=i-r.rows.length;
-                text+=physical(y);
+                part=physicalSpans(y);
                 wrap=thWraps(rec.f,y);
             }
+            for (const sp of part.spans) spans.push({...sp, offset: sp.offset + base});
+            text+=part.text;
+            base+=utf8LenSum(part.text);
             if (wrap && i+1<count) continue;
             const e=r.rows[start]?.e;
             const cut=e ? {at:Math.max(scope.start,e.at),op:e.move,index:e.index,offset:e.offset}
                         : {at:scope.center,op:Number.MAX_SAFE_INTEGER,live:true};
-            yield {...cut,line:start+1,text:text.replace(/ +$/, '')};
-            text='';
+            const trimmed=text.replace(/ +$/, '');
+            yield {...cut,line:start+1,text:trimmed,spans:clipSpans(spans,base-(text.length-trimmed.length))};
+            text=''; spans=[]; base=0;
             start=i+1;
         }
     }
@@ -185,23 +209,28 @@ function thSearchWorker() {
     }
     function* pinotScreens() {
         if (!pinot) return;
-        const seen = new Set();
-        const lines = pinot.arch.logical.lines;
-        for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
-            if (l && !l.truncated && l.text) {
-                seen.add(l.text);
-                yield {text: l.text, at: 0, op: i, line: i, time: 0};
+        const blocks = pinot.arch.blocks, firstBeat = [];
+        let prevLh = 0;
+        for (const blk of blocks) {
+            const base = blk.index * 240;
+            for (let bit = 0; bit < 240; bit++) {
+                if (!(blk.activeBm[bit >> 3] & (1 << (bit & 7)))) continue;
+                const r = blk.map.get(bit), lh = r ? (r.kf ? r.kf.lh : r.differential ? r.differential.lh : 0) : 0;
+                if (lh > prevLh) { const t = (base + bit) * beat; for (let id = prevLh; id < lh; id++) firstBeat[id] = t; prevLh = lh; }
             }
         }
-        for (const [i, l] of pinot.lineOv) {
-            if (l && !l.truncated && l.text && !seen.has(l.text)) {
-                seen.add(l.text);
-                yield {text: l.text, at: 0, op: i, line: i, time: 0};
-            }
-        }
-        const blocks = pinot.arch.blocks;
-        let before = [], activeSeen = 0, lastRows = 0, lastCols = 0;
+        const seenLine = new Set();
+        const emitLine = (id, l, fallbackAt) => {
+            if (!l || l.truncated || !l.text) return null;
+            const key = `${id}\0${l.text}`;
+            if (seenLine.has(key)) return null;
+            seenLine.add(key);
+            const t = firstBeat[id] ?? fallbackAt;
+            return {text: l.text, spans: l.spans?.length ? l.spans : undefined, at: t, op: id, line: id, time: t};
+        };
+        for (let i = 0; i < pinot.arch.logical.lines.length; i++) { const h = emitLine(i, pinot.arch.logical.lines[i], 0); if (h) yield h; }
+        for (const [i, l] of pinot.lineOv) { const h = emitLine(i, l, 0); if (h) yield h; }
+        let before = [], inlineLatest = [], activeSeen = 0, lastRows = 0, lastCols = 0;
         for (const blk of blocks) {
             const base = blk.index * 240;
             for (let bit = 0; bit < 240; bit++) {
@@ -210,36 +239,33 @@ function thSearchWorker() {
                 if (!r) continue;
                 const absBeat = base + bit, at = absBeat * beat;
                 pinot.applyRec(r, absBeat);
-                if (r.ops.some(o => o.op === 3 || o.op === 7 || o.op === 8)) {
-                    for (const [id, l] of pinot.lineOv) {
-                        if (l && !l.truncated && l.text && !seen.has(l.text)) {
-                            seen.add(l.text);
-                            yield {text: l.text, at, op: id, line: id, time: at};
-                        }
-                    }
-                }
-                const g = pinot.grid, rows = g.rows, cols = g.cols;
-                if (!rows || !cols) continue;
-                const p0 = g.layers[0][0], p1 = g.layers[0][1];
-                if (!p0) continue;
-                if (rows !== lastRows || cols !== lastCols) { before = []; lastRows = rows; lastCols = cols; }
+                if (r.ops.some(o => o.op === 3 || o.op === 7 || o.op === 8))
+                    for (const [id, l] of pinot.lineOv) { const h = emitLine(id, l, at); if (h) yield h; }
+                const g = pinot.grid, {rows, cols, data: d} = g, alt = (pinot.spFl & 1) !== 0;
+                if (!rows || !cols || !d) { if (!alt) inlineLatest.length = 0; continue; }
+                if (rows !== lastRows || cols !== lastCols) { before = []; if (!alt && inlineLatest.length > rows) inlineLatest.length = rows; lastRows = rows; lastCols = cols; }
                 for (let y = 0; y < rows; y++) {
-                    const rowOff = y * cols;
-                    let s = '';
+                    const rowOff = y * cols, spans = [];
+                    let s = '', bytePos = 0;
                     for (let x = 0; x < cols; x++) {
-                        const idx = rowOff + x;
-                        const id = p0[idx] | (p1 ? (p1[idx] << 8) : 0);
-                        s += id ? (pinot.glyphs[id] || ' ') : ' ';
+                        const b6 = (rowOff + x) * 6, attrs = d[b6 + 3];
+                        if (attrs & 0x1000) continue;
+                        const ch = d[b6] ? (pinot.glyphs[d[b6]] || ' ') : ' ', bLen = utf8Len(ch);
+                        pushSpan(spans, bytePos, bLen, d[b6 + 1], d[b6 + 2], attrs & 0x7ff, d[b6 + 4], false);
+                        bytePos += bLen; s += ch;
                     }
                     const text = s.replace(/ +$/, '');
                     if (text !== before[y]) {
                         before[y] = text;
-                        if (text) yield {text, at, op: Number.MAX_SAFE_INTEGER - 1, line: y, time: at};
+                        const hit = text ? {text, spans: clipSpans(spans, bytePos - (s.length - text.length)), at, op: Number.MAX_SAFE_INTEGER - 1, line: y, time: at} : null;
+                        if (alt) { if (hit) yield hit; }
+                        else inlineLatest[y] = hit;
                     }
                 }
                 if (++activeSeen % 64 === 0) yield null;
             }
         }
+        for (const hit of inlineLatest) if (hit) yield hit;
     }
     function* screens() {
         if (!rec) return;
@@ -288,10 +314,10 @@ function thSearchWorker() {
                         move(e);
                         const line=rec.f.row;
                         if(thWraps(finalFrame,line-1) || thWraps(finalFrame,line)) continue;
-                        const text=row(line);
-                        if (before[line]!==text) {
-                            before[line]=text;
-                            yield {text,at,op,line,index:start,offset:e.offset};
+                        const rs=rowSpans(line);
+                        if (before[line]!==rs.text) {
+                            before[line]=rs.text;
+                            yield {text:rs.text,spans:rs.spans,at,op,line,index:start,offset:e.offset};
                         }
                     }
                 }
@@ -302,8 +328,8 @@ function thSearchWorker() {
                     move(e);
                     const first=e.k>0?e.top:e.bottom+1+e.k;
                     for (let y=first;y<first+Math.abs(e.k);y++) {
-                        const text=row(y);
-                        if (before[y]!==text) yield {text,at,op:e.move,line:y,index:start,offset:e.offset};
+                        const rs=rowSpans(y);
+                        if (before[y]!==rs.text) yield {text:rs.text,spans:rs.spans,at,op:e.move,line:y,index:start,offset:e.offset};
                     }
                     const old=before.slice();
                     for (let y=e.top;y<=e.bottom;y++)
@@ -315,10 +341,10 @@ function thSearchWorker() {
                 for (let line=0;line<rec.f.rows;line++) {
                     if (!full && !rec.rows[line]) continue;
                     rec.rows[line]=0;
-                    const text=row(line);
-                    if (text!==before[line]) {
-                        before[line]=text;
-                        yield {text,at:last,op:Number.MAX_SAFE_INTEGER-1,line,time};
+                    const rs=rowSpans(line);
+                    if (rs.text!==before[line]) {
+                        before[line]=rs.text;
+                        yield {text:rs.text,spans:rs.spans,at:last,op:Number.MAX_SAFE_INTEGER-1,line,time};
                     }
                 }
                 rec.all=false;
@@ -336,14 +362,14 @@ function thSearchWorker() {
         for (let i = 0; i < lines.length; i++) {
             const l = lines[i];
             if (l && l.text) {
-                yield {text: l.text, at: l.at || 0, op: l.id ?? i, line: l.id ?? i, time: l.at || 0};
+                yield {text: l.text, spans: l.spans?.length ? l.spans : undefined, at: l.at || 0, op: l.id ?? i, line: l.id ?? i, time: l.at || 0};
             }
         }
         const spatial = liveSnap.spatial || [];
         for (let i = 0; i < spatial.length; i++) {
             const s = spatial[i];
             if (s && s.text) {
-                yield {text: s.text, at: s.at || 0, op: Number.MAX_SAFE_INTEGER - 1, line: s.line ?? i, time: s.at || 0};
+                yield {text: s.text, spans: s.spans?.length ? s.spans : undefined, at: s.at || 0, op: Number.MAX_SAFE_INTEGER - 1, line: s.line ?? i, time: s.at || 0};
             }
         }
     }
@@ -422,6 +448,8 @@ function thSearchWorker() {
             examples = examples.filter(e => e.id !== d.unexcludeId);
             if (examples.length !== before) filter = true;
         } else if (key==='Home'||key==='End') edge=key==='Home'?-1:1;
+        else if (typeof d.step==='number') {edge=0;target=matches[Math.max(0,Math.min(matches.length-1,i+d.step))];}
+        else if (typeof d.seekRatio==='number') {edge=0;target=matches[Math.max(0,Math.min(matches.length-1,Math.round(d.seekRatio*Math.max(0,matches.length-1))))];}
         else if (['ArrowDown','ArrowUp','PageUp','PageDown'].includes(key)) {
             edge=0;
             const step=(key.endsWith('Up')?-1:1)*(key.startsWith('Page')?height:1);

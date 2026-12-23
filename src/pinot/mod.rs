@@ -2,6 +2,7 @@
 //! recording, bidirectional replay, VT terminal model, and standalone `pinotcord` holder.
 
 pub mod archive;
+pub mod catchup;
 #[cfg(unix)]
 pub mod chunks;
 mod beat_op;
@@ -21,6 +22,8 @@ mod layers_copy;
 pub mod live_seek;
 pub mod logical;
 mod logical_reflow;
+mod logical_reflow_anchor;
+mod logical_reflow_diff;
 mod logical_span;
 pub mod mouse;
 pub mod player;
@@ -30,11 +33,13 @@ pub mod pty_ring;
 pub mod raster;
 pub mod raw_beat;
 pub mod recorder;
+mod recorder_commit;
 mod recorder_kf;
 mod recorder_grid;
 mod rotation;
 pub mod render_ansi;
 pub mod rle;
+mod rle_decode;
 pub mod search_pinot;
 pub mod undo;
 pub mod vt;
@@ -77,6 +82,8 @@ pub const MAGIC_BLOCK: &[u8; 4] = b"PNK2";
 pub const MAGIC_LOGICAL: &[u8; 4] = b"PNLG";
 /// Archive undo arena section magic (`PNUN`).
 pub const MAGIC_UNDO: &[u8; 4] = b"PNUN";
+/// Archive per-keyframe newcomer glyph section magic (`PNGL`).
+pub const MAGIC_GLYPHS: &[u8; 4] = b"PNGL";
 /// Archive footer index magic (`PNIX`).
 pub const MAGIC_INDEX: &[u8; 4] = b"PNIX";
 /// Live bidirectional wire protocol magic (`PNSTRM01`).

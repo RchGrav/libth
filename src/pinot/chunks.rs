@@ -2,7 +2,13 @@
 //! Each record carries the PNUN and link additions belonging to that frame.
 //! Logical operations carry the new text once, as they do on the live wire.
 use super::{
-    archive::PinotArchive, block::BeatRecord, get_varint, put_varint, recorder::PinotRecorder, BEAT_NS, BLOCK_BEATS,
+    archive::PinotArchive,
+    block::BeatRecord,
+    get_varint,
+    glyphs::{decode_string_list, encode_string_list},
+    put_varint,
+    recorder::PinotRecorder,
+    BEAT_NS, BLOCK_BEATS,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,12 +28,22 @@ use recover::assemble;
 
 const WINDOW: u64 = 3840;
 const HEADER: usize = 48;
+const FLAG_KF_NEWCOMERS: u8 = 1;
+pub const MIN_ROTATE_BYTES: usize = 64 * 1024;
+
 pub fn split_after(beat: u64, bytes: usize) -> bool {
     if beat % WINDOW < 3360 {
         bytes >= 256 * 1024
     } else {
         bytes > 288 * 1024
     }
+}
+
+/// Rotate at a 4-minute (`3,840`-beat) boundary only once the active file has
+/// accumulated at least `64 KiB`, allowing multiple quiet 4-minute windows to
+/// share one file while keeping rotations aligned to the 4-minute grid.
+pub fn rotate_before(prev_beat: u64, beat: u64, bytes: usize) -> bool {
+    beat / WINDOW != prev_beat / WINDOW && bytes >= MIN_ROTATE_BYTES
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Pinot recording chunk")
@@ -110,13 +126,17 @@ impl Header {
 
 #[derive(Default)]
 struct Footer {
+    frames: usize,
     bitmap: Vec<u8>,
 }
 impl Footer {
-    fn mark(&mut self, delta: usize, full: bool) {
-        self.bitmap.resize(delta / 8 + 1, 0);
+    /// Mark 1 bit per recorded frame ordinal (`0` bits for silent idle spans).
+    fn mark_frame(&mut self, full: bool) {
+        let idx = self.frames;
+        self.frames += 1;
+        self.bitmap.resize(idx / 8 + 1, 0);
         if full {
-            self.bitmap[delta / 8] |= 1 << (delta % 8)
+            self.bitmap[idx / 8] |= 1 << (idx % 8);
         }
     }
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
@@ -145,9 +165,10 @@ struct Frame {
 struct Chunk {
     path: PathBuf,
     h: Header,
+    prior_newcomers: Vec<String>,
     frames: Vec<Frame>,
     dirty: bool,
-    complete:usize,
+    complete: usize,
     footer: Footer,
 }
 fn record(src: &[u8], beat: u64) -> io::Result<BeatRecord> {
@@ -161,8 +182,8 @@ impl Frame {
  fn parse(mut payload:&[u8],h:&Header,last:Option<u64>,footer:&mut Footer)->io::Result<Self>{
             let raw = payload;
             let delta = number(&mut payload)?;
-            let beat=(h.ns/BEAT_NS).checked_add(delta as u64).ok_or_else(invalid)?;
-            if beat / WINDOW != h.window || last.map_or(delta != 0, |b| b >= beat) {
+            let beat = (h.ns / BEAT_NS).checked_add(delta as u64).ok_or_else(invalid)?;
+            if last.map_or(delta != 0, |b| b >= beat) {
                 return Err(invalid());
             }
             let undo = counted(&mut payload)?.to_owned();
@@ -174,8 +195,8 @@ impl Frame {
                         .to_owned(),
                 )
             }
-            let record = record(payload,beat)?;
-            footer.mark(delta, record.is_keyframe());
+            let record = record(payload, beat)?;
+            footer.mark_frame(record.is_keyframe());
             Ok(Frame {
                 beat,
                 prefix: raw[..raw.len() - payload.len()].to_vec(),
@@ -205,10 +226,16 @@ impl Chunk {
             return Err(invalid());
         }
         let mut src = &data[HEADER..];
+        let mut prior_newcomers = Vec::new();
+        if (h.flags & FLAG_KF_NEWCOMERS) != 0 {
+            let (list, n) = decode_string_list(src).ok_or_else(invalid)?;
+            src = &src[n..];
+            prior_newcomers = list;
+        }
         let mut frames = Vec::<Frame>::new();
         let mut footer = Footer::default();
         let mut dirty = true;
-        let mut complete=HEADER;
+        let mut complete = data.len() - src.len();
         while !src.is_empty() {
             let Ok(payload) = counted(&mut src) else { break };
             if payload.is_empty() {
@@ -229,8 +256,11 @@ impl Chunk {
         Ok(Self {
             path,
             h,
+            prior_newcomers,
             frames,
-            dirty,complete,footer,
+            dirty,
+            complete,
+            footer,
         })
     }
     fn save(&self) -> io::Result<()> {
@@ -238,6 +268,11 @@ impl Chunk {
         let mut file = unique(&temp)?;
         let result = (|| {
             self.h.write(&mut file)?;
+            if (self.h.flags & FLAG_KF_NEWCOMERS) != 0 {
+                let mut pfx = Vec::new();
+                encode_string_list(&self.prior_newcomers, &mut pfx);
+                file.write_all(&pfx)?;
+            }
             let mut footer = Footer::default();
             for f in &self.frames {
                 let mut payload = f.prefix.clone();
@@ -246,7 +281,7 @@ impl Chunk {
                 put_varint(&mut length, payload.len() as u64);
                 file.write_all(&length)?;
                 file.write_all(&payload)?;
-                footer.mark((f.beat - self.h.ns / BEAT_NS) as usize, f.record.is_keyframe());
+                footer.mark_frame(f.record.is_keyframe());
             }
             footer.write(&mut file)?;
             file.sync_all()?;

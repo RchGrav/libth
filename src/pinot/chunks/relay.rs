@@ -32,7 +32,6 @@ pub(crate) struct Receiver {
     last: Option<u64>,
     stream: usize,
     base_len: usize,
-    spatial_window: Option<u64>,
     last_rotate_kf: Option<Vec<u8>>,
     modes: u16,
 }
@@ -90,21 +89,18 @@ impl Receiver {
                         .rev()
                         .find_map(|(bi, b)| b.records.iter().rposition(|r| r.is_keyframe()).map(|ri| (bi, ri)))
                         .ok_or_else(invalid)?;
-                    let mut encoded = Vec::new();
-                    p.archive.blocks[kb].records[ki].encode(&mut encoded);
-                    self.base_len = encoded.len();
+                    self.base_len = p.archive.blocks[kb].records[ki]
+                        .keyframe
+                        .as_ref()
+                        .map_or(0, |k| 16 + k.spatial_snapshot.len());
                     self.stream = 0;
-                    self.spatial_window = None;
                     for (bi, b) in p.archive.blocks.iter().enumerate().skip(kb) {
                         let lo = if bi == kb { ki } else { 0 };
                         for r in &b.records[lo..] {
-                            let rb = u64::from(b.block_index) * u64::from(BLOCK_BEATS) + u64::from(r.beat_in_block);
                             if r.is_keyframe() {
                                 self.stream = 0;
-                                self.spatial_window = Some(rb / super::WINDOW);
                             } else if !r.holds_picture() && r.differential.as_ref().is_some_and(|d| d.spatial_h > 0) {
                                 self.stream = if (r.flags & flags::LIVE_STEP) == 0 { 0 } else { self.stream.saturating_add(cost(r)) };
-                                self.spatial_window = Some(rb / super::WINDOW);
                             }
                         }
                     }
@@ -230,14 +226,9 @@ impl Receiver {
                 }
                 p.apply_forward(&f).map_err(|_| invalid())?;
                 if let Some(writer) = self.writer.as_mut() {
+                    let open_chunk = writer.will_open_new_chunk(beat);
                     let stored = store(
-                        p,
-                        beat,
-                        &f,
-                        &mut self.stream,
-                        &mut self.base_len,
-                        &mut self.spatial_window,
-                        &mut self.last_rotate_kf,
+                        p, &f, open_chunk, &mut self.stream, &mut self.base_len, &mut self.last_rotate_kf,
                     )?;
                     writer.track_ack();
                     writer.write(Source {
@@ -248,6 +239,7 @@ impl Receiver {
                         stream: self.stream,
                         undo: p.archive.undo.bytes(),
                         links: &p.archive.logical.osc8,
+                        newcomers: p.glyphs.newcomers(),
                     })?;
                 }
                 self.last = Some(beat);
@@ -353,39 +345,56 @@ fn cost(f: &BeatRecord) -> usize {
 
 fn store(
     p: &mut PinotPlayer,
-    beat: u64,
     f: &BeatRecord,
+    open_chunk: bool,
     stream: &mut usize,
     base_len: &mut usize,
-    spatial_window: &mut Option<u64>,
     last_rotate_kf: &mut Option<Vec<u8>>,
 ) -> io::Result<BeatRecord> {
     if f.is_keyframe() {
         let stored = f.archived_copy();
-        let mut data = Vec::new();
-        stored.encode(&mut data);
-        *base_len = data.len();
+        *base_len = stored.keyframe.as_ref().map_or(0, |k| 16 + k.spatial_snapshot.len());
         *stream = 0;
         *last_rotate_kf = None;
-        *spatial_window = Some(beat / super::WINDOW);
         return Ok(stored);
     }
-    if f.holds_picture() || p.spatial.h_spatial == 0 {
+    if p.spatial.h_spatial == 0 || (!open_chunk && f.holds_picture()) {
         return Ok(f.archived_copy());
     }
     let s = &p.spatial;
     let base = p.base.as_mut().ok_or_else(invalid)?;
     let next_stream = stream.saturating_add(cost(f));
-    let cross_window = spatial_window.is_some_and(|w| w != beat / super::WINDOW);
-    let rotated = f.ops.iter().any(|op| matches!(op, BeatOp::SpatialRotate { .. }));
-    let direct = rotation::direct(&mut base.3, &s.grid, None, rotated, last_rotate_kf.as_deref());
-    *last_rotate_kf = (direct.first() == Some(&crate::pinot::block::opcode::SPATIAL_ROTATE)).then(|| direct.clone());
-    let near_half = *base_len > 0 && next_stream > *base_len / 2;
-    if near_half && direct.len() > *base_len / 2 {
+    let sender_repacked = (f.flags & flags::REPACK_GLYPHS) != 0;
+    let rotated = f
+        .ops
+        .iter()
+        .any(|op| matches!(op, BeatOp::SpatialRotate { .. }));
+    let direct = if sender_repacked {
+        Vec::new()
+    } else {
+        rotation::direct(
+            &mut base.3,
+            &s.grid,
+            None,
+            rotated,
+            last_rotate_kf.as_deref(),
+        )
+    };
+    *last_rotate_kf =
+        (direct.first() == Some(&crate::pinot::block::opcode::SPATIAL_ROTATE)).then(|| direct.clone());
+    if sender_repacked || (*base_len > 0 && 2 * direct.len() > *base_len) {
         let mut raw = f.clone();
-        raw.flags &= !flags::LIVE_STEP;
+        raw.flags &= !(flags::LIVE_STEP | flags::REPACK_GLYPHS);
         let mut r = raw.archived_copy();
         let d = r.differential.take().ok_or_else(invalid)?;
+        let snap = if sender_repacked {
+            rle::encode_combined_keyframe(&s.grid, &p.glyphs)
+        } else {
+            let mut g_copy = s.grid.clone();
+            let mut gl_copy = p.glyphs.clone();
+            gl_copy.repack_from_grid(&mut g_copy);
+            rle::encode_combined_keyframe(&g_copy, &gl_copy)
+        };
         let k = KeyframeHeader {
             logical_line_head: d.logical_line_head,
             logical_tail_bytes: d.logical_tail_bytes,
@@ -395,34 +404,29 @@ fn store(
             spatial_h: s.h_spatial,
             spatial_flags: s.flags,
             mouse_mode: p.mouse_mode,
-            spatial_snapshot: rle::encode_spatial_keyframe(&s.grid),
+            spatial_snapshot: snap,
         };
+        *base_len = 16 + k.spatial_snapshot.len();
         base.2.clone_from(&k.spatial_snapshot);
         base.3.copy_from(&s.grid);
         r.keyframe = Some(k);
         r.flags = flags::KEYFRAME;
         r.mouse_mode = None;
         r.glyph_adds.clear();
-        r.glyphs = (!p.glyphs.is_empty()).then(|| p.glyphs.snapshot());
-        let mut data = Vec::new();
-        r.encode(&mut data);
-        *base_len = data.len();
+        r.glyphs = None;
         *stream = 0;
         *last_rotate_kf = None;
-        *spatial_window = Some(beat / super::WINDOW);
         return Ok(r);
     }
-    if cross_window || next_stream > direct.len() {
+    if open_chunk || direct.len() < next_stream {
         let mut raw = f.clone();
         raw.flags &= !flags::LIVE_STEP;
         let mut stored = raw.archived_copy();
         stored.differential.as_mut().ok_or_else(invalid)?.diff_from_kf = direct;
         *stream = 0;
-        *spatial_window = Some(beat / super::WINDOW);
         return Ok(stored);
     }
     *stream = next_stream;
-    *spatial_window = Some(beat / super::WINDOW);
     Ok(f.archived_copy())
 }
 

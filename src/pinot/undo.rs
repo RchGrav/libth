@@ -282,6 +282,7 @@ pub(super) struct LogicalIndex {
     bytes: u64,
     patches: std::collections::BTreeMap<u64, Vec<u64>>,
     edits: Vec<(u64, Option<u64>)>,
+    reflows: Vec<u64>,
 }
 
 impl LogicalIndex {
@@ -299,22 +300,31 @@ impl LogicalIndex {
                     }
                     UndoEntry::LogicalTruncate { .. } => index.edits.push((off, None)),
                     UndoEntry::LogicalSplice { target_line_id: id, .. } => index.edits.push((off, Some(id))),
-                    UndoEntry::LogicalReflow(_) => index.edits.push((off, None)),
+                    UndoEntry::LogicalReflow(_) => {
+                        index.edits.push((off, None));
+                        index.reflows.push(off);
+                    }
                     UndoEntry::SpatialResize { .. } => {}
                 }
             }
             index.bytes = arena.byte_len();
         }
+        let has_reflow = self.reflows.partition_point(|&o| o < from) < self.reflows.len();
         let mut result = Vec::new();
         for versions in self.patches.values() {
-            if let Some(&off) = versions.get(versions.partition_point(|&o| o < from)) {
-                result.push(off)
+            let start = versions.partition_point(|&o| o < from);
+            if has_reflow {
+                result.extend_from_slice(&versions[start..]);
+            } else if let Some(&off) = versions.get(start) {
+                result.push(off);
             }
         }
         for &(off, id) in &self.edits[self.edits.partition_point(|e| e.0 < from)..] {
-            if let Some(v) = id.and_then(|i| self.patches.get(&i)) {
-                if v.get(v.partition_point(|&o| o < from)).is_some_and(|&o| o < off) {
-                    continue;
+            if !has_reflow {
+                if let Some(v) = id.and_then(|i| self.patches.get(&i)) {
+                    if v.get(v.partition_point(|&o| o < from)).is_some_and(|&o| o < off) {
+                        continue;
+                    }
                 }
             }
             result.push(off);

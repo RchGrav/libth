@@ -27,8 +27,10 @@
  & [data-playback]:hover{color:#cbffe6;background:transparent}
  & [data-playback]:active svg{transform:scale(.94)}
  & [data-playing] path:first-of-type,& [data-playback]:not([data-playing]) path:last-of-type{display:none}
- & [data-time],& [data-speed],& output{font:12px ui-monospace,monospace;white-space:nowrap}
- & [data-time]{margin:0 6px}
+ & [data-time],& [data-speed],& output{font:12px ui-monospace,monospace;white-space:nowrap;font-variant-numeric:tabular-nums}
+ & [data-time]{display:inline-block;min-width:15ch;text-align:right;white-space:pre;margin:0 6px}
+ & [data-pinot-live]{position:absolute;top:10px;left:12px;z-index:15;height:26px;min-width:0;padding:0 10px;border-radius:999px;background:#12171ee6;border:1px solid #ffffff26;font:600 11px/24px ui-monospace,monospace;color:var(--mint)}
+ & [data-pinot-live][data-live-state=history]{color:#fde68a;border-color:#f59e0b66}
  & [data-speed] select{font-weight:bold;appearance:none;text-align:center;max-width:80px;min-width:38px;padding:0 4px}
  & [data-display]{position:relative;display:grid;place-items:center;width:35px;height:34px;border-radius:8px;flex-shrink:0}
  & [data-display] select{position:absolute;inset:0;width:100%;opacity:0}
@@ -79,15 +81,19 @@
  & [data-search-bar]{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #ffffff1a;background:#14181e}
  & [data-search-input]{flex:1;min-width:0;height:32px;background:#0b0e12;color:#f2f6f8;border:1px solid #ffffff2e;border-radius:6px;padding:0 10px;font:13px ui-monospace,monospace}
  & [data-search-input]:focus{outline:2px solid var(--mint);outline-offset:0;border-color:var(--mint)}
- & [data-search-list]{overflow:hidden;outline:none;padding:4px 0;font:13px/1.45 ui-monospace,monospace;min-height:0}
+ & [data-search-body]{position:relative;display:grid;grid-template-columns:minmax(0,1fr) 12px;min-height:0;overflow:hidden}
+ & [data-search-list]{overflow:hidden;outline:none;padding:2px 0;font:13px/18px ui-monospace,monospace;min-height:0}
+ & [data-search-scroll]{position:relative;background:#0b0e12;border-left:1px solid #ffffff14;cursor:pointer;user-select:none;touch-action:none}
+ & [data-search-thumb]{position:absolute;left:2px;right:2px;min-height:24px;border-radius:4px;background:#ffffff38}
+ & [data-search-scroll]:hover [data-search-thumb],& [data-search-scroll][data-dragging] [data-search-thumb]{background:var(--mint)}
  & [data-search-list]:focus,& [data-search-list]:focus-visible{outline:none;box-shadow:inset 0 2px 0 var(--mint)}
- & [data-search-row]{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;padding:2px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;height:22px}
+ & [data-search-row]{display:grid;grid-template-columns:58px minmax(0,1fr) auto;align-items:stretch;gap:0 10px;padding:0 12px;cursor:pointer;white-space:nowrap;overflow:hidden;min-height:18px;height:18px}
  & [data-search-row]:hover{background:#ffffff0d}
  & [data-search-row][data-selected]{background:#1d4e89;color:#fff}
- & [data-search-row] [data-search-text]{overflow:hidden;text-overflow:ellipsis}
+ & [data-search-row] [data-search-text]{display:block;min-width:0;overflow:hidden;white-space:pre;line-height:18px;text-overflow:ellipsis}
  & [data-search-row][data-wrap]{height:auto;white-space:pre-wrap;overflow-wrap:anywhere}
  & [data-search-row] mark{background:#9df3ce33;color:var(--mint);border-radius:2px;padding:0 1px}
- & [data-search-row] [data-jump]{height:18px;min-width:0;padding:0 6px;font:11px ui-monospace,monospace;border-radius:4px;background:#ffffff14;color:#cfe7dc}
+ & [data-search-row] [data-jump]{align-self:center;height:15px;width:58px;min-width:58px;padding:0 5px;font:11px/15px ui-monospace,monospace;font-variant-numeric:tabular-nums;text-align:right;border-radius:3px;background:#ffffff14;color:#cfe7dc}
  & [data-search-empty]{padding:20px 14px;color:#9ea9b0}
  & [data-search-pop]{position:absolute;top:40px;right:12px;z-index:30;width:min(440px,calc(100% - 24px));max-height:min(62%,340px);overflow:auto;background:#181d24;border:1px solid #ffffff2e;border-radius:10px;box-shadow:0 12px 32px #000a;padding:10px;display:grid;gap:6px}
  & [data-search-pop] header,& [data-search-pop] footer{display:flex;align-items:center;justify-content:space-between;gap:8px}

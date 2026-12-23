@@ -120,15 +120,25 @@ fn frozen_primary_survives_65_actual_alt_compactions() {
     vt.feed(&mut rec, "\x1b[?1049h\x1b[H·".as_bytes());
     let frozen_epoch = rec.glyphs.epoch;
     for i in 1..=65 {
-        // Exercise 65 actual minute boundaries, including unchanged pictures.
         for ch in 'А'..='ӿ' {
             rec.glyphs.intern(&ch.to_string());
         }
-        vt.feed(&mut rec, "\x1b[H·".as_bytes());
-        let frame=rec.commit_beat(i*960);
-        assert_eq!(frame.is_some(),i==1);
+        let payload = if i % 2 == 1 {
+            String::from("\x1b[2J\x1b[H·\x1b[H")
+        } else {
+            let pat: String = (0..70)
+                .map(|k| (b'!' + ((i * 7 + k) % 90) as u8) as char)
+                .collect();
+            format!("\x1b[H·{pat}\x1b[H")
+        };
+        vt.feed(&mut rec, payload.as_bytes());
+        vt.release_clear_hold(&mut rec);
+        let frame = rec.commit_beat(i * 960).unwrap();
+        assert!(frame.is_keyframe());
         assert_eq!(rec.glyphs.epoch, frozen_epoch + i as u32);
-        assert_eq!(dump_screen_text(&rec.spatial_curr.grid, &rec.glyphs).trim(), "·");
+        // Unchanged minute boundary emits nothing and performs no background timer shuffle.
+        vt.feed(&mut rec, b"\x1b[H\xc2\xb7\x1b[H");
+        assert!(rec.commit_beat(i * 960 + 480).is_none());
     }
     vt.feed(&mut rec, b"\x1b[?1049l");
     assert_eq!(vt.visible_text(&rec), banner);
@@ -149,7 +159,7 @@ fn reverse_resize_restores_previous_glyph_dictionary_and_input_state() {
     let mut reverse = PinotPlayer::from_archive(archive);
     reverse.seek_beat(1).unwrap();
     assert_eq!(fresh.glyphs.snapshot().entries[0], "▄");
-    assert_eq!(reverse.glyphs.snapshot().entries, ["▄","·"]);
+    assert_eq!(reverse.glyphs.snapshot().entries, ["·"]);
     assert_ne!(fresh.mouse_mode, reverse.mouse_mode);
     reverse.apply_backward(&resize).unwrap();
     assert_eq!(dump_screen_text(&reverse.spatial.grid, &reverse.glyphs).trim(), "▄");

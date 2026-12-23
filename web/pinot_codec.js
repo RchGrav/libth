@@ -399,8 +399,25 @@
         const lgOff = u64(bytes, bytes.length - 28), unOff = u64(bytes, bytes.length - 20), idxOff = u64(bytes, bytes.length - 12);
         const lgRaw = decomp(bytes.subarray(lgOff + 13, lgOff + 13 + u32(bytes, lgOff + 9)), bytes[lgOff + 4]);
         const logical = decodeLogicalArena(lgRaw);
-        const undoRaw = decomp(bytes.subarray(unOff + 13, unOff + 13 + u32(bytes, unOff + 9)), bytes[unOff + 4]);
+        const unEnd = unOff + 13 + u32(bytes, unOff + 9);
+        const undoRaw = decomp(bytes.subarray(unOff + 13, unEnd), bytes[unOff + 4]);
+        const kfNewcomers = [];
+        if (unEnd < idxOff && dec.decode(bytes.subarray(unEnd, unEnd + 4)) === 'PNGL') {
+            const glRaw = decomp(bytes.subarray(unEnd + 13, unEnd + 13 + u32(bytes, unEnd + 9)), bytes[unEnd + 4]);
+            let [kcnt, goff] = readVar(glRaw, 0);
+            for (let k = 0; k < Number(kcnt); k++) {
+                const [mcnt, n1] = readVar(glRaw, goff); goff = n1;
+                const list = [];
+                for (let m = 0; m < Number(mcnt); m++) {
+                    const [bl, n2] = readVar(glRaw, goff); goff = n2;
+                    list.push(dec.decode(glRaw.subarray(goff, goff + Number(bl))));
+                    goff += Number(bl);
+                }
+                kfNewcomers.push(list);
+            }
+        }
         const bCount = u32(bytes, idxOff + 4), blocks = [];
+        let nextKfOrd = 0;
         for (let i = 0; i < bCount; i++) {
             const eo = idxOff + 8 + i * 20, bIdx = u32(bytes, eo), fOff = u64(bytes, eo + 4);
             const raw = decomp(bytes.subarray(fOff + 9, fOff + 9 + u32(bytes, fOff + 5)), bytes[fOff]);
@@ -411,11 +428,12 @@
             for (let b = 0; b < BLOCK_BEATS; b++) {
                 if (!bmGet(activeBm, b)) continue;
                 const [rec, next] = decodeBeatRecord(raw, pos, b); pos = next;
+                if (rec.kf) rec.kfOrd = nextKfOrd++;
                 map.set(b, rec);
             }
             blocks.push({ index: bIdx, activeBm, kfBm, map });
         }
-        return { rows, cols, totalBeats, blocks, logical, undoRaw };
+        return { rows, cols, totalBeats, blocks, logical, undoRaw, kfNewcomers };
     }
 
     function wrapLine(lineId, line, wPlay, clampBytes) {

@@ -208,6 +208,9 @@ function thPlayerController(env) {
         }
         crtBox.onchange = () => {
             if (crtBox.checked) {
+                if (currentAspect === 'fit-browser' && monitorBody && monitor) {
+                    setAspect(monitor.view === 'wide' ? '16:9' : '4:3');
+                }
                 if (currentProfileId === 'modern') currentProfileId = 'classic';
                 applyProfile(currentProfileId);
             } else {
@@ -215,6 +218,7 @@ function thPlayerController(env) {
                 crt.set(false);
                 if (crtProfileSel) crtProfileSel.value = 'modern';
                 syncChrome();
+                if (!hooks.lcd?.active) hooks.lens.pose?.(0, 0, 0, 0.28);
                 hooks.onLayoutChanged();
             }
         };
@@ -273,7 +277,7 @@ function thPlayerController(env) {
                 applyParams({curvatureX: vx, curvatureY: vy}, durationSec);
             },
             setBezel: (bezel, durationSec) => applyParams({bezel: Math.max(0, Math.min(1, Number(bezel) || 0))}, durationSec),
-            setScene: hooks.scene, getViews: hooks.views,
+            setScene: hooks.scene, getViews: hooks.views, cycleZoom: hooks.cycleZoom,
             setAspect: (mode) => setAspect(mode),
             setMonitorBody: (on) => setMonitorBody(on),
             setMonitorSvg: (idOrFamily, spec) => {
@@ -337,7 +341,7 @@ function thPlayerController(env) {
     return {
         getAspect: () => currentAspect,
         getProfile: () => currentProfileId,
-        disable() { manualTween=null; if (crt) crt.set(false); if (crtBox) crtBox.checked=false; syncChrome(); hooks.onLayoutChanged(); },
+        disable() { manualTween=null; if (crt) crt.set(false); if (crtBox) crtBox.checked=false; syncChrome(); if (!hooks.lcd?.active) hooks.lens.pose?.(0,0,0,0.28); hooks.onLayoutChanged(); },
         hasMonitorBody: () => Boolean(monitorBody && crt && crt.on && currentAspect !== 'fit-browser'),
         setAspect,
         setMonitorBody,

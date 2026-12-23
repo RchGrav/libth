@@ -52,7 +52,13 @@ pub(crate) fn export_options(archive: &PinotArchive, title: &str, theme: &crate:
     use crate::rec::player_write_scripts as write_scripts;
     use std::io::Write as _;
 
-    let encoded = archive.encode()?;
+    let encoded = if archive.codec == super::Codec::Stored {
+        let mut z = archive.clone();
+        z.codec = super::Codec::Zstd;
+        z.encode()?
+    } else {
+        archive.encode()?
+    };
     let b64 = super_b64(&encoded);
     let theme_b64 = super_b64(&theme.pack_bytes());
     let dur_s = archive.total_beats as f64 / f64::from(super::BEAT_HZ);

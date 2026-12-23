@@ -1,23 +1,30 @@
-//! Reversible row-major cell instructions. The damage offset is private
-//! to this instruction stream and is never the terminal cursor.
-use super::{get_varint, layers::Screen, put_varint};
+//! Reversible row-major cell instructions and combined `0xF5` inline-glyph
+//! Full Keyframe encoders. The damage offset is private to this instruction
+//! stream and is never the terminal cursor.
+use super::{
+    glyphs::{GlyphTable, GLYPH_FIRST_NON_ASCII},
+    layers::Screen,
+    put_varint,
+};
 use crate::{Error, Result};
+pub use super::rotation::detect_spatial_rotate;
+pub(super) use super::rle_decode::{decode_xor_cells, read_full, xor_one_cell};
+pub use super::rle_decode::{apply_spatial_xor, read_full_with_glyphs};
 
-type Style = [u32; 5];
-// High F3 mask bits select packed RGB in FG, BG and underline respectively.
-// A residual outside the literal RGB interval still uses a full varint.
-const RGB: [u8; 5] = [32, 64, 0, 128, 0];
+pub(super) type Style = [u32; 5];
+pub(super) const RGB: [u8; 5] = [32, 64, 0, 128, 0];
 
-// The VT uses compact printable IDs 1..95. XOR in ASCII space so a
-// literal on a blank screen is the actual character byte.
-fn wire(id: u32) -> u32 {
+#[inline]
+pub(super) fn wire(id: u32) -> u32 {
     match id {
         0 => 0,
         1..=95 => id + 31,
         _ => id + 32,
     }
 }
-fn internal(id: u32) -> Result<u32> {
+
+#[inline]
+pub(super) fn internal(id: u32) -> Result<u32> {
     match id {
         0 => Ok(0),
         32..=126 => Ok(id - 31),
@@ -90,6 +97,95 @@ pub fn encode_spatial_keyframe(grid: &Screen) -> Vec<u8> {
     encode_cell_xor(&Screen::new(0, grid.cols), grid, None)
 }
 
+/// Encode a combined Full Keyframe where the first occurrence of each non-ASCII
+/// glyph emits `0xF5` + inline bit-packed UTF-8 (defining `glyph #0, #1, ...`),
+/// and subsequent occurrences use `0xC0..0xDF` repeat or `0xF0` substitute IDs.
+/// Assumes `grid` and `glyphs` have already been repacked via `repack_from_grid`.
+pub fn encode_combined_keyframe(grid: &Screen, glyphs: &GlyphTable) -> Vec<u8> {
+    if grid.cells() == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut palette = Palette::default();
+    let mut seen_slots = 0usize;
+    let mut last = [0u32; 6];
+    let mut n = 0u8;
+    let mut pos = 0usize;
+    for (i, &b) in grid.data.iter().enumerate() {
+        if b == [0; 6] {
+            continue;
+        }
+        let mut d = b;
+        d[0] = wire(b[0]);
+        let inline_text = if b[0] >= GLYPH_FIRST_NON_ASCII {
+            let slot = (b[0] - GLYPH_FIRST_NON_ASCII) as usize;
+            if slot == seen_slots {
+                let s = glyphs.resolve(b[0]);
+                if !s.is_empty() {
+                    seen_slots += 1;
+                    Some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if inline_text.is_none() && pos == i && last == d {
+            n += 1;
+            if n == 32 {
+                out.push(0xdf);
+                n = 0;
+            }
+        } else {
+            if n > 0 {
+                out.push(0xbf + n);
+                n = 0;
+            }
+            skip(&mut out, i - pos, i, grid.cols);
+            palette.write(&mut out, d[1..].try_into().unwrap());
+            if let Some(s) = inline_text {
+                write_inline_glyph(&mut out, s);
+            } else if d[0] < 128 {
+                out.push(d[0] as u8);
+            } else {
+                out.push(0xf0);
+                put_varint(&mut out, u64::from(d[0] - 128));
+            }
+            last = d;
+        }
+        pos = i + 1;
+    }
+    if n > 0 {
+        out.push(0xbf + n);
+    }
+    if !out.is_empty() {
+        out.push(0xff);
+    }
+    out
+}
+
+fn write_inline_glyph(out: &mut Vec<u8>, s: &str) {
+    out.push(0xf5);
+    let b = s.as_bytes();
+    let single_utf8 = !b.is_empty()
+        && b[0] >= 0xc2
+        && b[0] <= 0xf4
+        && s.chars().nth(1).is_none();
+    if single_utf8 {
+        out.extend_from_slice(b);
+    } else if !b.is_empty() && b.len() <= 0xc1 {
+        out.push(b.len() as u8);
+        out.extend_from_slice(b);
+    } else {
+        out.push(0);
+        put_varint(out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+}
+
 pub(super) fn encode_cell_xor(
     prev: &Screen,
     curr: &Screen,
@@ -157,11 +253,9 @@ fn encode_until_counted(
             skip(&mut out, i - pos, i, curr.cols);
             palette.write(&mut out, d[1..].try_into().unwrap());
             if d[0] < 128 {
-                out.push(d[0] as u8)
+                out.push(d[0] as u8);
             } else {
                 out.push(0xf0);
-                // F0 implies at least 128. A glyph on a blank cell
-                // now carries its zero-based dictionary slot.
                 put_varint(&mut out, u64::from(d[0] - 128));
             }
             last = d;
@@ -172,324 +266,7 @@ fn encode_until_counted(
         out.push(0xbf + n);
     }
     if !out.is_empty() {
-        out.push(0xff)
+        out.push(0xff);
     }
     (out, diff_cells)
-}
-
-fn word(src: &mut &[u8]) -> Result<u16> {
-    let (v, tail) = src.split_first_chunk::<2>().ok_or(Error::Corrupt)?;
-    *src = tail;
-    Ok(u16::from_le_bytes(*v))
-}
-fn number(src: &mut &[u8]) -> Result<u32> {
-    if let Some((&b, tail)) = src.split_first() {
-        if b < 128 {
-            *src = tail;
-            return Ok(u32::from(b));
-        }
-    }
-    let (v, n) = get_varint(src).ok_or(Error::Corrupt)?;
-    *src = &src[n..];
-    v.try_into().map_err(|_| Error::Corrupt)
-}
-pub fn apply_spatial_xor(grid: &mut Screen, src: &[u8]) -> Result<()> {
-    apply::<false>(grid, src)
-}
-
-/// Full pictures start blank and the encoder visits each cell once. Repeats
-/// can fill an entire span without reading its old value at every cell.
-pub(super) fn read_full(grid: &mut Screen, src: &[u8]) -> Result<()> {
-    apply::<true>(grid, src)
-}
-
-// Maintain recency by moving the 16 one-byte indexes only. A dense
-// truecolor frame may install a different 20-byte style at every cell.
-struct StyleReader {
-    values: [Style; 16],
-    order: [u8; 16],
-}
-impl StyleReader {
-    fn select(&mut self, i: usize) -> usize {
-        let slot = self.order[i];
-        self.order.copy_within(..i, 1);
-        self.order[0] = slot;
-        slot as usize
-    }
-}
-
-fn apply<const FULL: bool>(grid: &mut Screen, mut src: &[u8]) -> Result<()> {
-    if src.is_empty() {
-        return Ok(());
-    }
-    let size = grid.cells();
-    let mut p = StyleReader {
-        values: [[0; 5]; 16],
-        order: std::array::from_fn(|i| i as u8),
-    };
-    let mut active = [0; 5];
-    let mut at = 0usize;
-    let mut glyph = 0;
-    while let Some((&b, rest)) = src.split_first() {
-        // Full pictures start on blank cells. A run of printable
-        // literals can share bounds checks and a single style fill.
-        if FULL && (32..=126).contains(&b) && rest.first().is_some_and(|v| (32..=126).contains(v)) {
-            let n = src.iter().take_while(|&&c| (32..=126).contains(&c)).count();
-            let end = at + n;
-            if end > size {
-                return Err(Error::Corrupt);
-            }
-            for (dst, &ch) in grid.data[at..end].iter_mut().zip(src) {
-                dst[0] = u32::from(ch - 31);
-                dst[1..].copy_from_slice(&active);
-            }
-            at = end;
-            glyph = src[n - 1].into();
-            src = &src[n..];
-            continue;
-        }
-        src = rest;
-        let count = match b {
-            0..=127 => {
-                glyph = u32::from(b);
-                1
-            }
-            128..=191 => {
-                at += usize::from(b - 127);
-                0
-            }
-            192..=223 => usize::from(b - 191),
-            224..=239 => {
-                let i = usize::from(b & 15);
-                let slot = p.select(i);
-                active = p.values[slot];
-                0
-            }
-            0xf0 => {
-                glyph = number(&mut src)?.checked_add(128).ok_or(Error::Corrupt)?;
-                1
-            }
-            0xf1 => {
-                at += word(&mut src)? as usize;
-                0
-            }
-            0xf2 => {
-                let y = word(&mut src)?;
-                let x = word(&mut src)?;
-                if x >= grid.cols || y >= grid.rows {
-                    return Err(Error::Corrupt);
-                }
-                let offset = grid.idx(y, x);
-                if FULL && offset < at {
-                    return Err(Error::Corrupt);
-                }
-                at = offset;
-                0
-            }
-            0xf3 => {
-                let (&mask, tail) = src.split_first().ok_or(Error::Corrupt)?;
-                src = tail;
-                // Truecolor foreground and background with no additional
-                // style fields are contiguous. Check the pair only once.
-                let mut style = [0; 5];
-                if mask == 0x63 {
-                    let (&[a, b, c, d, e, f], tail) =
-                        src.split_first_chunk::<6>().ok_or(Error::Corrupt)?;
-                    style[0] = 256 + u32::from_le_bytes([a, b, c, 0]);
-                    style[1] = 256 + u32::from_le_bytes([d, e, f, 0]);
-                    src = tail;
-                } else {
-                    for (i, v) in style.iter_mut().enumerate() {
-                        if mask & RGB[i] != 0 {
-                            if mask & (1 << i) == 0 {
-                                return Err(Error::Corrupt);
-                            }
-                            let (&[r, g, b], tail) =
-                                src.split_first_chunk::<3>().ok_or(Error::Corrupt)?;
-                            *v = 256 + u32::from_le_bytes([r, g, b, 0]);
-                            src = tail;
-                        } else if mask & (1 << i) != 0 {
-                            *v = number(&mut src)?
-                        }
-                    }
-                }
-                let slot = p.select(15);
-                p.values[slot] = style;
-                active = style;
-                0
-            }
-            0xff if src.is_empty() => return Ok(()),
-            _ => return Err(Error::Corrupt),
-        };
-        if at + count > size {
-            return Err(Error::Corrupt);
-        }
-        if count == 0 {
-            continue;
-        }
-        if FULL {
-            let mut cell = [0; 6];
-            cell[0] = internal(glyph)?;
-            cell[1..].copy_from_slice(&active);
-            grid.data[at..at + count].fill(cell);
-        } else {
-            for cell in &mut grid.data[at..at + count] {
-                cell[0] = internal(wire(cell[0]) ^ glyph)?;
-                for (f, mask) in cell[1..].iter_mut().zip(active) {
-                    *f ^= mask;
-                }
-            }
-        }
-        at += count;
-    }
-    Err(Error::Corrupt)
-}
-/// Decode a cell XOR stream into ordered `(cell_idx, xor_delta)` tuples for
-/// progressive reverse peeling of `SUBBEAT_RUN_FLAG` contiguous runs.
-pub(super) fn decode_xor_cells(cols: u16, rows: u16, mut src: &[u8]) -> Result<Vec<(usize, [u32; 6])>> {
-    if src.is_empty() {
-        return Ok(Vec::new());
-    }
-    let size = usize::from(cols) * usize::from(rows);
-    let mut p = StyleReader { values: [[0; 5]; 16], order: std::array::from_fn(|i| i as u8) };
-    let mut active = [0; 5];
-    let mut at = 0usize;
-    let mut glyph = 0u32;
-    let mut out = Vec::new();
-    while let Some((&b, rest)) = src.split_first() {
-        src = rest;
-        let count = match b {
-            0..=127 => { glyph = u32::from(b); 1 }
-            128..=191 => { at += usize::from(b - 127); 0 }
-            192..=223 => usize::from(b - 191),
-            224..=239 => { let slot = p.select(usize::from(b & 15)); active = p.values[slot]; 0 }
-            0xf0 => { glyph = number(&mut src)?.checked_add(128).ok_or(Error::Corrupt)?; 1 }
-            0xf1 => { at += word(&mut src)? as usize; 0 }
-            0xf2 => {
-                let y = word(&mut src)?;
-                let x = word(&mut src)?;
-                if x >= cols || y >= rows { return Err(Error::Corrupt); }
-                at = usize::from(y) * usize::from(cols) + usize::from(x);
-                0
-            }
-            0xf3 => {
-                let (&mask, tail) = src.split_first().ok_or(Error::Corrupt)?;
-                src = tail;
-                let mut style = [0; 5];
-                for (i, v) in style.iter_mut().enumerate() {
-                    if mask & RGB[i] != 0 {
-                        if mask & (1 << i) == 0 { return Err(Error::Corrupt); }
-                        let (&[r, g, b], tail) = src.split_first_chunk::<3>().ok_or(Error::Corrupt)?;
-                        *v = 256 + u32::from_le_bytes([r, g, b, 0]);
-                        src = tail;
-                    } else if mask & (1 << i) != 0 {
-                        *v = number(&mut src)?;
-                    }
-                }
-                let slot = p.select(15);
-                p.values[slot] = style;
-                active = style;
-                0
-            }
-            0xff if src.is_empty() => return Ok(out),
-            _ => return Err(Error::Corrupt),
-        };
-        if at + count > size { return Err(Error::Corrupt); }
-        for k in 0..count {
-            out.push((at + k, [glyph, active[0], active[1], active[2], active[3], active[4]]));
-        }
-        at += count;
-    }
-    Err(Error::Corrupt)
-}
-
-/// Apply one `(cell_idx, wire_xor_delta)` tuple onto `grid` (self-inverse).
-pub(super) fn xor_one_cell(grid: &mut Screen, idx: usize, d: [u32; 6]) -> Result<()> {
-    let cell = grid.data.get_mut(idx).ok_or(Error::Corrupt)?;
-    cell[0] = internal(wire(cell[0]) ^ d[0])?;
-    for (f, mask) in cell[1..].iter_mut().zip(&d[1..]) {
-        *f ^= *mask;
-    }
-    Ok(())
-}
-
-/// Detect a vertical scroll in `prev -> curr` and encode as a bijective circular
-/// row rotation `[top..=bot]` by `k` plus a residual cell XOR delta.
-/// Returns `Some((top, bot, k, xor_payload))` only when strictly smaller than `raw_xor_len`.
-pub fn detect_spatial_rotate(
-    prev: &mut Screen,
-    curr: &Screen,
-    raw_xor_len: usize,
-) -> Option<(u16, u16, i16, Vec<u8>)> {
-    if raw_xor_len <= 5 || prev.rows != curr.rows || prev.cols != curr.cols || prev.rows < 4 {
-        return None;
-    }
-    let rows = usize::from(prev.rows);
-    // Compare slices directly. Most candidate shifts fail on the
-    // first glyph span, without hashing every byte of both pictures.
-    let cols = usize::from(prev.cols);
-    let same = |p: usize, c: usize| {
-        let (a, b) = (p * cols, c * cols);
-        prev.data[a..a + cols]
-            .iter()
-            .zip(&curr.data[b..b + cols])
-            .all(|(l, r)| l == r)
-    };
-    let mut top = 0usize;
-    while top < rows && same(top, top) {
-        top += 1;
-    }
-    if top >= rows {
-        return None;
-    }
-    let mut bot = rows - 1;
-    while bot > top && same(bot, bot) {
-        bot -= 1;
-    }
-    let span = bot - top + 1;
-    if span < 4 {
-        return None;
-    }
-    let max_k = (span / 2).min(12) as i32;
-    let mut best_k = 0i32;
-    let mut best_matches = 0usize;
-    let mut best_bounds = (top, bot);
-    for k in -max_k..=max_k {
-        if k == 0 {
-            continue;
-        }
-        let ak = k.unsigned_abs() as usize;
-        let mut matched = 0usize;
-        let mut lo = usize::MAX;
-        let mut hi = 0usize;
-        for r in top..=(bot - ak) {
-            let (pr, cr) = if k > 0 { (r + ak, r) } else { (r, r + ak) };
-            if same(pr, cr) && !prev.row_is_blank(pr as u16) {
-                matched += 1;
-                lo = lo.min(pr.min(cr));
-                hi = hi.max(pr.max(cr));
-            }
-        }
-        if matched > best_matches {
-            best_matches = matched;
-            best_k = k;
-            best_bounds = (lo, hi);
-        }
-    }
-    if best_matches < 3 {
-        return None;
-    }
-    let (rt, rb) = best_bounds;
-    if rb <= rt {
-        return None;
-    }
-    // Trial the shift on the comparison grid, then restore the base.
-    prev.rotate_rows(rt as u16, rb as u16, best_k);
-    let delta = encode_spatial_xor(prev, curr, None);
-    prev.rotate_rows(rt as u16, rb as u16, -best_k);
-    if super::rotation::cost(rt as u16, rb as u16, best_k as i16, delta.len()) < raw_xor_len {
-        Some((rt as u16, rb as u16, best_k as i16, delta))
-    } else {
-        None
-    }
 }

@@ -7,6 +7,7 @@ pub(super) struct Source<'a> {
     pub stream: usize,
     pub undo: &'a [u8],
     pub links: &'a crate::pinot::logical::Osc8Table,
+    pub newcomers: &'a [String],
 }
 struct Active {
     file: File,
@@ -53,6 +54,12 @@ impl ChunkWriter {
             ack_files: None,
         })
     }
+    pub(super) fn will_open_new_chunk(&self, beat: u64) -> bool {
+        match (self.last, self.active.as_ref()) {
+            (Some(prev), Some(a)) => rotate_before(prev, beat, a.size + 7 + a.footer.bitmap.len()),
+            _ => self.index > 0,
+        }
+    }
     pub fn append(&mut self, r: &PinotRecorder, f: &BeatRecord) -> io::Result<()> {
         // The sender may have promoted a disk picture independently
         // of the live step. Take spatial bytes from that exact stored
@@ -61,14 +68,50 @@ impl ChunkWriter {
         if stored.beat_in_block != f.beat_in_block {
             return Err(invalid());
         }
+        let mut anchored: Option<BeatRecord> = None;
+        if self.will_open_new_chunk(r.beat)
+            && !stored.is_keyframe()
+            && (stored.flags & crate::pinot::block::flags::LIVE_STEP) != 0
+            && r.spatial_curr.h_spatial > 0
+        {
+            if let Some(&(_, kb, ki)) = r.full_locations.last() {
+                let blk = r.sealed_blocks().get(kb).unwrap_or(r.current_block());
+                if let Some(kf) = blk.records.get(ki).and_then(|rec| rec.keyframe.as_ref()) {
+                    let mut kf_grid = crate::pinot::layers::Screen::new(kf.spatial_h, kf.term_cols);
+                    crate::pinot::rle::read_full(&mut kf_grid, &kf.spatial_snapshot)
+                        .map_err(|_| invalid())?;
+                    let direct = crate::pinot::rotation::direct(
+                        &mut kf_grid,
+                        &r.spatial_curr.grid,
+                        None,
+                        false,
+                        None,
+                    );
+                    let mut copy = stored.clone();
+                    copy.flags &= !crate::pinot::block::flags::LIVE_STEP;
+                    copy.ops.retain(|op| {
+                        !matches!(
+                            op,
+                            crate::pinot::block::BeatOp::SpatialXor(_)
+                                | crate::pinot::block::BeatOp::SpatialRotate { .. }
+                        )
+                    });
+                    if let Some(d) = copy.differential.as_mut() {
+                        d.diff_from_kf = direct;
+                    }
+                    anchored = Some(copy);
+                }
+            }
+        }
         self.write(Source {
             beat: r.beat,
             initial: (r.initial_rows(), r.initial_cols(), r.logical.inherited_rows),
-            stored,
+            stored: anchored.as_ref().unwrap_or(stored),
             transport: f,
-            stream: r.stream_bytes,
+            stream: if anchored.is_some() { 0 } else { r.stream_bytes },
             undo: r.undo.bytes(),
             links: &r.logical.osc8,
+            newcomers: r.glyphs.newcomers(),
         })
     }
     pub(super) fn write(&mut self, source: Source<'_>) -> io::Result<()> {
@@ -80,6 +123,7 @@ impl ChunkWriter {
             stream,
             undo,
             links,
+            newcomers,
         } = source;
         if self.last.is_some_and(|last| beat <= last)
             || (self.last.is_none() && !stored.is_keyframe())
@@ -87,17 +131,24 @@ impl ChunkWriter {
         {
             return Err(invalid());
         }
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.header.window != beat / WINDOW)
-        {
-            self.rotate()?;
+        if let (Some(prev), Some(a)) = (self.last, self.active.as_ref()) {
+            if rotate_before(prev, beat, a.size + 7 + a.footer.bitmap.len()) {
+                self.rotate()?;
+            }
         }
         if stored.is_keyframe() {
             self.base = self.index
         }
+        let mut chunk_prefix = Vec::new();
         if self.active.is_none() {
+            let carry_newcomers = !stored.is_keyframe() && !newcomers.is_empty();
+            if carry_newcomers {
+                // Exclude any newcomers minted on this very beat so they aren't duplicated.
+                let prior_len = newcomers.len().saturating_sub(stored.glyph_adds.len());
+                if prior_len > 0 {
+                    encode_string_list(&newcomers[..prior_len], &mut chunk_prefix);
+                }
+            }
             let header = Header {
                 session: self.session,
                 index: self.index,
@@ -107,7 +158,7 @@ impl ChunkWriter {
                 rows,
                 cols,
                 inherited,
-                flags: 0,
+                flags: if chunk_prefix.is_empty() { 0 } else { FLAG_KF_NEWCOMERS },
             };
             let file = unique(&self.root.join(header.name()))?;
             self.active = Some(Active {
@@ -131,13 +182,16 @@ impl ChunkWriter {
         stored.encode_chunk(&mut body, &f.ops, stream);
         let mut len = Vec::new();
         put_varint(&mut len, body.len() as u64);
-        let written = len.len() + body.len();
+        let written = chunk_prefix.len() + len.len() + body.len();
         if a.size == HEADER {
             a.header.write(&mut a.file)?;
+            if !chunk_prefix.is_empty() {
+                a.file.write_all(&chunk_prefix)?;
+            }
         }
         a.file.write_all(&len)?;
         a.file.write_all(&body)?;
-        a.footer.mark(delta as usize, stored.is_keyframe());
+        a.footer.mark_frame(stored.is_keyframe());
         a.size += written;
         self.last = Some(beat);
         self.undo = undo.len();

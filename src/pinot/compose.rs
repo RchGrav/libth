@@ -145,7 +145,7 @@ pub fn compose_viewport(
 ) -> ComposedView {
     let mut out = Screen::new(h_play, w_play);
     if spatial.alt_screen() {
-        blit_spatial(&mut out, &spatial.grid, 0, h_play, x_pan);
+        blit_spatial_from(&mut out, &spatial.grid, 0, 0, h_play, x_pan);
         let (cr, cc, cf) = match spatial.cursor {
             CursorState::Spatial { row, col, flags } => (
                 row.min(h_play.saturating_sub(1)),
@@ -165,6 +165,9 @@ pub fn compose_viewport(
         };
     }
 
+    let pinned = spatial.pinned_bottom();
+    let h_play_u = usize::from(h_play);
+    let sp_h_u = usize::from(spatial.h_spatial);
     let h_logical = usize::from(h_play.saturating_sub(spatial.h_spatial));
     // A hard line ending leaves the cursor on an unwritten row. This
     // consumes viewport space without appending a synthetic PNLG line.
@@ -174,7 +177,11 @@ pub fn compose_viewport(
     let scroll_up = scroll_up.saturating_sub(usize::from(next));
     let mut tail_line_wrap_count = 0usize;
     let mut tail_line_ref: Option<&LineRecord> = None;
-    let mut need_rows = h_logical + scroll_up;
+    let mut need_rows = if pinned {
+        h_logical + scroll_up
+    } else {
+        (h_play_u + scroll_up).saturating_sub(sp_h_u)
+    };
     let mut collected = Vec::with_capacity(h_logical.min(128));
     let mut rows = Vec::new();
     let mut r_wrapped = 0usize;
@@ -208,39 +215,56 @@ pub fn compose_viewport(
         } else if r_wrapped >= h_logical + scroll_up {
             need_rows = 0;
         }
-        if need_rows == 0 && r_wrapped >= h_logical {
+        let enough = if pinned {
+            need_rows == 0 && r_wrapped >= h_logical
+        } else {
+            collected.len() >= need_rows && r_wrapped + sp_h_u >= h_play_u + scroll_up
+        };
+        if enough {
             break;
         }
     }
 
-    // Inline rows move down with the text. A line leaves the bottom
-    // of the text viewport only after the widget has scrolled away.
-    let displaced = if spatial.pinned_bottom() { 0 } else {
-        scroll_up.min(usize::from(spatial.h_spatial.min(h_play)))
+    let (skip, vis_end, y_spatial, sp_src_top, visible_spatial) = if pinned {
+        let s = scroll_up.min(collected.len());
+        let src_top = spatial.h_spatial.saturating_sub(h_play);
+        let y_sp = h_logical as u16;
+        let vis_sp = spatial.h_spatial.saturating_sub(src_top).min(h_play.saturating_sub(y_sp));
+        (s, collected.len(), y_sp, src_top, vis_sp)
+    } else {
+        let total = r_wrapped + sp_h_u;
+        let eff_scroll = scroll_up.min(total.saturating_sub(h_play_u));
+        let v_end = total - eff_scroll;
+        let v_start = if total <= h_play_u { 0 } else { v_end - h_play_u };
+        let log_end = v_end.min(r_wrapped);
+        let log_start = v_start.min(r_wrapped);
+        let log_count = log_end.saturating_sub(log_start);
+        let s = r_wrapped.saturating_sub(log_end).min(collected.len());
+        let end = (s + log_count).min(collected.len());
+        let y_sp = (end - s) as u16;
+        let src_top = v_start.saturating_sub(r_wrapped) as u16;
+        let vis_sp = v_end.saturating_sub(v_start.max(r_wrapped)) as u16;
+        (s, end, y_sp, src_top, vis_sp)
     };
-    let skip = (scroll_up - displaced).min(collected.len());
-    let vis = &collected[skip..];
+    let vis = &collected[skip..vis_end];
     for (r_idx, wr) in vis.iter().rev().enumerate() {
         render_wrapped_row(&mut out, r_idx as u16, wr, glyphs);
     }
 
-    let y_base = if spatial.pinned_bottom() {
-        h_logical as u16
-    } else {
-        (r_wrapped.min(h_logical)) as u16
-    };
-    let y_spatial = y_base.saturating_add(displaced as u16);
-    let visible_spatial = spatial.h_spatial.min(h_play.saturating_sub(y_spatial));
     if visible_spatial > 0 && y_spatial < h_play {
-        blit_spatial(&mut out, &spatial.grid, y_spatial, visible_spatial, x_pan);
+        blit_spatial_from(&mut out, &spatial.grid, sp_src_top, y_spatial, visible_spatial, x_pan);
     }
 
     let (cr, cc, cf) = match spatial.cursor {
-        CursorState::Spatial { row, col, flags } => (
-            y_spatial.saturating_add(row).min(h_play.saturating_sub(1)),
-            col.saturating_sub(x_pan).min(w_play.saturating_sub(1)),
-            if row < visible_spatial { flags } else { 0 },
-        ),
+        CursorState::Spatial { row, col, flags } => {
+            let in_view = row >= sp_src_top && row < sp_src_top.saturating_add(visible_spatial);
+            let rel = row.saturating_sub(sp_src_top);
+            (
+                y_spatial.saturating_add(rel).min(h_play.saturating_sub(1)),
+                col.saturating_sub(x_pan).min(w_play.saturating_sub(1)),
+                if in_view { flags } else { 0 },
+            )
+        }
         CursorState::Logical { byte_offset, flags } => {
             if next {
                 ((vis.len() as u16).min(h_play.saturating_sub(1)), 0, flags)
@@ -315,15 +339,26 @@ pub(crate) fn render_wrapped_row(out: &mut Screen, row: u16, wr: &WrappedRow<'_>
     }
 }
 
-fn blit_spatial(out: &mut Screen, src: &Screen, y_dst: u16, max_rows: u16, x_pan: u16) {
-    let copy_r = max_rows.min(src.rows).min(out.rows.saturating_sub(y_dst));
+fn blit_spatial_from(
+    out: &mut Screen,
+    src: &Screen,
+    src_row_off: u16,
+    y_dst: u16,
+    max_rows: u16,
+    x_pan: u16,
+) {
+    let copy_r = max_rows
+        .min(src.rows.saturating_sub(src_row_off))
+        .min(out.rows.saturating_sub(y_dst));
     let copy_c = out.cols.min(src.cols.saturating_sub(x_pan));
-    if copy_c == 0 || copy_r == 0 { return; }
+    if copy_c == 0 || copy_r == 0 {
+        return;
+    }
     for row in 0..copy_r {
-        let i=out.idx(y_dst+row,0);
-        let j=src.idx(row,x_pan);
-        let w=usize::from(copy_c);
-        out.data[i..i+w].copy_from_slice(&src.data[j..j+w]);
+        let i = out.idx(y_dst + row, 0);
+        let j = src.idx(src_row_off + row, x_pan);
+        let w = usize::from(copy_c);
+        out.data[i..i + w].copy_from_slice(&src.data[j..j + w]);
     }
 }
 

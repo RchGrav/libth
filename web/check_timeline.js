@@ -122,6 +122,29 @@ if (scenario === 'wheel') {
             assert.deepStrictEqual(seq.f, direct.f, 'seq reflow frame at ' + (base + bit));
         }
     }
+} else if (scenario === 'multi_reflow') {
+    const snap = r => {
+        const out = [];
+        for (let id = 0; id < r.logicalHead; id++) {
+            const l = r.getLine(id);
+            if (l && !l.truncated) out.push({ text: l.text, spans: l.spans || [] });
+        }
+        return out;
+    };
+    const b0 = new Reader(bytes); b0.seekBeat(0); const s0 = snap(b0);
+    const b1 = new Reader(bytes); b1.seekBeat(1); const s1 = snap(b1);
+    const b3 = new Reader(bytes); b3.seekBeat(3); const s3 = snap(b3);
+    assert.strictEqual(s0[0].text, 'BACKMUX SHELL BANNER');
+    assert.strictEqual(s0[0].spans.length, 1);
+    assert.strictEqual(s1.length, s0.length); // 2 lines joined (-1) + 1 trailing reply (+1)
+    assert.strictEqual(s3.length, s0.length + 2);
+    // Joined paragraph at beat 1 must preserve all 4 distinct colored word spans with 0 span bytes in stream.
+    const para1 = s1.find(l => l.text.includes('alpha bravo charlie'));
+    assert(para1 && para1.spans.length === 4, 'expected 4 word spans on joined paragraph, got ' + JSON.stringify(para1));
+    for (const [beat, want] of [[3, s3], [1, s1], [0, s0], [2, s1], [3, s3], [0, s0]]) {
+        direct.seekBeat(beat);
+        assert.deepStrictEqual(snap(direct), want, 'JS warm seek mismatch at beat ' + beat);
+    }
 } else if (scenario === 'subbeat_run') {
     const widths = [];
     for (let t = 0; t < 64; t++) {
