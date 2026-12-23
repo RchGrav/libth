@@ -1,11 +1,16 @@
 //! Search published changes. A closed logical line is independent of viewport
-//! width, so repeated pictures of a fixed footer need no text reflow.
+//! width, and spinner/timer churn collapses through the shared FNV-32 rules.
 use super::{Hit, Scope, Sink, BEAT_NS};
 use crate::{
     pinot::{
-        archive::PinotArchive, block::BeatOp, player::PinotPlayer, search_pinot::dump_screen_text,
+        archive::PinotArchive,
+        block::BeatOp,
+        layers::spatial_flags,
+        player::PinotPlayer,
+        search_pinot::dump_screen_text,
         Tick, BLOCK_BEATS,
     },
+    search::{dedup_profile, similar_dedup, Profile, SlidingDedup},
     Error, Result,
 };
 
@@ -17,6 +22,9 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
     let mut prev_head = 0;
     let mut tail = String::new();
     let mut spatial = Vec::<String>::new();
+    let mut logical_dedup = SlidingDedup::<Hit>::new(1);
+    let mut alt_slots: Vec<Option<(Hit, String, Profile)>> = Vec::new();
+    let mut inline_latest: Vec<Option<(Hit, String)>> = Vec::new();
     loop {
         let beat = if region {
             next
@@ -81,13 +89,18 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
                 &line.text
             };
             if id + 1 != prev_head || text != tail {
-                sink.add(
-                    Hit {
-                        line: id as u64 + 1,
-                        ..hit
-                    },
-                    text.to_owned(),
-                );
+                let row_hit = Hit {
+                    line: id as u64 + 1,
+                    ..hit
+                };
+                if region {
+                    sink.add(row_hit, text.to_owned());
+                } else {
+                    logical_dedup.push(row_hit, text.to_owned(), None);
+                    for (h, t) in logical_dedup.drain_settled(1) {
+                        sink.add(h, t);
+                    }
+                }
             }
             if id + 1 == head {
                 tail.clear();
@@ -96,25 +109,83 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
         }
         prev_head = head;
         let grid = &player.spatial.grid;
+        let alt = (player.spatial.flags & spatial_flags::ALT_SCREEN) != 0;
         let picture = dump_screen_text(grid, &player.glyphs);
-        spatial.resize_with(grid.rows as usize, String::new);
+        let rows = grid.rows as usize;
+        spatial.resize_with(rows, String::new);
+        if !region {
+            if alt && alt_slots.len() < rows {
+                alt_slots.resize(rows, None);
+            }
+            if !alt && inline_latest.len() > rows {
+                inline_latest.truncate(rows);
+            }
+        }
         for (i, text) in picture.lines().enumerate() {
-            if spatial[i] != text {
-                spatial[i].clear();
-                spatial[i].push_str(text);
-                sink.add(
-                    Hit {
-                        line: head as u64 + i as u64 + 1,
-                        ..hit
-                    },
-                    text.into(),
-                );
+            if spatial[i] == text {
+                continue;
+            }
+            spatial[i].clear();
+            spatial[i].push_str(text);
+            let row_hit = Hit {
+                line: head as u64 + i as u64 + 1,
+                ..hit
+            };
+            if region {
+                sink.add(row_hit, text.into());
+            } else if alt {
+                if text.is_empty() {
+                    if let Some((old_hit, old_text, _)) = alt_slots[i].take() {
+                        sink.add(old_hit, old_text);
+                    }
+                    continue;
+                }
+                let prof = dedup_profile(text);
+                if let Some((prev_hit, prev_text, prev_prof)) = &mut alt_slots[i] {
+                    if similar_dedup(prev_prof, prev_text, &prof, text) {
+                        *prev_hit = row_hit;
+                        prev_text.clear();
+                        prev_text.push_str(text);
+                        *prev_prof = prof;
+                        continue;
+                    }
+                }
+                if let Some((old_hit, old_text, _)) = alt_slots[i].take() {
+                    sink.add(old_hit, old_text);
+                }
+                alt_slots[i] = Some((row_hit, text.to_owned(), prof));
+            } else if text.is_empty() {
+                if let Some(slot) = inline_latest.get_mut(i) {
+                    *slot = None;
+                }
+            } else {
+                if inline_latest.len() <= i {
+                    inline_latest.resize(i + 1, None);
+                }
+                inline_latest[i] = Some((row_hit, text.to_owned()));
             }
         }
         if region {
             break;
         }
         next = beat + 1;
+    }
+    if !region {
+        for (h, t) in logical_dedup.into_items() {
+            sink.add(h, t);
+        }
+        let mut remaining_alt: Vec<(Hit, String)> = alt_slots
+            .into_iter()
+            .flatten()
+            .map(|(h, t, _)| (h, t))
+            .collect();
+        remaining_alt.sort_by_key(|(h, _)| (h.at, h.line));
+        for (h, t) in remaining_alt {
+            sink.add(h, t);
+        }
+        for (h, t) in inline_latest.into_iter().flatten() {
+            sink.add(h, t);
+        }
     }
     Ok(())
 }

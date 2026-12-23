@@ -72,52 +72,141 @@ pub fn cat_archive(archive: &PinotArchive) -> Result<String> {
     Ok(out)
 }
 
-/// Case-insensitive full-text search across unwrapped `LOGICAL_ARENA` and spatial beats.
+/// Case-insensitive, color-stripped full-text search across unwrapped
+/// `LOGICAL_ARENA` and spinner-coalesced `SPATIAL_ARENA` beats.
 pub fn search_archive(archive: &PinotArchive, query: &str) -> Result<Vec<SearchHit>> {
-    let needle = query.to_ascii_lowercase();
+    use crate::search_dedup::SlidingDedup;
+
+    let needle = query.to_lowercase();
     let mut player = PinotPlayer::from_archive(archive.clone());
-    let mut spatial_hits = Vec::new();
-    let mut prev_matches: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut spatial_dedup = SlidingDedup::<u64>::new(3);
+    let mut spatial_prev: Vec<String> = Vec::new();
+    let mut inline_latest: Vec<Option<(u64, String)>> = Vec::new();
+    let flush_inline = |inline: &mut Vec<Option<(u64, String)>>, dedup: &mut SlidingDedup<u64>| {
+        for slot in inline.iter_mut() {
+            if let Some((beat, text)) = slot.take() {
+                dedup.push(beat, text, None);
+            }
+        }
+    };
     for blk in &archive.blocks {
         let base = u64::from(blk.block_index) * u64::from(BLOCK_BEATS);
         for rec in &blk.records {
             let abs = base + u64::from(rec.beat_in_block);
             player.apply_forward(rec)?;
+            let alt = (player.spatial.flags & super::layers::spatial_flags::ALT_SCREEN) != 0;
             if player.spatial.h_spatial == 0 {
-                prev_matches.clear();
+                if !alt {
+                    inline_latest.clear();
+                }
+                spatial_dedup.clear_all_rows();
+                spatial_prev.clear();
                 continue;
             }
+            if alt {
+                flush_inline(&mut inline_latest, &mut spatial_dedup);
+            }
             let text = dump_screen_text(&player.spatial.grid, &player.glyphs);
-            let mut cur_matches = std::collections::HashSet::new();
-            for line in text.lines() {
-                if !line.is_empty() && line.to_ascii_lowercase().contains(&needle) {
-                    if !prev_matches.contains(line) && !cur_matches.contains(line) {
-                        spatial_hits.push(SearchHit {
-                            source: "spatial",
-                            beat_or_row: abs,
-                            line: line.to_owned(),
-                        });
+            let rows = player.spatial.grid.rows as usize;
+            if spatial_prev.len() != rows {
+                spatial_prev.resize_with(rows, String::new);
+            }
+            if !alt && inline_latest.len() > rows {
+                inline_latest.truncate(rows);
+            }
+            for (r, line) in text.lines().enumerate() {
+                let line = line.trim_end();
+                if r >= spatial_prev.len() {
+                    break;
+                }
+                if spatial_prev[r] == line {
+                    continue;
+                }
+                spatial_prev[r].clear();
+                spatial_prev[r].push_str(line);
+                if line.is_empty() {
+                    if alt {
+                        spatial_dedup.clear_row(r as u32);
+                    } else if let Some(slot) = inline_latest.get_mut(r) {
+                        *slot = None;
                     }
-                    cur_matches.insert(line.to_owned());
+                    continue;
+                }
+                if alt {
+                    spatial_dedup.push(abs, line.to_owned(), Some(r as u32));
+                } else {
+                    if inline_latest.len() <= r {
+                        inline_latest.resize(r + 1, None);
+                    }
+                    inline_latest[r] = Some((abs, line.to_owned()));
                 }
             }
-            prev_matches = cur_matches;
         }
     }
-    let mut hits = Vec::new();
+    flush_inline(&mut inline_latest, &mut spatial_dedup);
+
+    let mut logical_dedup = SlidingDedup::<u64>::new(3);
     let total = (player.logical_head as usize).max(archive.logical.lines.len());
     let skip = usize::from(archive.logical.inherited_rows).min(total);
     for id in skip..total {
         if let Some(line) = player.get_line(id) {
-            if !line.truncated && !line.text.is_empty() && line.text.to_ascii_lowercase().contains(&needle) {
-                hits.push(SearchHit {
-                    source: "logical",
-                    beat_or_row: id as u64,
-                    line: line.text.clone(),
-                });
+            if !line.truncated && !line.text.is_empty() {
+                logical_dedup.push(id as u64, line.text.clone(), None);
             }
         }
     }
-    hits.extend(spatial_hits);
+    let mut hits: Vec<SearchHit> = logical_dedup
+        .into_items()
+        .into_iter()
+        .filter(|(_, line)| line.to_lowercase().contains(&needle))
+        .map(|(beat_or_row, line)| SearchHit {
+            source: "logical",
+            beat_or_row,
+            line,
+        })
+        .collect();
+    hits.extend(
+        spatial_dedup
+            .into_items()
+            .into_iter()
+            .filter(|(_, line)| line.to_lowercase().contains(&needle))
+            .map(|(beat_or_row, line)| SearchHit {
+                source: "spatial",
+                beat_or_row,
+                line,
+            }),
+    );
     Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_archive;
+    use crate::pinot::{recorder::PinotRecorder, vt::PinotVt, Codec};
+
+    #[test]
+    fn search_archive_collapses_alt_screen_spinners_and_folds_unicode_case() {
+        let frames = ['⠋', '⠙', '⠹', '⠸', '⠼'];
+        let mut rec = PinotRecorder::new(6, 80, Codec::Stored);
+        let mut vt = PinotVt::new(6, 80);
+        vt.feed(&mut rec, b"\x1b[?1049h\x1b[2J");
+        for beat in 0..50u64 {
+            let sp = frames[(beat as usize) % frames.len()];
+            let secs = beat / 10;
+            let s = format!(
+                "\x1b[1;1H\x1b[3{}m{sp} Dyn\x1b[3{}mamic UI über task running {secs}s\x1b[0m\x1b[K",
+                1 + (beat % 6),
+                2 + (beat % 5)
+            );
+            vt.feed(&mut rec, s.as_bytes());
+            if vt.on_beat_boundary(&mut rec) {
+                rec.commit_beat(beat);
+            }
+        }
+        let arch = rec.finish();
+        let hits = search_archive(&arch, "DYNAMIC UI ÜBER").unwrap();
+        assert_eq!(hits.len(), 1, "expected 1 collapsed spinner hit, got {hits:?}");
+        assert_eq!(hits[0].beat_or_row, 49);
+        assert!(hits[0].line.contains("4s"), "got {:?}", hits[0].line);
+    }
 }

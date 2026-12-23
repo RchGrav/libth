@@ -11,6 +11,7 @@ const thPinotRecording = inflate => {
     } = C;
 
     const playback = globalThis.thPinotStep || require('./pinot_step.js');
+    const dedupMod = globalThis.thSpinnerDedup || require('./search_dedup.js');
     const MAX_SPATIAL_HISTORY = 4096;
 
     class PinotRecording {
@@ -48,6 +49,7 @@ const thPinotRecording = inflate => {
             this.detached = false;
             this.preview = null;
             this.spatialHistory = [];
+            this._spatialDedup = dedupMod.createHistory(this.spatialHistory, MAX_SPATIAL_HISTORY, 3);
             this._spatialLast = [];
             this._inlineSpatial = [];
             this.resetPicture();
@@ -168,17 +170,18 @@ const thPinotRecording = inflate => {
                 const text = s.replace(/ +$/, '');
                 if (text !== this._spatialLast[y]) {
                     this._spatialLast[y] = text;
-                    if (!text) { if (!alt) this._inlineSpatial[y] = null; continue; }
+                    if (!text) {
+                        if (!alt) this._inlineSpatial[y] = null;
+                        else this._spatialDedup.clearRow(y);
+                        continue;
+                    }
                     const maxB = bytePos - (s.length - text.length);
                     while (spans.length && spans[spans.length - 1].offset >= maxB) spans.pop();
                     const tail = spans[spans.length - 1];
                     if (tail && tail.offset + tail.byteLen > maxB) tail.byteLen = maxB - tail.offset;
                     const hit = { text, spans: spans.length ? spans : undefined, at, line: y };
                     if (!alt) this._inlineSpatial[y] = hit;
-                    else {
-                        this.spatialHistory.push(hit);
-                        if (this.spatialHistory.length > MAX_SPATIAL_HISTORY) this.spatialHistory.shift();
-                    }
+                    else this._spatialDedup.push(hit, y);
                 }
             }
         }

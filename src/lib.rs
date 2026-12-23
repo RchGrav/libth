@@ -71,6 +71,8 @@ pub type Result<T> = core::result::Result<T, Error>;
 mod ffi_search;
 #[cfg(unix)]
 pub mod search;
+#[path = "search/dedup.rs"]
+pub mod search_dedup;
 
 /// Decompress a single Zstandard frame with bounded window size into exactly
 /// `expected_len` bytes, reusing `libth`'s built-in Zstd decoder.

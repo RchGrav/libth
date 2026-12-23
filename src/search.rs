@@ -17,6 +17,7 @@ use std::{
 };
 
 mod candidates;
+pub use crate::search_dedup::{self as dedup, dedup_profile, similar_dedup, SlidingDedup};
 mod profile;
 pub use profile::{excluded, profile, Profile};
 pub(crate) mod landing;

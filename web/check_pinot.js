@@ -114,7 +114,7 @@ function checkTailAndSearch() {
 
     // Verify search_worker reads g.data (no g.layers crash), computes logical-line timestamps, and keeps spans.
     const vm = require('vm');
-    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_cells', 'pinot_codec', 'pinot_step', 'pinot_reader', 'history', 'search_worker']
+    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_cells', 'pinot_codec', 'pinot_step', 'search_dedup', 'pinot_reader', 'history', 'search_worker']
         .map(n => fs.readFileSync(__dirname + '/' + n + '.js', 'utf8')).join('\n');
     const swSelf = {}, posted = [];
     let swChan;
@@ -129,6 +129,44 @@ function checkTailAndSearch() {
     assert.strictEqual(res.count, 1);
     assert.strictEqual(res.rows[0].at, 10 * 62500000);
     assert.strictEqual(res.rows[0].spans[0].fg, 3);
+
+    // Alt-screen spinner/timer churn collapses to 1 match with newest spans and case-insensitive match.
+    const dedup = require('./search_dedup.js');
+    const spinRec = thPinotRecording(fzstd.decompress).createLive(4, 80);
+    spinRec.spFl = 1; spinRec.spH = 2;
+    const frames = ['⠋', '⠙', '⠹', '⠸', '⠼'];
+    for (let i = 0; i < 40; i++) {
+        const txt = `${frames[i % frames.length]} Dynamic UI text replacement... ${Math.floor(i / 10)}s`;
+        spinRec.grid = {rows: 2, cols: 80, data: new Uint32Array(2 * 80 * 6)};
+        for (let c = 0; c < txt.length; c++) {
+            const b = c * 6;
+            spinRec.grid.data[b] = spinRec.internGlyph(txt[c]);
+            spinRec.grid.data[b + 1] = 1 + (i % 6);
+        }
+        if (i === 39) {
+            const end = 'Distinct summary row ready';
+            for (let c = 0; c < end.length; c++) spinRec.grid.data[(80 + c) * 6] = spinRec.internGlyph(end[c]);
+        }
+        spinRec.recordSpatialSearch(i);
+    }
+    const spinSnap = spinRec.exportSearchSnapshot();
+    assert.strictEqual(spinSnap.spatial.length, 2, '40 spinner beats + 1 distinct row must yield 2 entries');
+    assert.strictEqual(spinSnap.spatial[0].spans[0].fg, 1 + (39 % 6), 'newest span color must be preserved');
+    assert(spinSnap.spatial[0].text.endsWith('3s'));
+    const dSelf = {}, dPosted = [];
+    let dChan;
+    class DChan extends require('node:worker_threads').MessageChannel { constructor() { super(); dChan = this; } }
+    vm.runInNewContext(swSrc + '\nthSearchWorker()', {
+        self: dSelf, TextDecoder, TextEncoder, atob, MessageChannel: DChan,
+        fzstd, postMessage: (v) => dPosted.push(v),
+    });
+    dSelf.onmessage({data: {generation: 1, height: 10, query: 'dynamic ui', scope: {start: 0, end: 40 * 62500000, center: 0}, source: {liveSnapshot: spinSnap}}});
+    dChan.port1.close(); dChan.port2.close();
+    assert.strictEqual(dPosted[dPosted.length - 1].count, 1);
+    assert.deepStrictEqual(
+        dedup.dedupProfile('\x1b[31mCom\x1b[32mpiling\x1b[0m 日本語 250ms'),
+        dedup.dedupProfile('compiling 日本語 1s'),
+    );
 }
 checkTailAndSearch();
 

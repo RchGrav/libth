@@ -220,6 +220,8 @@ function thSearchWorker() {
             }
         }
         const seenLine = new Set();
+        const dedup = globalThis.thSpinnerDedup;
+        const logCo = dedup?.createCoalescer(3), spCo = dedup?.createSpatialCoalescer(3);
         const emitLine = (id, l, fallbackAt) => {
             if (!l || l.truncated || !l.text) return null;
             const key = `${id}\0${l.text}`;
@@ -228,8 +230,9 @@ function thSearchWorker() {
             const t = firstBeat[id] ?? fallbackAt;
             return {text: l.text, spans: l.spans?.length ? l.spans : undefined, at: t, op: id, line: id, time: t};
         };
-        for (let i = 0; i < pinot.arch.logical.lines.length; i++) { const h = emitLine(i, pinot.arch.logical.lines[i], 0); if (h) yield h; }
-        for (const [i, l] of pinot.lineOv) { const h = emitLine(i, l, 0); if (h) yield h; }
+        function* pubLog(h) { if (h) { if (logCo) yield* logCo.push(h); else yield h; } }
+        for (let i = 0; i < pinot.arch.logical.lines.length; i++) yield* pubLog(emitLine(i, pinot.arch.logical.lines[i], 0));
+        for (const [i, l] of pinot.lineOv) yield* pubLog(emitLine(i, l, 0));
         let before = [], inlineLatest = [], activeSeen = 0, lastRows = 0, lastCols = 0;
         for (const blk of blocks) {
             const base = blk.index * 240;
@@ -240,7 +243,7 @@ function thSearchWorker() {
                 const absBeat = base + bit, at = absBeat * beat;
                 pinot.applyRec(r, absBeat);
                 if (r.ops.some(o => o.op === 3 || o.op === 7 || o.op === 8))
-                    for (const [id, l] of pinot.lineOv) { const h = emitLine(id, l, at); if (h) yield h; }
+                    for (const [id, l] of pinot.lineOv) yield* pubLog(emitLine(id, l, at));
                 const g = pinot.grid, {rows, cols, data: d} = g, alt = (pinot.spFl & 1) !== 0;
                 if (!rows || !cols || !d) { if (!alt) inlineLatest.length = 0; continue; }
                 if (rows !== lastRows || cols !== lastCols) { before = []; if (!alt && inlineLatest.length > rows) inlineLatest.length = rows; lastRows = rows; lastCols = cols; }
@@ -258,14 +261,18 @@ function thSearchWorker() {
                     if (text !== before[y]) {
                         before[y] = text;
                         const hit = text ? {text, spans: clipSpans(spans, bytePos - (s.length - text.length)), at, op: Number.MAX_SAFE_INTEGER - 1, line: y, time: at} : null;
-                        if (alt) { if (hit) yield hit; }
+                        if (alt) { if (spCo) yield* spCo.push(hit, y); else if (hit) yield hit; }
                         else inlineLatest[y] = hit;
                     }
                 }
                 if (++activeSeen % 64 === 0) yield null;
             }
         }
-        for (const hit of inlineLatest) if (hit) yield hit;
+        if (logCo) yield* logCo.flush();
+        if (spCo) yield* spCo.flush();
+        const inCo = dedup?.createCoalescer(3);
+        for (const hit of inlineLatest) if (hit) { if (inCo) yield* inCo.push(hit); else yield hit; }
+        if (inCo) yield* inCo.flush();
     }
     function* screens() {
         if (!rec) return;
@@ -358,20 +365,14 @@ function thSearchWorker() {
     }
     function* liveSnapshotScreens() {
         if (!liveSnap) return;
-        const lines = liveSnap.lines || [];
-        for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
-            if (l && l.text) {
-                yield {text: l.text, spans: l.spans?.length ? l.spans : undefined, at: l.at || 0, op: l.id ?? i, line: l.id ?? i, time: l.at || 0};
-            }
+        const lCo = globalThis.thSpinnerDedup?.createCoalescer();
+        for (const l of liveSnap.lines || []) if (l?.text) {
+            const h = {text: l.text, spans: l.spans?.length ? l.spans : undefined, at: l.at || 0, op: l.id ?? 0, line: l.id ?? 0, time: l.at || 0};
+            if (lCo) yield* lCo.push(h); else yield h;
         }
-        const spatial = liveSnap.spatial || [];
-        for (let i = 0; i < spatial.length; i++) {
-            const s = spatial[i];
-            if (s && s.text) {
-                yield {text: s.text, spans: s.spans?.length ? s.spans : undefined, at: s.at || 0, op: Number.MAX_SAFE_INTEGER - 1, line: s.line ?? i, time: s.at || 0};
-            }
-        }
+        if (lCo) yield* lCo.flush();
+        for (const s of liveSnap.spatial || []) if (s?.text)
+            yield {text: s.text, spans: s.spans?.length ? s.spans : undefined, at: s.at || 0, op: Number.MAX_SAFE_INTEGER - 1, line: s.line ?? 0, time: s.at || 0};
     }
     function* discover() {
         if (liveSnap) yield* liveSnapshotScreens();
