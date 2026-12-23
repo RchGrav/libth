@@ -393,7 +393,7 @@
 
     function parseArchive(bytes, inflate) {
         if (dec.decode(bytes.subarray(0, 8)) !== 'PINOT002') throw new Error('not PINOT002');
-        if (bytes[8] !== 5) throw new Error('unsupported PINOT002 version');
+        if (bytes[8] !== 6) throw new Error('unsupported PINOT002 version');
         const decomp = (raw, codec) => (codec === 0 ? raw : inflate(raw));
         const rows = u16(bytes, 10), cols = u16(bytes, 12), totalBeats = u64(bytes, 14);
         const lgOff = u64(bytes, bytes.length - 28), unOff = u64(bytes, bytes.length - 20), idxOff = u64(bytes, bytes.length - 12);

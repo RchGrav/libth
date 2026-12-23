@@ -14,7 +14,7 @@ function checkSpec133() {
     const putStr = (off, s) => { for (let i = 0; i < s.length; i++) out[off + i] = s.charCodeAt(i); };
     // Header (22 B)
     putStr(0, 'PINOT002');
-    out[8] = 5; out[9] = 0;
+    out[8] = 6; out[9] = 0;
     dv.setUint16(10, 4, true); dv.setUint16(12, 20, true);
     dv.setBigUint64(14, 1n, true);
     // Block 0 wrapper (9 B @ 22) + PNK2 (100 B @ 31)
@@ -214,8 +214,8 @@ if (!path) {
     process.exit(0);
 }
 const bytes = fs.readFileSync(path);
-assert.strictEqual(bytes[8], 5);
-for (const version of [1,2,3,4,6]) {
+assert.strictEqual(bytes[8], 6);
+for (const version of [1,2,3,4,5,7]) {
     const invalid = Buffer.from(bytes);
     invalid[8] = version;
     assert.throws(() => new (thPinotRecording(fzstd.decompress))(invalid), /unsupported PINOT002 version/);

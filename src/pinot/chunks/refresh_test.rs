@@ -75,3 +75,13 @@ fn refresh_reads_only_new_ranges_on_the_link() {
     drop(writer);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn rejects_legacy_pnch005_chunk_header() {
+    let mut header = [0u8; super::HEADER];
+    header[..7].copy_from_slice(b"PNCH005");
+    header[8..10].copy_from_slice(&24u16.to_le_bytes());
+    header[10..12].copy_from_slice(&80u16.to_le_bytes());
+    let err = super::Header::read(&header).err().expect("PNCH005 must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}

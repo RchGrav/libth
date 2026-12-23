@@ -409,9 +409,9 @@ fn inline_top_zero_avoids_spatial_resize_and_emits_reversible_spatial_rotate() {
 #[test]
 fn pinot002_rejects_other_header_versions() {
     let mut bytes = PinotArchive::new(24, 80, Codec::Stored).encode().unwrap();
-    assert_eq!(bytes[8],5);
-    assert_eq!(PinotArchive::decode(&bytes).unwrap().version,5);
-    for version in [1,2,3,4,6] {
+    assert_eq!(bytes[8], 6);
+    assert_eq!(PinotArchive::decode(&bytes).unwrap().version, 6);
+    for version in [1, 2, 3, 4, 5, 7] {
         bytes[8] = version;
         assert!(matches!(PinotArchive::decode(&bytes), Err(th::Error::Unsupported)));
     }

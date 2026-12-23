@@ -11,8 +11,11 @@ use super::{
 };
 use crate::{Error, Result};
 
-/// PINOT002 header byte at offset 8. Version 4 adds reversible cursor metadata.
-pub const ARCHIVE_VERSION: u8 = 5;
+/// PINOT002 header byte at offset 8. Version 6 finalizes the spec-pure
+/// inline-glyph (`0xF5`) two-buffer RLE cascade, 64 KiB 4-minute rotation
+/// floor, frame-ordinal `PNBM`, and reversible `ED 3` `LogicalReflow`;
+/// readers reject every other version.
+pub const ARCHIVE_VERSION: u8 = 6;
 
 /// One `PNIX` footer index entry mapping `block_index` to file offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

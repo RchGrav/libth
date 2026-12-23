@@ -2,7 +2,7 @@
 
 The file names, flag values and offsets below document the working encoder.
 The recording format differs from earlier PINOT002 archives. The archive
-version field is 5. Readers reject other PINOT002 versions. Preserve the
+version field is 6. Readers reject other PINOT002 versions. Preserve the
 original files when testing this branch.
 
 ## Storage
@@ -22,7 +22,7 @@ The header uses little-endian integers.
 
 | Byte offset | Bytes | Field |
 |---|---:|---|
-| 0 | 7 | PNCH005 |
+| 0 | 7 | PNCH006 |
 | 7 | 1 | Flags (`0x01 = FLAG_KF_NEWCOMERS` length-prefixed newcomer list follows header) |
 | 8 | 2 | Initial rows |
 | 10 | 2 | Initial columns |
@@ -117,7 +117,7 @@ With the `64 KiB` rotation floor and frame-ordinal `PNBM`, stored cell payloads
 drop to **408 bytes**, `PNBM` bitmaps drop from 6,660 B to **8 bytes**, file
 count drops from 14 to **2 files**, and total disk drops to **84,371 bytes**,
 with 53 verified reverse seeks. On a real `59.45 MiB` `d169215d8be4` multi-resize
-session (16 `ED 3` redumps), `PNCH005` disk usage drops from `23.64 MiB` across
+session (16 `ED 3` redumps), `PNCH006` disk usage drops from `23.64 MiB` across
 117 files to **`4.30 MiB` across 8 files (`-81.8%`)**, and the Zstd `.pinot`
 archive is **`864.5 KiB` (`70.4x` compression)** with `12,137` deduplicated
 lines.

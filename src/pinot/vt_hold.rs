@@ -16,6 +16,11 @@ impl PinotVt {
         self.sync_held() || self.clear_held
     }
 
+    #[inline]
+    pub fn is_alt_screen(&self) -> bool {
+        self.active != 0
+    }
+
     /// Stage a clear-screen hold so `clear + redraw` diffs against pre-clear state.
     ///
     /// - Subordinate to an active outer `?2026h..l` synchronized update hold.

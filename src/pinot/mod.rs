@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod catchup;
+pub mod clean_log;
 #[cfg(unix)]
 pub mod chunks;
 mod beat_op;

@@ -498,3 +498,14 @@ newcomers in `PNGL` / `FLAG_KF_NEWCOMERS` (`REPACK_GLYPHS` on live promotions).
 TrueColor (`>= 256`) preserves literal 24-bit RGB; `ED 3` emits self-inverse
 `LogicalReflow` (`0x08`/`0x05`); `WANT_CATCHUP` streams history for `1024x` +
 `1/16s` `IdleSkip` connect catch-up. See [PINOT5.md](PINOT5.md) for layouts.
+
+### Pinot archive version 6 and `PNCH006` clean-slate bump
+
+Archive version at header offset 8 is now **6** (`ARCHIVE_VERSION = 6`), and
+recording chunk magic is now **`PNCH006`**. Writers emit only v6 / `PNCH006`,
+and both Rust and JavaScript readers deterministically reject every other
+version (including pre-reset v5 / `PNCH005` files). Added
+`pinot::clean_log::clean_vt_bytes` to render raw VT byte streams into clean,
+human-readable UTF-8 transcripts through `PinotVt` and `PinotRecorder`
+(resolving `\r` spinner overwrites, backspaces, `CSI K`/`2J`, `ED 3` resize
+redumps, bare-LF non-PTY ANSI logs, and `?1049h` alternate-screen frames).

@@ -84,7 +84,7 @@ struct Header {
 }
 impl Header {
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
-        out.write_all(b"PNCH005")?;
+        out.write_all(b"PNCH006")?;
         out.write_all(&[self.flags])?;
         for n in [self.rows, self.cols, self.inherited, 0] {
             out.write_all(&n.to_le_bytes())?;
@@ -98,7 +98,7 @@ impl Header {
         Ok(())
     }
     fn read(v: &[u8]) -> io::Result<Self> {
-        if v.len() < HEADER || &v[..7] != b"PNCH005" {
+        if v.len() < HEADER || &v[..7] != b"PNCH006" {
             return Err(invalid());
         }
         let small = |at: usize| u16::from_le_bytes(v[at..at + 2].try_into().unwrap());
