@@ -325,7 +325,14 @@ impl Perform for Performer<'_> {
                 let (r,c) = (self.vt.cursor_row,self.vt.cursor_col);
                 let end = self.vt.lr.map_or(self.cols(),|lr|lr.1);
                 let n = param_at(params,0,1).min(end.saturating_sub(c));
-                let screen = self.vt.active_screen_mut();
+                if self.vt.active == 0 && !self.vt.primary.contains(r) {
+                    self.materialize_text(r, r + 1);
+                }
+                if self.vt.active == 0 && self.vt.band().is_some_and(|(split, _)| r < split) {
+                    self.vt.prefix_dirty = true;
+                    self.vt.prefix_edited = true;
+                }
+                let screen = self.vt.edit(r, c, usize::from(end.saturating_sub(c)));
                 if action=='P' {
                     for i in c..end-n { screen.set_cell(r,i,screen.get_cell(r,i+n)); }
                     self.erase_row_range(r,end-n,end);

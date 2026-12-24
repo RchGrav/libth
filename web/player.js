@@ -9,7 +9,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     const seek = $('[data-scrub]'), time = $('[data-time]'), status = $('[role=status]');
     const size = $('[data-size] select'), sizeLabel = $('[data-size]'), crtBox = $('[data-crt] input');
     const jogSlider = $('[data-jog]'), jogSpeed = $('[data-jog-speed]');
-    const nav = $('nav'), showControlsBtn = $('[data-show-controls]');
+    const nav = $('nav'), showControlsBtn = $('[data-show-controls]'), hideControlsBtn = $('[data-hide-controls]');
     const ctx = canvas.getContext('2d');
     const crtProfiles = thCrtProfiles;
     const crt = crtProfiles ? thCrt(frame, canvas) || thGlass(frame) : null;
@@ -20,15 +20,15 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     const cssColor = (rgb) => '#' + rgb.toString(16).padStart(6, '0');
     const head = JSON.parse($('[data-th-head]').textContent);
 
-    function applyTheme(b64) {
+    const themeB64 = head.theme;
+    const applyTheme = (b64) => {
         theme = bytes(b64);
         const rgb = (i) => cssColor((theme[i] << 16) | (theme[i + 1] << 8) | theme[i + 2]);
         palette = Array.from({length: 256}, (_, i) => rgb(6 + i * 3));
-        foreground = rgb(0);
-        background = rgb(3);
+        foreground = rgb(0); background = rgb(3);
         root.style.setProperty('--terminal-bg', background);
-    }
-    applyTheme(head.theme);
+    };
+    applyTheme(themeB64);
     let segFrom = head.from || 0, segTo = head.to || 0, segWidths = head.widths || [];
     let duration = Math.max(0, segTo - segFrom), clipped = false, loopPlayback = Boolean(head.loop);
     const autoplay = Boolean(head.autoplay), advanceClock = thJog.clock();
@@ -46,13 +46,13 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const fc = (ux - px) * f.cols / pw + 1e-5, fr = (uy - py) * f.rows / ph + 1e-5;
         const col = Math.floor(fc), row = Math.floor(fr);
         if (col < 0 || col >= f.cols || row < 0 || row >= f.rows) return null;
-        const fx = Math.max(0, Math.min(15, Math.floor((fc - col) * 16)));
-        const fy = Math.max(0, Math.min(15, Math.floor((fr - row) * 16)));
+        const fx = Math.max(0, Math.min(15, Math.floor((fc - col) * 16))), fy = Math.max(0, Math.min(15, Math.floor((fr - row) * 16)));
         return {col, row, subcellQ4: (fx << 4) | fy};
     };
 
     const jog = thJog(jogSlider, jogSpeed, speed, (rate, fromJog) => {
         if (rate === 0) { if (playing) stop(); return; }
+        if (fromJog && rate > 0 && liveSession?.isLive?.()) return;
         if (fromJog && !playing && duration > 0 && (!liveSource || livePinot)) start();
     });
     const initialSpeed = typeof head.speed === 'number' && Number.isFinite(head.speed) ? head.speed : 1;
@@ -103,9 +103,12 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     }
     function drawCursor(dtSec, dirty) {
         if (!source || !source.f) return;
-        const {cols, rows, col, row, flags} = source.f, shape = flags >> 2;
-        cursor.hidden = !(flags & 1) || col >= cols || row >= rows || (flags & 2 && elapsed % 1 >= 0.5);
-        const [px, py, pw, ph] = padBounds;
+        const {cols, rows, col, row, flags} = source.f, [px, py, pw, ph] = padBounds;
+        const liveIdle = Boolean(liveSource && !playing), shape = (flags >> 2) & 3;
+        cursor.hidden = !(flags & 1) || col >= cols || row >= rows || (!liveIdle && (flags & 2) && elapsed % 1 >= 0.5);
+        const blink = Boolean(liveIdle && (flags & 2) && !cursor.hidden);
+        cursor.toggleAttribute?.('data-blink', blink);
+        if (blink && dirty) { cursor.style.animation = 'none'; void cursor.offsetWidth; cursor.style.animation = ''; }
         const left = px + (col / cols) * pw, top = py + ((row + (shape === 1 ? 0.85 : 0)) / rows) * ph;
         const width = ((shape === 2 ? 0.15 : 1) / cols) * pw, height = ((shape === 1 ? 0.15 : 1) / rows) * ph;
         Object.assign(cursor.style, { left: 100 * left + '%', top: 100 * top + '%', width: 100 * width + '%', height: 100 * height + '%' });
@@ -150,7 +153,9 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (!src?.spH || (src.spFl & 1) || !src.resizeViewport) return;
         const [width, height] = stageViewport();
         if (!width || !height) return;
-        const rows = Math.max(src.spH, Math.floor(height * src.grid.cols * cellRatio / width));
+        const rows = livePinot && (src === livePinot || src === livePinot.preview)
+            ? Math.max(src.spH, textRows || src.f.rows)
+            : Math.max(src.spH, Math.floor(height * src.grid.cols * cellRatio / width));
         if (rows !== src.f.rows) src.resizeViewport(src.wPlay, rows);
     }
     function update(dtSec) {
@@ -216,20 +221,15 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     function makeOrchestratorHost() {
         return {
             chapter:goToChapter,search: search.action, play: () => start(), pause: () => stop(),
-            setSpeed: (r) => jog.setRate(r, false),
-            setJog: jog.drive,
+            setSpeed: (r) => jog.setRate(r, false), setJog: jog.drive,
             seekSec: (s) => { search.resume(); elapsed = Math.max(0, Math.min(duration, s)); update(0); },
             setControlsVisible: (v) => { nav.hidden = !v || head.controls === 0; if (nav.hidden) crtCtl.closePanel(); },
-            setShowControlsButton: (v) => { showControlsBtn.hidden = !v; },
-            setScene: c => controls.scene(c),
+            setShowControlsButton: (v) => { showControlsBtn.hidden = !v; }, setScene: c => controls.scene(c),
             setAspect: (m) => crtCtl.setAspect(m), isCrtEnabled: () => Boolean(crt && crt.on),
-            setCrtEnabled: (v) => {
-                if (crt) { if(v) lcd?.show(false); crt.set(v); crtBox.checked = v; crtCtl.syncChrome(); relayout(); ensureLoop(); }
-            },
+            setCrtEnabled: (v) => { if (crt) { if (v) lcd?.show(false); crt.set(v); crtBox.checked = v; crtCtl.syncChrome(); relayout(); ensureLoop(); } },
             getCrtParams: () => (crt ? crt.getParams() : {}),
             setCrtParams: (p) => { if (crt) { crt.setParams(p); crtCtl.syncSliders(); ensureLoop(); } },
-            setCrtProfile: (id, p) => crtCtl.applyProfile(id, p, 0),
-            loadSegment: (i, seg) => loadSegmentData(i, seg),
+            setCrtProfile: (id, p) => crtCtl.applyProfile(id, p, 0), loadSegment: (i, seg) => loadSegmentData(i, seg),
         };
     }
 
@@ -399,19 +399,12 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     function resize() {
         const [vw, vh] = stageViewport();
         const fixedTube = crt?.on && crtCtl.getAspect() !== 'fit-browser';
-        const fit = size.value === 'fit' ? fitCols() : 0;
-        lastFitCols = fit;
+        const opts = [fitCols(), 0];
+        lastFitCols = size.value === 'fit' ? opts[0] : opts[1];
         const height = cellHeight(), width = height * cellRatio;
-        const cols = fit && !fixedTube && !livePinot
-            ? Math.max(1, Math.min(fit, Math.floor(vw / width + 1e-6)))
-            : Math.max(1, Math.floor(vw / width + 1e-6));
-        const rows = Math.max(1, Math.floor(vh / height));
-        textCols = cols;
-        textRows = rows;
-        if (livePinot && liveSession && typeof liveSession.sendResize === 'function' && !fixedTube && !lcd?.active) {
-            livePinot.resizeViewport(cols, rows);
-            liveSession.sendResize(rows, cols, Math.round(vw), Math.round(vh));
-        }
+        textCols = lastFitCols && !fixedTube && !livePinot ? Math.max(1, Math.min(lastFitCols, Math.floor(vw / width + 1e-6))) : Math.max(1, Math.floor(vw / width + 1e-6));
+        textRows = Math.max(1, Math.floor(vh / height));
+        if (livePinot && liveSession?.sendResize && !fixedTube && !lcd?.active) { livePinot.resizeViewport(textCols, textRows); liveSession.sendResize(textRows, textCols, Math.round(vw), Math.round(vh)); }
     }
     size.onchange = () => { resize(); try { update(0); } catch (e) { fail(e); } };
     document.addEventListener('fullscreenchange', () => {
@@ -487,6 +480,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             const vis = head.controlVisibility || (nav.hidden ? 'hidden' : 'always');
             if (vis === 'button') {
                 nav.hidden = true; showControlsBtn.hidden = false;
+                if (hideControlsBtn) { hideControlsBtn.hidden = false; hideControlsBtn.onclick = () => { crtCtl.closePanel(); nav.hidden = true; showControlsBtn.hidden = false; root.querySelector('[data-pinot-ime]')?.focus?.({preventScroll: true}); }; }
                 showControlsBtn.onclick = () => { nav.hidden = false; showControlsBtn.hidden = true; };
             } else if (vis === 'hidden' || vis === 'on-complete') {
                 nav.hidden = showControlsBtn.hidden = true;

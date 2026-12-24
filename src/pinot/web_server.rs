@@ -369,7 +369,7 @@ pub fn write_live_player_section(
             VIEW_TERMINAL
         },
         controls: visible_controls | HTML_STREAM | HTML_NO_POINTER,
-        initial_font: Some(0),
+        initial_font: Some(14),
         control_visibility: Some("button".to_owned()),
         aspect_ratio: Some("fit-browser".to_owned()),
         embed_filter: true,
@@ -379,7 +379,7 @@ pub fn write_live_player_section(
     let theme_b64 = super::web_http::base64_encode(&Theme::default().pack_bytes());
     writeln!(
         out,
-        "<script type=\"application/json\" data-th-head>{{\"theme\":{},\"from\":0,\"to\":0,\"format\":\"pinot002\",\"live\":true,\"wsUrl\":{},\"control\":{},\"resizeOwner\":{},\"controlVisibility\":\"button\",\"controls\":{visible_controls},\"font\":\"fit\",\"aspect\":\"fit-browser\"}}</script>",
+        "<script type=\"application/json\" data-th-head>{{\"theme\":{},\"from\":0,\"to\":0,\"format\":\"pinot002\",\"live\":true,\"wsUrl\":{},\"control\":{},\"resizeOwner\":{},\"controlVisibility\":\"button\",\"controls\":{visible_controls},\"font\":14,\"aspect\":\"fit-browser\"}}</script>",
         json_string(&theme_b64),
         json_string(ws_url),
         if is_control { "true" } else { "false" },

@@ -86,6 +86,7 @@ const session = sandbox.thLive(
 
 assert(session.ime && session.ime.dataset.pinotIme === '1', 'hidden textarea IME missing');
 assert(session.liveButton && session.liveButton.dataset.liveState === 'live', 'live button missing');
+assert.strictEqual(session.liveButton.hidden, true, 'live indicator must be hidden while live');
 
 session.feed(new Uint8Array([0]));
 assert.strictEqual(rendered, 1);
@@ -211,10 +212,12 @@ wideSession.detach();
 
 session.detachLive();
 assert.strictEqual(session.isLive(), false);
+assert.strictEqual(session.liveButton.hidden, false, 'live indicator must show when detached');
 session.feed(new Uint8Array([0]));
 assert.strictEqual(rendered, 1);
 session.ime.dispatch('compositionend', { data: '日本語' });
 assert.strictEqual(session.isLive(), true);
+assert.strictEqual(session.liveButton.hidden, true, 'live indicator must hide after returning to live');
 assert.strictEqual(snapped, 1);
 assert.strictEqual(inputs[inputs.length - 1].meta.text, '日本語');
 

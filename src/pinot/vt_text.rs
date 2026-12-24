@@ -199,4 +199,22 @@ mod tests {
         assert_eq!(arows[0].get(16..20), Some("AAAA"), "CHT+REP mismatch: {:?}", arows[0]);
         assert_eq!(arows[2].get(20..21), Some("X"), "VPA mismatch: {:?}", arows[2]);
     }
+
+    #[test]
+    fn dch_and_ich_materialize_logical_row_before_shifting() {
+        let mut v = PinotVt::new(6, 20);
+        let mut r = PinotRecorder::new(6, 20, Codec::Stored);
+        v.feed(&mut r, b"abcdef\r\n");
+        r.commit_beat(0).unwrap();
+        // Move up into the unmaterialized logical row and delete 2 chars with DCH (CSI 2 P).
+        v.feed(&mut r, b"\x1b[A\x1b[1G\x1b[2P");
+        r.commit_beat(1).unwrap();
+        let rows: Vec<String> = v.visible_text(&r).lines().map(str::to_owned).collect();
+        assert_eq!(rows[0], "cdef", "DCH lost unmaterialized text: {rows:?}");
+        // Insert 2 blanks with ICH (CSI 2 @) at column 1.
+        v.feed(&mut r, b"\x1b[1G\x1b[2@");
+        r.commit_beat(2).unwrap();
+        let rows2: Vec<String> = v.visible_text(&r).lines().map(str::to_owned).collect();
+        assert_eq!(rows2[0], "  cdef", "ICH lost text: {rows2:?}");
+    }
 }

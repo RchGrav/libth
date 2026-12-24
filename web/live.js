@@ -97,8 +97,10 @@ function thLive({root, frame, hooks, crt}, options, clear) {
         let liveBtn = null;
         function updateLiveBadge() {
             if (!liveBtn) return;
+            const outOfLive = liveDetached || catchupMode === 'playing';
+            liveBtn.hidden = !outOfLive;
             liveBtn.dataset.liveState = liveDetached ? 'history' : 'live';
-            liveBtn.textContent = catchupMode === 'playing' ? '⏩ 1024× · Go LIVE' : liveDetached ? '○ HISTORY · Go LIVE' : '● LIVE';
+            liveBtn.textContent = catchupMode === 'playing' ? '⏩ 1024× · Go LIVE' : liveDetached ? '○ HISTORY · Go LIVE' : '';
         }
         function endCatchup(notifyServer) {
             if (catchupMode === 'off') return;

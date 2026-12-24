@@ -163,7 +163,7 @@ function bootPlayer(resizeOwner) {
         const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
         mockWs.onmessage({ data: ab });
     };
-    return { root, stage, size, sent, drawn, deliver, getWs: () => mockWs, resizeObs: () => resizeObsCb && resizeObsCb() };
+    return { root, stage, size, cursor, sent, drawn, deliver, getWs: () => mockWs, resizeObs: () => resizeObsCb && resizeObsCb() };
 }
 
 // Assertion 1: #42 preview draw spy + #44 CONNECTING resize flush with latest dims.
@@ -197,6 +197,20 @@ function bootPlayer(resizeOwner) {
     liveBtn.click();
     p.deliver(encodeTimedFrame(TIMED_KIND.LIVE_RESYNC, 160 * 64, 1, new Uint8Array(0), makeKfBytes('NEW_LIVE', 1)));
     assert.strictEqual(p.drawn[p.drawn.length - 1], 'NEW_LIVE', 'Go LIVE did not draw live baseline');
+    // Cursor visibility when live idle with blink flag (flags=3) at odd half-second (10.75s)
+    // and shape masking when OPEN_AT_START (0x20) | wrap_next (0x40) are set.
+    const makeCursorBeat = (flags) => Uint8Array.from([0x80, flags & 0x7f, 0x00, 0x00]);
+    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 171 * 64, 1, new Uint8Array(0), makeCursorBeat(1)));
+    assert.strictEqual(p.cursor.hidden, false, 'live cursor must not stay hidden');
+    assert.strictEqual(p.cursor.hasAttribute('data-blink'), false);
+    const blockW = p.cursor.style.width, blockH = p.cursor.style.height;
+    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 172 * 64, 1, new Uint8Array(0), makeCursorBeat(3)));
+    assert.strictEqual(p.cursor.hidden, false, 'blinking cursor must stay visible with CSS blink when live idle at .75s');
+    assert.strictEqual(p.cursor.hasAttribute('data-blink'), true, 'live blinking cursor must set data-blink');
+    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 173 * 64, 1, new Uint8Array(0), makeCursorBeat(1 | 0x20 | 0x40)));
+    assert.strictEqual(p.cursor.hidden, false);
+    assert.strictEqual(p.cursor.style.height, blockH, 'OPEN_AT_START|wrap_next must mask shape to block (full row height)');
+    assert.strictEqual(p.cursor.style.width, blockW, 'OPEN_AT_START|wrap_next must mask shape to block (full col width)');
 }
 
 // Assertion 2: #44 ResizeOwner(true) handoff triggers immediate CTRL_RESIZE.
@@ -209,6 +223,33 @@ function bootPlayer(resizeOwner) {
     assert.strictEqual(p.sent.length, 1, 'promoted owner must immediately flush pending CTRL_RESIZE');
     assert.strictEqual(p.sent[0][0], TAG.CTRL_RESIZE);
     assert.deepStrictEqual(p.sent[0].slice(0, 2), Array.from(encodeCtrlResize(1, 1).slice(0, 2)));
+}
+
+// Assertion 3: Live differential-keyframe (!(flags & 128)) rewind never throws invalid cell instruction.
+{
+    const L = pinotMod(b => b).createLive(4, 10);
+    const step = require('./pinot_step.js');
+    const g1 = { rows: 2, cols: 10, data: new Uint32Array(2 * 10 * 6) };
+    g1.data[0] = 34; // 'A'
+    const g2 = { rows: 2, cols: 10, data: g1.data.slice() };
+    g2.data[0] = 35; // 'B'
+    const g3 = { rows: 2, cols: 10, data: g2.data.slice() };
+    g3.data[0] = 36; // 'C'
+    L.spH = 2; L.spFl = 1; L.grid = { rows: 2, cols: 10, data: g1.data.slice() };
+    L.baseGrid = { rows: 2, cols: 10, data: g1.data.slice() };
+    step.remember(L, { kf: { lh: 0, tb: 0, spH: 2, spFl: 1, termCols: 10, mm: 0, snap: [] }, flags: 0x01, cursor: { domain: 1, row: 0, col: 0, flags: 1 }, glyphAdds: [], ops: [] }, 0, 2);
+    step.remember(L, { kf: null, flags: 0x02, cursor: { domain: 1, row: 0, col: 0, flags: 1 }, glyphAdds: [], ops: [] }, 1, 0);
+    L.grid = { rows: 2, cols: 10, data: g2.data.slice() };
+    step.remember(L, { kf: null, flags: 0x82, cursor: { domain: 1, row: 0, col: 0, flags: 1 }, glyphAdds: [], ops: [{ op: 0x11, payload: Uint8Array.of(0x01, 0xff) }] }, 2, 0);
+    L.grid = { rows: 2, cols: 10, data: g3.data.slice() };
+    L.liveBeat = 2; L.endNs = 3 * codecMod.BEAT_NS;
+    assert.strictEqual(L.localSeek(2 * 64), true);
+    assert.strictEqual(L.displaySource().grid.data[0], 36);
+    assert.strictEqual(L.localSeek(1 * 64), true);
+    assert.strictEqual(L.displaySource().grid.data[0], 35);
+    assert.strictEqual(L.localSeek(0), true);
+    assert.strictEqual(L.displaySource().grid.data[0], 34);
+    assert.strictEqual(L.localSeek(1 * 64), true);
 }
 
 console.log('check_player_live: PASS');

@@ -129,14 +129,14 @@
         if (last && at<last.at) log.length=0;
         const lines=new Map();
         function save(id) { if (!lines.has(id)) lines.set(id,p.getLine(id)); }
-        let replace = !!r.kf || ((r.flags & 0xc0) === 0xc0);
+        let replace = !!r.kf || !(r.flags & 128) || ((r.flags & 0xc0) === 0xc0);
         for (const o of r.ops) {
             if (o.op===2 && p.logicalHead) save(p.logicalHead-1);
             if (o.op===3 || o.op===7) save(o.lineId);
             if (o.op===4) for(let i=o.newCount;i<o.oldCount;i++) save(i);
             if (o.op===16) replace=true;
         }
-        const entry={r,at,lines,replace:replace?cloneGrid(p.grid):null,oldH:p.spH,oldW:p.grid.cols,
+        const entry={r,at,lines,replace:replace?cloneGrid(p.grid):null,oldBase:r.kf?(p.baseGrid?cloneGrid(p.baseGrid):null):undefined,oldH:p.spH,oldW:p.grid.cols,
             oldFl:p.spFl,cursor:p.cursor,mouse:p.mouseMode,head:p.logicalHead,tail:p.tailBytes,
             dict:r.glyphs || r.kf || ((r.flags & 0xc0) === 0xc0) || kind===2 ? wg.slice() : null,
             adds:r.glyphAdds.map(([id])=>[id,wg[id]]),len:wg.length};
@@ -146,6 +146,7 @@
     function cloneGrid(g) { return {rows:g.rows,cols:g.cols,data:g.data.slice()}; }
     function reverseLive(v,e) {
         if (e.replace) v.grid=cloneGrid(e.replace);
+        if (e.oldBase!==undefined) v.baseGrid=e.oldBase?cloneGrid(e.oldBase):null;
         for (let i=e.r.ops.length-1;i>=0;i--) {
             const o=e.r.ops[i];
             if (o.op===8) applyReflow(v,o.reflow,true);
@@ -178,6 +179,7 @@
             v.arch.logical=p.arch.logical;
             v.receivedLog=log; v.index=log.length-1;
             v.grid=cloneGrid(p.grid);
+            v.baseGrid=p.baseGrid?cloneGrid(p.baseGrid):null;
             v.lineOv=new Map(p.lineOv);
             syncGlyphs(v,(p.wireGlyphs || p.glyphs).slice());
             for(const k of ['spH','spFl','cursor','mouseMode','tailBytes','logicalHead']) v[k]=p[k];

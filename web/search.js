@@ -404,7 +404,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
         e.preventDefault();
         if(pos.x>=0&&pos.y>=0&&(!root.dataset.live||state().liveSnapshot?.())) begin(pos);
     });
-    frame.addEventListener('click',()=>{if(!open) root.focus({preventScroll:true});});
+    frame.addEventListener('click',()=>{if(!open) (root.querySelector?.('[data-pinot-ime]')||root).focus({preventScroll:true});});
     root.addEventListener('keydown',e=>{
         if (e.metaKey||e.altKey||e.target!==root) return;
         if (e.ctrlKey && e.key.toLowerCase()==='c' && window.getSelection()?.toString()) return;
