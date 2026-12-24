@@ -30,7 +30,7 @@ pub struct Native {
     picture: Option<ComposedView>,
     position: Option<(u64, bool)>,
     width: u16,
-    offsets: Vec<usize>,
+    pub(crate) offsets: Vec<usize>,
     limit: usize,
     dims: Option<(u32, u32)>,
     samples: Vec<(u64, MouseEvent)>,
@@ -196,6 +196,7 @@ impl Native {
             next.root = self.root.clone();
             next.at = self.at;
             next.player.speed = self.player.speed;
+            (next.dims, next.width, next.limit, next.player.scroll_up) = (self.dims, self.width, self.limit, self.player.scroll_up);
             if let Some((t, s)) = self.position {
                 next.seek(t, s)?;
             }
@@ -219,6 +220,9 @@ impl Native {
         if self.position == Some((time, spread)) {
             return Ok(());
         }
+        let prev_up = self.player.scroll_up;
+        let prev_top = (prev_up > 0).then(|| self.limit.saturating_sub(prev_up));
+        let prev_w = self.width;
         self.position = None;
         self.picture = None;
         self.offsets.clear();
@@ -233,6 +237,15 @@ impl Native {
         }
         self.position = Some((time, spread));
         self.picture = Some(self.player.compose_native());
+        if prev_up > 0 {
+            let (h, w) = self.geometry(self.dims)?;
+            let new_limit = self.index(h, w)?;
+            self.player.scroll_up = if w == prev_w {
+                prev_top.map_or(0, |top| new_limit.saturating_sub(top))
+            } else {
+                prev_up.min(new_limit)
+            };
+        }
         Ok(())
     }
     pub(super) fn info(&self) -> Result<th_play_screen> {
@@ -274,7 +287,7 @@ impl Native {
             link,
         })
     }
-    fn geometry(&self, d: Option<(u32, u32)>) -> Result<(u16, u16)> {
+    pub(crate) fn geometry(&self, d: Option<(u32, u32)>) -> Result<(u16, u16)> {
         let s = &self.player.spatial;
         let Some((rows, cols)) = d else {
             return Ok((s.term_rows, s.term_cols));
@@ -290,7 +303,7 @@ impl Native {
         usize::from(p.spatial.h_spatial == 0 && p.spatial.cursor.after_line(
             p.logical_head.checked_sub(1).and_then(|id| p.get_line(id as usize)), p.logical_tail_bytes))
     }
-    fn index(&mut self, h: u16, w: u16) -> Result<usize> {
+    pub(crate) fn index(&mut self, h: u16, w: u16) -> Result<usize> {
         let p = &self.player;
         if p.spatial.alt_screen() {
             self.limit = 0;
@@ -349,13 +362,15 @@ impl Native {
     pub fn fill(&mut self, s: &mut State, d: Option<(u32, u32)>) -> Result<()> {
         let (h, w) = self.geometry(d)?;
         self.dims = d;
-        let up = self.player.scroll_up;
+        let limit = self.index(h, w)?;
+        let up = self.player.scroll_up.min(limit);
+        self.player.scroll_up = up;
         // Locate the first visible logical slice by prefix sum. Never walk back
         // from the tail through the skipped rows on a wheel movement.
         let mut wrapped = vec![false; h as usize];
         let mut proj;
         let f = if up > 0 {
-            let skip = up.min(self.index(h, w)?);
+            let skip = up;
             let trailing = self.trailing_row();
             let p = &mut self.player;
             p.scroll_up = 0;

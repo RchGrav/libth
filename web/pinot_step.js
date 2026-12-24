@@ -183,7 +183,7 @@
             const mid=(lo+hi)>>>1;
             if(log[mid].at<=beat) lo=mid+1; else hi=mid;
         }
-        const target=lo-1;
+        const target=lo-1, prevScroll=p.preview?.scrollUp||0;
         let v=p.preview;
         if (!v || v.receivedLog!==log || v.partial) {
             v=p.constructor.createLive(p.hPlay,p.wPlay);
@@ -193,7 +193,7 @@
             v.baseGrid=p.baseGrid?cloneGrid(p.baseGrid):null;
             v.lineOv=new Map(p.lineOv);
             syncGlyphs(v,(p.wireGlyphs || p.glyphs).slice());
-            for(const k of ['spH','spFl','cursor','mouseMode','tailBytes','logicalHead']) v[k]=p[k];
+            for(const k of ['spH','spFl','cursor','mouseMode','tailBytes','logicalHead']) v[k]=p[k]; v.scrollUp=prevScroll;
         }
         const back=v.index>target;
         while (v.index>target) reverseLive(v,log[v.index--]);
@@ -418,7 +418,7 @@
         p.logicalHead = d.lh; p.tailBytes = d.tb; p.spH = d.spH; p.spFl = d.spFl;
     }
     function composeViewport(p, LAYERS, enc, logicalCursorPos) {
-        p.paintScroll = p.scrollUp;
+        const heldScroll = p.scrollUp === p.paintScroll;
         // Keep the requested viewport separate so seeking to pure console restores reflow.
         const w = p.width(), h = (p.spFl & 1) ? p.grid.rows : p.hPlay, cells = w * h;
         const scr = (p.spFl & 1 && p.grid.flat) || Array.from({length: LAYERS}, () => new Uint32Array(cells));
@@ -428,7 +428,7 @@
             if (!p.grid.flat) { p.blitSpatial(scr, 0, 0, h, w); p.grid.flat = scr; }
             const cr = Math.min(Math.max(0, h - 1), p.cursor.row || 0);
             const cc = Math.min(Math.max(0, w - 1), p.cursor.col || 0);
-            p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, p.spH), mouseMode: p.mouseMode};
+            p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, p.spH), mouseMode: p.mouseMode};
             return p.f;
         }
         const {allWrapped, tailLine, tailWrapCount} = wrapped(p, w);
@@ -445,6 +445,8 @@
             visSp = Math.min(h - ySp, p.spH - spSrcTop);
         } else {
             const total = rWrapped + p.spH;
+            if (p.scrollUp > 0 && heldScroll && p._scrollTotal && p._scrollW === w && total !== p._scrollTotal) p.scrollUp = Math.max(0, total - Math.max(h, p._scrollTotal - p.scrollUp));
+            p._scrollTotal = p.scrollUp > 0 ? total : 0; p._scrollW = w;
             const effScroll = Math.min(p.scrollUp, Math.max(0, total - h));
             const vEnd = total - effScroll;
             const vStart = total <= h ? 0 : Math.max(0, vEnd - h);
@@ -489,7 +491,7 @@
             cr = Math.min(Math.max(0, h - 1), Math.max(0, (rWrapped - tailWrapCount) + lr - startIdx));
             cc = Math.min(Math.max(0, w - 1), lc);
         }
-        p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: p.mouseMode};
+        p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: p.mouseMode};
         return p.f;
     }
     root.thPinotStep = {step, direct, wrapped, syncGlyphs, repackFromGrid, pointerTimeline, remember, rewind, decodeReflow, applyReflow, replaySeek, composeViewport};

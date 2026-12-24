@@ -28,7 +28,29 @@ pub unsafe extern "C" fn th_search_frame(
 ) -> c_int {
     code((|| {
         let state = &mut unique(out)?.state;
-        let player = match unique(p)? {th_play::Pinot(n)=>{n.seek(h.at,false)?;return n.fill(state,None)},th_play::Stored(v)=>v};
+        let player = match unique(p)? {
+            th_play::Pinot(n) => {
+                n.player.scroll_up = 0;
+                n.seek(h.at, false)?;
+                let d = (_height > 0 && _w > 0).then_some((_height, _w));
+                if h.line > 0
+                    && (h.line as usize) <= n.player.logical_head as usize
+                    && !n.player.spatial.alt_screen()
+                {
+                    let (vh, vw) = n.geometry(d)?;
+                    let limit = n.index(vh, vw)?;
+                    if let Some(&off) = n.offsets.get((h.line as usize) - 1) {
+                        if limit > off {
+                            n.player.scroll_up = limit
+                                .saturating_sub(off.saturating_sub(usize::from(vh) / 2))
+                                .min(limit);
+                        }
+                    }
+                }
+                return n.fill(state, d);
+            }
+            th_play::Stored(v) => v,
+        };
         if let Some(run) = player.recording.window {
             if !run.contains(h.time) || !run.contains(h.at) {
                 return Err(crate::Error::NotFound);
