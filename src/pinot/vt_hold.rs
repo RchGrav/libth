@@ -61,7 +61,16 @@ impl PinotVt {
     /// barrier overwrites `spatial_curr`.
     pub(super) fn resolve_before_barrier(&mut self, rec: &mut PinotRecorder) {
         self.flush_ed3_prelude(rec);
-        if !self.sync_held() && self.clear_held {
+        if self.sync_held() {
+            self.modes.set(mode::SYNC_UPDATE, false);
+            self.clear_held = false;
+            self.clear_drawn = false;
+            self.clear_beats_held = 0;
+            self.end_repaint_with(rec, false);
+            self.flush_spatial_sync(rec);
+            self.redraw_reach = None;
+            rec.capture_subbeat(super::subbeat::UNTIMED);
+        } else if self.clear_held {
             self.release_clear_hold(rec);
             rec.capture_subbeat(super::subbeat::UNTIMED);
         }
@@ -74,7 +83,7 @@ impl PinotVt {
         let had_clear = self.clear_held;
         if had_sync {
             self.modes.set(mode::SYNC_UPDATE, false);
-            self.sync_beats_held = 0;
+            self.end_repaint_with(rec, false);
         }
         if had_clear {
             self.clear_held = false;
@@ -84,6 +93,7 @@ impl PinotVt {
         if had_sync || had_clear || self.pending_address {
             self.flush_spatial_sync(rec);
         }
+        self.redraw_reach = None;
     }
 
     /// Handle `CSI ? 2026 h/l` synchronized update transitions.
@@ -132,10 +142,8 @@ impl PinotVt {
                 }
             }
             self.modes.set(mode::SYNC_UPDATE, true);
-            self.sync_beats_held = 0;
         } else {
             self.modes.set(mode::SYNC_UPDATE, false);
-            self.sync_beats_held = 0;
             self.clear_held = false;
             self.clear_drawn = false;
             self.clear_beats_held = 0;
@@ -153,20 +161,11 @@ impl PinotVt {
             .then_some(beat.saturating_sub(u64::from(redraw)))
     }
 
-    /// Advance beat-level hold watchdogs; returns `true` when the caller may commit this beat.
+    /// Advance clear-hold state; returns `true` when the caller may commit this beat.
+    /// DEC Mode 2026 (`?2026h`) is strictly event-driven and never times out on beats.
     pub fn on_beat_boundary(&mut self, rec: &mut PinotRecorder) -> bool {
         if self.sync_held() {
-            self.sync_beats_held = self.sync_beats_held.saturating_add(1);
-            if self.sync_beats_held < 16 {
-                return false;
-            }
-            self.modes.set(mode::SYNC_UPDATE, false);
-            self.sync_beats_held = 0;
-            self.clear_held = false;
-            self.clear_drawn = false;
-            self.clear_beats_held = 0;
-            self.flush_spatial_sync(rec);
-            return true;
+            return false;
         }
         if self.clear_held {
             self.clear_beats_held = self.clear_beats_held.saturating_add(1);

@@ -65,7 +65,6 @@ pub struct PinotVt {
     pub clear_held: bool,
     pub clear_drawn: bool,
     pub(super) clear_beats_held: u8,
-    pub(super) sync_beats_held: u8,
     pub query_replies: Vec<Vec<u8>>,
 }
 
@@ -114,7 +113,6 @@ impl PinotVt {
             clear_held: false,
             clear_drawn: false,
             clear_beats_held: 0,
-            sync_beats_held: 0,
             query_replies: Vec::new(),
         }
     }

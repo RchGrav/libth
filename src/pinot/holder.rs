@@ -417,6 +417,11 @@ impl<H: HolderHooks> HolderCore<H> {
         )
     }
 
+    #[inline]
+    pub fn needs_beat_timer(&self) -> bool {
+        self.beat_dirty && !self.vt.sync_held()
+    }
+
     pub fn try_commit_beat(&mut self) -> Option<BeatRecord> {
         let elapsed_ns = self.start_time.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.try_commit_beat_at(elapsed_ns)

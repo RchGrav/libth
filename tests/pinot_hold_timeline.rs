@@ -17,55 +17,95 @@ fn replay(mut writer: RawBeatWriter) -> (PinotArchive, u64) {
 
 #[test]
 fn raw_holds_advance_time_without_publishing() {
-    for (bytes, deadline) in [(CLEAR, 2), (SYNC, 16)] {
-        let mut w = RawBeatWriter::new(4, 16);
-        w.write_vt_out(0, START);
+    // 2-beat clear-coalescing deadline stays intact.
+    let mut w = RawBeatWriter::new(4, 16);
+    w.write_vt_out(0, START);
+    w.write_beat();
+    w.write_vt_out(0, CLEAR);
+    for _ in 0..2 {
         w.write_beat();
-        w.write_vt_out(0, bytes);
-        for _ in 0..deadline {
-            w.write_beat();
-        }
-        let (archive, last) = replay(w);
-        assert_eq!(last, deadline);
-        let mut p = PinotPlayer::from_archive(archive);
-        for beat in 1..deadline {
-            assert!(p.beat_pictures(beat).unwrap().is_empty());
-        }
-        p.seek_beat(deadline - 1).unwrap();
-        assert_eq!(
-            p.glyphs.resolve(p.spatial_grid().get_cell(0, 0)[L_GLYPH]),
-            "Z"
-        );
-        p.seek_beat(deadline).unwrap();
-        let g = p.spatial_grid().get_cell(0, 0)[L_GLYPH];
-        if bytes == CLEAR {
-            assert_eq!(g, 0);
-        } else {
-            assert_eq!(p.glyphs.resolve(g), "A");
-        }
     }
+    let (archive, last) = replay(w);
+    assert_eq!(last, 2);
+    let mut p = PinotPlayer::from_archive(archive);
+    assert!(p.beat_pictures(1).unwrap().is_empty());
+    p.seek_beat(1).unwrap();
+    assert_eq!(p.glyphs.resolve(p.spatial_grid().get_cell(0, 0)[L_GLYPH]), "Z");
+    p.seek_beat(2).unwrap();
+    assert_eq!(p.spatial_grid().get_cell(0, 0)[L_GLYPH], 0);
+
+    // Unclosed DEC Mode 2026 stays held across 24 beats until EOF (beat 25).
+    let mut w = RawBeatWriter::new(4, 16);
+    w.write_vt_out(0, START);
+    w.write_beat();
+    w.write_vt_out(0, SYNC);
+    for _ in 0..24 {
+        w.write_beat();
+    }
+    let (archive, last) = replay(w);
+    assert_eq!(last, 25);
+    let mut p = PinotPlayer::from_archive(archive);
+    for beat in 1..25 {
+        assert!(p.beat_pictures(beat).unwrap().is_empty());
+    }
+    p.seek_beat(24).unwrap();
+    assert_eq!(p.glyphs.resolve(p.spatial_grid().get_cell(0, 0)[L_GLYPH]), "Z");
+    p.seek_beat(25).unwrap();
+    assert_eq!(p.glyphs.resolve(p.spatial_grid().get_cell(0, 0)[L_GLYPH]), "A");
+
+    // Open DEC Mode 2026 stays held across 20 beats and publishes immediately on ?2026l.
+    let mut w = RawBeatWriter::new(4, 16);
+    w.write_vt_out(0, START);
+    w.write_beat();
+    w.write_vt_out(0, SYNC);
+    for _ in 0..19 {
+        w.write_beat();
+    }
+    w.write_vt_out(0, b"\x1b[?2026l");
+    w.write_beat();
+    let (archive, last) = replay(w);
+    assert_eq!(last, 20);
+    let mut p = PinotPlayer::from_archive(archive);
+    for beat in 1..20 {
+        assert!(p.beat_pictures(beat).unwrap().is_empty());
+    }
+    p.seek_beat(19).unwrap();
+    assert_eq!(p.glyphs.resolve(p.spatial_grid().get_cell(0, 0)[L_GLYPH]), "Z");
+    p.seek_beat(20).unwrap();
+    assert_eq!(p.glyphs.resolve(p.spatial_grid().get_cell(0, 0)[L_GLYPH]), "A");
 }
 
 #[cfg(unix)]
 #[test]
 fn holder_rearms_until_deadline_without_more_pty_output() {
     use th::pinot::holder::HolderCore;
-    for (bytes, deadline) in [(CLEAR, 2), (SYNC, 16)] {
-        let mut core = HolderCore::new(4, 16, Codec::Stored, ());
-        core.on_pty_output(START);
-        core.try_commit_beat().unwrap();
-        core.on_pty_output(bytes);
-        for beat in 1..deadline {
-            assert!(core.try_commit_beat().is_none());
-            assert!(core.beat_dirty && core.vt.hold_active());
-            assert_eq!(core.beat_seq, beat + 1);
-        }
-        assert_eq!(
-            core.try_commit_beat().unwrap().beat_in_block,
-            u16::try_from(deadline).unwrap()
-        );
-        assert!(!core.beat_dirty && !core.vt.hold_active());
+    // CLEAR keeps its 2-beat timer deadline.
+    let mut core = HolderCore::new(4, 16, Codec::Stored, ());
+    core.on_pty_output(START);
+    core.try_commit_beat().unwrap();
+    core.on_pty_output(CLEAR);
+    assert!(core.needs_beat_timer());
+    assert!(core.try_commit_beat().is_none());
+    assert!(core.beat_dirty && core.vt.hold_active());
+    assert_eq!(core.beat_seq, 2);
+    assert_eq!(core.try_commit_beat().unwrap().beat_in_block, 2);
+    assert!(!core.beat_dirty && !core.vt.hold_active());
+
+    // Open ?2026h disarms the beat timer and waits for ?2026l instead of expiring.
+    let mut core = HolderCore::new(4, 16, Codec::Stored, ());
+    core.on_pty_output(START);
+    core.try_commit_beat().unwrap();
+    core.on_pty_output(SYNC);
+    assert!(!core.needs_beat_timer());
+    for _ in 0..24 {
+        assert!(core.try_commit_beat().is_none());
+        assert!(core.beat_dirty && core.vt.sync_held());
+        assert!(!core.needs_beat_timer());
     }
+    core.on_pty_output(b"\x1b[?2026l");
+    assert!(core.needs_beat_timer());
+    assert!(core.try_commit_beat().is_some());
+    assert!(!core.beat_dirty && !core.vt.hold_active());
 }
 
 #[test]
@@ -132,7 +172,7 @@ fn native_and_browser_replay_two_barriers_and_return_to_a() {
 
 #[cfg(unix)]
 #[test]
-fn holder_loop_arms_sync_watchdog_after_idle_with_quiet_client() {
+fn holder_loop_holds_open_sync_until_close_event_or_eof() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
@@ -141,7 +181,7 @@ fn holder_loop_arms_sync_watchdog_after_idle_with_quiet_client() {
     use th::pinot::holder::{run_holder, HolderConfig, HolderReady};
     use th::pinot::wire::{caps, encode_handshake, WireFrame};
 
-    let sock = std::env::temp_dir().join(format!("pinot_wd_{}.sock", std::process::id()));
+    let sock = std::env::temp_dir().join(format!("pinot_sync_ev_{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock);
     let (tx, rx) = mpsc::channel::<HolderReady>();
     let cfg = HolderConfig {
@@ -149,7 +189,7 @@ fn holder_loop_arms_sync_watchdog_after_idle_with_quiet_client() {
         cols: 32,
         codec: Codec::Stored,
         socket_path: Some(sock.clone()),
-        command: vec!["/bin/sh".into(), "-c".into(), r"sleep 0.25; printf '\033[?2026hWATCHDOG_OK'; sleep 1.6".into()],
+        command: vec!["/bin/sh".into(), "-c".into(), r"sleep 0.05; printf '\033[?2026hHELD_PART'; sleep 0.6; printf '\033[?2026l'; sleep 0.2".into()],
         ready_notify: Some(tx),
         ..HolderConfig::default()
     };
@@ -157,14 +197,15 @@ fn holder_loop_arms_sync_watchdog_after_idle_with_quiet_client() {
     let _ready = rx.recv_timeout(Duration::from_secs(3)).expect("holder ready");
 
     let mut st = UnixStream::connect(&sock).expect("connect");
-    st.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    st.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
     st.write_all(&encode_handshake(caps::ROLE_CONTROL)).unwrap();
 
     let t0 = Instant::now();
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
-    let mut got_watchdog_frame_before_exit = false;
-    while t0.elapsed() < Duration::from_millis(1600) {
+    let mut early_frame = false;
+    let mut got_close_frame = false;
+    while t0.elapsed() < Duration::from_millis(1500) {
         match st.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
@@ -173,8 +214,12 @@ fn holder_loop_arms_sync_watchdog_after_idle_with_quiet_client() {
                     raw.drain(..used);
                     if let WireFrame::Frame(fb) = frame {
                         if let Ok((rec, _)) = BeatRecord::decode(&fb, 0) {
-                            if !rec.ops.is_empty() && t0.elapsed() >= Duration::from_millis(850) {
-                                got_watchdog_frame_before_exit = true;
+                            if !rec.ops.is_empty() {
+                                if t0.elapsed() < Duration::from_millis(550) {
+                                    early_frame = true;
+                                } else {
+                                    got_close_frame = true;
+                                }
                             }
                         }
                     }
@@ -183,10 +228,11 @@ fn holder_loop_arms_sync_watchdog_after_idle_with_quiet_client() {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => break,
         }
-        if got_watchdog_frame_before_exit { break; }
+        if got_close_frame { break; }
     }
     drop(st);
     let _ = h.join();
     let _ = std::fs::remove_file(&sock);
-    assert!(got_watchdog_frame_before_exit, "unclosed ?2026h with quiet client must fire 16-beat watchdog before child exit");
+    assert!(!early_frame, "open ?2026h must stay held across > 20 beats without premature emission");
+    assert!(got_close_frame, "closing ?2026l must flush the complete held frame");
 }

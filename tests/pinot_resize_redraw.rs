@@ -188,3 +188,89 @@ fn first_repaint_of_an_empty_transcript_graduates_new_text() {
     assert_eq!(rec.logical.lines.last().unwrap().text,"first-reply");
     assert_eq!(rec.spatial_curr.h_spatial,3);
 }
+
+#[test]
+fn responsive_banner_narrow_resize_across_40_beats_does_not_duplicate_scrollback() {
+    let mut vt = PinotVt::new(68, 252);
+    let mut rec = PinotRecorder::new(68, 252, Codec::Stored);
+    let wide_banner = [
+        "      ▄▄▀▀▄▄        Antigravity CLI 1.6.3 (wide desktop banner line 1)",
+        "    ▄▀      ▀▄      Workspace: /home/rich/backmux",
+        "   █  ▄▄▄▄▄▄  █     Model: Orchestrator · Gemini Carbon · high",
+        "   █  ▀▀▀▀▀▀  █     Session: scarlet_saber",
+        "    ▀▄      ▄▀      Mode: Interactive PTY",
+        "      ▀▀▄▄▀▀        Ready.",
+    ];
+    let narrow_banner = [
+        " ▄▀▀▄ ",
+        " █  █ ",
+        " ▀▄▄▀ ",
+        " AGY 1.6.3",
+        " narrow",
+        " header",
+        " line 7",
+        " line 8",
+        " line 9",
+        " Ready.",
+    ];
+    let mut body = Vec::new();
+    for i in 0..200 {
+        body.push(format!(
+            "  Message {i:03}: event-driven DEC mode 2026 holds synchronized updates across resize dumps without duplicating scrollback history."
+        ));
+    }
+    for l in wide_banner { vt.feed(&mut rec, format!("{l}\r\n").as_bytes()); }
+    for l in &body { vt.feed(&mut rec, format!("{l}\r\n").as_bytes()); }
+    vt.feed(&mut rec, WIDGET);
+    rec.commit_beat(0).unwrap();
+    let initial_count = rec.logical.lines.iter().filter(|l| !l.truncated).count();
+
+    // Narrow 252 -> 43 with completely reformatted 10-line header, streamed across 40 beats inside ?2026h..l.
+    vt.on_resize(&mut rec, 28, 43);
+    vt.feed(&mut rec, b"\x1b[2J\x1b[3J\x1b[H\x1b[?2026hstatus\x1b[?2026l");
+    let mut narrow_stream = Vec::from(BEGIN);
+    for l in narrow_banner { narrow_stream.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+    for l in &body { narrow_stream.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+    narrow_stream.extend_from_slice(WIDGET);
+    let chunk_size = narrow_stream.len().div_ceil(40);
+    for (idx, chunk) in narrow_stream.chunks(chunk_size).enumerate() {
+        vt.feed(&mut rec, chunk);
+        assert!(!vt.on_beat_boundary(&mut rec), "chunk {idx} inside open ?2026h must not leak beat");
+        assert!(vt.sync_held());
+    }
+    vt.feed(&mut rec, END);
+    assert!(!vt.sync_held());
+    assert!(vt.on_beat_boundary(&mut rec));
+    rec.commit_beat(41).unwrap();
+    let narrow_count = rec.logical.lines.iter().filter(|l| !l.truncated).count();
+    assert!(narrow_count <= initial_count + 8, "narrow resize duplicated scrollback: {initial_count} -> {narrow_count}");
+
+    // Widen 43 -> 252 back to the wide banner.
+    vt.on_resize(&mut rec, 68, 252);
+    let mut wide_stream = Vec::from(CLEAR);
+    wide_stream.extend_from_slice(BEGIN);
+    for l in wide_banner { wide_stream.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+    for l in &body { wide_stream.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+    wide_stream.extend_from_slice(WIDGET);
+    wide_stream.extend_from_slice(END);
+    vt.feed(&mut rec, &wide_stream);
+    rec.commit_beat(42).unwrap();
+    let final_count = rec.logical.lines.iter().filter(|l| !l.truncated).count();
+    assert_eq!(final_count, initial_count, "252 -> 43 -> 252 changed line count: {initial_count} -> {final_count}");
+
+    let encoded = rec.finish().encode().unwrap();
+    assert!(encoded.len() < 30_000, "archive bloated across banner resize: {} bytes", encoded.len());
+    let mut p = PinotPlayer::from_archive(PinotArchive::decode(&encoded).unwrap());
+    let has_line = |pl: &PinotPlayer, needle: &str| {
+        (0..pl.logical_head as usize).any(|id| {
+            pl.line_overlay
+                .get(&id)
+                .or_else(|| pl.archive.logical.lines.get(id))
+                .is_some_and(|l| !l.truncated && l.text.contains(needle))
+        })
+    };
+    p.seek_beat(42).unwrap();
+    assert!(has_line(&p, "Message 199"));
+    p.seek_beat(0).unwrap();
+    assert!(has_line(&p, "Message 000"));
+}

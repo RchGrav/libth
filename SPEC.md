@@ -509,3 +509,19 @@ version (including pre-reset v5 / `PNCH005` files). Added
 human-readable UTF-8 transcripts through `PinotVt` and `PinotRecorder`
 (resolving `\r` spinner overwrites, backspaces, `CSI K`/`2J`, `ED 3` resize
 redumps, bare-LF non-PTY ANSI logs, and `?1049h` alternate-screen frames).
+
+### 2026-12-24 — Event-driven DEC Mode 2026 and header-skipping `ED 3` anchor
+
+Synchronized output (`CSI ? 2026 h ... l`) is strictly event-driven with no
+beat-timer cutoff: `PinotVt::on_beat_boundary` never forces an open `?2026h`
+frame closed. Open `?2026h` groups release only on `?2026l`, `ESC c` (`RIS`),
+resize / `?1049` barriers (via `resolve_before_barrier`), or EOF (`vt.finish`).
+`HolderCore::needs_beat_timer()` returns `beat_dirty && !vt.sync_held()`, so
+holder and relay loops disarm beat wakeups while a synchronized update is open
+instead of polling at 60 Hz.
+
+`find_scrollback_anchor` adds a bounded fallback (first 24 non-empty body
+lines) when a width-responsive top banner changes layout across a resize (e.g.,
+narrowing from 252 to 43 columns), splicing only the changed header in place
+and keeping the existing conversation body anchored with `0xF1` skips rather
+than duplicating scrollback lines. No archive format, version, or C ABI change.

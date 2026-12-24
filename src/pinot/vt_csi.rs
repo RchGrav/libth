@@ -47,6 +47,9 @@ impl Perform for Performer<'_> {
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
         match (intermediates, byte) {
             ([], b'c') => {
+                if self.vt.sync_held() {
+                    self.vt.on_sync_mode(self.rec, false);
+                }
                 self.vt.begin_clear_hold(self.rec);
                 self.enter_spatial_preserving_logical();
                 let (rows, cols) = (self.rows(), self.cols());

@@ -113,7 +113,7 @@ impl Capture {
         }
         self.due = self
             .core
-            .beat_dirty
+            .needs_beat_timer()
             .then(|| Instant::now() + Duration::from_nanos(BEAT_NS));
         Ok(())
     }
@@ -146,8 +146,12 @@ pub unsafe extern "C" fn th_capture_output(
         c.core.vt.on_resize(&mut c.core.rec, rows, cols);
     }
     c.core.beat_dirty = true;
-    c.due
-        .get_or_insert_with(|| Instant::now() + Duration::from_nanos(BEAT_NS));
+    if c.core.needs_beat_timer() {
+        c.due
+            .get_or_insert_with(|| Instant::now() + Duration::from_nanos(BEAT_NS));
+    } else {
+        c.due = None;
+    }
 }
 
 #[no_mangle]

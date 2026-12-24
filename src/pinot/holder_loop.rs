@@ -208,7 +208,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 for rf in replies { s.queue_frame(&rf); }
                 s.flush_tx();
                 flush_hook_input(&mut core, &child);
-                if core.beat_dirty && beat_deadline.is_none() {
+                if core.needs_beat_timer() && beat_deadline.is_none() {
                     beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
                 }
             }
@@ -274,7 +274,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                     }
                     for rf in replies { c.queue_frame(&rf); }
                     flush_hook_input(&mut core, &child);
-                    if core.beat_dirty && beat_deadline.is_none() {
+                    if core.needs_beat_timer() && beat_deadline.is_none() {
                         beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
                     }
                 }
@@ -309,7 +309,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 }
                 for rf in replies { w.clients[idx].queue_wire(&rf); }
                 w.clients[idx].flush_tx();
-                if core.beat_dirty && beat_deadline.is_none() {
+                if core.needs_beat_timer() && beat_deadline.is_none() {
                     beat_deadline = Some(Instant::now() + Duration::from_nanos(BEAT_NS));
                 }
             }
@@ -320,7 +320,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
             exit_code = reap_child(&child, Duration::from_millis(250));
             break;
         }
-        if core.beat_dirty && beat_deadline.is_none() {
+        if core.needs_beat_timer() && beat_deadline.is_none() {
             let now = super::Tick::from_elapsed_ns(origin.elapsed().as_nanos() as u64);
             core.beat_seq = core.beat_seq.max(now.beat());
             beat_deadline = Some(origin + Duration::from_nanos((core.beat_seq + 1) * BEAT_NS));
@@ -338,7 +338,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                 }
             }
             flush_hook_input(&mut core, &child);
-            beat_deadline = if core.beat_dirty { beat_deadline.map(|dl| dl + Duration::from_nanos(BEAT_NS)) } else { None };
+            beat_deadline = if core.needs_beat_timer() { beat_deadline.map(|dl| dl + Duration::from_nanos(BEAT_NS)) } else { None };
         }
     }
 

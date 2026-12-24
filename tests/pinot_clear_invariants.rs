@@ -133,7 +133,7 @@ fn interior_redraw_does_not_append_logical_history() {
 }
 
 #[test]
-fn oversized_resize_is_ignored_and_unclosed_sync_releases_after_watchdog() {
+fn oversized_resize_is_ignored_and_unclosed_sync_releases_on_event() {
     let mut rec = PinotRecorder::new(10, 20, Codec::Stored);
     let mut vt = PinotVt::new(10, 20);
     vt.on_resize(&mut rec, 4096, 4096);
@@ -142,13 +142,16 @@ fn oversized_resize_is_ignored_and_unclosed_sync_releases_after_watchdog() {
     assert_eq!((vt.active_screen().rows, vt.active_screen().cols), (10, 20));
 
     vt.feed(&mut rec, b"\x1b[?1049h\x1b[?2026h\x1b[1;1HHELD TEXT");
-    for _ in 0..15 {
-        assert!(!vt.on_beat_boundary(&mut rec));
+    for _ in 0..32 {
+        assert!(!vt.on_beat_boundary(&mut rec), "open ?2026h must never time out on beats");
     }
-    assert!(vt.on_beat_boundary(&mut rec), "unclosed ?2026h must release on beat 16 watchdog");
-    rec.commit_beat(16);
+    assert!(vt.sync_held(), "DEC mode 2026 stays open until closing event");
+    vt.feed(&mut rec, b"\x1b[?2026l");
+    assert!(!vt.sync_held());
+    assert!(vt.on_beat_boundary(&mut rec));
+    rec.commit_beat(32);
     let mut p = PinotPlayer::from_archive(rec.finish());
-    p.seek_beat(16).unwrap();
+    p.seek_beat(32).unwrap();
     assert!(dump_view(&mut p).contains("HELD TEXT"));
 }
 
@@ -413,13 +416,14 @@ fn clear_hold_is_subordinate_to_outer_sync_2026_hold() {
     assert!(!vt.hold_active(), "?2026l must release subsumed bare clear");
     rec.commit_beat(7);
 
-    // Unclosed ?2026h + bare clear respects 16-beat watchdog.
+    // Unclosed ?2026h + bare clear stays held across beat ticks and releases on barrier.
     vt.feed(&mut rec, b"\x1b[?2026h\x1b[2J");
-    for _ in 0..15 {
-        assert!(!vt.on_beat_boundary(&mut rec));
+    for _ in 0..32 {
+        assert!(!vt.on_beat_boundary(&mut rec), "open ?2026h must not time out on beats");
     }
-    assert!(vt.on_beat_boundary(&mut rec), "16-beat watchdog must release unclosed ?2026h");
-    assert!(!vt.hold_active());
+    assert!(vt.sync_held());
+    vt.on_resize(&mut rec, 6, 25);
+    assert!(!vt.hold_active(), "resize barrier must resolve open ?2026h cleanly");
     rec.commit_beat(23);
 
     // Unclosed ?2026h resolves cleanly at EOF via vt.finish().
@@ -436,7 +440,7 @@ fn clear_hold_is_subordinate_to_outer_sync_2026_hold() {
     p.seek_beat(7).unwrap();
     assert!(dump_view(&mut p).contains("SUBSUMED_OK"));
     p.seek_beat(23).unwrap();
-    assert!(!dump_view(&mut p).contains("SUBSUMED_OK"), "watchdog releases genuine blank");
+    assert!(!dump_view(&mut p).contains("SUBSUMED_OK"), "barrier releases genuine blank");
     p.seek_beat(24).unwrap();
     assert!(dump_view(&mut p).contains("EOF_SYNC"), "vt.finish must flush unclosed ?2026h");
 }

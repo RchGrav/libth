@@ -123,6 +123,64 @@ pub(super) fn find_scrollback_anchor(
             return Some(cand.saturating_sub(nf));
         }
     }
+    // Fallback for width-responsive multi-line top banners (e.g. ASCII-art
+    // headers that reformat or change height on narrow resizes): require at
+    // least 2 non-empty lines in both the old and new header so a single
+    // stray status line prepended to a divider never triggers a false splice.
+    let body_starts: Vec<usize> = new_lines
+        .iter()
+        .enumerate()
+        .skip(nf + 2)
+        .filter(|(_, l)| !l.truncated && !l.text.trim().is_empty() && !is_divider_line(&l.text))
+        .take(24)
+        .map(|(i, _)| i)
+        .collect();
+    for nf_body in body_starts {
+        let (body_probe, body_ne) = extract_probe(new_lines, nf_body, PROBE_CAP);
+        if body_probe.len() < 48 || body_ne < 2 {
+            continue;
+        }
+        let first_body_b = body_probe[0];
+        let body_limit = of_first.saturating_add(33).min(old_lines.len());
+        let mut old_header_ne = 0usize;
+        for cand_body in of_first..body_limit {
+            if !old_lines[cand_body].truncated && !old_lines[cand_body].text.trim().is_empty() {
+                if old_header_ne >= 2
+                    && first_token_byte(&old_lines[cand_body].text) == Some(first_body_b)
+                {
+                    let (old_p, _) = extract_probe(old_lines, cand_body, body_probe.len());
+                    if old_p == body_probe {
+                        // Walk back across any identical body lines preceding the probe.
+                        let (mut ob, mut nb) = (cand_body, nf_body);
+                        let mut true_old_ne = old_header_ne;
+                        while ob > of_first
+                            && nb > nf
+                            && !old_lines[ob - 1].truncated
+                            && !new_lines[nb - 1].truncated
+                            && norm_line(&old_lines[ob - 1].text)
+                                == norm_line(&new_lines[nb - 1].text)
+                        {
+                            ob -= 1;
+                            nb -= 1;
+                            if !old_lines[ob].text.trim().is_empty() {
+                                true_old_ne = true_old_ne.saturating_sub(1);
+                            }
+                        }
+                        if true_old_ne < 2 {
+                            return None;
+                        }
+                        let (old_rem, _) = extract_probe(old_lines, ob, 4096);
+                        let (new_tot, _) = extract_probe(new_lines, nb, 4096);
+                        if new_tot.len() >= 512 || new_tot.len().saturating_mul(2) >= old_rem.len()
+                        {
+                            return Some(ob.saturating_sub(nb));
+                        }
+                    }
+                }
+                old_header_ne += 1;
+            }
+        }
+    }
     None
 }
 
