@@ -218,6 +218,13 @@ impl PinotVt {
         }
         self.resolve_console_clear(rec);
         self.end_repaint(rec);
+        if self.band_rows.is_some() && !self.pinned_bottom {
+            let floor = self.chatline_floor(&rec.logical, &rec.glyphs);
+            if floor > self.band_rows.unwrap_or(0) {
+                self.band_rows = Some(floor);
+                self.prefix_dirty = true;
+            }
+        }
         if let Some((top, h_sp)) = self.band() {
             if h_sp!=1 || self.pinned_bottom {rec.overwrite_row=false;}
             self.publish_prefix(rec, top);

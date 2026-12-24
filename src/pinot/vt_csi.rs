@@ -206,8 +206,14 @@ impl Perform for Performer<'_> {
                 self.vt.pending_address |= self.vt.active == 0 && !self.vt.pinned_bottom
                     && self.vt.row_lines.iter().any(Option::is_some);
                 if r != old_r {
-                    if r <= self.vt.max_touched_row { self.address_above_tail(); }
-                    else { self.enter_inline_spatial((r + 1).max(self.vt.band_rows.unwrap_or(0))); }
+                    if r <= self.vt.max_touched_row {
+                        if r != 0 || self.vt.sync_held() || self.vt.band_rows.is_none() {
+                            self.address_above_tail();
+                        }
+                    } else {
+                        let floor = self.vt.chatline_floor(&self.rec.logical, &self.rec.glyphs);
+                        self.enter_inline_spatial((r + 1).max(floor));
+                    }
                 }
             }
             (false, [], 'I') => self.tab(param_at(params, 0, 1), 1, false),
@@ -247,11 +253,19 @@ impl Perform for Performer<'_> {
                 if (r != old_r || (c != old_c && c != 0))
                     && (r != 0
                         || c != 0
-                        || self.vt.band_rows.is_some()
+                        || self.vt.sync_held()
+                        || (self.vt.band_rows.is_some()
+                            && !matches!(
+                                self.vt.repaint,
+                                super::vt_repaint::Repaint::ClearedIdle(_)
+                            ))
                         || matches!(self.vt.repaint, super::vt_repaint::Repaint::Ed3Prelude { .. }))
                 {
                     if r <= self.vt.max_touched_row {self.address_above_tail();}
-                    else {self.enter_inline_spatial((r + 1).max(self.vt.band_rows.unwrap_or(0)));}
+                    else {
+                        let floor = self.vt.chatline_floor(&self.rec.logical, &self.rec.glyphs);
+                        self.enter_inline_spatial((r + 1).max(floor));
+                    }
                 }
             }
             (false, [], 'K') => {

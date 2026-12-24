@@ -274,3 +274,187 @@ fn responsive_banner_narrow_resize_across_40_beats_does_not_duplicate_scrollback
     p.seek_beat(0).unwrap();
     assert!(has_line(&p, "Message 000"));
 }
+
+#[test]
+fn full_viewport_cuu_repaint_from_idle_never_locks_full_screen_spatial() {
+    let mut vt = PinotVt::new(25, 80);
+    let mut rec = PinotRecorder::new(25, 80, Codec::Stored);
+    let rule = "─".repeat(80);
+    for i in 0..50 {
+        vt.feed(&mut rec, format!("transcript line {i:02}\r\n").as_bytes());
+    }
+    // 5-row framed chatbox: spinner/status, top rule, prompt, bottom rule, footer.
+    let box_frame = format!(
+        "⠋ Thinking...\r\n{rule}\r\n> \r\n{rule}\r\nesc to cancel\x1b[2A\r\x1b[2C"
+    );
+    vt.feed(&mut rec, box_frame.as_bytes());
+    rec.commit_beat(0).unwrap();
+    assert_eq!(rec.spatial_curr.h_spatial, 5);
+    assert_eq!(rec.logical.scoped_count(), 50);
+
+    // Spinner write puts repaint machine back in Idle (via Repaint::printed()).
+    vt.feed(&mut rec, b"\x1b[?2026h\r\x1b[2A\xe2\xa3\xaf Working...\n\n\x1b[2C\x1b[?2026l");
+    rec.commit_beat(1).unwrap();
+    assert_eq!(rec.spatial_curr.h_spatial, 5);
+
+    // Full-viewport synchronized update jumping to row 0 (CUP/CUU) repainting transcript + 1 new line + chatbox.
+    let mut full = Vec::from(BEGIN);
+    full.extend_from_slice(b"\r\x1b[22A");
+    for i in 31..51 {
+        full.extend_from_slice(format!("transcript line {i:02}\x1b[K\r\n").as_bytes());
+    }
+    full.extend_from_slice(format!("⠙ Working...\x1b[K\r\n{rule}\r\n> \x1b[K\r\n{rule}\r\nesc to cancel\x1b[K\x1b[2A\r\x1b[2C").as_bytes());
+    full.extend_from_slice(END);
+    vt.feed(&mut rec, &full);
+    rec.commit_beat(2).unwrap();
+    assert!(
+        rec.spatial_curr.h_spatial <= 7 && rec.spatial_curr.h_spatial >= 5,
+        "full-viewport CUU poisoned h_spatial to {}",
+        rec.spatial_curr.h_spatial
+    );
+    assert_eq!(rec.logical.scoped_count(), 51, "expected 1 new transcript line appended once");
+    assert_eq!(rec.logical.lines.last().unwrap().text, "transcript line 50");
+
+    // Subsequent normal spinner tick keeps chatline height tight.
+    vt.feed(&mut rec, b"\x1b[?2026h\r\x1b[2A\xe2\xa3\xbe Done\n\n\x1b[2C\x1b[?2026l");
+    rec.commit_beat(3).unwrap();
+    assert_eq!(rec.spatial_curr.h_spatial, 5);
+}
+
+#[test]
+fn wrapped_bottom_chatline_grows_dynamically_and_never_emits_to_scrollback() {
+    let mut vt = PinotVt::new(20, 40);
+    let mut rec = PinotRecorder::new(20, 40, Codec::Stored);
+    let rule = "─".repeat(40);
+    for i in 0..30 {
+        vt.feed(&mut rec, format!("history {i:02}\r\n").as_bytes());
+    }
+    vt.feed(
+        &mut rec,
+        format!("⠋ Ready\r\n{rule}\r\n> \r\n{rule}\r\nesc to cancel\x1b[2A\r\x1b[2C").as_bytes(),
+    );
+    rec.commit_beat(0).unwrap();
+    let base_count = rec.logical.scoped_count();
+    assert_eq!(base_count, 30);
+    assert_eq!(rec.spatial_curr.h_spatial, 5);
+
+    // Grow wrapped prompt from 1 -> 2 -> 3 -> 4 lines (chatbox 5 -> 6 -> 7 -> 8 rows).
+    let mut beat = 1u64;
+    for extra in 1..=3usize {
+        let up = if extra == 1 { 2 } else { extra };
+        let mut frame = Vec::from(BEGIN);
+        frame.extend_from_slice(format!("\r\x1b[{up}A\x1b[J{rule}\r\n> first wrapped line").as_bytes());
+        for w in 1..=extra {
+            frame.extend_from_slice(format!("\r\n  wrapped continuation {w}").as_bytes());
+        }
+        frame.extend_from_slice(format!("\r\n{rule}\r\nesc to cancel\x1b[2A\r\x1b[4C").as_bytes());
+        frame.extend_from_slice(END);
+        vt.feed(&mut rec, &frame);
+        rec.commit_beat(beat).unwrap();
+        beat += 1;
+        assert_eq!(
+            rec.logical.scoped_count(),
+            base_count,
+            "wrapped prompt leaked into scrollback at extra={extra}"
+        );
+        assert_eq!(rec.spatial_curr.h_spatial, (4 + extra as u16).max(5));
+    }
+
+    // In-place clear at row 13 keeps rows 13..=19 spatial (h_spatial = 7) so row 13..14 never leak.
+    let clear_box = format!(
+        "\x1b[?2026h\r\x1b[4A\x1b[J{rule}\r\n> \r\n{rule}\r\nesc to cancel\x1b[2A\r\x1b[2C\x1b[?2026l"
+    );
+    vt.feed(&mut rec, clear_box.as_bytes());
+    rec.commit_beat(beat).unwrap();
+    beat += 1;
+    assert_eq!(rec.logical.scoped_count(), base_count);
+    assert_eq!(rec.spatial_curr.h_spatial, 7);
+
+    // Submitting 2 transcript lines pushes the 5-row chatbox back to rows 15..=19;
+    // the next widget tick graduates the 2 transcript lines and shrinks h_spatial to 5.
+    let submit = format!(
+        "\x1b[?2026h\r\x1b[1A\x1b[J> submitted\r\nreply\r\n⠋ Working...\r\n{rule}\r\n> \r\n{rule}\r\nesc to cancel\x1b[2A\r\x1b[2C\x1b[?2026l"
+    );
+    vt.feed(&mut rec, submit.as_bytes());
+    rec.commit_beat(beat).unwrap();
+    beat += 1;
+    vt.feed(
+        &mut rec,
+        b"\x1b[?2026h\r\x1b[2A\xe2\xa0\x99 Working...\n\n\x1b[2C\x1b[?2026l",
+    );
+    rec.commit_beat(beat).unwrap();
+    assert_eq!(rec.logical.scoped_count(), base_count + 2);
+    assert_eq!(rec.spatial_curr.h_spatial, 5);
+}
+
+#[test]
+fn pre_shell_prefix_above_responsive_banner_anchors_without_duplicating_scrollback() {
+    let mut vt = PinotVt::new(68, 252);
+    let mut rec = PinotRecorder::new(68, 252, Codec::Stored);
+    for i in 0..60 {
+        vt.feed(&mut rec, format!("shell-prefix-{i:02}: launching session picker\r\n").as_bytes());
+    }
+    let wide_banner = [
+        "      ▄▄▀▀▄▄        Antigravity CLI 1.6.3 (wide desktop banner line 1)",
+        "    ▄▀      ▀▄      Workspace: /home/rich/backmux",
+        "   █  ▄▄▄▄▄▄  █     Model: Orchestrator · Gemini Carbon · high",
+        "   █  ▀▀▀▀▀▀  █     Session: scarlet_saber",
+        "    ▀▄      ▄▀      Mode: Interactive PTY",
+        "      ▀▀▄▄▀▀        Ready.",
+    ];
+    let narrow_banner = [
+        " ▄▀▀▄ ",
+        " █  █ ",
+        " ▀▄▄▀ ",
+        " AGY 1.6.3",
+        " narrow",
+        " header",
+        " line 7",
+        " line 8",
+        " line 9",
+        " Ready.",
+    ];
+    let mut body = Vec::new();
+    for i in 0..200 {
+        body.push(format!(
+            "  Message {i:03}: pre-shell prefix above responsive banner anchors without duplicating scrollback."
+        ));
+    }
+    for l in wide_banner { vt.feed(&mut rec, format!("{l}\r\n").as_bytes()); }
+    for l in &body { vt.feed(&mut rec, format!("{l}\r\n").as_bytes()); }
+    vt.feed(&mut rec, WIDGET);
+    rec.commit_beat(0).unwrap();
+    let initial_count = rec.logical.lines.iter().filter(|l| !l.truncated).count();
+
+    vt.on_resize(&mut rec, 28, 43);
+    let mut narrow_stream = Vec::from(CLEAR);
+    narrow_stream.extend_from_slice(BEGIN);
+    for l in narrow_banner { narrow_stream.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+    for l in &body { narrow_stream.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+    narrow_stream.extend_from_slice(WIDGET);
+    narrow_stream.extend_from_slice(END);
+    vt.feed(&mut rec, &narrow_stream);
+    rec.commit_beat(1).unwrap();
+    let narrow_count = rec.logical.lines.iter().filter(|l| !l.truncated).count();
+    assert!(
+        narrow_count <= initial_count + 8,
+        "narrow resize with 60-line shell prefix duplicated scrollback: {initial_count} -> {narrow_count}"
+    );
+    assert!(rec.logical.lines.iter().any(|l| !l.truncated && l.text.contains("shell-prefix-00")));
+    assert!(rec.logical.lines.iter().any(|l| !l.truncated && l.text.contains("shell-prefix-59")));
+
+    vt.on_resize(&mut rec, 68, 252);
+    let mut wide_stream = Vec::from(CLEAR);
+    wide_stream.extend_from_slice(BEGIN);
+    for l in wide_banner { wide_stream.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+    for l in &body { wide_stream.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+    wide_stream.extend_from_slice(WIDGET);
+    wide_stream.extend_from_slice(END);
+    vt.feed(&mut rec, &wide_stream);
+    rec.commit_beat(2).unwrap();
+    let final_count = rec.logical.lines.iter().filter(|l| !l.truncated).count();
+    assert!(
+        final_count <= initial_count + 8,
+        "wide resize with 60-line shell prefix duplicated scrollback: {initial_count} -> {final_count}"
+    );
+}

@@ -141,7 +141,8 @@ pub(super) fn find_scrollback_anchor(
             continue;
         }
         let first_body_b = body_probe[0];
-        let body_limit = of_first.saturating_add(33).min(old_lines.len());
+        let body_limit = old_lines.len();
+        let new_nf_norm = norm_line(&new_lines[nf].text);
         let mut old_header_ne = 0usize;
         for cand_body in of_first..body_limit {
             if !old_lines[cand_body].truncated && !old_lines[cand_body].text.trim().is_empty() {
@@ -173,7 +174,21 @@ pub(super) fn find_scrollback_anchor(
                         let (new_tot, _) = extract_probe(new_lines, nb, 4096);
                         if new_tot.len() >= 512 || new_tot.len().saturating_mul(2) >= old_rem.len()
                         {
-                            return Some(ob.saturating_sub(nb));
+                            if !new_nf_norm.is_empty() {
+                                let lo = ob.saturating_sub(24).max(of_first);
+                                if let Some(h) = (lo..ob).rev().find(|&idx| {
+                                    if old_lines[idx].truncated {
+                                        return false;
+                                    }
+                                    let on = norm_line(&old_lines[idx].text);
+                                    !on.is_empty()
+                                        && (on.starts_with(&new_nf_norm)
+                                            || new_nf_norm.starts_with(&on))
+                                }) {
+                                    return Some(h.saturating_sub(nf));
+                                }
+                            }
+                            return Some(ob.saturating_sub(nb).max(of_first));
                         }
                     }
                 }

@@ -119,7 +119,7 @@ impl Repaint {
         }
     }
 
-    pub(super) fn follow(&mut self) {
+    pub(super) fn on_sync_top(&mut self, cur_band: Option<u16>, has_logical: bool) {
         match *self {
             Self::Follow(depth) => {
                 *self = Self::Drawing {
@@ -142,6 +142,15 @@ impl Repaint {
                     from_idle,
                     saw_ed3: true,
                     hint,
+                };
+            }
+            Self::Idle if has_logical && cur_band.is_some() => {
+                *self = Self::Drawing {
+                    depth: cur_band.unwrap_or(0),
+                    had_band: true,
+                    from_idle: false,
+                    saw_ed3: false,
+                    hint: 0,
                 };
             }
             _ => {}
@@ -198,11 +207,14 @@ impl PinotVt {
         }
         let reach = self.redraw_reach.take();
         let pure_nl_only = !had_band && reach.is_none() && self.cursor_col == 0;
-        let actual_depth = if pure_nl_only {
+        let mut actual_depth = if pure_nl_only {
             0
         } else {
             reach.unwrap_or(depth)
         };
+        if actual_depth > 0 || had_band {
+            actual_depth = actual_depth.max(self.chatline_floor(&rec.logical, &rec.glyphs));
+        }
         let stop = if actual_depth > 0 {
             self.band_rows = Some(actual_depth);
             let Some((s, _)) = self.band() else {
