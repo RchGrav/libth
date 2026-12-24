@@ -40,15 +40,23 @@
  & [data-scrub]::-webkit-slider-thumb{appearance:none;background:var(--mint);width:12px;height:12px;border-radius:50%}
  & [data-scrub]::-moz-range-thumb{border:none;background:var(--mint);width:12px;height:12px;border-radius:50%}
  & [data-options]{position:absolute;bottom:calc(100% + 10px);right:0;display:grid;gap:12px;padding:16px;
-    width:min(326px,100%);max-height:min(66vh,460px,var(--room,66vh));overflow:auto;scrollbar-width:thin}
+    width:min(326px,calc(100cqw - 16px));max-height:min(66vh,460px,var(--room,66vh));overflow:auto;scrollbar-width:thin}
  & [data-options] select,& [data-options] button{background:#ffffff0d;height:29px}
  & [data-options] label,& [data-options] header,& [data-crt-group]{display:flex;align-items:center;gap:7px;justify-content:space-between}
  & [data-options] label{white-space:nowrap}
- & [data-th-jog] input{display:block;height:24px}
- & [data-th-jog]>div{display:flex;justify-content:space-between;padding:0 8px;color:#bdc4c8;font:10px ui-monospace,monospace}
- & [data-th-jog] span{width:0;display:flex;justify-content:center}
- & [data-th-jog] span:first-child{justify-content:start;margin-left:-6px}
- & [data-th-jog] span:last-child{justify-content:end;margin-right:-6px}
+ & [data-options] input[type=range]{appearance:none;background:linear-gradient(#ffffff2e,#ffffff2e) center/100% 4px no-repeat;height:22px}
+ & [data-options] input[type=range]::-webkit-slider-thumb{appearance:none;width:16px;height:16px;border-radius:50%;background:var(--mint);border:0}
+ & [data-options] input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:var(--mint);border:0}
+ & [data-th-jog]{display:grid;gap:6px}
+ & [data-th-jog] input{display:block;height:22px}
+ & [data-idle-label]{margin-top:6px}
+ & [data-th-jog]>div{position:relative;height:14px;margin:-2px 8px 0;color:#bdc4c8;font:10px/14px ui-monospace,monospace}
+ & [data-th-jog] span{position:absolute;top:0;transform:translateX(-50%);white-space:nowrap}
+ & [data-th-jog] span:nth-child(1){left:0%;transform:none}
+ & [data-th-jog] span:nth-child(2){left:28%}
+ & [data-th-jog] span:nth-child(3){left:50%}
+ & [data-th-jog] span:nth-child(4){left:72%}
+ & [data-th-jog] span:nth-child(5){left:100%;transform:translateX(-100%)}
  & [data-options] output{color:var(--mint)}
  & [data-camera],& [data-crt-sliders]{display:grid;gap:10px}
  & [data-camera] label{display:grid;grid-template-columns:65px 1fr}

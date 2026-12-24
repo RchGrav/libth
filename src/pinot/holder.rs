@@ -403,12 +403,13 @@ impl<H: HolderHooks> HolderCore<H> {
     pub fn compose_current(&mut self) -> super::compose::ComposedView {
         let w = self.rec.spatial_curr.term_cols.max(1);
         let h = self.rec.spatial_curr.term_rows.max(1);
+        let mut gl = self.rec.glyphs.clone();
         compose_viewport(
             &self.rec.logical,
             self.rec.logical.len() as u64,
             self.rec.current_tail_bytes(),
             &self.rec.spatial_curr,
-            &mut self.rec.glyphs,
+            &mut gl,
             w,
             h,
             0,

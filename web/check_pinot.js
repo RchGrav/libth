@@ -246,6 +246,46 @@ function checkCatchupSpinnerDeSpamAndTimeWidth() {
 }
 checkCatchupSpinnerDeSpamAndTimeWidth();
 
+function checkWireGlyphIsolationAndLiveResync() {
+    const Reader = thPinotRecording(fzstd.decompress);
+    const r = Reader.createLive(4, 20);
+    const lineText = '•─…▶';
+    r.lineOv.set(0, { hardNl: true, truncated: false, version: 0, text: lineText, spans: [] });
+    r.logicalHead = 1;
+    r.tailBytes = Buffer.byteLength(lineText, 'utf8');
+    r.compose();
+    assert.strictEqual(r.wireGlyphs.length, 96, 'composeViewport polluted wireGlyphs');
+    assert(r.glyphs.length > 96, 'display glyphs missing logical non-ASCII chars');
+    // Apply a live record carrying wire glyphAdd at slot 96
+    const t = Buffer.from('★', 'utf8');
+    const recBytes = Uint8Array.from([
+        0x86, // DIFFERENTIAL | HAS_GLYPHS | LIVE_STEP
+        1, 0, 1, 20, 0, 1, 0, 0, 0, // diff hdr: lh=1 tb=0 uo=1 spW=20 spH=1 spFl=0 diffLen=0
+        0, 0, // cursor logical off=0
+        0, 1, 96, t.length, ...t, // glyphAdds: id=96 -> ★
+        0, // 0 ops
+    ]);
+    r.ingestTimedFrame({ kind: 0, absTick: 0, snapshotGen: 1, dictBytes: new Uint8Array(0), frameBytes: recBytes });
+    assert.strictEqual(r.wireGlyphs[96], '★', 'wire glyphAdd lost');
+    assert.strictEqual(r.glyphs[96], '★', 'display glyph table did not reflect wire glyphAdd');
+    assert(r.glyphs.includes('•'), 'logical non-ASCII glyph missing after compose');
+    // LIVE_RESYNC arriving after > 2 idle beats must preserve received history for catch-up!
+    const beforeLen = r.received.length;
+    assert(beforeLen >= 1);
+    r.ingestTimedFrame({ kind: 2, absTick: 10 * 64, snapshotGen: 2, dictBytes: new Uint8Array(0), frameBytes: recBytes });
+    assert(r.received.length > beforeLen, 'LIVE_RESYNC wiped catch-up received history across idle gap');
+    // LIVE_RESYNC arriving at the SAME beat replaces tail instead of duplicating.
+    const lenAt10 = r.received.length;
+    r.ingestTimedFrame({ kind: 2, absTick: 10 * 64, snapshotGen: 3, dictBytes: new Uint8Array(0), frameBytes: recBytes });
+    assert.strictEqual(r.received.length, lenAt10, 'same-beat LIVE_RESYNC duplicated tail entry');
+    // thJog.liveStep advances across idle gap and reports atLiveEdge.
+    const thJog = require('./jog.js');
+    const idleEl = { value: '0' }; // 1/16s
+    const s = thJog.liveStep(r, 0, 0.2, idleEl);
+    assert(s.atLiveEdge || s.elapsed > 0.2, 'liveStep failed to advance past idle gap');
+}
+checkWireGlyphIsolationAndLiveResync();
+
 const path = process.argv[2];
 if (!path) {
     console.log('check_pinot: PASS (spec 13.3)');

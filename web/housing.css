@@ -5,8 +5,11 @@
  & [data-case]{position:absolute;top:50%;left:50%;cursor:grab;touch-action:none;user-select:none}
  & [data-case]:active{cursor:grabbing}
  & [data-case]>div,& [data-case]>svg{position:absolute;inset:0;transform-origin:0 50%}
- & [data-case]>div{z-index:2;transform-origin:center}
- & [data-case]>svg:first-of-type{z-index:1}
+ & [data-case]>div{z-index:5;transform-origin:center}
+ & [data-case]>svg:first-of-type{z-index:4}
+ & [data-case]>svg:nth-of-type(2){z-index:1}
+ & [data-case]>[data-base]{z-index:2}
+ & [data-case]>svg:last-child{z-index:3}
  & [data-case]>div>svg{width:100.12%;margin-left:-.06%}
  & [data-case] svg{display:block;pointer-events:none}
  & [data-off] [data-led]{fill:#505346;filter:none!important}

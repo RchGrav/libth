@@ -6,6 +6,10 @@ use super::vt_modes::{cpr_reply, da1_reply, da2_reply, dsr_ok_reply, mode};
 use super::vt_sgr::apply_sgr;
 use vte::{Params, Perform};
 
+pub(super) fn default_tab_stops(cols: u16) -> Vec<bool> {
+    (0..cols).map(|c| c % 8 == 0).collect()
+}
+
 fn param_at(params: &Params, idx: usize, default: u16) -> u16 {
     params.iter().nth(idx).and_then(|s| s.first().copied()).filter(|&v| v != 0).unwrap_or(default)
 }
@@ -28,11 +32,7 @@ impl Perform for Performer<'_> {
                     self.vt.tail_byte_col = p;
                 }
             }
-            0x09 => {
-                self.vt.wrap_next = false;
-                let next = ((self.vt.cursor_col / 8) + 1) * 8;
-                self.vt.cursor_col = next.min(self.cols().saturating_sub(1));
-            }
+            0x09 => self.tab(1, 1, true),
             0x0a..=0x0c => { self.vt.wrap_next = false; self.line_feed(true); }
             0x0d => {
                 self.vt.overwrite |= self.vt.cursor_col > 0;
@@ -53,7 +53,13 @@ impl Perform for Performer<'_> {
                 self.vt.cursor_row = 0;
                 self.vt.cursor_col = 0;
                 self.vt.wrap_next = false;
+                self.vt.tab_stops = default_tab_stops(cols);
+                self.vt.last_printed = None;
                 for rr in 0..rows { self.erase_row_range(rr, 0, cols); }
+            }
+            ([], b'H') => {
+                let c = usize::from(self.vt.cursor_col);
+                if c < self.vt.tab_stops.len() { self.vt.tab_stops[c] = true; }
             }
             ([], b'=') => self.vt.modes.set(mode::DECKPAM, true),
             ([], b'>') => self.vt.modes.set(mode::DECKPAM, false),
@@ -97,11 +103,29 @@ impl Perform for Performer<'_> {
             }
             (true, _, 'h') => { for s in params.iter() { let (r, c) = (self.rows(), self.cols()); self.vt.apply_private_mode(self.rec, s[0], true, r, c); } }
             (true, _, 'l') => { for s in params.iter() { let (r, c) = (self.rows(), self.cols()); self.vt.apply_private_mode(self.rec, s[0], false, r, c); } }
+            (true, _, 'W') => {
+                if param_at(params, 0, 0) == 5 {
+                    self.vt.tab_stops = default_tab_stops(self.cols());
+                }
+            }
+            (true, _, 'u') => {
+                self.vt.query_replies.push(format!("\x1b[?{}u", self.vt.modes.kitty_flags).into_bytes());
+            }
             _ if intermediates == b"?$" && action == 'p' => {
                 let ps = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
                 self.vt.query_replies.push(self.vt.modes.decrqm_reply(ps, (self.vt.cursor_flags & 1) != 0));
             }
             (false, b">", 'm') => { self.vt.modes.modify_other_keys = params.iter().nth(1).and_then(|s| s.first().copied()).unwrap_or(0) as u8; }
+            (false, b"=", 'u') => {
+                let f = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0) as u8;
+                let m = param_at(params, 1, 1);
+                self.vt.modes.kitty_flags = match m {
+                    2 => self.vt.modes.kitty_flags | f,
+                    3 => self.vt.modes.kitty_flags & !f,
+                    _ => f,
+                };
+                self.vt.modes.set(mode::KITTY_KBD, self.vt.modes.kitty_flags != 0);
+            }
             (false, b">", 'u') => {
                 let f = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0) as u8;
                 let s = usize::from(self.vt.active & 1);
@@ -123,12 +147,12 @@ impl Perform for Performer<'_> {
                 _ => {}
             },
             (false, [], 'm') => apply_sgr(&mut self.vt.pen, params),
-            (false, [], 'A') => {
+            (false, [], 'A') | (false, [], 'k') => {
                 self.vt.wrap_next = false;
                 self.vt.cursor_row = self.vt.cursor_row.saturating_sub(param_at(params, 0, 1)).max(self.vt.scroll_top);
                 if self.vt.active == 0 && self.vt.cursor_row < self.vt.max_touched_row { self.address_above_tail(); }
             }
-            (false, [], 'B') => {
+            (false, [], 'B') | (false, [], 'e') => {
                 self.vt.wrap_next = false;
                 let old_r = self.vt.cursor_row;
                 self.vt.cursor_row = self.vt.cursor_row.saturating_add(param_at(params, 0, 1)).min(self.vt.scroll_bot);
@@ -136,7 +160,7 @@ impl Perform for Performer<'_> {
                     self.enter_inline_spatial(self.vt.cursor_row.saturating_sub(old_r) + 1);
                 }
             }
-            (false, [], 'C') => {
+            (false, [], 'C') | (false, [], 'a') => {
                 self.vt.wrap_next = false;
                 let old_c = self.vt.cursor_col;
                 self.vt.cursor_col = self.vt.cursor_col.saturating_add(param_at(params, 0, 1)).min(self.cols().saturating_sub(1));
@@ -144,7 +168,12 @@ impl Perform for Performer<'_> {
                     self.enter_inline_spatial(1);
                 }
             }
-            (false, [], 'D') => { self.vt.wrap_next = false; self.vt.cursor_col = self.vt.cursor_col.saturating_sub(param_at(params, 0, 1)); }
+            (false, [], 'D') | (false, [], 'j') => {
+                self.vt.wrap_next = false;
+                let old_c = self.vt.cursor_col;
+                self.vt.cursor_col = self.vt.cursor_col.saturating_sub(param_at(params, 0, 1));
+                self.sync_pure_console_col(old_c);
+            }
             (false, [], 'E') => {
                 self.vt.wrap_next = false;
                 let old_r = self.vt.cursor_row;
@@ -160,14 +189,42 @@ impl Perform for Performer<'_> {
                 self.vt.cursor_row = self.vt.cursor_row.saturating_sub(param_at(params, 0, 1)).max(self.vt.scroll_top);
                 if self.vt.active == 0 && self.vt.cursor_row < self.vt.max_touched_row { self.address_above_tail(); }
             }
-            (false, [], 'G') => {
+            (false, [], 'G') | (false, [], '`') => {
                 self.vt.wrap_next = false;
                 let old_c = self.vt.cursor_col;
                 self.vt.cursor_col = param_at(params, 0, 1).saturating_sub(1).min(self.cols().saturating_sub(1));
-                if self.pure_console() && self.vt.cursor_col==0 && self.vt.tail_line_id.is_some() {
-                    self.vt.tail_byte_col=self.vt.row_bytes[self.vt.cursor_row as usize];
-                } else if self.pure_console() && self.vt.cursor_col != old_c {
-                    self.enter_inline_spatial(1);
+                self.sync_pure_console_col(old_c);
+            }
+            (false, [], 'd') => {
+                self.vt.wrap_next = false;
+                let old_r = self.vt.cursor_row;
+                let r = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
+                self.vt.cursor_row = r;
+                self.vt.pending_address |= self.vt.active == 0 && !self.vt.pinned_bottom
+                    && self.vt.row_lines.iter().any(Option::is_some);
+                if r != old_r {
+                    if r <= self.vt.max_touched_row { self.address_above_tail(); }
+                    else { self.enter_inline_spatial((r + 1).max(self.vt.band_rows.unwrap_or(0))); }
+                }
+            }
+            (false, [], 'I') => self.tab(param_at(params, 0, 1), 1, false),
+            (false, [], 'Z') => self.tab(param_at(params, 0, 1), -1, false),
+            (false, [], 'g') => {
+                let ps = params.iter().next().and_then(|s| s.first().copied()).unwrap_or(0);
+                match ps {
+                    0 => {
+                        let c = usize::from(self.vt.cursor_col);
+                        if c < self.vt.tab_stops.len() { self.vt.tab_stops[c] = false; }
+                    }
+                    3 | 5 => self.vt.tab_stops.fill(false),
+                    _ => {}
+                }
+            }
+            (false, [], 'b') => {
+                if let Some(ch) = self.vt.last_printed {
+                    let cap = usize::from(self.cols()).saturating_mul(usize::from(self.rows())).max(1);
+                    let n = usize::from(param_at(params, 0, 1)).min(cap);
+                    for _ in 0..n { self.put_char(ch); }
                 }
             }
             (false, [], 'H') | (false, [], 'f') => {
@@ -340,6 +397,69 @@ impl Perform for Performer<'_> {
             "11" => if params.get(1).is_some_and(|p| *p == b"?") { self.vt.query_replies.push(self.vt.modes.osc_color_reply(11, true)); },
             "52" => if let Some(data) = params.get(2) { if *data != b"?" { self.vt.modes.pending_osc52 = Some(data.to_vec()); } },
             _ => {}
+        }
+    }
+}
+
+impl Performer<'_> {
+    pub(super) fn erase_row_range(&mut self, row: u16, c0: u16, c1: u16) {
+        let cols = self.cols();
+        self.rec.initial_order.clear();
+        if self.pure_console() && row==self.vt.cursor_row && self.vt.tail_line_id.is_some_and(|id|
+            self.vt.tail_byte_col<self.rec.logical.lines[id as usize].text.len() || c0<self.vt.cursor_col) {
+            self.begin_overwrite();
+        }
+        let blank = self.vt.pen.blank();
+        self.vt.edit(row,c0,usize::from(c1.saturating_sub(c0))).fill_row_range(row, c0, c1, blank);
+        if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| row < top) {
+            self.vt.prefix_dirty = true;
+            self.vt.prefix_edited = true;
+        }
+        if self.vt.active == 0 && c1 >= cols {
+            if let Some(w) = self.vt.primary.wraps.get_mut(usize::from(row)) {
+                *w = false;
+            }
+        }
+    }
+
+    fn sync_pure_console_col(&mut self, old_c: u16) {
+        if !self.pure_console() { return; }
+        if self.vt.cursor_col == 0 && self.vt.tail_line_id.is_some() {
+            self.vt.tail_byte_col = self.vt.row_bytes[self.vt.cursor_row as usize];
+        } else if self.vt.cursor_col != old_c {
+            self.enter_inline_spatial(1);
+        }
+    }
+
+    fn tab(&mut self, mut count: u16, dir: i8, materialize_ht: bool) {
+        self.vt.wrap_next = false;
+        let old_c = self.vt.cursor_col;
+        let max_c = self.cols().saturating_sub(1);
+        while count > 0 {
+            if dir > 0 {
+                if self.vt.cursor_col >= max_c { break; }
+                self.vt.cursor_col += 1;
+            } else {
+                if self.vt.cursor_col == 0 { break; }
+                self.vt.cursor_col -= 1;
+            }
+            let is_stop = self.vt.tab_stops.get(usize::from(self.vt.cursor_col))
+                .copied().unwrap_or(self.vt.cursor_col.is_multiple_of(8));
+            if is_stop { count -= 1; }
+        }
+        if !self.pure_console() || self.vt.cursor_col == old_c { return; }
+        if materialize_ht && dir > 0 {
+            let tid = self.ensure_tail_line();
+            if self.vt.tail_byte_col == self.rec.logical.lines[tid as usize].text.len() {
+                let pad = " ".repeat(usize::from(self.vt.cursor_col - old_c));
+                self.rec.logical.lines[tid as usize].push_styled(&pad, self.vt.pen.as_style());
+                self.vt.tail_byte_col += pad.len();
+                self.vt.row_lines[self.vt.cursor_row as usize] = Some(tid);
+            } else {
+                self.enter_inline_spatial(1);
+            }
+        } else {
+            self.sync_pure_console_col(old_c);
         }
     }
 }

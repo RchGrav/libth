@@ -41,6 +41,10 @@ impl PinotVt {
         self.cursor_col = self.cursor_col.min(cols - 1);
         self.max_touched_row = keep - 1;
         self.wrap_next &= self.primary.cols == cols;
+        if self.primary.cols != cols {
+            self.tab_stops = super::vt_csi::default_tab_stops(cols);
+            self.last_printed = None;
+        }
         self.row_lines = ids;
         self.primary = screen;
         self.row_bytes.resize(usize::from(rows),0);

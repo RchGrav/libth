@@ -35,6 +35,8 @@ pub struct PinotVt {
     pub(super) scroll_top: u16,
     pub(super) scroll_bot: u16,
     pub(super) lr: Option<(u16,u16)>,
+    pub(super) tab_stops: Vec<bool>,
+    pub(super) last_printed: Option<char>,
     pub(super) saved: [(u16, u16, Pen); 2],
     pub(super) saved_primary_spatial: (Option<u16>, bool, u16),
     pub(super) band_rows: Option<u16>,
@@ -85,6 +87,8 @@ impl PinotVt {
             scroll_top: 0,
             scroll_bot: rows.saturating_sub(1),
             lr: None,
+            tab_stops: super::vt_csi::default_tab_stops(cols),
+            last_printed: None,
             saved: [(0, 0, Pen::default()); 2],
             saved_primary_spatial: (None, false, 0),
             band_rows: None,
@@ -127,7 +131,7 @@ impl PinotVt {
     }
 
     #[inline]
-    fn edit(&mut self, row:u16, col:u16, count:usize) -> &mut Screen {
+    pub(super) fn edit(&mut self, row:u16, col:u16, count:usize) -> &mut Screen {
         let at = usize::from(row)*usize::from(self.primary.cols)+usize::from(col);
         self.edits.start=self.edits.start.min(at);
         self.edits.end=self.edits.end.max(at+count);
@@ -183,6 +187,8 @@ impl PinotVt {
         self.scroll_top = 0;
         self.scroll_bot = rows.saturating_sub(1);
         if self.lr.is_some() { self.lr = Some((0,cols)); }
+        self.tab_stops = super::vt_csi::default_tab_stops(cols);
+        self.last_printed = None;
         self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
         self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
         self.wrap_next = false;
@@ -269,26 +275,6 @@ impl Performer<'_> {
         self.vt.tail_byte_col = 0;
         self.vt.tail_dirty_cr = false;
         id
-    }
-
-    pub(super) fn erase_row_range(&mut self, row: u16, c0: u16, c1: u16) {
-        let cols = self.cols();
-        self.rec.initial_order.clear();
-        if self.pure_console() && row==self.vt.cursor_row && self.vt.tail_line_id.is_some_and(|id|
-            self.vt.tail_byte_col<self.rec.logical.lines[id as usize].text.len() || c0<self.vt.cursor_col) {
-            self.begin_overwrite();
-        }
-        let blank = self.vt.pen.blank();
-        self.vt.edit(row,c0,usize::from(c1.saturating_sub(c0))).fill_row_range(row, c0, c1, blank);
-        if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| row < top) {
-            self.vt.prefix_dirty = true;
-            self.vt.prefix_edited = true;
-        }
-        if self.vt.active == 0 && c1 >= cols {
-            if let Some(w) = self.vt.primary.wraps.get_mut(usize::from(row)) {
-                *w = false;
-            }
-        }
     }
 
     pub(super) fn scroll_region(&mut self, top: u16, bot: u16, k: i32) {
@@ -481,6 +467,7 @@ impl Performer<'_> {
             self.rec.logical.lines[tid as usize].push_styled(s, style);
             self.vt.tail_byte_col += s.len();
         }
+        self.vt.last_printed = Some(ch);
         if c + (w as u16) >= cols {
             self.vt.cursor_col = cols - 1;
             self.vt.wrap_next = true;

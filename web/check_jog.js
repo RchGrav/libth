@@ -57,10 +57,10 @@ for (const sign of [-1, 1]) {
     }
     assert.strictEqual(jog.posToRate(sign * .005), 0);
     for (const p of [.02, .03, .05]) assert.strictEqual(jog.posToRate(sign * p), sign * 1/128);
-    for (const p of [.44, .45, .5, .55, .56]) assert.strictEqual(jog.posToRate(sign * p), sign);
+    for (const p of [.40, .42, .44, .46, .48]) assert.strictEqual(jog.posToRate(sign * p), sign);
 }
 // Every position on the two ramps snaps to a permitted magnitude.
-for (const [p, expected] of [[.04,1/128], [.44,1], [.78,32], [1,1024]]) {
+for (const [p, expected] of [[.04,1/128], [.44,1], [.74,32], [1,1024]]) {
     assert.strictEqual(jog.posToRate(p), expected);
 }
 jog.drive(-1/128);
@@ -80,7 +80,7 @@ assert.strictEqual(Number(select.value), 1/128);
 assert.strictEqual(events[events.length - 1][1], true);
 
 // Reverse slider movement updates negative signed readout
-slider.value = '-0.5';
+slider.value = '-0.44';
 slider.oninput();
 assert(Math.abs(jog.rate() + 1) < 1e-9);
 assert.strictEqual(readout.value, '\u22121.00\u00d7');

@@ -166,4 +166,37 @@ mod tests {
         assert_eq!(v.compared, 0);
         assert!(r.commit_beat(2).is_none());
     }
+
+    #[test]
+    fn cbt_decst8c_cht_vpa_and_rep_preserve_inline_alignment() {
+        let mut v = PinotVt::new(6, 125);
+        let mut r = PinotRecorder::new(6, 125, Codec::Stored);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"\x1b[?5W");
+        frame.extend_from_slice(b"\x1b[?2026h");
+        frame.extend_from_slice(b"  status line.........................................................................................\r\n");
+        frame.extend_from_slice("─".repeat(125).as_bytes());
+        frame.extend_from_slice(b"\r\n>\r\n");
+        frame.extend_from_slice("─".repeat(125).as_bytes());
+        frame.extend_from_slice(b"\r\nesc to cancel");
+        frame.extend_from_slice(b"\x1b[84Gauto \x1b[2A\x1b[112G\x1b[?2026l");
+        v.feed(&mut r, &frame);
+        r.commit_beat(0).unwrap();
+        // BubbleTea v2 backward tab from col 111 (8 stops -> col 48) updates row without wrapping onto footer.
+        v.feed(&mut r, b"\x1b[?2026h\x1b[8Zhello\n\n\x1b[58C\x1b[?2026l");
+        r.commit_beat(1).unwrap();
+        let text = v.visible_text(&r);
+        let rows: Vec<&str> = text.lines().collect();
+        // Cursor was on row 4 (`esc to cancel`), `CSI 2 A` moved to row 2 (`>`), `CSI 112 G` -> col 111, `CSI 8 Z` -> col 48.
+        assert!(rows[2].contains("hello"), "row2 missing CBT write: {rows:?}");
+        assert!(rows[2].len() >= 53 && &rows[2][48..53] == "hello", "CBT landed wrong col: {:?}", rows[2]);
+        assert!(rows[4].contains("esc to cancel"), "footer shifted: {rows:?}");
+        assert!(rows[4].contains("auto"), "footer right overwritten: {rows:?}");
+        // Verify CHT (CSI I), VPA (CSI d), and REP (CSI b) in alt screen.
+        v.feed(&mut r, b"\x1b[?1049h\x1b[1;1H\x1b[2IA\x1b[3b\x1b[3dX");
+        let alt = v.visible_text(&r);
+        let arows: Vec<&str> = alt.lines().collect();
+        assert_eq!(arows[0].get(16..20), Some("AAAA"), "CHT+REP mismatch: {:?}", arows[0]);
+        assert_eq!(arows[2].get(20..21), Some("X"), "VPA mismatch: {:?}", arows[2]);
+    }
 }

@@ -99,8 +99,13 @@
         return {allWrapped: cache.rows, tailLine: tail >= 0 ? p.getLine(tail) : null,
             tailWrapCount: tail < 0 ? 0 : cache.rows.length - cache.offsets[tail]};
     }
+    function syncGlyphs(p, wire) {
+        if (wire) p.wireGlyphs = wire;
+        p.glyphs = p.wireGlyphs.slice();
+        p.glyphIdx = new Map(p.glyphs.map((g, i) => [g, i]));
+    }
     function repackFromGrid(p) {
-        const old = p.glyphs, next = ['', ...ASCII], idx = new Map(next.map((g, i) => [g, i]));
+        const old = p.wireGlyphs || p.glyphs, next = ['', ...ASCII], idx = new Map(next.map((g, i) => [g, i]));
         const d = p.grid.data;
         p.grid.flat = null;
         for (let i = 0; i < d.length; i += 6) {
@@ -112,14 +117,14 @@
             if (nid === undefined) { nid = next.length; next.push(s); idx.set(s, nid); }
             d[i] = nid;
         }
-        p.glyphs = next;
-        p.glyphIdx = idx;
+        syncGlyphs(p, next);
     }
 
     // Capture inverse metadata on arrival. Immutable lines and old grids at
     // geometry changes can be retained by reference. Ordinary steps use XOR.
     function remember(p,r,at,kind) {
         const log=p.received ??= [];
+        const wg=p.wireGlyphs || p.glyphs;
         const last=log[log.length-1];
         if (last && at<last.at) log.length=0;
         const lines=new Map();
@@ -131,10 +136,12 @@
             if (o.op===4) for(let i=o.newCount;i<o.oldCount;i++) save(i);
             if (o.op===16) replace=true;
         }
-        log.push({r,at,lines,replace:replace?cloneGrid(p.grid):null,oldH:p.spH,oldW:p.grid.cols,
+        const entry={r,at,lines,replace:replace?cloneGrid(p.grid):null,oldH:p.spH,oldW:p.grid.cols,
             oldFl:p.spFl,cursor:p.cursor,mouse:p.mouseMode,head:p.logicalHead,tail:p.tailBytes,
-            dict:r.glyphs || r.kf || ((r.flags & 0xc0) === 0xc0) || kind===2 ? p.glyphs.slice() : null,
-            adds:r.glyphAdds.map(([id])=>[id,p.glyphs[id]]),len:p.glyphs.length});
+            dict:r.glyphs || r.kf || ((r.flags & 0xc0) === 0xc0) || kind===2 ? wg.slice() : null,
+            adds:r.glyphAdds.map(([id])=>[id,wg[id]]),len:wg.length};
+        if (kind===2 && last && at===last.at) log[log.length-1]=entry;
+        else log.push(entry);
     }
     function cloneGrid(g) { return {rows:g.rows,cols:g.cols,data:g.data.slice()}; }
     function reverseLive(v,e) {
@@ -145,13 +152,12 @@
             if (!e.replace && (o.op===17 || o.op===244)) applySpatialXor(v.grid,o.payload);
             if (!e.replace && o.op===244) rotateRows(v.grid,o.top,o.bot,-o.k);
         }
-        if (e.dict) {
-            v.glyphs=e.dict.slice();
-            v.glyphIdx=new Map(v.glyphs.map((g,i)=>[g,i]));
-        } else if (e.adds.length) {
-            for(const [id,g] of e.adds) v.glyphs[id]=g;
-            v.glyphs.length=e.len;
-            v.glyphIdx=new Map(v.glyphs.map((g,i)=>[g,i]));
+        if (e.dict) syncGlyphs(v,e.dict.slice());
+        else if (e.adds.length) {
+            const wg=v.wireGlyphs;
+            for(const [id,g] of e.adds) wg[id]=g;
+            wg.length=e.len;
+            syncGlyphs(v);
         }
         for (const [id,line] of e.lines) if (line) v.lineOv.set(id,line);
         v.spH=e.oldH; v.spFl=e.oldFl; v.cursor=e.cursor; v.mouseMode=e.mouse;
@@ -173,12 +179,14 @@
             v.receivedLog=log; v.index=log.length-1;
             v.grid=cloneGrid(p.grid);
             v.lineOv=new Map(p.lineOv);
-            v.glyphs=p.glyphs.slice(); v.glyphIdx=new Map(p.glyphIdx);
+            syncGlyphs(v,(p.wireGlyphs || p.glyphs).slice());
             for(const k of ['spH','spFl','cursor','mouseMode','tailBytes','logicalHead']) v[k]=p[k];
         }
+        const back=v.index>target;
         while (v.index>target) reverseLive(v,log[v.index--]);
         while (v.index<target) { const e=log[++v.index]; v.applyRec(e.r,e.at); }
-        v.wrapIndex=null; v.liveBeat=beat; v.endNs=p.endNs;
+        if (back) v.wrapIndex=null;
+        v.liveBeat=beat; v.endNs=p.endNs;
         v.compose();
         if (log[target].at===beat && (tick&63) && log[target].r.ops.some(o=>o.pictures)) {
             v.reversePictures(log[target].r,tick&63,null,log[target]);
@@ -379,10 +387,12 @@
             for (let j = lo; j <= hi; j++) {
                 const rr = blk.map.get(j);
                 if (!rr) continue;
-                if (rr.glyphs) {
-                    p.glyphs = ['', ...ASCII, ...rr.glyphs.entries];
-                    p.glyphIdx = new Map(p.glyphs.map((g, i) => [g, i]));
-                } else for (const [id, txt] of rr.glyphAdds) { p.glyphs[id] = txt; p.glyphIdx.set(txt, id); }
+                if (rr.glyphs) syncGlyphs(p, ['', ...ASCII, ...rr.glyphs.entries]);
+                else if (rr.glyphAdds.length) {
+                    const wg = p.wireGlyphs;
+                    for (const [id, txt] of rr.glyphAdds) wg[id] = txt;
+                    syncGlyphs(p);
+                }
                 for (const o of rr.ops) {
                     if (o.op === 0x11) applySpatialXor(p.grid, o.payload);
                     else if (o.op === 0xf4) { rotateRows(p.grid, o.top, o.bot, o.k); applySpatialXor(p.grid, o.payload); }
@@ -469,6 +479,6 @@
         p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: p.mouseMode};
         return p.f;
     }
-    root.thPinotStep = {step, direct, wrapped, repackFromGrid, pointerTimeline, remember, rewind, decodeReflow, applyReflow, replaySeek, composeViewport};
+    root.thPinotStep = {step, direct, wrapped, syncGlyphs, repackFromGrid, pointerTimeline, remember, rewind, decodeReflow, applyReflow, replaySeek, composeViewport};
     if (typeof module !== 'undefined') module.exports = root.thPinotStep;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

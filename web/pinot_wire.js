@@ -303,10 +303,14 @@
         function feed(chunk) {
             const incoming = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
             if (incoming.length) {
-                const merged = new Uint8Array(rx.length + incoming.length);
-                merged.set(rx, 0);
-                merged.set(incoming, rx.length);
-                rx = merged;
+                if (rx.length === 0) {
+                    rx = incoming;
+                } else {
+                    const merged = new Uint8Array(rx.length + incoming.length);
+                    merged.set(rx, 0);
+                    merged.set(incoming, rx.length);
+                    rx = merged;
+                }
             }
             const out = [];
             while (rx.length >= 2) {

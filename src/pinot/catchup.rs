@@ -35,7 +35,9 @@ pub fn build_catchup_wire_frames(
     }
 
     let mut player = PinotPlayer::from_archive(arch.clone());
-    let mut last_undo_off = u64::MAX;
+    if !player.archive.undo.is_empty() {
+        let _ = player.unwind_logical_to_undo(1);
+    }
     let mut cur_head = 0u64;
     let mut cur_tail_bytes = 0u32;
     let mut kf_ord = 0usize;
@@ -44,17 +46,6 @@ pub fn build_catchup_wire_frames(
         for rec in &blk.records {
             let abs_beat =
                 u64::from(blk.block_index) * u64::from(BLOCK_BEATS) + u64::from(rec.beat_in_block);
-            let target_undo = if let Some(k) = &rec.keyframe {
-                k.undo_arena_offset
-            } else if let Some(d) = &rec.differential {
-                d.undo_arena_offset
-            } else {
-                1
-            };
-            if target_undo != last_undo_off && !player.archive.undo.is_empty() {
-                let _ = player.unwind_logical_to_undo(target_undo);
-                last_undo_off = target_undo;
-            }
 
             let mut wire_rec = rec.clone();
             if let Some(kf) = &wire_rec.keyframe {
@@ -151,14 +142,33 @@ pub fn build_catchup_wire_frames(
                         cur_tail_bytes = cur_tail_bytes.saturating_add(*delta_bytes);
                     }
                     BeatOp::LogicalAppend(ls) => {
+                        player.logical_head = cur_head;
+                        let _ = player.apply_op_forward(op);
                         cur_head = cur_head.saturating_add(ls.len() as u64);
                         cur_tail_bytes = ls.last().map_or(0, |l| l.text.len() as u32);
                         new_ops.push(op.clone());
                     }
+                    BeatOp::LogicalPatch { .. }
+                    | BeatOp::LogicalSplice { .. }
+                    | BeatOp::LogicalTruncate { .. }
+                    | BeatOp::LogicalExtend { .. } => {
+                        player.logical_head = cur_head;
+                        let _ = player.apply_op_forward(op);
+                        if matches!(op, BeatOp::LogicalExtend { .. }) {
+                            cur_tail_bytes = player.logical_tail_bytes;
+                        }
+                        new_ops.push(op.clone());
+                    }
                     BeatOp::LogicalReflow { op: rop, .. } => {
-                        cur_head = (cur_head as i64 + i64::from(rop.new_lines)
-                            - i64::from(rop.old_lines))
-                        .max(0) as u64;
+                        player.logical_head = cur_head;
+                        if player.apply_op_forward(op).is_ok() {
+                            cur_head = player.logical_head;
+                            cur_tail_bytes = player.logical_tail_bytes;
+                        } else {
+                            cur_head = (cur_head as i64 + i64::from(rop.new_lines)
+                                - i64::from(rop.old_lines))
+                            .max(0) as u64;
+                        }
                         new_ops.push(op.clone());
                     }
                     _ => new_ops.push(op.clone()),
@@ -211,4 +221,53 @@ fn slice_lines(
         lines.push(line);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pinot::{logical::LineRecord, recorder::PinotRecorder, vt::PinotVt, Codec};
+
+    #[test]
+    fn forward_catchup_matches_final_logical_state_across_edits() {
+        let mut rec = PinotRecorder::new(12, 40, Codec::Stored);
+        let mut vt = PinotVt::new(12, 40);
+        vt.feed(&mut rec, b"line-0\r\nline-1\r\nline-2\r\n");
+        rec.commit_beat(0).unwrap();
+        rec.logical_patch(1, LineRecord::plain("line-1-patched", true));
+        rec.commit_beat(1).unwrap();
+        rec.logical_patch(1, LineRecord::plain("line-1-spliced", true));
+        rec.commit_beat(2).unwrap();
+        rec.logical_truncate(2);
+        rec.commit_beat(3).unwrap();
+        vt.feed(&mut rec, b"line-3\r\n");
+        rec.commit_beat(4).unwrap();
+        let arch = rec.finish();
+        let welcome = Welcome {
+            rows: 12,
+            cols: 40,
+            term_modes: 0,
+            h_spatial: 0,
+            logical_lines: arch.logical.len() as u64,
+            epoch: 0,
+        };
+        let tail = WireFrame::TimedFrame {
+            kind: TimedFrameKind::LiveResync,
+            abs_tick: Tick::from_beat(4).0,
+            snapshot_gen: 1,
+            dict_bytes: Vec::new(),
+            frame_bytes: Vec::new(),
+        };
+        let frames = build_catchup_wire_frames(&arch, welcome, 1, tail);
+        let live_count = frames
+            .iter()
+            .filter(|f| matches!(f, WireFrame::TimedFrame { kind: TimedFrameKind::Live, .. }))
+            .count();
+        assert_eq!(live_count, 5);
+        assert!(matches!(frames.first(), Some(WireFrame::Welcome(_))));
+        assert!(matches!(
+            frames.last(),
+            Some(WireFrame::TimedFrame { kind: TimedFrameKind::LiveResync, .. })
+        ));
+    }
 }

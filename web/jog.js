@@ -10,15 +10,15 @@ function thJog(slider, readout, speedSelect, onRate) {
     function posToRate(v) {
         const n = Number(v), p = Math.min(1, Math.abs(n));
         if (!Number.isFinite(n) || p < .012) return 0;
-        const shift = p < .44 ? Math.round(7 * (p - .44) / .4)
-            : p <= .56 ? 0 : Math.round(10 * (p - .56) / .44);
+        const shift = p < .40 ? Math.round(7 * (p - .40) / .36)
+            : p <= .48 ? 0 : Math.round(10 * (p - .48) / .52);
         return snap(Math.sign(n) * 2 ** shift);
     }
     function rateToPos(rate) {
         const r = snap(Number(rate));
         if (!r) return 0;
         const shift = Math.log2(Math.abs(r));
-        return Math.sign(r) * (shift < 0 ? .44 + shift * .4 / 7 : shift > 0 ? .56 + shift * .44 / 10 : .5);
+        return Math.sign(r) * (shift < 0 ? .40 + shift * .36 / 7 : shift > 0 ? .48 + shift * .52 / 10 : .44);
     }
     function formatRate(rate) {
         if (!rate) return '0.00×';
@@ -200,4 +200,41 @@ thJog.catchupStep = function(pinotRec, curIdx, dtSec) {
     const beat = log[slot].at;
     pinotRec.localSeek(beat * 64);
     return { idx: nextIdx, sec: beat / 16, done: slot >= log.length - 1 };
+};
+
+// Advance live detached playback across `pinotRec.received` honoring IdleSkip.
+thJog.liveStep = function(pinotRec, atSec, targetSec, idleSlider) {
+    const stops = [1,2,4,8,16,32,64,128,240,0];
+    const endSec = (pinotRec?.endNs || 0) / 1e9;
+    const log = pinotRec && pinotRec.received;
+    const limit = (stops[idleSlider?.value] || 0) / 16;
+    if (!limit || !log?.length || atSec === targetSec) {
+        return { elapsed: targetSec, atLiveEdge: targetSec > atSec && targetSec >= endSec - 0.0625 };
+    }
+    const back = targetSec < atSec;
+    let pos = atSec, left = Math.abs(targetSec - atSec);
+    const upper = (t) => {
+        let lo = 0, hi = log.length;
+        while (lo < hi) { const m = (lo + hi) >>> 1; if (log[m].at / 16 <= t) lo = m + 1; else hi = m; }
+        return lo;
+    };
+    while (left > 0 && (back ? pos > 0 : pos < endSec)) {
+        const idx = upper(pos - (back ? 1e-6 : 0));
+        const a = idx > 0 ? log[idx - 1].at / 16 : 0;
+        const b = idx < log.length ? log[idx].at / 16 : endSec;
+        const kept = b - a > limit ? Math.min(b, a + 0.0625) : b;
+        const before = pos;
+        if (back) {
+            pos = Math.min(pos, kept);
+            const n = Math.min(left, pos - a);
+            pos -= n; left -= n;
+        } else {
+            const n = Math.min(left, Math.max(0, kept - pos));
+            pos += n; left -= n;
+            if (pos >= kept) pos = b;
+        }
+        if (pos === before) break;
+    }
+    const next = Math.max(0, Math.min(endSec, pos));
+    return { elapsed: next, atLiveEdge: !back && next >= endSec - 0.0625 };
 };

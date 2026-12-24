@@ -293,7 +293,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                     if (typeof hooks.onLiveHistory === 'function') hooks.onLiveHistory();
                     needRender = !liveDetached;
                 } else if (ev.type === 'timed_frame') {
-                    pinotRec.ingestTimedFrame(ev);
+                    pinotRec.ingestTimedFrame(ev, ev.kind !== wire.TIMED_KIND.SEEK_PREVIEW);
                     if (ev.kind === wire.TIMED_KIND.SEEK_PREVIEW) {
                         endCatchup(false);
                         liveDetached = true;
@@ -333,7 +333,11 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                     if (typeof opts.onEvent === 'function') opts.onEvent(ev);
                 }
             }
-            if (needRender) hooks.renderLive(pinotRec.displaySource());
+            if (needRender) {
+                const disp = pinotRec.displaySource();
+                disp.compose();
+                hooks.renderLive(disp);
+            }
             if (typeof hooks.onLiveTimeline === 'function') hooks.onLiveTimeline(pinotRec.endNs / 1e9);
             if (pinotRec.minLoadedLine > 0 && !historyInFlight) {
                 historyInFlight = true;
@@ -452,6 +456,8 @@ function thSyncLiveTimeline(ui, endSec, isLive, elapsed, duration, rate) {
     }
     ui.seek.max = nextDur;
     ui.seek.disabled = nextDur <= 0;
+    if (ui.button) ui.button.disabled = nextDur <= 0;
+    if (ui.speed) ui.speed.disabled = nextDur <= 0;
     ui.jog.setDisabled(nextDur <= 0);
     if (isLive) {
         ui.seek.value = nextDur;

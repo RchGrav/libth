@@ -166,12 +166,14 @@ function thMonitor(root, stage, frame, lens, resize) {
                 y=hinge+dy*cm-z*sm;
                 z=dy*sm+z*cm;
             }
-            const depth=z*c-x*s, k=dist/(dist+pivot-y*st-depth*ct);
+            const depth=z*c-x*s, camZ=dist+pivot-y*st-depth*ct, k=dist/camZ;
             x=k*(x*c+z*s);
             y=k*(y*ct-depth*st);
-            return [+(500+x).toFixed(2),+(h/2+y).toFixed(2)];
+            const pt=[+(500+x).toFixed(2),+(h/2+y).toFixed(2)];
+            pt.z=camZ;
+            return pt;
         }
-        let parts,caps,contact='';
+        let runs,caps,contact='';
         function section([z,top,bottom,R,w=500],off,moving){
             const points=[];
             for(let i=0;i<20;i++){
@@ -182,30 +184,44 @@ function thMonitor(root, stage, frame, lens, resize) {
             }
             return points;
         }
-        // Closed strips share the exact vertices at every bevel and join.
+        // Closed strips share exact vertices at every bevel and join.
+        // Paint slices strictly back-to-front so rear underside faces never overdraw nearer walls.
         function solid(rows,off=0,moving=false){
-            let prev;
-            for(const row of rows){
-                const next=section(row,off,moving);
-                // Each support contributes its actual bottom strip.
-                if(prev && row[2]===model.ground)
+            const sections=rows.map(row=>section(row,off,moving));
+            if(!sections.length) return;
+            caps+='M'+sections[0].join('L')+'Z';
+            for(let k=0;k<sections.length-1;k++){
+                if(rows[k+1][2]===model.ground){
+                    const prev=sections[k],next=sections[k+1];
                     contact+='M'+[prev[4],prev[5],next[5],next[4]].join('L')+'Z';
-                if(!prev) caps+='M'+next.join('L')+'Z';
-                if(prev) for(let i=0;i<20;i++){
+                }
+            }
+            for(let k=sections.length-2;k>=0;k--){
+                const prev=sections[k],next=sections[k+1],quads=[];
+                for(let i=0;i<20;i++){
                     const j=(i+1)%20,A=prev[i],B=prev[j],C=next[j],D=next[i];
                     if((B[0]-A[0])*(D[1]-A[1])>(B[1]-A[1])*(D[0]-A[0])) continue;
                     const band=Math.round(1.5+Math.sin((i+.5)*Math.PI/10)*1.49);
-                    parts[band]+='M'+[A,B,C,D].join('L')+'Z';
+                    quads.push({band,z:A.z+B.z+C.z+D.z,d:'M'+[A,B,C,D].join('L')+'Z'});
                 }
-                prev=next;
+                quads.sort((a,b)=>b.z-a.z);
+                for(const q of quads){
+                    const last=runs[runs.length-1];
+                    if(last&&last.band===q.band) last.d+=q.d;
+                    else runs.push({band:q.band,d:q.d});
+                }
             }
         }
         function shell(solids,moving){
-            parts=['','','',''];caps='';
-            for(const [rows,x] of solids) solid(rows,x,moving);
+            runs=[];caps='';
+            const ordered=solids.length<=1?solids:solids.map(item=>{
+                const [rows,x=0]=item,r0=rows[0],r1=rows[rows.length-1];
+                return {item,z:project(x,(r0[1]+r0[2]+r1[1]+r1[2])/4,(r0[0]+r1[0])/2,moving).z};
+            }).sort((a,b)=>b.z-a.z).map(e=>e.item);
+            for(const [rows,x] of ordered) solid(rows,x,moving);
             const colors=model.palette[1].split(' ');
             colors[0]=model.palette[0].split(' ')[1];
-            return path(caps,'#'+colors[2])+parts.map((d,i)=>d?path(d,'#'+colors[i],'#'+colors[i],.85):'').join('');
+            return path(caps,'#'+colors[2])+runs.map(r=>path(r.d,'#'+colors[r.band],'#'+colors[r.band],.85)).join('');
         }
         if(d){
             const supports=shell(model.supports,false);

@@ -53,7 +53,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
 
     const jog = thJog(jogSlider, jogSpeed, speed, (rate, fromJog) => {
         if (rate === 0) { if (playing) stop(); return; }
-        if (fromJog && !playing && duration > 0 && !liveSource) start();
+        if (fromJog && !playing && duration > 0 && (!liveSource || livePinot)) start();
     });
     const initialSpeed = typeof head.speed === 'number' && Number.isFinite(head.speed) ? head.speed : 1;
     jog.setRate(initialSpeed, false);
@@ -95,13 +95,10 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             ctx, canvas, frame, source, bounds: bounds(), cols: f.cols, rows: f.rows,
             cellRatio, maxCellH: isFullscreenTerminal() ? Infinity : ((livePinot || recording?.history?.terminal()) && !size.disabled ? cellHeight() : Infinity),
             crtOn, aspect, baseRatio: window.devicePixelRatio || 1, scale: isFullscreenTerminal() ? 1 : lens.scale,
-            background, foreground, color, fonts, drawShape, colorEmoji,
-            everything, shown, lastLayoutKey,
+            background, foreground, color, fonts, drawShape, colorEmoji, everything, shown, lastLayoutKey,
         });
         if (!res) return false;
-        padBounds = res.padBounds;
-        lastLayoutKey = res.layoutKey;
-        shown = res.shown;
+        padBounds = res.padBounds; lastLayoutKey = res.layoutKey; shown = res.shown;
         return res.dirty;
     }
     function drawCursor(dtSec, dirty) {
@@ -145,7 +142,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
 
     function syncLiveTimeline(endSec) {
         if (!livePinot || typeof thSyncLiveTimeline !== 'function') return;
-        const r = thSyncLiveTimeline({seek, jog, time}, endSec, liveSession && liveSession.isLive(), elapsed, duration, jog.rate());
+        const r = thSyncLiveTimeline({seek, jog, time, button, speed}, endSec, liveSession && liveSession.isLive(), elapsed, duration, jog.rate());
         duration = r.duration; elapsed = r.elapsed;
     }
 
@@ -153,7 +150,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (!src?.spH || (src.spFl & 1) || !src.resizeViewport) return;
         const [width, height] = stageViewport();
         if (!width || !height) return;
-        const rows = Math.max(1, Math.floor(height * src.grid.cols * cellRatio / width));
+        const rows = Math.max(src.spH, Math.floor(height * src.grid.cols * cellRatio / width));
         if (rows !== src.f.rows) src.resizeViewport(src.wPlay, rows);
     }
     function update(dtSec) {
@@ -297,12 +294,17 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (!rafId && shouldLoop()) { lastFrameTime = performance.now(); rafId = requestAnimationFrame(tick); }
     }
     function start() {
-        if (liveSource) return;
+        if (liveSource && !livePinot) return;
         search.resume();
         const rate = jog.rate();
         if (rate === 0 || duration === 0) return;
-        if (elapsed === duration && rate > 0) elapsed = 0;
-        if (elapsed === 0 && rate < 0) elapsed = duration;
+        if (liveSession?.isLive?.()) {
+            if (rate > 0) { elapsed = 0; liveSession.seek(0, false); }
+            else liveSession.detachLive();
+        } else {
+            if (elapsed === duration && rate > 0) elapsed = 0;
+            if (elapsed === 0 && rate < 0) elapsed = duration;
+        }
         playing = true; button.lastChild.data = 'Pause'; button.setAttribute('data-playing', '');
         ensureLoop();
     }
@@ -314,8 +316,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         seek.disabled = speed.disabled = button.disabled = size.disabled = true;
         jog.setDisabled(true);
-        status.hidden = false;
-        status.textContent = 'Could not play this recording.';
+        status.hidden = false; status.textContent = 'Could not play this recording.';
         console.error(error);
     }
 
@@ -335,12 +336,15 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
                     stop();
                 } else {
                     const target = advanceClock(elapsed, duration, rate, dt ? previousTime : now, now);
-                    elapsed = skipIdle(recording, elapsed, target, timeline.offset, segFrom, segTo);
-                    if (recording?.seekBeat) recording.playRate = Math.abs(rate);
-                    update(dt);
-                    if (rate > 0 ? elapsed === duration : elapsed === 0) {
-                        const handled = orchestrator && orchestrator.isActive() && orchestrator.onSegmentEnded();
-                        if (!handled) {
+                    if (livePinot && liveSession) {
+                        const res = thJog.liveStep(livePinot, elapsed, target, $('[data-idle]'));
+                        if (res.atLiveEdge) { stop(); liveSession.snapLive(); update(0); }
+                        else { elapsed = res.elapsed; liveSession.seek(elapsed, false); update(dt); if (rate < 0 && !elapsed) { stop(); update(0); } }
+                    } else {
+                        elapsed = skipIdle(recording, elapsed, target, timeline.offset, segFrom, segTo);
+                        if (recording?.seekBeat) recording.playRate = Math.abs(rate);
+                        update(dt);
+                        if ((rate > 0 ? elapsed === duration : !elapsed) && !(orchestrator?.isActive() && orchestrator.onSegmentEnded())) {
                             if (loopPlayback && duration > 0) elapsed = rate > 0 ? 0 : duration;
                             else { stop(); update(0); }
                         }
@@ -404,7 +408,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         const rows = Math.max(1, Math.floor(vh / height));
         textCols = cols;
         textRows = rows;
-        if (livePinot && liveSession && typeof liveSession.sendResize === 'function') {
+        if (livePinot && liveSession && typeof liveSession.sendResize === 'function' && !fixedTube && !lcd?.active) {
             livePinot.resizeViewport(cols, rows);
             liveSession.sendResize(rows, cols, Math.round(vw), Math.round(vh));
         }

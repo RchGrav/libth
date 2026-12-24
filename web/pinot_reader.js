@@ -51,6 +51,7 @@ const thPinotRecording = inflate => {
             this.spatialHistory = [];
             this._spatialDedup = dedupMod.createHistory(this.spatialHistory, MAX_SPATIAL_HISTORY, 3);
             this._spatialLast = [];
+            this._spatialRowHash = [];
             this._inlineSpatial = [];
             this.resetPicture();
             this.f = { pinot: true, rows: this.hPlay, cols: this.wPlay, active: 0, cursor: [0, 0, 1], s: [[], []], ySpatial: 0, visibleSpatial: 0, mouseMode: 0 };
@@ -67,8 +68,8 @@ const thPinotRecording = inflate => {
             this.minLoadedLine = 0; this.resyncHead = 0; this.resyncBeat = 0;
             this.grid = newGrid(0, this.arch.cols);
             this.cursor = { domain: 0, byteOffset: 0, row: 0, col: 0, flags: 1 };
-            this.glyphs = ['', ...ASCII];
-            this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
+            this._spatialRowHash = [];
+            playback.syncGlyphs(this, ['', ...ASCII]);
         }
         internGlyph(ch) {
             let id = this.glyphIdx.get(ch);
@@ -117,8 +118,7 @@ const thPinotRecording = inflate => {
         applyDictBytes(dictBytes) {
             const snap = decodeDictSnapshot(dictBytes);
             if (!snap) return;
-            this.glyphs = ['', ...ASCII, ...snap.entries];
-            this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
+            playback.syncGlyphs(this, ['', ...ASCII, ...snap.entries]);
         }
         applyWelcome(w) {
             if (!w) return;
@@ -148,10 +148,15 @@ const thPinotRecording = inflate => {
         recordSpatialSearch(absBeat) {
             const g = this.grid, { rows, cols } = g, alt = (this.spFl & 1) !== 0;
             if (!rows || !cols) { if (!alt) this._inlineSpatial.length = 0; return; }
-            if (this._spatialLast.length !== rows) this._spatialLast = new Array(rows);
+            if (this._spatialLast.length !== rows) { this._spatialLast = new Array(rows); this._spatialRowHash = []; }
             if (!alt && this._inlineSpatial.length > rows) this._inlineSpatial.length = rows;
             const at = absBeat * BEAT_NS;
             for (let y = 0; y < rows; y++) {
+                let rh = 0x811c9dc5;
+                const rStart = y * cols * 6, rEnd = rStart + cols * 6;
+                for (let k = rStart; k < rEnd; k++) rh = Math.imul(rh ^ (g.data[k] | 0), 0x01000193) >>> 0;
+                if (this._spatialRowHash[y] === rh) continue;
+                this._spatialRowHash[y] = rh;
                 const spans = [];
                 let s = '', bytePos = 0;
                 for (let x = 0; x < cols; x++) {
@@ -195,10 +200,11 @@ const thPinotRecording = inflate => {
             this.cursor = rec.cursor;
             this.mouseMode = rec.kf?.mm ?? rec.mouseMode ?? 0;
             if (!rec.kf) {
-                if (rec.glyphs) {
-                    this.glyphs = ['', ...ASCII, ...rec.glyphs.entries];
-                    this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
-                } else for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
+                if (rec.glyphs) playback.syncGlyphs(this, ['', ...ASCII, ...rec.glyphs.entries]);
+                else if (rec.glyphAdds.length) {
+                    for (const [id, txt] of rec.glyphAdds) this.wireGlyphs[id] = txt;
+                    playback.syncGlyphs(this);
+                }
             }
             const trackBeat = absBeat !== undefined ? absBeat : this.liveBeat;
             if (rec.kf) {
@@ -207,27 +213,15 @@ const thPinotRecording = inflate => {
                 this.spH = rec.kf.spH; this.spFl = rec.kf.spFl;
                 this.grid = newGrid(rec.kf.spH, rec.kf.termCols);
                 if (rec.glyphs) {
-                    this.glyphs = ['', ...ASCII, ...rec.glyphs.entries];
-                    this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
+                    playback.syncGlyphs(this, ['', ...ASCII, ...rec.glyphs.entries]);
                     applySpatialXor(this.grid, rec.kf.snap);
                 } else {
-                    this.glyphs = ['', ...ASCII];
-                    this.glyphIdx = new Map(this.glyphs.map((g, i) => [g, i]));
-                    applySpatialXor(this.grid, rec.kf.snap, s => {
-                        const id = this.glyphs.length;
-                        this.glyphs.push(s);
-                        this.glyphIdx.set(s, id);
-                        return id;
-                    });
+                    const wg = ['', ...ASCII];
+                    applySpatialXor(this.grid, rec.kf.snap, s => { const id = wg.length; wg.push(s); return id; });
                     const newcomers = rec.kfOrd !== undefined ? this.arch.kfNewcomers?.[rec.kfOrd] : null;
-                    if (newcomers) {
-                        for (const s of newcomers) {
-                            const id = this.glyphs.length;
-                            this.glyphs.push(s);
-                            this.glyphIdx.set(s, id);
-                        }
-                    }
-                    for (const [id, txt] of rec.glyphAdds) { this.glyphs[id] = txt; this.glyphIdx.set(txt, id); }
+                    if (newcomers) for (const s of newcomers) wg.push(s);
+                    for (const [id, txt] of rec.glyphAdds) wg[id] = txt;
+                    playback.syncGlyphs(this, wg);
                 }
                 this.baseGrid = { rows: this.grid.rows, cols: this.grid.cols, data: this.grid.data.slice() };
                 if (!this.isLive) {
@@ -297,7 +291,7 @@ const thPinotRecording = inflate => {
 
         // Apply a DN_TIMED_FRAME (0x08). SeekPreview updates an isolated preview
         // snapshot and NEVER mutates the live baseline or timeline duration.
-        ingestTimedFrame(tf) {
+        ingestTimedFrame(tf, deferCompose) {
             const absBeat = Math.floor((tf.absTick || 0) / 64);
             if (tf.kind === 1) {
                 const pv = PinotRecording.createLive(this.hPlay, this.wPlay);
@@ -316,10 +310,9 @@ const thPinotRecording = inflate => {
                 this.detached = true;
                 return pv;
             }
-            // A resync may bridge missing frames. Keep contiguous catch-up history intact.
-            if (tf.kind === 2) {
-                const lastAt = this.received?.length ? this.received[this.received.length - 1].at : -1;
-                if (lastAt < 0 || absBeat > lastAt + 1) this.received = [];
+            // Keep contiguous catch-up history intact across silent gaps; only reset if time jumps backward.
+            if (tf.kind === 2 && this.received?.length && absBeat < this.received[this.received.length - 1].at) {
+                this.received = [];
             }
             if (tf.frameBytes && tf.frameBytes.length) {
                 const [rec] = decodeBeatRecord(tf.frameBytes, 0, absBeat % BLOCK_BEATS);
@@ -336,7 +329,7 @@ const thPinotRecording = inflate => {
                 this.preview = null;
                 this.detached = false;
             }
-            this.compose();
+            if (!deferCompose) this.compose();
             this.all = true;
             return this;
         }
