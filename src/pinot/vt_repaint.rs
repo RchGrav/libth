@@ -119,7 +119,7 @@ impl Repaint {
         }
     }
 
-    pub(super) fn on_sync_top(&mut self, cur_band: Option<u16>, has_logical: bool) {
+    pub(super) fn on_sync_top(&mut self, cur_band: Option<u16>, allow_idle: bool) {
         match *self {
             Self::Follow(depth) => {
                 *self = Self::Drawing {
@@ -144,7 +144,7 @@ impl Repaint {
                     hint,
                 };
             }
-            Self::Idle if has_logical && cur_band.is_some() => {
+            Self::Idle if allow_idle && cur_band.is_some() => {
                 *self = Self::Drawing {
                     depth: cur_band.unwrap_or(0),
                     had_band: true,
@@ -206,6 +206,7 @@ impl PinotVt {
             return;
         }
         let reach = self.redraw_reach.take();
+        let _ = self.redraw_top.take();
         let pure_nl_only = !had_band && reach.is_none() && self.cursor_col == 0;
         let mut actual_depth = if pure_nl_only {
             0
@@ -231,6 +232,7 @@ impl PinotVt {
                     .min(self.primary.rows)
             }
         };
+        self.band_above_chatbox = false;
         self.repaint = if actual_depth > 0 {
             Repaint::Follow(actual_depth)
         } else {
@@ -238,8 +240,7 @@ impl PinotVt {
         };
         self.prefix_dirty = false;
         self.prefix_edited = false;
-        self.row_lines.fill(None);
-        self.row_lines[..stop as usize].fill(Some(REPAINTED));
+        self.row_lines[stop as usize..].fill(None);
 
         let prior: Vec<_> = rec
             .logical
@@ -273,6 +274,7 @@ impl PinotVt {
         };
 
         if prior.is_empty() {
+            self.row_lines[..stop as usize].fill(Some(REPAINTED));
             lines.extend(std::iter::from_fn(&mut next_line));
             while lines
                 .last()
@@ -284,6 +286,18 @@ impl PinotVt {
                 let id = rec.logical_append(line);
                 if let Some((start, last)) = span {
                     self.row_lines[start as usize..last as usize].fill(Some(id));
+                    self.row_bytes[start as usize] = 0;
+                    if last > start + 1 {
+                        let wrapped = super::compose::wrap_line(
+                            id,
+                            &rec.logical.lines[id as usize],
+                            self.primary.cols,
+                            None,
+                        );
+                        for (off, wr) in wrapped.iter().enumerate().take((last - start) as usize) {
+                            self.row_bytes[start as usize + off] = wr.byte_start;
+                        }
+                    }
                 }
             }
             return;
@@ -332,10 +346,23 @@ impl PinotVt {
         }
 
         if let Some(fresh) = matched {
+            self.row_lines[..stop as usize].fill(Some(REPAINTED));
             for (span, line) in lines.into_iter().take(fresh).rev() {
                 let id = rec.logical_append(line);
                 if let Some((start, last)) = span {
                     self.row_lines[start as usize..last as usize].fill(Some(id));
+                    self.row_bytes[start as usize] = 0;
+                    if last > start + 1 {
+                        let wrapped = super::compose::wrap_line(
+                            id,
+                            &rec.logical.lines[id as usize],
+                            self.primary.cols,
+                            None,
+                        );
+                        for (off, wr) in wrapped.iter().enumerate().take((last - start) as usize) {
+                            self.row_bytes[start as usize + off] = wr.byte_start;
+                        }
+                    }
                 }
             }
             return;
@@ -343,8 +370,18 @@ impl PinotVt {
 
         // Step B: General `ED 3` scrollback anchor + `0xF1` 1D stream delta.
         if !saw_ed3 {
+            if !from_idle && actual_depth > 0 {
+                let used = (self.max_touched_row.max(self.cursor_row) + 1).min(self.primary.rows);
+                if used > actual_depth {
+                    self.band_rows = Some(used);
+                    self.band_above_chatbox = true;
+                    self.prefix_dirty = true;
+                    self.repaint = Repaint::Idle;
+                }
+            }
             return;
         }
+        self.row_lines[..stop as usize].fill(Some(REPAINTED));
         let mut full_lines = walked.unwrap_or_default();
         let mut r = 0u16;
         while r < stop {

@@ -69,6 +69,7 @@ impl PinotVt {
             self.end_repaint_with(rec, false);
             self.flush_spatial_sync(rec);
             self.redraw_reach = None;
+            self.redraw_top = None;
             rec.capture_subbeat(super::subbeat::UNTIMED);
         } else if self.clear_held {
             self.release_clear_hold(rec);
@@ -94,12 +95,14 @@ impl PinotVt {
             self.flush_spatial_sync(rec);
         }
         self.redraw_reach = None;
+        self.redraw_top = None;
     }
 
     /// Handle `CSI ? 2026 h/l` synchronized update transitions.
     pub(super) fn on_sync_mode(&mut self, rec: &mut PinotRecorder, on: bool) {
         if !self.sync_held() && on {
             self.redraw_reach = None;
+            self.redraw_top = None;
         }
         if on {
             use super::vt_repaint::Repaint;
@@ -150,6 +153,7 @@ impl PinotVt {
             self.end_repaint_with(rec, true);
             self.flush_spatial_sync(rec);
             self.redraw_reach=None;
+            self.redraw_top = None;
         }
     }
 
@@ -176,6 +180,7 @@ impl PinotVt {
         }
         if self.pending_address { self.flush_spatial_sync(rec); }
         self.redraw_reach = None;
+        self.redraw_top = None;
         true
     }
 }
@@ -242,6 +247,7 @@ impl PinotVt {
         }
         self.row_lines = self.cleared_lines.take().unwrap();
         self.band_rows = None;
+        self.band_above_chatbox = false;
         self.prefix_dirty = false;
         self.prefix_edited = false;
         self.tail_line_id = open.then_some(tail);

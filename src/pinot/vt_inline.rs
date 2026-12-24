@@ -159,13 +159,38 @@ impl PinotVt {
         Some((used - height, height))
     }
 
+    pub(super) fn inline_min_depth(&mut self, reach: u16, floor: u16) -> u16 {
+        let cur = self.band_rows.unwrap_or(0);
+        if floor > 0 && reach > floor.saturating_add(1).max(cur) {
+            self.band_above_chatbox = true;
+        }
+        let keep = if floor == 0 || self.band_above_chatbox { cur } else { 0 };
+        reach.max(floor).max(keep)
+    }
+
+    pub(super) fn flush_canvas_above_chatbox(&mut self, rec: &mut PinotRecorder) {
+        if !self.band_above_chatbox {
+            return;
+        }
+        let floor = self.chatline_floor(&rec.logical, &rec.glyphs);
+        self.band_above_chatbox = false;
+        if floor > 0 && self.band_rows.unwrap_or(0) > floor {
+            self.band_rows = Some(floor);
+            self.prefix_dirty = true;
+            if let Some((top, _)) = self.band() {
+                self.publish_prefix(rec, top);
+            }
+        }
+    }
+
     // Keep only cells already in the terminal. The application fills new
     // space through PTY output. Recorded lines never feed the emulator.
     pub(super) fn resize_inline(&mut self, rec: &mut PinotRecorder, rows: u16, cols: u16) -> bool {
         use super::layers::Screen;
         if self.active != 0 || self.pinned_bottom { return false; }
-        let Some((start, height)) = self.band() else { return false };
         self.sync_active_glyphs(&mut rec.glyphs);
+        self.flush_canvas_above_chatbox(rec);
+        let Some((start, height)) = self.band() else { return false };
         self.publish_prefix(rec, start);
         let mut screen = Screen::empty(rows, cols);
         let mut ids = vec![None; usize::from(rows)];
@@ -236,6 +261,18 @@ impl PinotVt {
                 rec.logical_append(line)
             };
             self.row_lines[start..=end].fill(Some(id));
+            self.row_bytes[start] = 0;
+            if end > start {
+                let wrapped = super::compose::wrap_line(
+                    id,
+                    &rec.logical.lines[id as usize],
+                    self.primary.cols,
+                    None,
+                );
+                for (off, wr) in wrapped.iter().enumerate().take(end - start + 1) {
+                    self.row_bytes[start + off] = wr.byte_start;
+                }
+            }
             start = end + 1;
         }
     }
@@ -247,13 +284,15 @@ impl Performer<'_> {
     // signal that the rows painted above it have become transcript.
     pub(super) fn address_above_tail(&mut self) {
         if self.vt.active != 0 || self.vt.pinned_bottom { return; }
+        let floor = self.vt.chatline_floor(&self.rec.logical, &self.rec.glyphs);
         if self.vt.cursor_row == 0 && self.vt.sync_held() {
             let was_prelude = matches!(self.vt.repaint, Repaint::Ed3Prelude { .. });
             let was_idle = matches!(self.vt.repaint, Repaint::Idle);
-            self.vt
-                .repaint
-                .on_sync_top(self.vt.band_rows, !self.rec.logical.lines.is_empty());
-            if was_prelude || (self.vt.repaint.drawing() && !was_idle && self.vt.walk_lines.is_none()) {
+            let allow_idle = !self.rec.logical.lines.is_empty()
+                && self.vt.cursor_col == 0
+                && !self.vt.band_above_chatbox;
+            self.vt.repaint.on_sync_top(self.vt.band_rows, allow_idle);
+            if was_prelude || (self.vt.repaint.drawing() && self.vt.walk_lines.is_none()) {
                 self.vt.walk_lines = Some(Vec::new());
             }
             if was_prelude {
@@ -261,15 +300,29 @@ impl Performer<'_> {
                 return;
             }
             if was_idle && self.vt.repaint.drawing() {
+                let end = (self.vt.max_touched_row.max(self.vt.cursor_row) + 1).min(self.rows());
+                self.materialize_text(0, end);
                 self.vt.redraw_reach = None;
+                self.vt.redraw_top = None;
                 return;
             }
         }
         if self.vt.repaint.drawing() { return; }
+        if self.vt.cursor_row < self.vt.max_touched_row {
+            self.vt.redraw_top = Some(
+                self.vt.redraw_top.map_or(self.vt.cursor_row, |t| t.min(self.vt.cursor_row)),
+            );
+        }
         let reach = self.vt.max_touched_row.saturating_sub(self.vt.cursor_row) + 1;
         self.vt.redraw_reach = self.vt.redraw_reach.max(Some(reach));
+        let depth = self.vt.inline_min_depth(self.vt.redraw_reach.unwrap_or(reach), floor);
+        self.enter_inline_spatial(depth);
+    }
+
+    pub(super) fn enter_inline_below(&mut self, r: u16) {
         let floor = self.vt.chatline_floor(&self.rec.logical, &self.rec.glyphs);
-        self.enter_inline_spatial(self.vt.redraw_reach.unwrap_or(reach).max(floor));
+        let depth = self.vt.inline_min_depth(r + 1, floor);
+        self.enter_inline_spatial(depth);
     }
 
     pub(super) fn enter_inline_spatial(&mut self, depth: u16) {
@@ -289,7 +342,11 @@ impl Performer<'_> {
 
     pub(super) fn enter_spatial_preserving_logical(&mut self) {
         if self.vt.active != 0 || self.vt.pinned_bottom { return; }
+        if !self.vt.repaint.drawing() {
+            self.vt.flush_canvas_above_chatbox(self.rec);
+        }
         self.vt.redraw_reach = None;
+        self.vt.redraw_top = None;
         if !self.vt.repaint.drawing() && self.rec.spatial_curr.h_spatial == 0
             && self.vt.row_lines.iter().any(Option::is_some) && self.vt.cleared_lines.is_none() {
             // Keep the original line identities until the clear resolves.
@@ -326,7 +383,14 @@ impl Performer<'_> {
         if self.vt.repaint.drawing() { return; }
         self.vt.withdraw_console_clear(self.rec);
         let count = (k.unsigned_abs() as u16).min(bot - top + 1);
+        let r_top = self.vt.redraw_top.filter(|_| self.vt.band_above_chatbox);
+        if top == 0 && k > 0 && self.vt.band_above_chatbox {
+            if let Some(t) = self.vt.redraw_top.as_mut() {
+                *t = t.saturating_sub(count);
+            }
+        }
         if let Some((split, _)) = self.vt.band() {
+            let split = r_top.map_or(split, |t| split.min(t));
             if k > 0 && top == 0 {
                 // Only a previously unpublished row leaving the emulator
                 // needs immediate graduation. The rest may still be part

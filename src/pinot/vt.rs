@@ -38,8 +38,9 @@ pub struct PinotVt {
     pub(super) tab_stops: Vec<bool>,
     pub(super) last_printed: Option<char>,
     pub(super) saved: [(u16, u16, Pen); 2],
-    pub(super) saved_primary_spatial: (Option<u16>, bool, u16),
+    pub(super) saved_primary_spatial: (Option<u16>, bool, u16, bool),
     pub(super) band_rows: Option<u16>,
+    pub(super) band_above_chatbox: bool,
     pub(super) pinned_bottom: bool,
     pub(super) max_touched_row: u16,
     pub(super) row_lines: Vec<Option<u64>>,
@@ -47,6 +48,7 @@ pub struct PinotVt {
     pub(super) prefix_dirty: bool,
     pub(super) prefix_edited: bool,
     pub(super) redraw_reach: Option<u16>,
+    pub(super) redraw_top: Option<u16>,
     pub(super) row_bytes:Vec<usize>,
     pub(super) screen_epoch: [u32; 2],
     pub(super) saved_primary_glyphs: Vec<String>,
@@ -89,8 +91,9 @@ impl PinotVt {
             tab_stops: super::vt_csi::default_tab_stops(cols),
             last_printed: None,
             saved: [(0, 0, Pen::default()); 2],
-            saved_primary_spatial: (None, false, 0),
+            saved_primary_spatial: (None, false, 0, false),
             band_rows: None,
+            band_above_chatbox: false,
             pinned_bottom: false,
             max_touched_row: 0,
             row_lines: vec![None; rows as usize],
@@ -98,6 +101,7 @@ impl PinotVt {
             prefix_dirty: false,
             prefix_edited: false,
             redraw_reach: None,
+            redraw_top: None,
             row_bytes:vec![0;rows as usize],
             screen_epoch: [0; 2],
             saved_primary_glyphs: Vec::new(),
@@ -171,6 +175,7 @@ impl PinotVt {
         self.synced = None;
         self.repaint = Repaint::Idle;
         if self.resize_inline(rec, rows, cols) { return; }
+        self.band_above_chatbox = false;
         if self.active == 0 && !self.pinned_bottom && !rec.logical.lines.is_empty() {
             self.repaint = Repaint::Resized(0);
         }
@@ -178,6 +183,7 @@ impl PinotVt {
         self.prefix_dirty = false;
         self.prefix_edited = false;
         self.redraw_reach = None;
+        self.redraw_top = None;
         self.primary = Screen::empty(rows, cols);
         self.alt = if self.active!=0 {Screen::new(rows,cols)} else {Screen::empty(rows,cols)};
         self.row_bytes=vec![0;rows as usize];
@@ -218,17 +224,23 @@ impl PinotVt {
         }
         self.resolve_console_clear(rec);
         self.end_repaint(rec);
+        let r_top = self.redraw_top.take();
         if self.band_rows.is_some() && !self.pinned_bottom {
             let floor = self.chatline_floor(&rec.logical, &rec.glyphs);
-            if floor > self.band_rows.unwrap_or(0) {
-                self.band_rows = Some(floor);
+            let used = (self.max_touched_row.max(self.cursor_row) + 1).min(rows);
+            let want = self.inline_min_depth(r_top.map_or(0, |t| used.saturating_sub(t)), floor);
+            if want > self.band_rows.unwrap_or(0) {
+                self.band_rows = Some(want);
                 self.prefix_dirty = true;
             }
         }
         if let Some((top, h_sp)) = self.band() {
             if h_sp!=1 || self.pinned_bottom {rec.overwrite_row=false;}
             self.publish_prefix(rec, top);
-            if !self.pinned_bottom {self.primary.retain_band(top,top+h_sp);}
+            if !self.pinned_bottom && !self.primary.data.is_empty() {
+                let keep_top = self.primary.origin.min(top);
+                self.primary.retain_band(keep_top, top + h_sp);
+            }
             let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
             rec.resize_spatial(cols, h_sp, rows, fl, false);
             self.sync_edits(rec,top,h_sp);
