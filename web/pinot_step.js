@@ -140,8 +140,19 @@
             oldFl:p.spFl,cursor:p.cursor,mouse:p.mouseMode,head:p.logicalHead,tail:p.tailBytes,
             dict:r.glyphs || r.kf || ((r.flags & 0xc0) === 0xc0) || kind===2 ? wg.slice() : null,
             adds:r.glyphAdds.map(([id])=>[id,wg[id]]),len:wg.length};
-        if (kind===2 && last && at===last.at) log[log.length-1]=entry;
-        else log.push(entry);
+        if (kind===2 && last && at===last.at) {
+            if (last.replace) entry.replace=last.replace;
+            else {
+                const prev=cloneGrid(p.grid);
+                for (let i=last.r.ops.length-1;i>=0;i--) { const o=last.r.ops[i]; if (o.op===17||o.op===244) applySpatialXor(prev,o.payload); if (o.op===244) rotateRows(prev,o.top,o.bot,-o.k); }
+                entry.replace=prev;
+            }
+            Object.assign(entry,{oldH:last.oldH,oldW:last.oldW,oldFl:last.oldFl,cursor:last.cursor,mouse:last.mouse,head:last.head,tail:last.tail});
+            if (last.oldBase!==undefined) entry.oldBase=last.oldBase;
+            if (last.lines.size) entry.lines=last.lines;
+            if (last.dict) entry.dict=last.dict;
+            log[log.length-1]=entry;
+        } else log.push(entry);
     }
     function cloneGrid(g) { return {rows:g.rows,cols:g.cols,data:g.data.slice()}; }
     function reverseLive(v,e) {

@@ -250,6 +250,15 @@ function bootPlayer(resizeOwner) {
     assert.strictEqual(L.localSeek(0), true);
     assert.strictEqual(L.displaySource().grid.data[0], 34);
     assert.strictEqual(L.localSeek(1 * 64), true);
+
+    // LIVE_RESYNC (kind=2) arriving at the same beat as the last LIVE XOR delta
+    // must NOT clobber that beat's XOR inverse when rewinding back past it.
+    L.exitPreview();
+    step.remember(L, { kf: { lh: 0, tb: 0, spH: 2, spFl: 1, termCols: 10, mm: 0, snap: [] }, flags: 0x01, cursor: { domain: 1, row: 0, col: 0, flags: 1 }, glyphAdds: [], ops: [] }, 2, 2);
+    assert.strictEqual(L.localSeek(1 * 64), true);
+    assert.strictEqual(L.displaySource().grid.data[0], 35, 'LIVE_RESYNC at same beat must preserve prior XOR inverse');
+    assert.strictEqual(L.localSeek(0), true);
+    assert.strictEqual(L.displaySource().grid.data[0], 34);
 }
 
 console.log('check_player_live: PASS');
