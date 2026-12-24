@@ -59,31 +59,34 @@ pub(super) fn apply(
             d.undo_arena_offset,
         )
     };
-    let l = &mut a.logical;
+    let mut l = &mut a.logical;
     if after_gap {
-        let net_lines: i64 = r
-            .ops
-            .iter()
-            .map(|op| match op {
-                BeatOp::LogicalAppend(ls) => ls.len() as i64,
-                BeatOp::LogicalReflow { op, .. } => {
-                    i64::from(op.new_lines) - i64::from(op.old_lines)
-                }
-                _ => 0,
-            })
-            .sum();
-        let pre_head = i64::try_from(head)
-            .ok()
-            .and_then(|v| v.checked_sub(net_lines))
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(invalid)?;
-        if pre_head < l.len() {
-            return Err(invalid());
-        }
-        if pre_head > l.len() {
-            let mut stub = crate::pinot::logical::LineRecord::plain("", true);
-            stub.truncated = true;
-            l.lines.resize(pre_head, stub);
+        let has_switch = r.ops.iter().any(|op| matches!(op, BeatOp::ThaltSwitch { .. }));
+        if !has_switch {
+            let net_lines: i64 = r
+                .ops
+                .iter()
+                .map(|op| match op {
+                    BeatOp::LogicalAppend(ls) => ls.len() as i64,
+                    BeatOp::LogicalReflow { op, .. } => {
+                        i64::from(op.new_lines) - i64::from(op.old_lines)
+                    }
+                    _ => 0,
+                })
+                .sum();
+            let pre_head = i64::try_from(head)
+                .ok()
+                .and_then(|v| v.checked_sub(net_lines))
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(invalid)?;
+            if pre_head < l.len() {
+                return Err(invalid());
+            }
+            if pre_head > l.len() {
+                let mut stub = crate::pinot::logical::LineRecord::plain("", true);
+                stub.truncated = true;
+                l.lines.resize(pre_head, stub);
+            }
         }
         let pre_undo = off
             .checked_sub(1 + f.undo.len() as u64)
@@ -160,6 +163,22 @@ pub(super) fn apply(
                 let old_slice = l.lines.get(start..end).ok_or_else(invalid)?;
                 let replaced = op.apply(old_slice, false).map_err(|_| invalid())?;
                 l.lines.splice(start..end, replaced);
+            }
+            BeatOp::ThaltSwitch { delta } => {
+                let prev = a.active_thalt;
+                let next = prev ^ *delta;
+                let need = prev.max(next) as usize;
+                if a.alts.len() < need {
+                    a.alts.resize_with(need, Default::default);
+                }
+                if prev != 0 {
+                    std::mem::swap(&mut a.logical.lines, &mut a.alts[(prev - 1) as usize].lines);
+                }
+                if next != 0 {
+                    std::mem::swap(&mut a.logical.lines, &mut a.alts[(next - 1) as usize].lines);
+                }
+                a.active_thalt = next;
+                l = &mut a.logical;
             }
             _ => {}
         }

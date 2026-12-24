@@ -171,6 +171,13 @@ pub fn build_catchup_wire_frames(
                         }
                         new_ops.push(op.clone());
                     }
+                    BeatOp::ThaltSwitch { .. } => {
+                        player.logical_head = cur_head;
+                        let _ = player.apply_op_forward(op);
+                        cur_head = player.logical_head;
+                        cur_tail_bytes = player.logical_tail_bytes;
+                        new_ops.push(op.clone());
+                    }
                     _ => new_ops.push(op.clone()),
                 }
             }

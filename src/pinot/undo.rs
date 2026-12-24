@@ -10,6 +10,7 @@ const TAG_LOGICAL_TRUNCATE: u8 = 0x02;
 const TAG_SPATIAL_RESIZE: u8 = 0x03;
 const TAG_LOGICAL_SPLICE: u8 = 0x04;
 const TAG_LOGICAL_REFLOW: u8 = 0x05;
+const TAG_THALT_SWITCH: u8 = 0x06;
 
 /// One immutable record stored inside `UNDO_ARENA`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub enum UndoEntry {
         new_len: u32,
     },
     LogicalReflow(super::logical_reflow::LogicalReflowOp),
+    ThaltSwitch { delta: u32 },
 }
 
 impl UndoEntry {
@@ -91,6 +93,10 @@ impl UndoEntry {
             Self::LogicalReflow(op) => {
                 out.push(TAG_LOGICAL_REFLOW);
                 op.encode(out);
+            }
+            Self::ThaltSwitch { delta } => {
+                out.push(TAG_THALT_SWITCH);
+                put_varint(out, u64::from(*delta));
             }
         }
     }
@@ -186,6 +192,12 @@ impl UndoEntry {
                 let (op, n) = super::logical_reflow::LogicalReflowOp::decode(&src[off..])?;
                 off += n;
                 Ok((Self::LogicalReflow(op), off))
+            }
+            TAG_THALT_SWITCH => {
+                let (delta, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
+                off += n;
+                let delta = u32::try_from(delta).map_err(|_| Error::Corrupt)?;
+                Ok((Self::ThaltSwitch { delta }, off))
             }
             _ => Err(Error::Corrupt),
         }
@@ -300,7 +312,7 @@ impl LogicalIndex {
                     }
                     UndoEntry::LogicalTruncate { .. } => index.edits.push((off, None)),
                     UndoEntry::LogicalSplice { target_line_id: id, .. } => index.edits.push((off, Some(id))),
-                    UndoEntry::LogicalReflow(_) => {
+                    UndoEntry::LogicalReflow(_) | UndoEntry::ThaltSwitch { .. } => {
                         index.edits.push((off, None));
                         index.reflows.push(off);
                     }

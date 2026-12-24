@@ -70,6 +70,29 @@ impl PinotRecorder {
             archive.blocks.push(self.cur_block.clone());
         }
         archive.logical = self.logical.clone();
+        archive.active_thalt = self.active_thalt;
+        if !self.thalt_slots.is_empty() || self.active_thalt != 0 {
+            let count = self.thalt_slots.len().max(self.active_thalt as usize + 1);
+            let mut slots: Vec<Vec<super::logical::LineRecord>> = (0..count)
+                .map(|i| {
+                    if i == self.active_thalt as usize {
+                        self.logical.lines.clone()
+                    } else {
+                        self.thalt_slots.get(i).cloned().unwrap_or_default()
+                    }
+                })
+                .collect();
+            archive.logical.lines = slots.remove(0);
+            archive.alts = slots
+                .into_iter()
+                .map(|lines| super::logical::LogicalArena {
+                    lines,
+                    inherited_rows: 0,
+                    sparse_offsets: Vec::new(),
+                    osc8: self.logical.osc8.clone(),
+                })
+                .collect();
+        }
         archive.undo = self.undo.clone();
         archive.kf_newcomers = self.kf_newcomers.clone();
         archive

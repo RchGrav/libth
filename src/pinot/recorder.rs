@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 /// Pure-Rust stateful 16 Hz Quad-Stream Pinot recorder.
 pub struct PinotRecorder {
     pub logical: LogicalArena,
+    pub(super) active_thalt: u32,
+    pub(super) thalt_slots: Vec<Vec<LineRecord>>,
     pub undo: UndoArena,
     pub spatial_curr: SpatialState,
     pub(super) spatial_kf: SpatialState,
@@ -65,6 +67,8 @@ impl PinotRecorder {
         let initial = SpatialState::new(rows, cols);
         Self {
             logical: LogicalArena::default(),
+            active_thalt: 0,
+            thalt_slots: Vec::new(),
             undo: UndoArena::new(),
             spatial_curr: initial.clone(),
             spatial_kf: initial,

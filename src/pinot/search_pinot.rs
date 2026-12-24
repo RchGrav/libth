@@ -146,12 +146,21 @@ pub fn search_archive(archive: &PinotArchive, query: &str) -> Result<Vec<SearchH
     flush_inline(&mut inline_latest, &mut spatial_dedup);
 
     let mut logical_dedup = SlidingDedup::<u64>::new(3);
-    let total = (player.logical_head as usize).max(archive.logical.lines.len());
-    let skip = usize::from(archive.logical.inherited_rows).min(total);
-    for id in skip..total {
-        if let Some(line) = player.get_line(id) {
-            if !line.truncated && !line.text.is_empty() {
-                logical_dedup.push(id as u64, line.text.clone(), None);
+    for slot in (0..player.thalt_slot_count()).rev() {
+        let total = player.thalt_slot_len(slot);
+        let skip = if slot == 0 {
+            usize::from(archive.logical.inherited_rows).min(total)
+        } else {
+            0
+        };
+        for id in skip..total {
+            if let Some(line) = player.get_thalt_line(slot, id) {
+                if !line.truncated {
+                    let canon = line.canonical_text();
+                    if !canon.is_empty() {
+                        logical_dedup.push(id as u64, canon.into_owned(), None);
+                    }
+                }
             }
         }
     }
@@ -208,5 +217,66 @@ mod tests {
         assert_eq!(hits.len(), 1, "expected 1 collapsed spinner hit, got {hits:?}");
         assert_eq!(hits[0].beat_or_row, 49);
         assert!(hits[0].line.contains("4s"), "got {:?}", hits[0].line);
+    }
+
+    #[test]
+    fn search_archive_indexes_canonical_tails_and_all_thalt_buffers() {
+        let mut rec = PinotRecorder::new(24, 120, Codec::Stored);
+        let mut vt = PinotVt::new(24, 120);
+        let ed3_frame = |cols: usize, lines: &[String]| -> Vec<u8> {
+            let rule = "─".repeat(cols);
+            let mut b = Vec::from(b"\x1b[2J\x1b[3J\x1b[H\x1b[?2026h".as_slice());
+            for l in lines {
+                b.extend_from_slice(format!("{l}\r\n").as_bytes());
+            }
+            b.extend_from_slice(
+                format!("Status\r\n{rule}\r\n> \r\n{rule}\r\nesc\x1b[2A\r\x1b[2C\x1b[?2026l")
+                    .as_bytes(),
+            );
+            b
+        };
+        let mut wide: Vec<String> = (0..25)
+            .map(|i| format!("conv message {i:02} anchors session state"))
+            .collect();
+        wide.push("The rain in Spain falls mainly on the plain".to_owned());
+        let mut narrow = wide.clone();
+        *narrow.last_mut().unwrap() = "The rain in Spain ...".to_owned();
+        let mut verbose = Vec::new();
+        for (i, l) in wide.iter().enumerate() {
+            verbose.push(l.clone());
+            verbose.push(format!("  VERBOSE_TRACE_TOKEN_99 line {i:02}"));
+        }
+        let init = format!(
+            "{}\r\nStatus\r\n{}\r\n> \r\n{}\r\nesc\x1b[2A\r\x1b[2C",
+            wide.join("\r\n"),
+            "─".repeat(120),
+            "─".repeat(120)
+        );
+        let mut beat = 0u64;
+        let mut step = |bytes: &[u8], resize: Option<(u16, u16)>| {
+            if let Some((r, c)) = resize {
+                vt.on_resize(&mut rec, r, c);
+            }
+            vt.feed(&mut rec, bytes);
+            if vt.on_beat_boundary(&mut rec) {
+                rec.commit_beat(beat);
+                beat += 1;
+            }
+        };
+        step(init.as_bytes(), None);
+        step(&ed3_frame(40, &narrow), Some((24, 40)));
+        step(&ed3_frame(120, &verbose), Some((24, 120)));
+        step(&ed3_frame(40, &narrow), Some((24, 40)));
+        let arch = rec.finish();
+        let tail_hits = search_archive(&arch, "falls mainly on the plain").unwrap();
+        assert!(
+            tail_hits.iter().any(|h| h.source == "logical"),
+            "expected concealed canonical tail hit, got {tail_hits:?}"
+        );
+        let verbose_hits = search_archive(&arch, "VERBOSE_TRACE_TOKEN_99").unwrap();
+        assert!(
+            verbose_hits.iter().any(|h| h.source == "logical"),
+            "expected inactive thalt verbose hit, got {verbose_hits:?}"
+        );
     }
 }

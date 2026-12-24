@@ -15,6 +15,7 @@ pub mod opcode {
     pub const LOGICAL_TAIL_ADVANCE: u8 = 0x06;
     pub const LOGICAL_SPLICE: u8 = 0x07;
     pub const LOGICAL_REFLOW: u8 = 0x08;
+    pub const THALT_SWITCH: u8 = 0x09;
     pub const SPATIAL_RESIZE: u8 = 0x10;
     pub const SPATIAL_XOR: u8 = 0x11;
     pub const CURSOR: u8 = 0x12;
@@ -56,6 +57,10 @@ pub enum BeatOp {
     LogicalReflow {
         undo_off: u64,
         op: super::logical_reflow::LogicalReflowOp,
+    },
+    /// Self-inverse resident `thalt` buffer switch (`[0x09][varint(prev ^ next)]`).
+    ThaltSwitch {
+        delta: u32,
     },
     SpatialResize {
         new_w: u16,
@@ -124,6 +129,10 @@ impl BeatOp {
                 out.push(opcode::LOGICAL_REFLOW);
                 put_varint(out, *undo_off);
                 op.encode(out);
+            }
+            Self::ThaltSwitch { delta } => {
+                out.push(opcode::THALT_SWITCH);
+                put_varint(out, u64::from(*delta));
             }
             Self::SpatialResize { new_w, new_h_spatial, new_term_rows, flags, prev_spatial_undo_off, kf_planes } => {
                 out.push(opcode::SPATIAL_RESIZE);
@@ -253,6 +262,11 @@ impl BeatOp {
                 let (undo_off, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
                 let (op, m) = super::logical_reflow::LogicalReflowOp::decode(&src[off..])?; off += m;
                 Ok((Self::LogicalReflow { undo_off, op }, off))
+            }
+            opcode::THALT_SWITCH => {
+                let (delta, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+                let delta = u32::try_from(delta).map_err(|_| Error::Corrupt)?;
+                Ok((Self::ThaltSwitch { delta }, off))
             }
             opcode::SPATIAL_RESIZE => {
                 if off + 7 > src.len() { return Err(Error::Corrupt); }

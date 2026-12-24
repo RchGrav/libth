@@ -79,7 +79,7 @@ impl Osc8Table {
 }
 
 /// One unwrapped logical output line stored in `LOGICAL_ARENA`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct LineRecord {
     pub hard_newline: bool,
     pub truncated: bool,
@@ -87,15 +87,48 @@ pub struct LineRecord {
     pub prev_undo_off: u64,
     pub text: String,
     pub spans: Vec<StyleSpan>,
+    /// Visible canonical prefix length when `canonical_tail` holds a concealed suffix.
+    pub cut_len: u32,
+    /// Concealed canonical UTF-8 suffix retained for zero-retransmission `0xF3` reveal.
+    pub canonical_tail: String,
+    /// `StyleSpan`s for `canonical_tail` with 0-based offsets relative to `canonical_tail`.
+    pub canonical_tail_spans: Vec<StyleSpan>,
 }
+
+impl PartialEq for LineRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.hard_newline == other.hard_newline
+            && self.truncated == other.truncated
+            && self.version == other.version
+            && self.prev_undo_off == other.prev_undo_off
+            && self.text == other.text
+            && self.spans == other.spans
+    }
+}
+
+impl Eq for LineRecord {}
 
 impl LineRecord {
     pub fn plain(text: impl Into<String>, hard_newline: bool) -> Self {
-        Self {
-            hard_newline,
-            text: text.into(),
-            ..Self::default()
-        }
+        Self { hard_newline, text: text.into(), ..Self::default() }
+    }
+
+    #[inline]
+    pub fn is_concealed(&self) -> bool { !self.canonical_tail.is_empty() }
+
+    pub fn canonical_text(&self) -> std::borrow::Cow<'_, str> {
+        if !self.is_concealed() { return std::borrow::Cow::Borrowed(&self.text); }
+        let prefix = self.text.get(..self.cut_len as usize).unwrap_or(&self.text);
+        let mut s = String::with_capacity(prefix.len() + self.canonical_tail.len());
+        s.push_str(prefix);
+        s.push_str(&self.canonical_tail);
+        std::borrow::Cow::Owned(s)
+    }
+
+    pub fn clear_canonical_tail(&mut self) {
+        self.cut_len = 0;
+        self.canonical_tail.clear();
+        self.canonical_tail_spans.clear();
     }
 
     /// Append UTF-8 text and style, coalescing adjacent matching `StyleSpan`s.
@@ -213,6 +246,9 @@ impl LineRecord {
                 prev_undo_off: 0,
                 text,
                 spans,
+                cut_len: 0,
+                canonical_tail: String::new(),
+                canonical_tail_spans: Vec::new(),
             },
             off,
         ))

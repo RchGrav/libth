@@ -209,30 +209,46 @@ function thSearchWorker() {
     }
     function* pinotScreens() {
         if (!pinot) return;
-        const blocks = pinot.arch.blocks, firstBeat = [];
-        let prevLh = 0;
+        const blocks = pinot.arch.blocks, firstBeatBySlot = new Map(), prevLhBySlot = new Map();
+        const getFirstBeat = s => { let a = firstBeatBySlot.get(s); if (!a) { a = []; firstBeatBySlot.set(s, a); } return a; };
+        let curSlot = 0;
         for (const blk of blocks) {
             const base = blk.index * 240;
             for (let bit = 0; bit < 240; bit++) {
                 if (!(blk.activeBm[bit >> 3] & (1 << (bit & 7)))) continue;
-                const r = blk.map.get(bit), lh = r ? (r.kf ? r.kf.lh : r.differential ? r.differential.lh : 0) : 0;
-                if (lh > prevLh) { const t = (base + bit) * beat; for (let id = prevLh; id < lh; id++) firstBeat[id] = t; prevLh = lh; }
+                const r = blk.map.get(bit);
+                if (!r) continue;
+                for (const o of r.ops) if (o.op === 9) curSlot ^= o.delta;
+                const lh = r.kf ? r.kf.lh : r.differential ? r.differential.lh : 0;
+                const prevLh = prevLhBySlot.get(curSlot) || 0;
+                if (lh > prevLh) {
+                    const t = (base + bit) * beat, fb = getFirstBeat(curSlot);
+                    for (let id = prevLh; id < lh; id++) fb[id] = t;
+                    prevLhBySlot.set(curSlot, lh);
+                }
             }
         }
         const seenLine = new Set();
         const dedup = globalThis.thSpinnerDedup;
         const logCo = dedup?.createCoalescer(3), spCo = dedup?.createSpatialCoalescer(3);
-        const emitLine = (id, l, fallbackAt) => {
-            if (!l || l.truncated || !l.text) return null;
-            const key = `${id}\0${l.text}`;
+        const emitLine = (slot, id, l, fallbackAt) => {
+            if (!l || l.truncated) return null;
+            const full = globalThis.thPinotStep?.canonicalText ? globalThis.thPinotStep.canonicalText(l) : l.text;
+            if (!full) return null;
+            const key = `${slot}:${id}\0${full}`;
             if (seenLine.has(key)) return null;
             seenLine.add(key);
-            const t = firstBeat[id] ?? fallbackAt;
-            return {text: l.text, spans: l.spans?.length ? l.spans : undefined, at: t, op: id, line: id, time: t};
+            const t = firstBeatBySlot.get(slot)?.[id] ?? fallbackAt;
+            return {text: full, spans: l.spans?.length ? l.spans : undefined, at: t, op: id, line: id, time: t};
         };
         function* pubLog(h) { if (h) { if (logCo) yield* logCo.push(h); else yield h; } }
-        for (let i = 0; i < pinot.arch.logical.lines.length; i++) yield* pubLog(emitLine(i, pinot.arch.logical.lines[i], 0));
-        for (const [i, l] of pinot.lineOv) yield* pubLog(emitLine(i, l, 0));
+        for (let i = 0; i < pinot.arch.logical.lines.length; i++) yield* pubLog(emitLine(0, i, pinot.arch.logical.lines[i], 0));
+        const alts = pinot.arch.alts || [];
+        for (let k = 0; k < alts.length; k++) {
+            const lines = alts[k]?.lines || [];
+            for (let i = 0; i < lines.length; i++) yield* pubLog(emitLine(k + 1, i, lines[i], 0));
+        }
+        for (const [i, l] of pinot.lineOv) yield* pubLog(emitLine(pinot.activeThalt || 0, i, l, 0));
         let before = [], inlineLatest = [], activeSeen = 0, lastRows = 0, lastCols = 0;
         for (const blk of blocks) {
             const base = blk.index * 240;
@@ -242,8 +258,8 @@ function thSearchWorker() {
                 if (!r) continue;
                 const absBeat = base + bit, at = absBeat * beat;
                 pinot.applyRec(r, absBeat);
-                if (r.ops.some(o => o.op === 3 || o.op === 7 || o.op === 8))
-                    for (const [id, l] of pinot.lineOv) yield* pubLog(emitLine(id, l, at));
+                if (r.ops.some(o => o.op === 3 || o.op === 7 || o.op === 8 || o.op === 9))
+                    for (const [id, l] of pinot.lineOv) yield* pubLog(emitLine(pinot.activeThalt || 0, id, l, at));
                 const g = pinot.grid, {rows, cols, data: d} = g, alt = (pinot.spFl & 1) !== 0;
                 if (!rows || !cols || !d) { if (!alt) inlineLatest.length = 0; continue; }
                 if (rows !== lastRows || cols !== lastCols) { before = []; if (!alt && inlineLatest.length > rows) inlineLatest.length = rows; lastRows = rows; lastCols = cols; }

@@ -82,7 +82,6 @@ impl Performer<'_> {
         self.rec
             .resize_spatial(self.cols(), 0, self.rows(), 0, false);
         self.vt.band_rows = None;
-        self.vt.band_above_chatbox = false;
         self.vt.primary.retain_band(0, 0);
         self.vt.tail_line_id = None;
         self.vt.tail_byte_col = 0;

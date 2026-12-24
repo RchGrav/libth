@@ -195,7 +195,9 @@ impl BeatRecord {
         // A keyframe already names its post-beat head and tail. Keep the
         // advances at resize barriers, where reverse execution needs them.
         let checkpoint = self.keyframe.is_some()
-            && !self.ops.iter().any(|op| matches!(op, BeatOp::SpatialResize { .. }));
+            && !self.ops.iter().any(|op| {
+                matches!(op, BeatOp::SpatialResize { .. } | BeatOp::ThaltSwitch { .. })
+            });
         let mut ops = Vec::with_capacity(self.ops.len());
         for op in &self.ops {
             match op {

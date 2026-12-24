@@ -51,7 +51,6 @@ impl Perform for Performer<'_> {
                     self.vt.on_sync_mode(self.rec, false);
                 }
                 self.vt.begin_clear_hold(self.rec);
-                self.vt.band_above_chatbox = false;
                 self.enter_spatial_preserving_logical();
                 let (rows, cols) = (self.rows(), self.cols());
                 self.vt.cursor_row = 0;
@@ -280,7 +279,6 @@ impl Perform for Performer<'_> {
                 let (r, c, rows, cols) = (self.vt.cursor_row, self.vt.cursor_col, self.rows(), self.cols());
                 let replaces_all = m == 2 || (m == 0 && r == 0 && c == 0) || (m == 1 && r + 1 >= rows && c + 1 >= cols);
                 if m == 2 && self.vt.active == 0 {
-                    self.vt.flush_canvas_above_chatbox(self.rec);
                     self.vt.repaint.on_ed2(self.vt.band_rows);
                 }
                 if replaces_all {
@@ -397,7 +395,6 @@ impl Perform for Performer<'_> {
                         } else {
                             self.vt.pinned_bottom = false;
                             self.vt.band_rows = None;
-                            self.vt.band_above_chatbox = false;
                             self.rec.resize_spatial(self.cols(), 0, rows, 0, false);
                         }
                     }

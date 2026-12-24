@@ -247,7 +247,6 @@ impl PinotVt {
         }
         self.row_lines = self.cleared_lines.take().unwrap();
         self.band_rows = None;
-        self.band_above_chatbox = false;
         self.prefix_dirty = false;
         self.prefix_edited = false;
         self.tail_line_id = open.then_some(tail);

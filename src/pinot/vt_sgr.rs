@@ -169,7 +169,7 @@ impl PinotVt {
                     if param == 1049 {
                         self.saved[0] = (self.cursor_row, self.cursor_col, self.pen);
                     }
-                    self.saved_primary_spatial = (self.band_rows, self.pinned_bottom, self.max_touched_row, self.band_above_chatbox);
+                    self.saved_primary_spatial = (self.band_rows, self.pinned_bottom, self.max_touched_row);
                     self.saved_primary_glyphs = rec.glyphs.entries().to_vec();
                     self.active = 1;
                     self.modes.set(mode::ALT_SCREEN, true);
@@ -184,11 +184,10 @@ impl PinotVt {
                     self.alt=super::layers::Screen::empty(rows,cols);
                     self.active = 0;
                     self.modes.set(mode::ALT_SCREEN, false);
-                    let (depth, pinned, max_t, above_cb) = self.saved_primary_spatial;
+                    let (depth, pinned, max_t) = self.saved_primary_spatial;
                     self.band_rows = depth;
                     self.pinned_bottom = pinned;
                     self.max_touched_row = max_t;
-                    self.band_above_chatbox = above_cb;
                     if param == 1049 {
                         let (r, c, p) = self.saved[0];
                         self.cursor_row = r.min(rows.saturating_sub(1));

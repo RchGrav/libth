@@ -4,11 +4,17 @@
 //! its `StyleSpan`s carry forward at zero span overhead, while moved wraps,
 //! repeated borders/padding, and text splices invert in a single byte pass.
 
-pub(super) use super::logical_reflow_anchor::{find_partial_old_end, find_scrollback_anchor};
+pub(super) use super::logical_reflow_anchor::find_scrollback_anchor;
 pub(super) use super::logical_reflow_diff::diff_lines;
+use super::logical_reflow_cut::{
+    invert_f2, invert_f3, invert_f5, CanonicalTailMeta, OP_CANONICAL_CUT,
+    OP_CANONICAL_EXTEND, OP_INLINE_XOR,
+};
+use super::logical_reflow_cut_apply::CutCtx;
 use super::logical::{LineRecord, StyleSpan};
 use super::{get_varint, put_varint};
 use crate::{Error, Result};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct StyleKey {
@@ -128,13 +134,10 @@ fn unflatten_styled(
     spans: &[FlatSpan],
     target_count: usize,
     tail_hard: bool,
+    tails: &HashMap<usize, CanonicalTailMeta>,
 ) -> Result<Vec<LineRecord>> {
     if target_count == 0 {
-        return if bytes.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(Error::Corrupt)
-        };
+        return if bytes.is_empty() { Ok(Vec::new()) } else { Err(Error::Corrupt) };
     }
     let text = std::str::from_utf8(bytes).map_err(|_| Error::Corrupt)?;
     let mut lines = Vec::with_capacity(target_count);
@@ -142,9 +145,7 @@ fn unflatten_styled(
     let mut line_start = 0u32;
     for (idx, part) in text.split('\n').enumerate() {
         let line_end = line_start + part.len() as u32;
-        while si < spans.len() && spans[si].end <= line_start {
-            si += 1;
-        }
+        while si < spans.len() && spans[si].end <= line_start { si += 1; }
         let mut line_spans = Vec::new();
         let mut k = si;
         while k < spans.len() && spans[k].start < line_end {
@@ -162,24 +163,22 @@ fn unflatten_styled(
                 }
                 line_spans.push(sp);
             }
-            if spans[k].end <= line_end {
-                si = k + 1;
-            }
+            if spans[k].end <= line_end { si = k + 1; }
             k += 1;
         }
+        let (cut_len, canonical_tail, canonical_tail_spans) = match tails.get(&idx) {
+            Some(m) => (m.cut_len, m.tail.clone(), m.spans.clone()),
+            None => (0, String::new(), Vec::new()),
+        };
         lines.push(LineRecord {
             hard_newline: idx + 1 < target_count || tail_hard,
-            truncated: false,
-            version: 0,
-            prev_undo_off: 0,
-            text: part.to_owned(),
-            spans: line_spans,
+            truncated: false, version: 0, prev_undo_off: 0,
+            text: part.to_owned(), spans: line_spans,
+            cut_len, canonical_tail, canonical_tail_spans,
         });
         line_start = line_end.saturating_add(1);
     }
-    if lines.len() != target_count {
-        return Err(Error::Corrupt);
-    }
+    if lines.len() != target_count { return Err(Error::Corrupt); }
     Ok(lines)
 }
 
@@ -262,6 +261,9 @@ fn invert_stream(src: &[u8]) -> Result<Vec<u8>> {
                 out.push(hdr ^ 1);
                 out.extend_from_slice(&src[tail_start..off]);
             }
+            OP_INLINE_XOR => invert_f2(src, &mut off, &mut out)?,
+            OP_CANONICAL_CUT => invert_f3(src, &mut off, &mut out)?,
+            OP_CANONICAL_EXTEND => invert_f5(src, &mut off, &mut out)?,
             0xf0 => {
                 let hdr = *src.get(off).ok_or(Error::Corrupt)?;
                 if (hdr & !3) != 0 {
@@ -343,15 +345,24 @@ impl LogicalReflowOp {
             return Err(Error::Corrupt);
         }
         let (in_bytes, in_spans) = flatten_styled(old);
+        let mut in_bounds = Vec::with_capacity(old.len());
+        let mut cur_s = 0usize;
+        for l in old { in_bounds.push((cur_s, cur_s + l.text.len())); cur_s += l.text.len() + 1; }
+        let (mut in_li, mut out_li, mut out_line_start) = (0usize, 0usize, 0usize);
+        let mut out_tails: HashMap<usize, CanonicalTailMeta> = HashMap::new();
         let mut out_bytes = Vec::with_capacity(in_bytes.len());
         let mut out_spans = Vec::with_capacity(in_spans.len());
-        let mut in_pos = 0usize;
-        let mut sp_cur = 0usize;
-        let mut off = 0usize;
+        let (mut in_pos, mut sp_cur, mut off) = (0usize, 0usize, 0usize);
         let src = &self.stream;
+        let sync_in_li = |pos: usize, li: &mut usize| {
+            while *li + 1 < in_bounds.len() && pos > in_bounds[*li].1 { *li += 1; }
+        };
+        let push_out = |dst: &mut Vec<u8>, bytes: &[u8], li: &mut usize, lstart: &mut usize| {
+            for &b in bytes { dst.push(b); if b == b'\n' { *li += 1; *lstart = dst.len(); } }
+        };
         while off < src.len() {
-            let raw_op = src[off];
-            off += 1;
+            sync_in_li(in_pos, &mut in_li);
+            let raw_op = src[off]; off += 1;
             let op = match raw_op {
                 0x00..=0x7f if reverse => raw_op ^ 0x40,
                 0xc0..=0xdf if reverse => raw_op ^ 0x10,
@@ -359,128 +370,124 @@ impl LogicalReflowOp {
             };
             match op {
                 0x00..=0x3f => {
-                    let indent = usize::from(op & 0x1f);
-                    let need = 1 + indent;
+                    let need = 1 + usize::from(op & 0x1f);
                     let seg = in_bytes.get(in_pos..in_pos + need).ok_or(Error::Corrupt)?;
-                    if seg[0] != b'\n' || seg[1..].iter().any(|&b| b != b' ') {
-                        return Err(Error::Corrupt);
-                    }
-                    if op < 0x20 {
-                        out_bytes.push(b' ');
-                    }
+                    if seg[0] != b'\n' || seg[1..].iter().any(|&b| b != b' ') { return Err(Error::Corrupt); }
+                    if op < 0x20 { out_bytes.push(b' '); }
                     in_pos += need;
                 }
                 0x40..=0x7f => {
                     let indent = usize::from(op & 0x1f);
                     if op < 0x60 {
-                        if in_bytes.get(in_pos).copied() != Some(b' ') {
-                            return Err(Error::Corrupt);
-                        }
+                        if in_bytes.get(in_pos).copied() != Some(b' ') { return Err(Error::Corrupt); }
                         in_pos += 1;
                     }
-                    out_bytes.push(b'\n');
+                    out_bytes.push(b'\n'); out_li += 1; out_line_start = out_bytes.len();
                     out_bytes.extend(std::iter::repeat_n(b' ', indent));
                 }
                 0x80..=0xbf | 0xf1 => {
                     let n = if op == 0xf1 {
                         let w = usize::from(read_u16(src, &mut off)?);
-                        if w == 0 {
-                            return Err(Error::Corrupt);
-                        }
+                        if w == 0 { return Err(Error::Corrupt); }
                         w
-                    } else {
-                        usize::from(op & 0x3f) + 1
-                    };
+                    } else { usize::from(op & 0x3f) + 1 };
                     let end = in_pos.checked_add(n).ok_or(Error::Corrupt)?;
                     let slice = in_bytes.get(in_pos..end).ok_or(Error::Corrupt)?;
                     let out_start = out_bytes.len() as u32;
-                    copy_spans_window(
-                        &in_spans,
-                        &mut sp_cur,
-                        in_pos as u32,
-                        end as u32,
-                        out_start,
-                        &mut out_spans,
-                    );
-                    out_bytes.extend_from_slice(slice);
-                    in_pos = end;
+                    copy_spans_window(&in_spans, &mut sp_cur, in_pos as u32, end as u32, out_start, &mut out_spans);
+                    let (mut scan, mut o_cur) = (in_pos, out_li);
+                    for (idx, &b) in slice.iter().enumerate() {
+                        if b == b'\n' { o_cur += 1; out_line_start = out_bytes.len() + idx + 1; }
+                        else if idx + 1 == slice.len() || slice[idx + 1] == b'\n' {
+                            sync_in_li(scan, &mut in_li);
+                            if let Some(sl) = old.get(in_li).filter(|l| l.is_concealed()) {
+                                if scan + 1 >= in_bounds[in_li].1 && !out_tails.contains_key(&o_cur) {
+                                    out_tails.insert(o_cur, CanonicalTailMeta {
+                                        cut_len: sl.cut_len, tail: sl.canonical_tail.clone(), spans: sl.canonical_tail_spans.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        scan += 1;
+                    }
+                    out_bytes.extend_from_slice(slice); out_li = o_cur; in_pos = end;
                 }
-                0xc0..=0xcf => {
-                    out_bytes.extend(std::iter::repeat_n(b' ', usize::from(op & 0x0f) + 1));
-                }
+                0xc0..=0xcf => out_bytes.extend(std::iter::repeat_n(b' ', usize::from(op & 0x0f) + 1)),
                 0xd0..=0xdf => {
                     let n = usize::from(op & 0x0f) + 1;
                     let seg = in_bytes.get(in_pos..in_pos + n).ok_or(Error::Corrupt)?;
-                    if seg.iter().any(|&b| b != b' ') {
-                        return Err(Error::Corrupt);
-                    }
+                    if seg.iter().any(|&b| b != b' ') { return Err(Error::Corrupt); }
                     in_pos += n;
                 }
                 0xf4 => {
-                    let hdr = *src.get(off).ok_or(Error::Corrupt)?;
-                    off += 1;
+                    let hdr = *src.get(off).ok_or(Error::Corrupt)?; off += 1;
                     let count = read_var_usize(src, &mut off)?;
                     let ch_len = usize::from((hdr >> 2) & 3) + 1;
-                    let ch = src.get(off..off + ch_len).ok_or(Error::Corrupt)?;
-                    off += ch_len;
+                    let ch = src.get(off..off + ch_len).ok_or(Error::Corrupt)?; off += ch_len;
                     let key = if (hdr & 2) != 0 {
                         let (sp, m) = StyleSpan::decode_delta(0, src.get(off..).ok_or(Error::Corrupt)?)?;
-                        off += m;
-                        StyleKey::from_span(&sp)
-                    } else {
-                        StyleKey::default()
-                    };
-                    if count == 0 {
-                        return Err(Error::Corrupt);
-                    }
+                        off += m; StyleKey::from_span(&sp)
+                    } else { StyleKey::default() };
+                    if count == 0 { return Err(Error::Corrupt); }
                     let total = count.checked_mul(ch_len).ok_or(Error::Corrupt)?;
-                    let is_del = ((hdr & 1) != 0) ^ reverse;
-                    if is_del {
+                    if ((hdr & 1) != 0) ^ reverse {
                         let seg = in_bytes.get(in_pos..in_pos + total).ok_or(Error::Corrupt)?;
-                        if seg.chunks_exact(ch_len).any(|c| c != ch) {
-                            return Err(Error::Corrupt);
-                        }
+                        if seg.chunks_exact(ch_len).any(|c| c != ch) { return Err(Error::Corrupt); }
                         in_pos += total;
                     } else {
                         let out_start = out_bytes.len() as u32;
                         out_bytes.reserve(total);
-                        for _ in 0..count {
-                            out_bytes.extend_from_slice(ch);
-                        }
+                        for _ in 0..count { out_bytes.extend_from_slice(ch); }
                         push_flat_span(&mut out_spans, out_start, out_bytes.len() as u32, key);
                     }
                 }
+                OP_INLINE_XOR => {
+                    let mut ctx = CutCtx { src, off: &mut off, in_bytes: &in_bytes, in_pos: &mut in_pos,
+                        out_bytes: &mut out_bytes, out_li: &mut out_li, out_line_start: &mut out_line_start,
+                        out_tails: &mut out_tails, reverse };
+                    ctx.apply_f2(&mut |s, e, sp| push_flat_span(&mut out_spans, s, e, StyleKey::from_span(sp)))?;
+                }
+                OP_CANONICAL_CUT => {
+                    let in_line = old.get(in_li).ok_or(Error::Corrupt)?;
+                    let (mut h_sp, mut sc) = (Vec::new(), sp_cur);
+                    let peek_len = if !reverse && (src.get(off).copied().unwrap_or(0) & 1) == 0 {
+                        let mut po = off + 1;
+                        let hdr = src.get(off).copied().unwrap_or(0);
+                        for code in [(hdr >> 1) & 7, (hdr >> 4) & 7] {
+                            if code == 7 { if let Ok(n) = read_var_usize(src, &mut po) { po = po.saturating_add(n); } }
+                        }
+                        read_var_usize(src, &mut po).unwrap_or(0)
+                    } else { 0 };
+                    if peek_len > 0 {
+                        copy_spans_window(&in_spans, &mut sc, in_pos as u32, (in_pos + peek_len) as u32, 0, &mut h_sp);
+                    }
+                    let conv_sp: Vec<StyleSpan> = h_sp.into_iter().map(|s| s.key.to_span(s.start, s.end - s.start)).collect();
+                    let mut ctx = CutCtx { src, off: &mut off, in_bytes: &in_bytes, in_pos: &mut in_pos,
+                        out_bytes: &mut out_bytes, out_li: &mut out_li, out_line_start: &mut out_line_start,
+                        out_tails: &mut out_tails, reverse };
+                    ctx.apply_f3(in_line, &conv_sp, &mut |s, e, sp| push_flat_span(&mut out_spans, s, e, StyleKey::from_span(sp)))?;
+                }
+                OP_CANONICAL_EXTEND => {
+                    let mut ctx = CutCtx { src, off: &mut off, in_bytes: &in_bytes, in_pos: &mut in_pos,
+                        out_bytes: &mut out_bytes, out_li: &mut out_li, out_line_start: &mut out_line_start,
+                        out_tails: &mut out_tails, reverse };
+                    ctx.apply_f5(&mut |s, e, sp| push_flat_span(&mut out_spans, s, e, StyleKey::from_span(sp)))?;
+                }
                 0xf0 => {
-                    let hdr = *src.get(off).ok_or(Error::Corrupt)?;
-                    off += 1;
+                    let hdr = *src.get(off).ok_or(Error::Corrupt)?; off += 1;
                     let (_, o_b, o_sp, _) = parse_splice_half(src, &mut off, (hdr & 1) != 0)?;
                     let (_, n_b, n_sp, _) = parse_splice_half(src, &mut off, (hdr & 2) != 0)?;
-                    let (want, put, put_sp) = if reverse {
-                        (n_b, o_b, o_sp)
-                    } else {
-                        (o_b, n_b, n_sp)
-                    };
-                    if in_bytes.get(in_pos..in_pos + want.len()) != Some(want) {
-                        return Err(Error::Corrupt);
-                    }
+                    let (want, put, put_sp) = if reverse { (n_b, o_b, o_sp) } else { (o_b, n_b, n_sp) };
+                    if in_bytes.get(in_pos..in_pos + want.len()) != Some(want) { return Err(Error::Corrupt); }
                     in_pos += want.len();
                     let out_start = out_bytes.len() as u32;
-                    out_bytes.extend_from_slice(put);
-                    for sp in &put_sp {
-                        let s = out_start + sp.offset;
-                        push_flat_span(&mut out_spans, s, s + sp.byte_len, StyleKey::from_span(sp));
-                    }
+                    push_out(&mut out_bytes, put, &mut out_li, &mut out_line_start);
+                    for sp in &put_sp { let s = out_start + sp.offset; push_flat_span(&mut out_spans, s, s + sp.byte_len, StyleKey::from_span(sp)); }
                 }
                 0xff if off == src.len() => {
-                    if in_pos != in_bytes.len() {
-                        return Err(Error::Corrupt);
-                    }
-                    let tail_hard = if reverse {
-                        self.old_tail_hard
-                    } else {
-                        self.new_tail_hard
-                    };
-                    return unflatten_styled(&out_bytes, &out_spans, target_count, tail_hard);
+                    if in_pos != in_bytes.len() { return Err(Error::Corrupt); }
+                    let tail_hard = if reverse { self.old_tail_hard } else { self.new_tail_hard };
+                    return unflatten_styled(&out_bytes, &out_spans, target_count, tail_hard, &out_tails);
                 }
                 _ => return Err(Error::Corrupt),
             }

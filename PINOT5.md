@@ -143,15 +143,28 @@ The ordinal resolves writes at a common tick. Input with no separate
 timestamps can only provide order and interpolated timing.
 
 A display clear (`ED 2`) holds existing spatial cells and diffs only changed
-cells (keeping earlier scrollback). A history clear (`ED 3`) is non-destructive:
-bare `clear` is a 0 B no-op preserving `LOGICAL_ARENA`. After a resize repaint,
-`vt_repaint.rs` first attempts a 3-matching-unwrapped-line seam match upward
-from the console end above the inline band; if the tail re-wrapped without a
-3-line match and matches the session start, it emits self-inverse
-`BeatOp::LogicalReflow` (`0x08`) / `UndoEntry::LogicalReflow` (`0x05`) hunks
-(`Skip`, `Join { indent }`, `Split { indent }`, `Splice`, plus span delta
-maps) so unchanged lines cost 0 B forward and backward. Raw-PTY (`ONLCR = 0`)
-bare `\n` followed by `CUB` (`ESC[nD`) preserves column indentation.
+cells (keeping earlier scrollback). A history clear (`ED 3`) is non-destructive
+and uses two-stage staging: incoming scrollback is buffered while active
+history stays intact, bare `clear` is a 0 B no-op preserving `LOGICAL_ARENA`,
+and complete dumps route across resident `thalt` buffers (`thalt1`, `thalt2`,
+...) via `FNV-1a 32-bit` line-prefix alignment (one match reconciles, multiple
+matches pick the lowest sequential differential cost, no match allocates the next
+`thalt` buffer). Switching emits self-inverse `BeatOp::ThaltSwitch` (`[0x09][varint(prev ^ next)]`,
+2 B for indices `< 128`) and local `UndoEntry::ThaltSwitch` (`0x06`), with
+optional `"PNTH"` persistence between `PNGL` and `PNIX` when alternate buffers
+or concealed canonical tails exist.
+
+Inside `BeatOp::LogicalReflow` (`0x08`) / `UndoEntry::LogicalReflow` (`0x05`),
+unchanged lines and `StyleSpan`s skip via `0x80..=0xBF` / `0xF1` (`0 B` span
+overhead), soft-wrap toggles use 1-byte `0x00..=0x7F`, repeated borders use
+`0xC0..=0xDF` / `0xF4`, non-truncation middle edits use self-inverse `0xF2`
+(`old_padded ^ new_padded`), known-tail narrow/wide truncations use `0xF3`
+(`CONCEAL` / `REVEAL`, `0` text bytes sent), and first-ever tail widenings use
+`0xF5` (`CANONICAL_EXTEND`, inverting to `0xF3` in `PNUN` with `0` duplicated
+text bytes). Legacy `0xF0` splice decoding remains supported for existing
+recordings. Multi-`thalt` Search indexes canonical longest text across all
+resident `thalt` buffers. Raw-PTY (`ONLCR = 0`) bare `\n` followed by `CUB`
+(`ESC[nD`) preserves column indentation.
 
 ### Measured 5-trace `pinot_cost` results (release, before compression)
 

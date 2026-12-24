@@ -301,6 +301,7 @@ fn inverse(p: &mut PinotPlayer, f: &BeatRecord) -> io::Result<()> {
                 new_head: *new_count,
             },
             BeatOp::LogicalReflow { op, .. } => UndoEntry::LogicalReflow(op.inverted()),
+            BeatOp::ThaltSwitch { delta } => UndoEntry::ThaltSwitch { delta: *delta },
             BeatOp::SpatialResize { .. } if !resized => {
                 resized = true;
                 let s = &p.spatial;

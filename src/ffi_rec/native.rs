@@ -316,11 +316,7 @@ impl Native {
             let head = p.logical_head as usize;
             let mut n = 0;
             for id in 0..head {
-                let line = p
-                    .line_overlay
-                    .get(&id)
-                    .or_else(|| p.archive.logical.lines.get(id))
-                    .ok_or(Error::Corrupt)?;
+                let line = p.get_line(id).ok_or(Error::Corrupt)?;
                 if !line.truncated {
                     let cap = (id + 1 == head).then_some(p.logical_tail_bytes as usize);
                     n += if cap.unwrap_or(line.text.len()) <= w as usize {
@@ -391,12 +387,11 @@ impl Native {
             };
             let mut id = self.offsets.partition_point(|&v| v <= start).saturating_sub(1);
             let mut y = 0;
+            let base = if p.active_thalt == 0 { &p.archive.logical } else {
+                p.archive.alts.get((p.active_thalt - 1) as usize).ok_or(Error::Corrupt)?
+            };
             while id + 1 < self.offsets.len() && y < text_end {
-                let line = p
-                    .line_overlay
-                    .get(&id)
-                    .or_else(|| p.archive.logical.lines.get(id))
-                    .ok_or(Error::Corrupt)?;
+                let line = p.line_overlay.get(&id).or_else(|| base.lines.get(id)).ok_or(Error::Corrupt)?;
                 if !line.truncated {
                     let rows = wrap_line(
                         id as u64,

@@ -3,6 +3,7 @@
 use super::logical::{LineRecord, StyleSpan};
 use super::logical_reflow::{flatten_styled, FlatSpan, LogicalReflowOp, StyleKey};
 use super::logical_reflow_anchor::split_trailing_appends;
+use super::logical_reflow_cut::{encode_f2_xor, try_encode_canonical_tail_at};
 use super::put_varint;
 use std::collections::HashMap;
 
@@ -209,6 +210,25 @@ fn encode_stream(old_lines: &[LineRecord], new_lines: &[LineRecord]) -> Vec<u8> 
             }
         }
 
+        // Check for same-line canonical conceal/reveal (`0xF3`) or first-time extend (`0xF5`)
+        // BEFORE `uniform_repeat` so trailing `...` markers aren't consumed as `0xF4` repeats.
+        let oa_nl = a[i..].iter().position(|&c| c == b'\n').map_or(a.len(), |d| i + d);
+        let ob_nl = b[j..].iter().position(|&c| c == b'\n').map_or(b.len(), |d| j + d);
+        let li_a = a[..i].iter().filter(|&&c| c == b'\n').count();
+        let li_b = b[..j].iter().filter(|&&c| c == b'\n').count();
+        let ls_a = a[..i].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+        let ls_b = b[..j].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+        if li_a < old_lines.len()
+            && li_b < new_lines.len()
+            && (i - ls_a) == (j - ls_b)
+            && a[ls_a..i] == b[ls_b..j]
+            && try_encode_canonical_tail_at(&mut out, &old_lines[li_a], &new_lines[li_b], i - ls_a)
+        {
+            i = oa_nl;
+            j = ob_nl;
+            continue;
+        }
+
         // Pure repeat insertion (`b` adds repeated char like `'─'` or `' '`).
         if let Some((ch, cnt, key)) = uniform_repeat(&b, &b_sp, cb, j) {
             let tot = cnt * ch.len();
@@ -289,19 +309,7 @@ fn encode_stream(old_lines: &[LineRecord], new_lines: &[LineRecord]) -> Vec<u8> 
         let (da, db) = found.unwrap_or((a.len() - i, b.len() - j));
         let o_sp = clip_local_spans(&a_sp, i, i + da);
         let n_sp = clip_local_spans(&b_sp, j, j + db);
-        let hdr = u8::from(!o_sp.is_empty()) | (u8::from(!n_sp.is_empty()) << 1);
-        out.push(0xf0);
-        out.push(hdr);
-        put_varint(&mut out, da as u64);
-        out.extend_from_slice(&a[i..i + da]);
-        if !o_sp.is_empty() {
-            LineRecord::encode_spans(&o_sp, &mut out);
-        }
-        put_varint(&mut out, db as u64);
-        out.extend_from_slice(&b[j..j + db]);
-        if !n_sp.is_empty() {
-            LineRecord::encode_spans(&n_sp, &mut out);
-        }
+        encode_f2_xor(&mut out, &a[i..i + da], &b[j..j + db], &o_sp, &n_sp);
         i += da;
         j += db;
     }

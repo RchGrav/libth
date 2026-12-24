@@ -63,6 +63,7 @@ const thPinotRecording = inflate => {
         static createLive(rows = 24, cols = 80) { return new PinotRecording({ live: true, rows, cols }); }
         resetPicture() {
             this.wrapIndex = this.wholeBeat = this.baseGrid = null;
+            this.activeThalt = 0; this.altOverlays = new Map(); this.thaltHeads = new Map();
             this.lineOv = new Map(); this.wrapCache = new Map();
             this.logicalHead = 0; this.tailBytes = 0; this.mouseMode = 0; this.spH = 0; this.spFl = 0;
             this.minLoadedLine = 0; this.resyncHead = 0; this.resyncBeat = 0;
@@ -76,7 +77,8 @@ const thPinotRecording = inflate => {
             if (id === undefined) { id = this.glyphs.length; this.glyphs.push(ch); this.glyphIdx.set(ch, id); }
             return id;
         }
-        getLine(id) { return this.lineOv.get(id) || this.arch.logical.lines[id]; }
+        baseArena(slot) { return slot === 0 ? this.arch.logical : this.arch.alts?.[slot - 1]; }
+        getLine(id) { return this.lineOv.get(id) || this.baseArena(this.activeThalt || 0)?.lines[id]; }
         wrapCached(id, line, wPlay, clamp) {
             const ver = line.version || 0, hit = this.wrapCache.get(id);
             if (hit && hit.line === line && hit.version === ver && hit.wPlay === wPlay && hit.clamp === clamp) return hit.rows;
@@ -87,8 +89,10 @@ const thPinotRecording = inflate => {
 
         unwindUndo(minOff) {
             this.wrapIndex = null;
+            this.activeThalt = this.arch.activeThalt || 0;
+            this.altOverlays = new Map(); this.thaltHeads = new Map();
             this.lineOv.clear();
-            let vHead = this.arch.logical.lines.length;
+            let vHead = this.baseArena(this.activeThalt)?.lines.length || 0;
             const entries = decodeUndoEntries(this.arch.undoRaw, minOff);
             for (let i = entries.length - 1; i >= 0; i--) {
                 const e = entries[i];
@@ -111,6 +115,10 @@ const thPinotRecording = inflate => {
                     }
                 } else if (e.kind === 5) {
                     vHead = playback.applyReflow(this, e.reflow, false, vHead);
+                } else if (e.kind === 6) {
+                    this.thaltHeads.set(this.activeThalt, [vHead, 0]);
+                    playback.switchThalt(this, e.delta);
+                    vHead = this.logicalHead;
                 }
             }
         }
@@ -278,6 +286,7 @@ const thPinotRecording = inflate => {
                         if (op.lineId + 1 === this.logicalHead) this.tailBytes = merged.length;
                     }
                 } else if (op.op === 0x08) { playback.applyReflow(this, op.reflow, false); }
+                else if (op.op === 0x09) { playback.switchThalt(this, op.delta); }
                 else if (op.op === 0x10 && (rec.flags & 128)) {
                     this.spH = op.newH; this.spFl = op.flags; this.grid = newGrid(op.newH, op.newW); applySpatialXor(this.grid, op.kf);
                 } else if (op.op === 0x11) applySpatialXor(this.grid, op.payload);
@@ -339,9 +348,20 @@ const thPinotRecording = inflate => {
         displaySource() { return (this.detached && this.preview) ? this.preview : this; }
         exportSearchSnapshot() {
             const lines = [];
-            for (let id = 0; id < this.logicalHead; id++) {
-                const l = this.getLine(id);
-                if (l && !l.truncated && l.text) lines.push({ id, text: l.text, spans: l.spans?.length ? l.spans : undefined, at: (this.lineCreatedBeat.get(id) ?? 0) * BEAT_NS });
+            const active = this.activeThalt || 0;
+            const slots = 1 + (this.arch.alts?.length || 0);
+            const maxSlot = Math.max(slots, active + 1, ...Array.from(this.thaltHeads?.keys() || []).map(k => k + 1));
+            for (let slot = 0; slot < maxSlot; slot++) {
+                const head = slot === active ? this.logicalHead : (this.thaltHeads?.get(slot)?.[0] ?? (this.baseArena(slot)?.lines.length || 0));
+                const ov = slot === active ? this.lineOv : this.altOverlays?.get(slot);
+                const base = this.baseArena(slot);
+                for (let id = 0; id < head; id++) {
+                    const l = ov?.get(id) || base?.lines[id];
+                    if (l && !l.truncated && l.text) {
+                        const text = playback.canonicalText(l);
+                        lines.push({ id, thalt: slot, text, spans: l.spans?.length ? l.spans : undefined, at: (slot === 0 ? (this.lineCreatedBeat.get(id) ?? 0) : this.liveBeat) * BEAT_NS });
+                    }
+                }
             }
             const spatial = this.spatialHistory.concat(this._inlineSpatial.filter(Boolean));
             return { sessionGen: this.sessionGen, endNs: this.endNs, rows: this.hPlay, cols: this.wPlay, lines, spatial };

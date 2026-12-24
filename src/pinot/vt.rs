@@ -38,9 +38,8 @@ pub struct PinotVt {
     pub(super) tab_stops: Vec<bool>,
     pub(super) last_printed: Option<char>,
     pub(super) saved: [(u16, u16, Pen); 2],
-    pub(super) saved_primary_spatial: (Option<u16>, bool, u16, bool),
+    pub(super) saved_primary_spatial: (Option<u16>, bool, u16),
     pub(super) band_rows: Option<u16>,
-    pub(super) band_above_chatbox: bool,
     pub(super) pinned_bottom: bool,
     pub(super) max_touched_row: u16,
     pub(super) row_lines: Vec<Option<u64>>,
@@ -91,9 +90,8 @@ impl PinotVt {
             tab_stops: super::vt_csi::default_tab_stops(cols),
             last_printed: None,
             saved: [(0, 0, Pen::default()); 2],
-            saved_primary_spatial: (None, false, 0, false),
+            saved_primary_spatial: (None, false, 0),
             band_rows: None,
-            band_above_chatbox: false,
             pinned_bottom: false,
             max_touched_row: 0,
             row_lines: vec![None; rows as usize],
@@ -175,7 +173,6 @@ impl PinotVt {
         self.synced = None;
         self.repaint = Repaint::Idle;
         if self.resize_inline(rec, rows, cols) { return; }
-        self.band_above_chatbox = false;
         if self.active == 0 && !self.pinned_bottom && !rec.logical.lines.is_empty() {
             self.repaint = Repaint::Resized(0);
         }
@@ -228,7 +225,7 @@ impl PinotVt {
         if self.band_rows.is_some() && !self.pinned_bottom {
             let floor = self.chatline_floor(&rec.logical, &rec.glyphs);
             let used = (self.max_touched_row.max(self.cursor_row) + 1).min(rows);
-            let want = self.inline_min_depth(r_top.map_or(0, |t| used.saturating_sub(t)), floor);
+            let want = self.inline_grow_target(r_top, used, floor);
             if want > self.band_rows.unwrap_or(0) {
                 self.band_rows = Some(want);
                 self.prefix_dirty = true;

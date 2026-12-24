@@ -77,7 +77,10 @@ impl PinotPlayer {
                             .is_keyframe()
                             .then(|| p.kf_ordinals.get(&(blk_pos, rec.beat_in_block)).copied())
                             .flatten();
-                        if rec.is_keyframe() && !p.archive.undo.is_empty() && !p.archive.logical.lines.is_empty() {
+                        if rec.is_keyframe()
+                            && !p.archive.undo.is_empty()
+                            && (!p.archive.logical.lines.is_empty() || !p.archive.alts.is_empty())
+                        {
                             if let Some(k) = &rec.keyframe {
                                 p.unwind_logical_to_undo(k.undo_arena_offset)?;
                             }

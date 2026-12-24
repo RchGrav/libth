@@ -17,10 +17,12 @@ impl PinotPlayer {
         if !original.is_char_boundary(start) || !original.is_char_boundary(end) {
             return None;
         }
-        let line = self
-            .line_overlay
-            .entry(id)
-            .or_insert_with(|| self.archive.logical.lines.get(id).cloned().unwrap_or_default());
+        let fallback = if !self.line_overlay.contains_key(&id) {
+            self.base_arena(self.active_thalt).and_then(|a| a.lines.get(id)).cloned()
+        } else {
+            None
+        };
+        let line = self.line_overlay.entry(id).or_insert_with(|| fallback.unwrap_or_default());
         line.text.replace_range(start..end, text);
         Some(line.text.len() as u32)
     }
@@ -91,10 +93,13 @@ impl PinotPlayer {
             } => {
                 if self.logical_head > 0 {
                     let id = (self.logical_head - 1) as usize;
+                    let fallback = (!self.line_overlay.contains_key(&id))
+                        .then(|| self.base_arena(self.active_thalt).and_then(|a| a.lines.get(id)).cloned())
+                        .flatten();
                     let line = self
                         .line_overlay
                         .entry(id)
-                        .or_insert_with(|| self.archive.logical.lines.get(id).cloned().unwrap_or_default());
+                        .or_insert_with(|| fallback.unwrap_or_default());
                     let base = line.text.len() as u32;
                     line.text.push_str(utf8);
                     line.append_spans(spans, base);
@@ -148,6 +153,9 @@ impl PinotPlayer {
             }
             BeatOp::LogicalReflow { op, .. } => {
                 self.apply_reflow_overlay(op, false, None)?;
+            }
+            BeatOp::ThaltSwitch { delta } => {
+                self.switch_thalt_slot(*delta);
             }
             BeatOp::SpatialResize {
                 new_w,
@@ -205,10 +213,13 @@ impl PinotPlayer {
             } => {
                 if self.logical_head > 0 {
                     let id = (self.logical_head - 1) as usize;
+                    let fallback = (!self.line_overlay.contains_key(&id))
+                        .then(|| self.base_arena(self.active_thalt).and_then(|a| a.lines.get(id)).cloned())
+                        .flatten();
                     let line = self
                         .line_overlay
                         .entry(id)
-                        .or_insert_with(|| self.archive.logical.lines.get(id).cloned().unwrap_or_default());
+                        .or_insert_with(|| fallback.unwrap_or_default());
                     let new_len = line.text.len().saturating_sub(utf8.len());
                     line.text.truncate(new_len);
                     let keep = line.spans.len().saturating_sub(spans.len());
@@ -270,6 +281,9 @@ impl PinotPlayer {
             }
             BeatOp::LogicalReflow { op, .. } => {
                 self.apply_reflow_overlay(op, true, None)?;
+            }
+            BeatOp::ThaltSwitch { delta } => {
+                self.switch_thalt_slot(*delta);
             }
             BeatOp::SpatialResize {
                 prev_spatial_undo_off, ..
@@ -353,5 +367,22 @@ impl PinotPlayer {
         super::subbeat::reverse(&mut state, frame, &self.archive.undo, None, None, Some(&mut pictures))?;
         pictures.reverse();
         Ok(pictures)
+    }
+
+    /// Number of resident `thalt` buffers (`1` = primary only, `1 + alts.len()` or live max).
+    pub fn thalt_slot_count(&self) -> u32 {
+        let base = 1 + self.archive.alts.len() as u32;
+        let max_seen = self.thalt_heads.keys().copied().map(|k| k + 1).max().unwrap_or(0);
+        base.max(self.active_thalt + 1).max(max_seen)
+    }
+
+    /// Line count of resident `thalt` buffer `slot` at the player's current position.
+    pub fn thalt_slot_len(&self, slot: u32) -> usize {
+        let base_len = self.base_arena(slot).map_or(0, |a| a.lines.len());
+        if slot == self.active_thalt {
+            (self.logical_head as usize).max(base_len)
+        } else {
+            self.thalt_heads.get(&slot).map_or(base_len, |&(h, _)| (h as usize).max(base_len))
+        }
     }
 }

@@ -21,6 +21,11 @@ pub struct LiveSeekFrame {
 
 struct LiveCursor<'a> {
     logical: &'a LogicalArena,
+    initial_thalt: u32,
+    active_thalt: u32,
+    thalt_slots: &'a [Vec<LineRecord>],
+    alt_overlays: HashMap<u32, HashMap<usize, LineRecord>>,
+    thalt_heads: HashMap<u32, usize>,
     undo: &'a UndoArena,
     overlay: HashMap<usize, LineRecord>,
     logical_head: u64,
@@ -32,7 +37,13 @@ struct LiveCursor<'a> {
 
 impl<'a> LiveCursor<'a> {
     fn line(&self, id: usize) -> Option<&LineRecord> {
-        self.overlay.get(&id).or_else(|| self.logical.lines.get(id))
+        self.overlay.get(&id).or_else(|| {
+            if self.active_thalt == self.initial_thalt {
+                self.logical.lines.get(id)
+            } else {
+                self.thalt_slots.get(self.active_thalt as usize).and_then(|v| v.get(id))
+            }
+        })
     }
 
     fn set_truncated(&mut self, id: usize, truncated: bool) {
@@ -110,6 +121,21 @@ impl<'a> LiveCursor<'a> {
                         head = next_head;
                     }
                 }
+                UndoEntry::ThaltSwitch { delta } => {
+                    let prev = self.active_thalt;
+                    let next = prev ^ delta;
+                    self.alt_overlays.insert(prev, std::mem::take(&mut self.overlay));
+                    self.thalt_heads.insert(prev, head);
+                    self.active_thalt = next;
+                    self.overlay = self.alt_overlays.remove(&next).unwrap_or_default();
+                    head = self.thalt_heads.get(&next).copied().unwrap_or_else(|| {
+                        if next == self.initial_thalt {
+                            self.logical.lines.len()
+                        } else {
+                            self.thalt_slots.get(next as usize).map_or(0, Vec::len)
+                        }
+                    });
+                }
                 UndoEntry::SpatialResize { .. } => {}
             }
         }
@@ -163,6 +189,11 @@ impl<'a> LiveCursor<'a> {
 fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(LiveCursor<'a>, Option<&'a BeatRecord>)> {
     let mut cur_state = LiveCursor {
         logical: &rec.logical,
+        initial_thalt: rec.active_thalt,
+        active_thalt: rec.active_thalt,
+        thalt_slots: &rec.thalt_slots,
+        alt_overlays: HashMap::new(),
+        thalt_heads: HashMap::new(),
         undo: &rec.undo,
         overlay: HashMap::new(),
         logical_head: 0,

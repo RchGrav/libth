@@ -24,8 +24,11 @@ pub mod live_seek;
 pub mod logical;
 mod logical_reflow;
 mod logical_reflow_anchor;
+mod logical_reflow_cut;
+mod logical_reflow_cut_apply;
 mod logical_reflow_diff;
 mod logical_span;
+pub mod thalt;
 pub mod mouse;
 pub mod player;
 mod player_ops;
@@ -47,6 +50,7 @@ pub mod vt;
 mod vt_csi;
 mod vt_hold;
 mod vt_inline;
+mod vt_seam;
 mod vt_text;
 mod vt_repaint;
 pub mod vt_modes;
@@ -85,6 +89,8 @@ pub const MAGIC_LOGICAL: &[u8; 4] = b"PNLG";
 pub const MAGIC_UNDO: &[u8; 4] = b"PNUN";
 /// Archive per-keyframe newcomer glyph section magic (`PNGL`).
 pub const MAGIC_GLYPHS: &[u8; 4] = b"PNGL";
+/// Archive alternate scrollback / canonical tail section magic (`PNTH`).
+pub const MAGIC_THALT: &[u8; 4] = b"PNTH";
 /// Archive footer index magic (`PNIX`).
 pub const MAGIC_INDEX: &[u8; 4] = b"PNIX";
 /// Live bidirectional wire protocol magic (`PNSTRM01`).

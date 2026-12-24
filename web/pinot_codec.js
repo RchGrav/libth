@@ -173,6 +173,9 @@
             } else if (tag === 5) {
                 const [rop, n1] = (root.thPinotStep || require('./pinot_step.js')).decodeReflow(b, pos); pos = n1;
                 out.push({ offset: start, kind: 5, reflow: rop });
+            } else if (tag === 6) {
+                const [delta, n1] = readVar(b, pos); pos = n1;
+                out.push({ offset: start, kind: 6, delta: Number(delta) });
             } else break;
         }
         return out;
@@ -253,6 +256,9 @@
             const [uo, n1] = readVar(b, off); off = n1;
             const [reflow, n2] = (root.thPinotStep || require('./pinot_step.js')).decodeReflow(b, off); off = n2;
             return [{ op, undoOff: Number(uo), reflow }, off];
+        } else if (op === 0x09) {
+            const [delta, n1] = readVar(b, off); off = n1;
+            return [{ op, delta: Number(delta) }, off];
         } else if (op === 0x10) {
             const newW = u16(b, off), newH = u16(b, off + 2), newRows = u16(b, off + 4), flags = b[off + 6]; off += 7;
             const [pu, n1] = readVar(b, off); off = n1;
@@ -402,8 +408,12 @@
         const unEnd = unOff + 13 + u32(bytes, unOff + 9);
         const undoRaw = decomp(bytes.subarray(unOff + 13, unEnd), bytes[unOff + 4]);
         const kfNewcomers = [];
-        if (unEnd < idxOff && dec.decode(bytes.subarray(unEnd, unEnd + 4)) === 'PNGL') {
-            const glRaw = decomp(bytes.subarray(unEnd + 13, unEnd + 13 + u32(bytes, unEnd + 9)), bytes[unEnd + 4]);
+        let activeThalt = 0;
+        const alts = [];
+        let secPos = unEnd;
+        if (secPos < idxOff && dec.decode(bytes.subarray(secPos, secPos + 4)) === 'PNGL') {
+            const secEnd = secPos + 13 + u32(bytes, secPos + 9);
+            const glRaw = decomp(bytes.subarray(secPos + 13, secEnd), bytes[secPos + 4]);
             let [kcnt, goff] = readVar(glRaw, 0);
             for (let k = 0; k < Number(kcnt); k++) {
                 const [mcnt, n1] = readVar(glRaw, goff); goff = n1;
@@ -414,6 +424,43 @@
                     goff += Number(bl);
                 }
                 kfNewcomers.push(list);
+            }
+            secPos = secEnd;
+        }
+        if (secPos < idxOff && dec.decode(bytes.subarray(secPos, secPos + 4)) === 'PNTH') {
+            const secEnd = secPos + 13 + u32(bytes, secPos + 9);
+            const thRaw = decomp(bytes.subarray(secPos + 13, secEnd), bytes[secPos + 4]);
+            let [actB, toff] = readVar(thRaw, 0); activeThalt = Number(actB);
+            let [acnt, n1] = readVar(thRaw, toff); toff = n1;
+            for (let k = 0; k < Number(acnt); k++) {
+                const [rlen, n2] = readVar(thRaw, toff); toff = n2;
+                alts.push(decodeLogicalArena(thRaw.subarray(toff, toff + Number(rlen))));
+                toff += Number(rlen);
+            }
+            let [tcnt, n3] = readVar(thRaw, toff); toff = n3;
+            for (let k = 0; k < Number(tcnt); k++) {
+                const [slot, a1] = readVar(thRaw, toff);
+                const [id, a2] = readVar(thRaw, a1);
+                const [cutLen, a3] = readVar(thRaw, a2);
+                const [blen, a4] = readVar(thRaw, a3);
+                const tail = dec.decode(thRaw.subarray(a4, a4 + Number(blen)));
+                toff = a4 + Number(blen);
+                const hasSp = thRaw[toff++];
+                const tailSpans = [];
+                if (hasSp) {
+                    const [sc, s1] = readVar(thRaw, toff); toff = s1;
+                    let pe = 0;
+                    for (let j = 0; j < Number(sc); j++) {
+                        const [sp, s2] = decodeSpan(pe, thRaw, toff); toff = s2;
+                        pe = sp.offset + sp.byteLen; tailSpans.push(sp);
+                    }
+                }
+                const target = Number(slot) === 0 ? logical : alts[Number(slot) - 1];
+                if (target?.lines[Number(id)]) {
+                    target.lines[Number(id)].cutLen = Number(cutLen);
+                    target.lines[Number(id)].canonicalTail = tail;
+                    target.lines[Number(id)].canonicalTailSpans = tailSpans;
+                }
             }
         }
         const bCount = u32(bytes, idxOff + 4), blocks = [];
@@ -433,7 +480,7 @@
             }
             blocks.push({ index: bIdx, activeBm, kfBm, map });
         }
-        return { rows, cols, totalBeats, blocks, logical, undoRaw, kfNewcomers };
+        return { rows, cols, totalBeats, blocks, logical, undoRaw, kfNewcomers, activeThalt, alts };
     }
 
     function wrapLine(lineId, line, wPlay, clampBytes) {

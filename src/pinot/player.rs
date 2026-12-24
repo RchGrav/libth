@@ -32,6 +32,10 @@ pub struct PinotPlayer {
     undo_index: super::undo::LogicalIndex,
     pub(super) held: HashMap<(usize,u16),(usize,u16)>,
     pub(super) kf_ordinals: HashMap<(usize, u16), usize>,
+    /// Active resident `thalt` buffer index (`0` = primary `archive.logical`).
+    pub active_thalt: u32,
+    pub(super) alt_overlays: HashMap<u32, HashMap<usize, LineRecord>>,
+    pub(super) thalt_heads: HashMap<u32, (u64, u32)>,
     /// Per-line CoW overlay (`line_id -> LineRecord`) so random seeks never clone `archive.logical`.
     pub line_overlay: HashMap<usize, LineRecord>,
     pub logical_head: u64,
@@ -76,6 +80,9 @@ impl PinotPlayer {
             base: None,
             kf_ordinals,
             undo_index: Default::default(),
+            active_thalt: 0,
+            alt_overlays: HashMap::new(),
+            thalt_heads: HashMap::new(),
             line_overlay: HashMap::new(),
             logical_head: 0,
             logical_tail_bytes: 0,
@@ -91,17 +98,49 @@ impl PinotPlayer {
         }
     }
 
-    /// Borrow line `id` with overlay applied (safe, zero `unsafe`).
+    pub(super) fn base_arena(&self, slot: u32) -> Option<&LogicalArena> {
+        if slot == 0 { Some(&self.archive.logical) }
+        else { self.archive.alts.get((slot - 1) as usize) }
+    }
+
+    pub(super) fn switch_thalt_slot(&mut self, delta: u32) {
+        if delta == 0 { return; }
+        let (prev, next) = (self.active_thalt, self.active_thalt ^ delta);
+        self.alt_overlays.insert(prev, std::mem::take(&mut self.line_overlay));
+        self.thalt_heads.insert(prev, (self.logical_head, self.logical_tail_bytes));
+        self.active_thalt = next;
+        self.line_overlay = self.alt_overlays.remove(&next).unwrap_or_default();
+        if let Some((h, tb)) = self.thalt_heads.get(&next).copied() {
+            (self.logical_head, self.logical_tail_bytes) = (h, tb);
+        } else if let Some((h, tb)) = self.base_arena(next).map(|a| {
+            (a.lines.len() as u64, a.lines.last().map_or(0, |l| l.text.len() as u32))
+        }) {
+            (self.logical_head, self.logical_tail_bytes) = (h, tb);
+        } else {
+            (self.logical_head, self.logical_tail_bytes) = (0, 0);
+        }
+    }
+
+    /// Borrow line `id` on the active `thalt` buffer with overlay applied (safe, zero `unsafe`).
     pub fn get_line(&self, id: usize) -> Option<&LineRecord> {
         self.line_overlay
             .get(&id)
-            .or_else(|| self.archive.logical.lines.get(id))
+            .or_else(|| self.base_arena(self.active_thalt).and_then(|a| a.lines.get(id)))
+    }
+
+    /// Borrow line `id` from a specific resident `thalt` buffer (`0` = primary).
+    pub fn get_thalt_line(&self, slot: u32, id: usize) -> Option<&LineRecord> {
+        if slot == self.active_thalt { self.get_line(id) }
+        else {
+            self.alt_overlays.get(&slot).and_then(|m| m.get(&id))
+                .or_else(|| self.base_arena(slot).and_then(|a| a.lines.get(id)))
+        }
     }
 
     pub(super) fn set_line_truncated(&mut self, id: usize, truncated: bool) {
         if let Some(ov) = self.line_overlay.get_mut(&id) {
             ov.truncated = truncated;
-        } else if let Some(base) = self.archive.logical.lines.get(id) {
+        } else if let Some(base) = self.base_arena(self.active_thalt).and_then(|a| a.lines.get(id)) {
             if base.truncated != truncated {
                 let mut cloned = base.clone();
                 cloned.truncated = truncated;
@@ -113,31 +152,23 @@ impl PinotPlayer {
     /// Unwind `UNDO_ARENA` entries `>= min_undo_off` onto `self.line_overlay`
     /// so `LOGICAL_ARENA` matches checkpoint state without cloning the entire arena.
     pub(super) fn unwind_logical_to_undo(&mut self, min_undo_off: u64) -> Result<()> {
+        self.active_thalt = self.archive.active_thalt;
+        self.alt_overlays.clear();
+        self.thalt_heads.clear();
         self.line_overlay.clear();
-        let mut head = self.archive.logical.lines.len();
+        let mut head = self.base_arena(self.active_thalt).map_or(0, |a| a.lines.len());
         let offsets = self.undo_index.offsets(&self.archive.undo, min_undo_off)?;
         for off in offsets.into_iter().rev() {
             let entry = self.archive.undo.get(off)?;
             match entry {
-                UndoEntry::LogicalPatch {
-                    target_line_id,
-                    old_line,
-                    ..
-                } => {
+                UndoEntry::LogicalPatch { target_line_id, old_line, .. } => {
                     self.line_overlay.insert(target_line_id as usize, old_line);
                 }
                 UndoEntry::LogicalTruncate { old_head, new_head } => {
                     head = head.max(old_head as usize);
-                    for id in new_head..old_head {
-                        self.set_line_truncated(id as usize, false);
-                    }
+                    for id in new_head..old_head { self.set_line_truncated(id as usize, false); }
                 }
-                UndoEntry::LogicalSplice {
-                    target_line_id,
-                    prefix,
-                    old_bytes,
-                    new_len,
-                } => {
+                UndoEntry::LogicalSplice { target_line_id, prefix, old_bytes, new_len } => {
                     let id = target_line_id as usize;
                     if self.get_line(id).is_some() {
                         self.splice_line(id, prefix as usize, new_len as usize, &old_bytes);
@@ -145,6 +176,11 @@ impl PinotPlayer {
                 }
                 UndoEntry::LogicalReflow(inv) => {
                     self.apply_reflow_overlay(&inv, false, Some(&mut head))?;
+                }
+                UndoEntry::ThaltSwitch { delta } => {
+                    self.thalt_heads.insert(self.active_thalt, (head as u64, 0));
+                    self.switch_thalt_slot(delta);
+                    head = self.logical_head as usize;
                 }
                 UndoEntry::SpatialResize { .. } => {}
             }
@@ -155,7 +191,9 @@ impl PinotPlayer {
     /// Apply one beat record forward across both arenas.
     pub fn apply_forward(&mut self, rec: &BeatRecord) -> Result<()> {
         if let Some(k) = &rec.keyframe {
-            if !self.archive.undo.is_empty() && !self.archive.logical.lines.is_empty() {
+            if !self.archive.undo.is_empty()
+                && (!self.archive.logical.lines.is_empty() || !self.archive.alts.is_empty())
+            {
                 self.unwind_logical_to_undo(k.undo_arena_offset)?;
             }
         }
@@ -210,17 +248,21 @@ impl PinotPlayer {
             // A full spatial picture still carries logical transitions.
             // Archives already applied PNUN. Live peers must update their
             // own transcript, including cuts at the text/widget seam.
-            if self.archive.logical.lines.is_empty() {
-                let head_delta: i64 = rec.ops.iter().map(|op| match op {
-                    BeatOp::LogicalAppend(ls) => ls.len() as i64,
-                    BeatOp::LogicalReflow { op, .. } => i64::from(op.new_lines) - i64::from(op.old_lines),
-                    _ => 0,
-                }).sum();
-                self.logical_head = (kf.logical_line_head as i64 - head_delta).max(0) as u64;
+            if self.archive.logical.lines.is_empty() && self.archive.alts.is_empty() {
+                let has_switch = rec.ops.iter().any(|op| matches!(op, BeatOp::ThaltSwitch { .. }));
+                if !has_switch {
+                    let head_delta: i64 = rec.ops.iter().map(|op| match op {
+                        BeatOp::LogicalAppend(ls) => ls.len() as i64,
+                        BeatOp::LogicalReflow { op, .. } => i64::from(op.new_lines) - i64::from(op.old_lines),
+                        _ => 0,
+                    }).sum();
+                    self.logical_head = (kf.logical_line_head as i64 - head_delta).max(0) as u64;
+                }
                 for op in &rec.ops {
                     if matches!(op, BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. }
                         | BeatOp::LogicalPatch { .. } | BeatOp::LogicalTruncate { .. }
-                        | BeatOp::LogicalSplice { .. } | BeatOp::LogicalReflow { .. }) {
+                        | BeatOp::LogicalSplice { .. } | BeatOp::LogicalReflow { .. }
+                        | BeatOp::ThaltSwitch { .. }) {
                         self.apply_op_forward(op)?;
                     }
                 }
@@ -311,6 +353,9 @@ impl PinotPlayer {
         self.pos = Tick::from_beat(beat);
         self.logical_head = 0;
         self.logical_tail_bytes = 0;
+        self.active_thalt = 0;
+        self.alt_overlays.clear();
+        self.thalt_heads.clear();
         self.line_overlay.clear();
         self.spatial = SpatialState::new(self.archive.initial_rows, self.archive.initial_cols);
         self.mouse_mode = 0;
@@ -378,10 +423,12 @@ impl PinotPlayer {
     }
 
     pub fn compose(&mut self, w_play: u16, h_play: u16) -> ComposedView {
-        let view = SafeLogicalView {
-            base: &self.archive.logical,
-            lines: &self.line_overlay,
+        let base = if self.active_thalt == 0 {
+            &self.archive.logical
+        } else {
+            self.archive.alts.get((self.active_thalt - 1) as usize).unwrap_or(&self.archive.logical)
         };
+        let view = SafeLogicalView { base, lines: &self.line_overlay };
         // A hybrid picture scales as one unit. Only pure text reflows to an
         // arbitrary column count. Fixed-cell clients can use compose_viewport.
         let w_play = if self.spatial.h_spatial > 0 {

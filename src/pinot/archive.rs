@@ -7,7 +7,8 @@ use super::undo::UndoArena;
 use super::{
     get_varint,
     glyphs::{decode_string_list, encode_string_list},
-    put_varint, Codec, MAGIC_ARCHIVE, MAGIC_GLYPHS, MAGIC_INDEX, MAGIC_LOGICAL, MAGIC_UNDO,
+    put_varint, Codec, MAGIC_ARCHIVE, MAGIC_GLYPHS, MAGIC_INDEX, MAGIC_LOGICAL, MAGIC_THALT,
+    MAGIC_UNDO,
 };
 use crate::{Error, Result};
 
@@ -38,6 +39,10 @@ pub struct PinotArchive {
     pub undo: UndoArena,
     /// Per-Full-Keyframe post-keyframe newcomer glyph lists (`PNGL` section).
     pub kf_newcomers: Vec<Vec<String>>,
+    /// Active resident `thalt` buffer index (`0` = primary `logical`, `1+` = `alts[i-1]`).
+    pub active_thalt: u32,
+    /// Inactive/alternate resident scrollback buffers persisted in optional `PNTH`.
+    pub alts: Vec<LogicalArena>,
     pub index: Vec<IndexEntry>,
 }
 
@@ -53,6 +58,8 @@ impl PinotArchive {
             logical: LogicalArena::default(),
             undo: UndoArena::new(),
             kf_newcomers: Vec::new(),
+            active_thalt: 0,
+            alts: Vec::new(),
             index: Vec::new(),
         }
     }
@@ -128,7 +135,7 @@ impl PinotArchive {
         out.extend_from_slice(&(un_payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&un_payload);
 
-        // Write optional `PNGL` per-keyframe newcomer glyph array before `PNIX`.
+        // Write optional `PNGL` per-keyframe newcomer glyph array before `PNTH`/`PNIX`.
         if self.kf_newcomers.iter().any(|v| !v.is_empty()) {
             let mut gl_raw = Vec::new();
             put_varint(&mut gl_raw, self.kf_newcomers.len() as u64);
@@ -141,6 +148,17 @@ impl PinotArchive {
             out.extend_from_slice(&(gl_raw.len() as u32).to_le_bytes());
             out.extend_from_slice(&(gl_payload.len() as u32).to_le_bytes());
             out.extend_from_slice(&gl_payload);
+        }
+
+        // Write optional `PNTH` section when alternate `thalt` buffers or concealed tails exist.
+        if super::thalt::needs_pnth(self.active_thalt, &self.logical, &self.alts) {
+            let th_raw = super::thalt::encode_pnth(self.active_thalt, &self.logical, &self.alts);
+            let (th_codec, th_payload) = compress_section(&th_raw, self.codec, dict, zstd_level)?;
+            out.extend_from_slice(MAGIC_THALT);
+            out.push(th_codec as u8);
+            out.extend_from_slice(&(th_raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(th_payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&th_payload);
         }
 
         // Write `PNIX` footer index.
@@ -187,7 +205,7 @@ impl PinotArchive {
             return Err(Error::Corrupt);
         }
         let lg_raw = decode_tagged_section(&src[lg_off..un_off], MAGIC_LOGICAL, dict)?;
-        let logical = LogicalArena::decode(&lg_raw)?;
+        let mut logical = LogicalArena::decode(&lg_raw)?;
         if un_off + 13 > idx_off {
             return Err(Error::Corrupt);
         }
@@ -199,8 +217,15 @@ impl PinotArchive {
         let un_raw = decode_tagged_section(&src[un_off..un_end], MAGIC_UNDO, dict)?;
         let undo = UndoArena::decode(&un_raw)?;
         let mut kf_newcomers = Vec::new();
-        if un_end < idx_off {
-            let gl_raw = decode_tagged_section(&src[un_end..idx_off], MAGIC_GLYPHS, dict)?;
+        let mut active_thalt = 0u32;
+        let mut alts = Vec::new();
+        let mut sec_pos = un_end;
+        if sec_pos < idx_off && src.get(sec_pos..sec_pos + 4) == Some(MAGIC_GLYPHS) {
+            if sec_pos + 13 > idx_off { return Err(Error::Corrupt); }
+            let comp = u32::from_le_bytes(src[sec_pos + 9..sec_pos + 13].try_into().unwrap()) as usize;
+            let end = sec_pos.checked_add(13 + comp).ok_or(Error::Corrupt)?;
+            if end > idx_off { return Err(Error::Corrupt); }
+            let gl_raw = decode_tagged_section(&src[sec_pos..end], MAGIC_GLYPHS, dict)?;
             let (kcnt, mut goff) = get_varint(&gl_raw).ok_or(Error::Corrupt)?;
             let kcnt = usize::try_from(kcnt).map_err(|_| Error::Corrupt)?;
             kf_newcomers.reserve(kcnt.min(1024));
@@ -209,10 +234,21 @@ impl PinotArchive {
                 goff += n;
                 kf_newcomers.push(list);
             }
-            if goff != gl_raw.len() {
-                return Err(Error::Corrupt);
-            }
+            if goff != gl_raw.len() { return Err(Error::Corrupt); }
+            sec_pos = end;
         }
+        if sec_pos < idx_off && src.get(sec_pos..sec_pos + 4) == Some(MAGIC_THALT) {
+            if sec_pos + 13 > idx_off { return Err(Error::Corrupt); }
+            let comp = u32::from_le_bytes(src[sec_pos + 9..sec_pos + 13].try_into().unwrap()) as usize;
+            let end = sec_pos.checked_add(13 + comp).ok_or(Error::Corrupt)?;
+            if end > idx_off { return Err(Error::Corrupt); }
+            let th_raw = decode_tagged_section(&src[sec_pos..end], MAGIC_THALT, dict)?;
+            let (act, decoded_alts) = super::thalt::decode_pnth(&th_raw, &mut logical)?;
+            active_thalt = act;
+            alts = decoded_alts;
+            sec_pos = end;
+        }
+        if sec_pos != idx_off { return Err(Error::Corrupt); }
 
         if &src[idx_off..idx_off + 4] != MAGIC_INDEX {
             return Err(Error::Corrupt);
@@ -259,6 +295,8 @@ impl PinotArchive {
             logical,
             undo,
             kf_newcomers,
+            active_thalt,
+            alts,
             index,
         })
     }

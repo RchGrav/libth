@@ -199,55 +199,6 @@ pub(super) fn find_scrollback_anchor(
     None
 }
 
-/// If `new_lines` is an initial chunk of a multi-`?2026h` streaming `ED 3` replay
-/// covering only a prefix of `old_slice`, return `Some(old_end)` (`< old_slice.len()`)
-/// so the remaining tail of `old_slice` stays intact for the continuation frame.
-pub(super) fn find_partial_old_end(
-    old_slice: &[LineRecord],
-    new_lines: &[LineRecord],
-) -> Option<usize> {
-    if old_slice.len() < 32 || new_lines.is_empty() {
-        return None;
-    }
-    let new_norm: usize = new_lines.iter().map(|l| norm_line(&l.text).len()).sum();
-    let mut cum = 0usize;
-    let mut reach_idx = None;
-    for (idx, l) in old_slice.iter().enumerate() {
-        if !l.truncated {
-            cum += norm_line(&l.text).len();
-        }
-        if reach_idx.is_none() && cum >= new_norm {
-            reach_idx = Some(idx + 1);
-        }
-    }
-    if new_norm.saturating_mul(10) >= cum.saturating_mul(9) {
-        return None;
-    }
-    let approx = reach_idx?;
-    let last_new = new_lines
-        .iter()
-        .rev()
-        .find(|l| !l.text.trim().is_empty())
-        .map(|l| norm_line(&l.text));
-    if let Some(target) = last_new.filter(|t| t.len() >= 6) {
-        let lo = approx.saturating_sub(48);
-        let hi = (approx + 48).min(old_slice.len());
-        let mut best: Option<usize> = None;
-        for (idx, item) in old_slice.iter().enumerate().take(hi).skip(lo) {
-            if !item.truncated
-                && norm_line(&item.text) == target
-                && best.is_none_or(|b| idx.abs_diff(approx) < b.abs_diff(approx))
-            {
-                best = Some(idx + 1);
-            }
-        }
-        if let Some(b) = best {
-            return (b < old_slice.len()).then_some(b);
-        }
-    }
-    (approx < old_slice.len()).then_some(approx)
-}
-
 /// Separate genuinely new post-resize trailing lines from the reflowed body of
 /// `old_slice` so fresh appends use `BeatOp::LogicalAppend` (`0 B` in `PNUN`).
 pub(super) fn split_trailing_appends(old_slice: &[LineRecord], new_lines: &[LineRecord]) -> usize {

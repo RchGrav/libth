@@ -41,9 +41,9 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
     let region = s.row >= 0;
     let start = if region { s.center } else { s.start };
     let mut next = (start.saturating_sub(origin)) / BEAT_NS;
-    let mut prev_head = 0usize;
+    let mut prev_heads = Vec::<usize>::new();
+    let mut tails = Vec::<String>::new();
     let mut prev_alt = false;
-    let mut tail = String::new();
     let mut spatial = Vec::<String>::new();
     let mut logical_dedup = SlidingDedup::<Hit>::new(1);
     let mut alt_slots: Vec<Option<(Hit, String, Profile)>> = Vec::new();
@@ -82,24 +82,29 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
                 if id % 256 == 0 {
                     sink.checkpoint()?;
                 }
-                let line = player
-                    .line_overlay
-                    .get(&id)
-                    .or_else(|| player.archive.logical.lines.get(id))
-                    .ok_or(Error::Corrupt)?;
+                let line = player.get_line(id).ok_or(Error::Corrupt)?;
                 if line.truncated {
                     continue;
                 }
-                let text = if id + 1 == head {
-                    line.text
-                        .get(..player.logical_tail_bytes as usize)
-                        .ok_or(Error::Corrupt)?
+                let text: std::borrow::Cow<'_, str> = if id + 1 == head {
+                    std::borrow::Cow::Borrowed(
+                        line.text
+                            .get(..player.logical_tail_bytes as usize)
+                            .ok_or(Error::Corrupt)?,
+                    )
                 } else {
-                    &line.text
+                    line.canonical_text()
                 };
-                emit_logical(region, hit, id, text, &mut logical_dedup, sink);
+                emit_logical(region, hit, id, text.as_ref(), &mut logical_dedup, sink);
             }
         } else {
+            let slot = player.active_thalt as usize;
+            if prev_heads.len() <= slot {
+                prev_heads.resize(slot + 1, 0);
+                tails.resize_with(slot + 1, String::new);
+            }
+            let mut prev_head = prev_heads[slot];
+            let tail = &mut tails[slot];
             let mut net_reflow = 0isize;
             let mut patched_ids = Vec::<usize>::new();
             if let Some(rec) = player
@@ -107,13 +112,15 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
                 .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
                 .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
             {
-                for op in &rec.ops {
+                let mut cur_slot = slot;
+                for op in rec.ops.iter().rev() {
                     match op {
-                        BeatOp::LogicalReflow { op, .. } => {
+                        BeatOp::ThaltSwitch { delta } => { cur_slot ^= *delta as usize; }
+                        BeatOp::LogicalReflow { op, .. } if cur_slot == slot => {
                             net_reflow += op.new_lines as isize - op.old_lines as isize;
                         }
                         BeatOp::LogicalPatch { target_line_id, .. }
-                        | BeatOp::LogicalSplice { target_line_id, .. } => {
+                        | BeatOp::LogicalSplice { target_line_id, .. } if cur_slot == slot => {
                             patched_ids.push(*target_line_id as usize);
                         }
                         _ => {}
@@ -128,32 +135,27 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
             patched_ids.dedup();
             for id in patched_ids.into_iter().filter(|&id| id < patch_limit) {
                 sink.checkpoint()?;
-                let line = player
-                    .line_overlay
-                    .get(&id)
-                    .or_else(|| player.archive.logical.lines.get(id))
-                    .ok_or(Error::Corrupt)?;
+                let line = player.get_line(id).ok_or(Error::Corrupt)?;
                 if !line.truncated {
-                    emit_logical(region, hit, id, &line.text, &mut logical_dedup, sink);
+                    let canon = line.canonical_text();
+                    emit_logical(region, hit, id, canon.as_ref(), &mut logical_dedup, sink);
                 }
             }
             if prev_head > 0 && prev_head <= head {
                 let id = prev_head - 1;
-                let line = player
-                    .line_overlay
-                    .get(&id)
-                    .or_else(|| player.archive.logical.lines.get(id))
-                    .ok_or(Error::Corrupt)?;
+                let line = player.get_line(id).ok_or(Error::Corrupt)?;
                 if !line.truncated {
-                    let text = if id + 1 == head {
-                        line.text
-                            .get(..player.logical_tail_bytes as usize)
-                            .ok_or(Error::Corrupt)?
+                    let text: std::borrow::Cow<'_, str> = if id + 1 == head {
+                        std::borrow::Cow::Borrowed(
+                            line.text
+                                .get(..player.logical_tail_bytes as usize)
+                                .ok_or(Error::Corrupt)?,
+                        )
                     } else {
-                        &line.text
+                        line.canonical_text()
                     };
-                    if text != tail {
-                        emit_logical(region, hit, id, text, &mut logical_dedup, sink);
+                    if text.as_ref() != tail.as_str() {
+                        emit_logical(region, hit, id, text.as_ref(), &mut logical_dedup, sink);
                     }
                 }
             }
@@ -161,31 +163,25 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
                 if id % 256 == 0 {
                     sink.checkpoint()?;
                 }
-                let line = player
-                    .line_overlay
-                    .get(&id)
-                    .or_else(|| player.archive.logical.lines.get(id))
-                    .ok_or(Error::Corrupt)?;
+                let line = player.get_line(id).ok_or(Error::Corrupt)?;
                 if line.truncated {
                     continue;
                 }
-                let text = if id + 1 == head {
-                    line.text
-                        .get(..player.logical_tail_bytes as usize)
-                        .ok_or(Error::Corrupt)?
+                let text: std::borrow::Cow<'_, str> = if id + 1 == head {
+                    std::borrow::Cow::Borrowed(
+                        line.text
+                            .get(..player.logical_tail_bytes as usize)
+                            .ok_or(Error::Corrupt)?,
+                    )
                 } else {
-                    &line.text
+                    line.canonical_text()
                 };
-                emit_logical(region, hit, id, text, &mut logical_dedup, sink);
+                emit_logical(region, hit, id, text.as_ref(), &mut logical_dedup, sink);
             }
             tail.clear();
             if head > 0 {
                 let id = head - 1;
-                let line = player
-                    .line_overlay
-                    .get(&id)
-                    .or_else(|| player.archive.logical.lines.get(id))
-                    .ok_or(Error::Corrupt)?;
+                let line = player.get_line(id).ok_or(Error::Corrupt)?;
                 if !line.truncated {
                     let text = line
                         .text
@@ -194,7 +190,7 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, s: Scope, sink: &mut impl
                     tail.push_str(text);
                 }
             }
-            prev_head = head;
+            prev_heads[slot] = head;
         }
         let grid = &player.spatial.grid;
         let alt = (player.spatial.flags & spatial_flags::ALT_SCREEN) != 0;

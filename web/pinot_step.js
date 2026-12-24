@@ -51,11 +51,12 @@
                 p.applyRec(r, b);
                 continue;
             }
-            if (!(r.flags & 128) || (r.flags & 64) || r.ops.some(o => ![5,6,8,17,18,19,20,244].includes(o.op))) return false;
+            if (!(r.flags & 128) || (r.flags & 64) || r.ops.some(o => ![5,6,8,9,17,18,19,20,244].includes(o.op))) return false;
             for (let i = r.ops.length - 1; i >= 0; i--) {
                 const o = r.ops[i];
                 if (o.op === 5) p.logicalHead = Math.max(0, p.logicalHead - o.count);
                 if (o.op === 8) applyReflow(p, o.reflow, true);
+                if (o.op === 9) switchThalt(p, o.delta);
                 if (o.op === 17 || o.op === 244) applySpatialXor(p.grid, o.payload);
                 if (o.op === 244) rotateRows(p.grid, o.top, o.bot, -o.k);
             }
@@ -161,6 +162,7 @@
         for (let i=e.r.ops.length-1;i>=0;i--) {
             const o=e.r.ops[i];
             if (o.op===8) applyReflow(v,o.reflow,true);
+            if (o.op===9) switchThalt(v,o.delta);
             if (!e.replace && (o.op===17 || o.op===244)) applySpatialXor(v.grid,o.payload);
             if (!e.replace && o.op===244) rotateRows(v.grid,o.top,o.bot,-o.k);
         }
@@ -188,6 +190,11 @@
         if (!v || v.receivedLog!==log || v.partial) {
             v=p.constructor.createLive(p.hPlay,p.wPlay);
             v.arch.logical=p.arch.logical;
+            v.arch.alts=p.arch.alts;
+            v.activeThalt=p.activeThalt||0;
+            v.altOverlays=new Map();
+            for (const [k,m] of (p.altOverlays||[])) v.altOverlays.set(k,new Map(m));
+            v.thaltHeads=new Map(p.thaltHeads||[]);
             v.receivedLog=log; v.index=log.length-1;
             v.grid=cloneGrid(p.grid);
             v.baseGrid=p.baseGrid?cloneGrid(p.baseGrid):null;
@@ -273,13 +280,50 @@
         }
         return [bytes, spans, cur];
     }
+    function readEllipsis(s, off, code) {
+        if (code === 7) { const [len, n] = readVar(s, off); return [s.subarray(n, n + Number(len)), n + Number(len)]; }
+        const map = ['', '...', '\u2026', '...)', '\u2026)'];
+        return [enc.encode(map[code] || ''), off];
+    }
+    function canonicalText(line) {
+        if (!line?.canonicalTail) return line?.text || '';
+        const raw = enc.encode(line.text || '');
+        return dec.decode(raw.subarray(0, line.cutLen || 0)) + line.canonicalTail;
+    }
+    function switchThalt(p, delta) {
+        if (!delta) return;
+        const prev = p.activeThalt || 0, next = prev ^ delta;
+        (p.altOverlays ??= new Map()).set(prev, p.lineOv);
+        (p.thaltHeads ??= new Map()).set(prev, [p.logicalHead, p.tailBytes]);
+        p.activeThalt = next;
+        p.lineOv = p.altOverlays.get(next) || new Map();
+        p.altOverlays.delete(next);
+        const saved = p.thaltHeads.get(next);
+        if (saved) { [p.logicalHead, p.tailBytes] = saved; }
+        else {
+            const base = p.baseArena ? p.baseArena(next) : (next === 0 ? p.arch.logical : p.arch.alts?.[next - 1]);
+            p.logicalHead = base ? base.lines.length : 0;
+            p.tailBytes = base && base.lines.length ? enc.encode(base.lines[base.lines.length - 1].text || '').length : 0;
+        }
+        p.wrapIndex = null;
+    }
+    function splitTailSpans(spans, take) {
+        const head = [], rest = [];
+        for (const sp of spans || []) {
+            const s = sp.offset, e = sp.offset + sp.byteLen;
+            if (s < take) head.push({ ...sp, byteLen: Math.min(e, take) - s });
+            if (e > take) { const rs = Math.max(s, take); rest.push({ ...sp, offset: rs - take, byteLen: e - rs }); }
+        }
+        return [head, rest];
+    }
     function applyReflow(p, rop, rev, vHead) {
         const decodeSpan = (root.thPinotCodec || require('./pinot_codec.js')).decodeSpan;
         const start = rop.startLine, oldC = rev ? rop.newLines : rop.oldLines, newC = rev ? rop.oldLines : rop.newLines;
-        const flatParts = [], inSpans = [];
+        const oldLines = [], inBounds = [], flatParts = [], inSpans = [];
         for (let i = 0; i < oldC; i++) {
             if (i) flatParts.push(10);
             const line = p.getLine(start + i), base = flatParts.length, raw = enc.encode(line?.text || '');
+            oldLines.push(line); inBounds.push([base, base + raw.length]);
             for (let k = 0; k < raw.length; k++) flatParts.push(raw[k]);
             for (const sp of line?.spans || []) {
                 if (sp.byteLen > 0 && sp.offset < raw.length) {
@@ -287,9 +331,12 @@
                 }
             }
         }
-        const inBytes = Uint8Array.from(flatParts), outBytes = [], outSpans = [], s = rop.stream;
-        let inPos = 0, spCur = 0, off = 0;
+        const inBytes = Uint8Array.from(flatParts), outBytes = [], outSpans = [], outTails = new Map(), s = rop.stream;
+        let inPos = 0, spCur = 0, off = 0, inLi = 0, outLi = 0, outLineStart = 0;
+        const syncIn = () => { while (inLi + 1 < inBounds.length && inPos > inBounds[inLi][1]) inLi++; };
+        const pushOut = b => { for (let k = 0; k < b.length; k++) { outBytes.push(b[k]); if (b[k] === 10) { outLi++; outLineStart = outBytes.length; } } };
         while (off < s.length) {
+            syncIn();
             const rawOp = s[off++];
             const op = (rev && rawOp < 0x80) ? (rawOp ^ 0x40) : (rev && rawOp >= 0xc0 && rawOp < 0xe0) ? (rawOp ^ 0x10) : rawOp;
             if (op < 0x40) {
@@ -299,7 +346,7 @@
             } else if (op < 0x80) {
                 const indent = op & 0x1f;
                 if (op < 0x60) inPos += 1;
-                outBytes.push(10);
+                outBytes.push(10); outLi++; outLineStart = outBytes.length;
                 for (let k = 0; k < indent; k++) outBytes.push(32);
             } else if ((op >= 0x80 && op < 0xc0) || op === 0xf1) {
                 const n = op === 0xf1 ? (s[off++] | (s[off++] << 8)) : ((op & 0x3f) + 1);
@@ -310,7 +357,18 @@
                     if (b > a) pushFlatSpan(outSpans, outStart + (a - inPos), outStart + (b - inPos), inSpans[k]);
                     if (inSpans[k].end <= inEnd) spCur = k + 1;
                 }
-                for (let k = inPos; k < inEnd; k++) outBytes.push(inBytes[k]);
+                for (let k = inPos; k < inEnd; k++) {
+                    const b = inBytes[k];
+                    if (b === 10) { outLi++; outLineStart = outStart + (k - inPos) + 1; }
+                    else if (k + 1 === inEnd || inBytes[k + 1] === 10) {
+                        while (inLi + 1 < inBounds.length && k > inBounds[inLi][1]) inLi++;
+                        const sl = oldLines[inLi];
+                        if (sl?.canonicalTail && k + 1 >= inBounds[inLi][1] && !outTails.has(outLi)) {
+                            outTails.set(outLi, { cutLen: sl.cutLen || 0, tail: sl.canonicalTail, spans: sl.canonicalTailSpans || [] });
+                        }
+                    }
+                    outBytes.push(b);
+                }
                 inPos = inEnd;
             } else if (op >= 0xc0 && op < 0xd0) {
                 for (let k = (op & 0x0f) + 1; k > 0; k--) outBytes.push(32);
@@ -328,6 +386,64 @@
                     for (let c = 0; c < count; c++) for (let k = 0; k < chLen; k++) outBytes.push(ch[k]);
                     if (sp) pushFlatSpan(outSpans, outStart, outBytes.length, sp);
                 }
+            } else if (op === 0xf2) {
+                const hdr = s[off++];
+                const [daB, n1] = readVar(s, off), [dbB, n2] = readVar(s, n1);
+                const da = Number(daB), db = Number(dbB), xlen = Math.max(da, db);
+                const xbytes = s.subarray(n2, n2 + xlen); off = n2 + xlen;
+                const oSp = [], nSp = [];
+                if (hdr & 1) { const [sc, a1] = readVar(s, off); off = a1; let pe = 0; for (let k = 0; k < Number(sc); k++) { const [sp, a2] = decodeSpan(pe, s, off); off = a2; pe = sp.offset + sp.byteLen; oSp.push(sp); } }
+                if (hdr & 2) { const [sc, a1] = readVar(s, off); off = a1; let pe = 0; for (let k = 0; k < Number(sc); k++) { const [sp, a2] = decodeSpan(pe, s, off); off = a2; pe = sp.offset + sp.byteLen; nSp.push(sp); } }
+                const want = rev ? db : da, put = rev ? da : db, putSp = rev ? oSp : nSp, outStart = outBytes.length;
+                for (let k = 0; k < put; k++) { const b = (k < want ? inBytes[inPos + k] : 0) ^ xbytes[k]; outBytes.push(b); if (b === 10) { outLi++; outLineStart = outBytes.length; } }
+                for (const sp of putSp) pushFlatSpan(outSpans, outStart + sp.offset, outStart + sp.offset + sp.byteLen, sp);
+                inPos += want;
+            } else if (op === 0xf3) {
+                const hdr = s[off++];
+                const [oldM, o1] = readEllipsis(s, off, (hdr >> 1) & 7);
+                const [newM, o2] = readEllipsis(s, o1, (hdr >> 4) & 7);
+                const [dLenB, o3] = readVar(s, o2); off = o3;
+                const dLen = Number(dLenB), doReveal = Boolean(hdr & 1) !== Boolean(rev), cutPos = outBytes.length - outLineStart;
+                const curTail = outTails.get(outLi) || { cutLen: cutPos, tail: oldLines[inLi]?.canonicalTail || '', spans: oldLines[inLi]?.canonicalTailSpans || [] };
+                outTails.delete(outLi);
+                if (!doReveal) {
+                    const hidden = dec.decode(inBytes.subarray(inPos, inPos + dLen));
+                    const hSp = [];
+                    let sc = spCur;
+                    while (sc < inSpans.length && inSpans[sc].end <= inPos) sc++;
+                    for (let k = sc; k < inSpans.length && inSpans[k].start < inPos + dLen; k++) {
+                        const a = Math.max(inSpans[k].start, inPos) - inPos, b = Math.min(inSpans[k].end, inPos + dLen) - inPos;
+                        if (b > a) hSp.push({ ...inSpans[k], offset: a, byteLen: b - a });
+                    }
+                    const mergedSp = hSp.concat((curTail.spans || []).map(sp => ({ ...sp, offset: sp.offset + dLen })));
+                    outTails.set(outLi, { cutLen: cutPos, tail: hidden + curTail.tail, spans: mergedSp });
+                    inPos += dLen + oldM.length; pushOut(newM);
+                } else {
+                    const tailBytes = enc.encode(curTail.tail), outStart = outBytes.length;
+                    for (let k = 0; k < dLen; k++) outBytes.push(tailBytes[k]);
+                    const [revSp, remSp] = splitTailSpans(curTail.spans, dLen);
+                    for (const sp of revSp) pushFlatSpan(outSpans, outStart + sp.offset, outStart + sp.offset + sp.byteLen, sp);
+                    if (dLen < tailBytes.length) outTails.set(outLi, { cutLen: cutPos + dLen, tail: dec.decode(tailBytes.subarray(dLen)), spans: remSp });
+                    inPos += oldM.length; pushOut(newM);
+                }
+            } else if (op === 0xf5) {
+                const hdr = s[off++];
+                const [oldM, o1] = readEllipsis(s, off, (hdr >> 1) & 7);
+                const [newM, o2] = readEllipsis(s, o1, (hdr >> 4) & 7);
+                const [eLenB, o3] = readVar(s, o2); off = o3;
+                const eLen = Number(eLenB), extB = s.subarray(off, off + eLen); off += eLen;
+                const extSp = [];
+                if (hdr & 0x80) { const [sc, a1] = readVar(s, off); off = a1; let pe = 0; for (let k = 0; k < Number(sc); k++) { const [sp, a2] = decodeSpan(pe, s, off); off = a2; pe = sp.offset + sp.byteLen; extSp.push(sp); } }
+                const cutPos = outBytes.length - outLineStart;
+                if (!rev) {
+                    const outStart = outBytes.length;
+                    for (let k = 0; k < extB.length; k++) outBytes.push(extB[k]);
+                    for (const sp of extSp) pushFlatSpan(outSpans, outStart + sp.offset, outStart + sp.offset + sp.byteLen, sp);
+                    inPos += oldM.length; pushOut(newM);
+                } else {
+                    outTails.set(outLi, { cutLen: cutPos, tail: dec.decode(extB), spans: extSp });
+                    inPos += eLen + newM.length; pushOut(oldM);
+                }
             } else if (op === 0xf0) {
                 const hdr = s[off++];
                 const [oB, oSp, n1] = readSpliceHalf(s, off, (hdr & 1) !== 0, decodeSpan);
@@ -335,7 +451,7 @@
                 off = n2;
                 const want = rev ? nB : oB, put = rev ? oB : nB, putSp = rev ? oSp : nSp, outStart = outBytes.length;
                 inPos += want.length;
-                for (let k = 0; k < put.length; k++) outBytes.push(put[k]);
+                pushOut(put);
                 for (const sp of putSp) pushFlatSpan(outSpans, outStart + sp.offset, outStart + sp.offset + sp.byteLen, sp);
             } else if (op === 0xff) break;
             else throw new Error('invalid reflow stream op ' + op);
@@ -356,7 +472,9 @@
                 if (outSpans[k].end <= lineEnd) si = k + 1;
             }
             lineStart = lineEnd + 1;
-            return { text: t, spans, hardNl: i + 1 < newC || tailHard, version: 1, truncated: false, prevUndo: 0 };
+            const tm = outTails.get(i);
+            return { text: t, spans, hardNl: i + 1 < newC || tailHard, version: 1, truncated: false, prevUndo: 0,
+                cutLen: tm?.cutLen || 0, canonicalTail: tm?.tail || '', canonicalTailSpans: tm?.spans || [] };
         });
         let nextHead = vHead !== undefined ? vHead : p.logicalHead;
         if (newC === oldC) { for (let i = 0; i < newC; i++) p.lineOv.set(start + i, replaced[i]); }
@@ -494,6 +612,6 @@
         p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: p.mouseMode};
         return p.f;
     }
-    root.thPinotStep = {step, direct, wrapped, syncGlyphs, repackFromGrid, pointerTimeline, remember, rewind, decodeReflow, applyReflow, replaySeek, composeViewport};
+    root.thPinotStep = {step, direct, wrapped, syncGlyphs, repackFromGrid, pointerTimeline, remember, rewind, decodeReflow, applyReflow, switchThalt, canonicalText, replaySeek, composeViewport};
     if (typeof module !== 'undefined') module.exports = root.thPinotStep;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

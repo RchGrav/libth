@@ -316,6 +316,83 @@ fn shim_preserves_ed3_reflow_and_direct_differential_anchor() {
     std::fs::remove_dir_all(tmp).unwrap();
 }
 
+#[test]
+fn shim_relays_thalt_switch_and_canonical_tail_ops() {
+    use crate::pinot::{block::BeatOp, chunks, player::PinotPlayer};
+    let tmp = std::env::temp_dir().join(format!("pinot-shim-thalt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (src, dst) = (tmp.join("src.pinot"), tmp.join("dst.pinot"));
+    unsafe extern "C" fn collect(ctx: *mut c_void, p: *const u8, n: usize) -> c_int {
+        unsafe { (*(ctx as *mut Vec<Vec<u8>>)).push(std::slice::from_raw_parts(p, n).to_vec()); }
+        0
+    }
+    let mut packets: Vec<Vec<u8>> = vec![];
+    let ctx = (&mut packets as *mut Vec<Vec<u8>>).cast();
+    let mut c = Capture::start(&src, 24, 120, 789, ctx, collect).unwrap();
+    let send = |c: &mut Capture, s: &[u8]| {
+        unsafe { th_capture_output(c, s.as_ptr(), s.len(), 0, 0); }
+        c.publish(false).unwrap();
+    };
+    let ed3_frame = |cols: usize, lines: &[String]| -> Vec<u8> {
+        let rule = "─".repeat(cols);
+        let mut b = Vec::from(b"\x1b[2J\x1b[3J\x1b[H\x1b[?2026h".as_slice());
+        for l in lines { b.extend_from_slice(format!("{l}\r\n").as_bytes()); }
+        b.extend_from_slice(format!("Status\r\n{rule}\r\n> \r\n{rule}\r\nesc\x1b[2A\r\x1b[2C\x1b[?2026l").as_bytes());
+        b
+    };
+    let mut wide: Vec<String> = (0..25).map(|i| format!("conv message {i:02} anchors session state")).collect();
+    wide.push("The rain in Spain falls mainly on the plain".to_owned());
+    let mut narrow = wide.clone();
+    *narrow.last_mut().unwrap() = "The rain in Spain ...".to_owned();
+    let mut verbose = Vec::new();
+    for (i, l) in wide.iter().enumerate() {
+        verbose.push(l.clone());
+        verbose.push(format!("  VERBOSE_TRACE_{i:02}: inspected Cargo.toml"));
+    }
+    let init = format!("{}\r\nStatus\r\n{}\r\n> \r\n{}\r\nesc\x1b[2A\r\x1b[2C", wide.join("\r\n"), "─".repeat(120), "─".repeat(120));
+    send(&mut c, init.as_bytes());
+    unsafe { th_capture_output(&mut c, std::ptr::null(), 0, 24, 40); }
+    send(&mut c, &ed3_frame(40, &narrow));
+    unsafe { th_capture_output(&mut c, std::ptr::null(), 0, 24, 120); }
+    send(&mut c, &ed3_frame(120, &wide));
+    send(&mut c, &ed3_frame(120, &verbose));
+    send(&mut c, &ed3_frame(120, &wide));
+    c.publish(true).unwrap();
+    drop(c);
+
+    let mut rx = Receiver::default();
+    for pkt in &packets { rx.receive(Some(&dst), pkt).unwrap(); }
+    rx.seal().unwrap();
+    let (a, b) = (chunks::open(&src).unwrap().0, chunks::open(&dst).unwrap().0);
+    let has_thalt = |ar: &crate::pinot::archive::PinotArchive| {
+        ar.blocks.iter().flat_map(|x| &x.records).flat_map(|r| &r.ops)
+            .any(|op| matches!(op, BeatOp::ThaltSwitch { .. }))
+    };
+    let has_cut = |ar: &crate::pinot::archive::PinotArchive| {
+        ar.blocks.iter().flat_map(|x| &x.records).flat_map(|r| &r.ops)
+            .any(|op| matches!(op, BeatOp::LogicalReflow { op, .. } if op.stream.contains(&0xf3)))
+    };
+    assert!(has_thalt(&a) && has_cut(&a), "expected ThaltSwitch={} and 0xF3={} in source", has_thalt(&a), has_cut(&a));
+    assert!(has_thalt(&b) && has_cut(&b), "expected ThaltSwitch={} and 0xF3={} in receiver", has_thalt(&b), has_cut(&b));
+    assert_eq!(a.alts.len(), b.alts.len());
+    let (mut pa, mut pb) = (PinotPlayer::from_archive(a.clone()), PinotPlayer::from_archive(b));
+    let mut beats: Vec<u64> = a.blocks.iter().flat_map(|x| {
+        x.records.iter().map(move |r| u64::from(x.block_index) * u64::from(crate::pinot::BLOCK_BEATS) + u64::from(r.beat_in_block))
+    }).collect();
+    beats.sort_unstable();
+    for t in beats {
+        pa.seek_beat(t).unwrap();
+        pb.seek_beat(t).unwrap();
+        assert_eq!(pa.active_thalt, pb.active_thalt, "beat {t} active_thalt");
+        assert_eq!(pa.logical_head, pb.logical_head, "beat {t} logical_head");
+        for id in 0..pa.logical_head as usize {
+            assert_eq!(pa.get_line(id).map(|l| &l.text), pb.get_line(id).map(|l| &l.text), "beat {t} line {id}");
+        }
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
 // Private trace replay uses the same envelopes as the C shim. Supply
 // PINOT_RAW_DIR explicitly so a checkout doesn't need user transcripts.
 #[test]

@@ -9,7 +9,8 @@
 //! Bare `clear` with no matching repaint leaves existing history untouched.
 use super::compose::rows_to_line_record;
 use super::logical::LineRecord;
-use super::logical_reflow::{diff_lines, find_partial_old_end, find_scrollback_anchor};
+use super::logical_reflow::find_scrollback_anchor;
+use super::thalt::{route_staged, ThaltRoute};
 use super::recorder::PinotRecorder;
 use super::vt::PinotVt;
 
@@ -165,6 +166,30 @@ fn fingerprint(text: &str) -> u64 {
 }
 
 impl PinotVt {
+    fn append_bound_lines(&mut self, rec: &mut PinotRecorder, items: Vec<(Option<(u16, u16)>, LineRecord)>) {
+        for (span, line) in items {
+            let id = rec.logical_append(line);
+            if let Some((start, last)) = span {
+                self.row_lines[start as usize..last as usize].fill(Some(id));
+                self.row_bytes[start as usize] = 0;
+                if last > start + 1 {
+                    let wrapped = super::compose::wrap_line(
+                        id, &rec.logical.lines[id as usize], self.primary.cols, None,
+                    );
+                    for (off, wr) in wrapped.iter().enumerate().take((last - start) as usize) {
+                        self.row_bytes[start as usize + off] = wr.byte_start;
+                    }
+                }
+            }
+        }
+    }
+
+    fn arm_ed3_prelude(&mut self, floor: u16, actual_depth: u16, had_band: bool, from_idle: bool, hint: usize, keep: Option<Vec<LineRecord>>) {
+        let keep_depth = if floor > 0 { floor } else { actual_depth };
+        self.walk_lines = keep;
+        self.repaint = Repaint::Ed3Prelude { depth: keep_depth, had_band, from_idle, hint };
+    }
+
     pub(super) fn flush_ed3_prelude(&mut self, rec: &mut PinotRecorder) {
         let Repaint::Ed3Prelude { from_idle, .. } = self.repaint else {
             return;
@@ -208,13 +233,18 @@ impl PinotVt {
         let reach = self.redraw_reach.take();
         let _ = self.redraw_top.take();
         let pure_nl_only = !had_band && reach.is_none() && self.cursor_col == 0;
+        let floor = self.chatline_floor(&rec.logical, &rec.glyphs);
         let mut actual_depth = if pure_nl_only {
             0
+        } else if let Some(r) = reach {
+            r
+        } else if saw_ed3 && floor > 0 {
+            floor
         } else {
-            reach.unwrap_or(depth)
+            depth
         };
         if actual_depth > 0 || had_band {
-            actual_depth = actual_depth.max(self.chatline_floor(&rec.logical, &rec.glyphs));
+            actual_depth = actual_depth.max(floor);
         }
         let stop = if actual_depth > 0 {
             self.band_rows = Some(actual_depth);
@@ -232,7 +262,6 @@ impl PinotVt {
                     .min(self.primary.rows)
             }
         };
-        self.band_above_chatbox = false;
         self.repaint = if actual_depth > 0 {
             Repaint::Follow(actual_depth)
         } else {
@@ -246,10 +275,11 @@ impl PinotVt {
             .logical
             .lines
             .iter()
+            .enumerate()
             .rev()
-            .filter(|l| !l.truncated)
+            .filter(|(_, l)| !l.truncated)
             .take(3)
-            .map(|l| (fingerprint(&l.text), l.text.as_str()))
+            .map(|(id, l)| (id as u64, fingerprint(&l.text), l.text.as_str()))
             .collect();
         let walked_slice = walked.as_deref().unwrap_or(&[]);
         let total_candidates = usize::from(stop) + walked_slice.len();
@@ -282,24 +312,7 @@ impl PinotVt {
             {
                 lines.pop();
             }
-            for (span, line) in lines.into_iter().rev() {
-                let id = rec.logical_append(line);
-                if let Some((start, last)) = span {
-                    self.row_lines[start as usize..last as usize].fill(Some(id));
-                    self.row_bytes[start as usize] = 0;
-                    if last > start + 1 {
-                        let wrapped = super::compose::wrap_line(
-                            id,
-                            &rec.logical.lines[id as usize],
-                            self.primary.cols,
-                            None,
-                        );
-                        for (off, wr) in wrapped.iter().enumerate().take((last - start) as usize) {
-                            self.row_bytes[start as usize + off] = wr.byte_start;
-                        }
-                    }
-                }
-            }
+            self.append_bound_lines(rec, lines.into_iter().rev().collect());
             return;
         }
 
@@ -309,7 +322,8 @@ impl PinotVt {
         if hint == 0 {
         'candidate: for i in 0..=total_candidates {
             let mut j = i;
-            for &(hash, old) in &prior {
+            for &(id, hash, old) in &prior {
+                let _ = id;
                 if j == lines.len() {
                     let Some(item) = next_line() else {
                         break 'candidate;
@@ -347,36 +361,42 @@ impl PinotVt {
 
         if let Some(fresh) = matched {
             self.row_lines[..stop as usize].fill(Some(REPAINTED));
-            for (span, line) in lines.into_iter().take(fresh).rev() {
-                let id = rec.logical_append(line);
-                if let Some((start, last)) = span {
-                    self.row_lines[start as usize..last as usize].fill(Some(id));
-                    self.row_bytes[start as usize] = 0;
-                    if last > start + 1 {
-                        let wrapped = super::compose::wrap_line(
-                            id,
-                            &rec.logical.lines[id as usize],
-                            self.primary.cols,
-                            None,
-                        );
-                        for (off, wr) in wrapped.iter().enumerate().take((last - start) as usize) {
-                            self.row_bytes[start as usize + off] = wr.byte_start;
-                        }
+            if !saw_ed3 && lines.len() >= fresh + prior.len() {
+                let ids: Vec<u64> = rec
+                    .logical
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, l)| !l.truncated)
+                    .take(lines.len() - fresh)
+                    .map(|(id, _)| id as u64)
+                    .collect();
+                for ((span, line), id) in lines.iter().skip(fresh).zip(ids) {
+                    if rec.logical.lines[id as usize].text != line.text {
+                        break;
+                    }
+                    if rec.logical.lines[id as usize].spans != line.spans {
+                        rec.logical_patch(id, line.clone());
+                    }
+                    if let Some((start, last)) = span {
+                        self.row_lines[*start as usize..*last as usize].fill(Some(id));
+                        self.row_bytes[*start as usize] = 0;
                     }
                 }
             }
+            self.append_bound_lines(rec, lines.into_iter().take(fresh).rev().collect());
             return;
         }
 
-        // Step B: General `ED 3` scrollback anchor + `0xF1` 1D stream delta.
+        // Step B: General `ED 3` scrollback anchor + resident `thalt` routing.
         if !saw_ed3 {
             if !from_idle && actual_depth > 0 {
                 let used = (self.max_touched_row.max(self.cursor_row) + 1).min(self.primary.rows);
                 if used > actual_depth {
-                    self.band_rows = Some(used);
-                    self.band_above_chatbox = true;
                     self.prefix_dirty = true;
-                    self.repaint = Repaint::Idle;
+                    self.prefix_edited = true;
+                    self.publish_prefix(rec, stop);
                 }
             }
             return;
@@ -398,63 +418,66 @@ impl PinotVt {
         {
             full_lines.pop();
         }
-        // Search from `hint` back 256 lines (for multi-chunk `?2026h` continuations)
-        // or from the start of `LOGICAL_ARENA` (ignoring scattered tail `truncated` tombstones!).
+        // Unmatched visible-only `?2026h` prelude frame after `ED 3`: stay armed
+        // in `Ed3Prelude` for the full debounced scrollback replay frame.
         let search_base = hint.saturating_sub(256).min(rec.logical.lines.len());
-        let mut active_end = rec.logical.lines.len();
-        while active_end > search_base && rec.logical.lines[active_end - 1].truncated {
-            active_end -= 1;
+        let active_slot = rec.active_thalt as usize;
+        let slot_count = rec.thalt_slots.len().max(active_slot + 1);
+        let buffers: Vec<(&[LineRecord], usize)> = (0..slot_count)
+            .map(|i| {
+                let slice = if i == active_slot {
+                    rec.logical.lines.as_slice()
+                } else {
+                    rec.thalt_slots.get(i).map_or(&[][..], Vec::as_slice)
+                };
+                let base = if i == active_slot { search_base } else { 0 };
+                (slice, base)
+            })
+            .collect();
+        if closing_sync && walked_was_empty && hint == 0 {
+            let has_match = buffers.iter().any(|&(lines, sb)| {
+                let mut ae = lines.len();
+                while ae > sb && lines[ae - 1].truncated { ae -= 1; }
+                find_scrollback_anchor(&lines[sb..ae], &full_lines).is_some()
+            });
+            if !has_match {
+                let keep = (from_idle && !full_lines.is_empty()).then_some(full_lines);
+                self.arm_ed3_prelude(floor, actual_depth, had_band, from_idle, hint, keep);
+                return;
+            }
         }
-        let old_active = &rec.logical.lines[search_base..active_end];
-        if let Some(rel_anchor) = find_scrollback_anchor(old_active, &full_lines) {
-            let anchor = search_base + rel_anchor;
-            let old_tail = &rec.logical.lines[anchor..active_end];
-            if closing_sync {
-                if let Some(part_len) = find_partial_old_end(old_tail, &full_lines) {
-                    let (hunks, _) = diff_lines(anchor as u64, &old_tail[..part_len], &full_lines);
-                    for hunk in hunks {
-                        rec.apply_reflow(hunk);
+        match route_staged(&buffers, &full_lines, active_slot) {
+            ThaltRoute::Match { slot, hunks, appends } => {
+                if slot != active_slot {
+                    rec.switch_thalt(slot as u32);
+                }
+                for hunk in hunks { rec.apply_reflow(hunk); }
+                for line in appends { rec.logical_append(line); }
+                return;
+            }
+            ThaltRoute::SameSequenceUnanchored => return,
+            ThaltRoute::NewBuffer => {
+                if closing_sync && walked_was_empty {
+                    let keep = (from_idle && hint == 0 && !full_lines.is_empty()).then_some(full_lines);
+                    self.arm_ed3_prelude(floor, actual_depth, had_band, from_idle, hint, keep);
+                    return;
+                }
+                if from_idle && full_lines.is_empty() {
+                    self.band_rows = None;
+                    self.repaint = Repaint::Idle;
+                    return;
+                }
+                if !full_lines.is_empty() && (closing_sync || !walked_was_empty || had_band) {
+                    let next_slot = slot_count as u32;
+                    rec.switch_thalt(next_slot);
+                    for line in full_lines {
+                        rec.logical_append(line);
                     }
-                    let keep_depth = if had_band { actual_depth.max(depth) } else { actual_depth };
-                    self.repaint = Repaint::Ed3Prelude {
-                        depth: keep_depth,
-                        had_band,
-                        from_idle: false,
-                        hint: anchor + full_lines.len(),
-                    };
                     return;
                 }
             }
-            let (hunks, appends) = diff_lines(anchor as u64, old_tail, &full_lines);
-            for hunk in hunks {
-                rec.apply_reflow(hunk);
-            }
-            for line in appends {
-                rec.logical_append(line);
-            }
-            return;
         }
-
-        // Unmatched visible-only `?2026h` prelude frame after `ED 3`: stay armed
-        // in `Ed3Prelude` for the full debounced scrollback replay frame.
-        if closing_sync && walked_was_empty {
-            let keep_depth = if had_band { actual_depth.max(depth) } else { actual_depth };
-            self.walk_lines = (from_idle && hint == 0 && !full_lines.is_empty()).then_some(full_lines);
-            self.repaint = Repaint::Ed3Prelude {
-                depth: keep_depth,
-                had_band,
-                from_idle,
-                hint,
-            };
-            return;
-        }
-
         if from_idle {
-            if full_lines.is_empty() {
-                self.band_rows = None;
-                self.repaint = Repaint::Idle;
-                return;
-            }
             for line in full_lines {
                 rec.logical_append(line);
             }

@@ -49,6 +49,31 @@ impl PinotRecorder {
         self.logical_gen = self.logical_gen.wrapping_add(1);
     }
 
+    /// Switch the active resident `thalt` buffer, emitting self-inverse
+    /// `BeatOp::ThaltSwitch` (`[0x09][prev ^ next]`) and `UndoEntry::ThaltSwitch` (`0x06`).
+    pub(super) fn switch_thalt(&mut self, next: u32) {
+        if next == self.active_thalt {
+            return;
+        }
+        self.flush_pending_logical_ops();
+        let prev = self.active_thalt;
+        let need = (prev.max(next) as usize) + 1;
+        if self.thalt_slots.len() < need {
+            self.thalt_slots.resize_with(need, Vec::new);
+        }
+        std::mem::swap(&mut self.logical.lines, &mut self.thalt_slots[prev as usize]);
+        std::mem::swap(&mut self.logical.lines, &mut self.thalt_slots[next as usize]);
+        self.active_thalt = next;
+        let delta = prev ^ next;
+        self.undo.push(&UndoEntry::ThaltSwitch { delta });
+        self.undo_gen = self.undo_gen.wrapping_add(1);
+        self.pending_logical_ops.push(super::block::BeatOp::ThaltSwitch { delta });
+        self.committed_logical_len = self.logical.lines.len() as u64;
+        self.committed_tail_bytes = self.current_tail_bytes();
+        self.committed_tail_hard_nl = self.logical.lines.last().is_none_or(|l| l.hard_newline);
+        self.logical_gen = self.logical_gen.wrapping_add(1);
+    }
+
     pub(super) fn previous_height(&self) -> u16 {
         match &self.pending_spatial_resize {
             Some(UndoEntry::SpatialResize { old_h_spatial, .. }) => *old_h_spatial,
