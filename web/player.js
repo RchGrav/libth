@@ -85,17 +85,20 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     }
     function relayout() { resize(); if (source) update(0); }
 
+    let currentMouse = null;
     const isFullscreenTerminal = () => document.fullscreenElement === root && !(crt && crt.on) && !lcd?.active;
     function draw(everything) {
         const f = source && source.f;
         if (!f) return;
         const aspect = crtCtl ? crtCtl.getAspect() : '4:3', crtOn = Boolean(crt && crt.on);
         if (crt) crt.setExternalHousing(crtCtl.hasMonitorBody());
+        const agentOn = Boolean(controls?.isAgentView?.() && !crtOn && !lcd?.active);
         const res = thDrawCanvas({
             ctx, canvas, frame, source, bounds: bounds(), cols: f.cols, rows: f.rows,
             cellRatio, maxCellH: isFullscreenTerminal() ? Infinity : ((livePinot || recording?.history?.terminal()) && !size.disabled ? cellHeight() : Infinity),
             crtOn, aspect, baseRatio: window.devicePixelRatio || 1, scale: isFullscreenTerminal() ? 1 : lens.scale,
             background, foreground, color, fonts, drawShape, colorEmoji, everything, shown, lastLayoutKey,
+            agentView: agentOn, mouse: currentMouse, rowOffset: source.rowOffset || 0,
         });
         if (!res) return false;
         padBounds = res.padBounds; lastLayoutKey = res.layoutKey; shown = res.shown;
@@ -160,18 +163,22 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     }
     function update(dtSec) {
         if (liveSource) {
-            pointer?.paint(null);
             source = livePinot && typeof livePinot.displaySource === 'function' ? livePinot.displaySource() : liveSource;
             fitSpatial(source);
             size.disabled = false;
             if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', false);
             controls?.geometry(source.f.cols * cellRatio / Math.max(1, source.f.rows));
-            thTerminalModes(root, source.f.extra, originalAgent, originalMouse);
+            thTerminalModes(root, source.f.extra, originalAgent, originalMouse, source.f);
             thScrollBar(root);
+            const isRewound = Boolean(livePinot && source !== livePinot);
+            const liveMouse = (isRewound || controls?.isAgentView?.()) && livePinot && !root.hasAttribute('data-search')
+                ? pointer?.read(source, isRewound ? elapsed : livePinot.endNs / 1e9) : null;
+            currentMouse = liveMouse;
             const original = source;
             source = search.paint(source);
             drawCursor(dtSec || 0, draw());
             source = original;
+            pointer?.paint(isRewound ? liveMouse : null, source.f, padBounds, crt, lcd?.active ? lcd : null, source.rowOffset || 0);
             if (livePinot) syncLiveTimeline(livePinot.endNs / 1e9);
             else time.value = 'LIVE';
             return;
@@ -183,7 +190,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         fitSpatial(recording);
         size.disabled = true;
         if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
-        thTerminalModes(root, recording.f.extra, originalAgent, originalMouse);
+        thTerminalModes(root, recording.f.extra, originalAgent, originalMouse, recording.f);
         controls?.geometry(source.f.cols * cellRatio / source.f.rows);
         recording.history ??= recording.starts
             ? thHistory(recording)
@@ -204,12 +211,13 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             ? recording.history.view() : grid ? recording.history.view(Math.max(1, rows), recording.f.cols)
             : recording.history.view(textRows || rows, textCols || source.f.cols);
         thScrollBar(root);
+        const mouse=recording&&!root.hasAttribute('data-search')
+            ? pointer?.read(recording,at,clipped?Infinity:segTo) : null;
+        currentMouse = mouse;
         const original = source;
         source = search.paint(source);
         drawCursor(dtSec || 0, draw());
         source = original;
-        const mouse=recording&&!root.hasAttribute('data-search')
-            ? pointer?.read(recording,at,clipped?Infinity:segTo) : null;
         pointer?.paint(mouse,source.f,padBounds,crt,lcd?.active?lcd:null,source.rowOffset);
         if (changed) timeline.notify();
         seek.value = elapsed;
@@ -225,6 +233,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             seekSec: (s) => { search.resume(); elapsed = Math.max(0, Math.min(duration, s)); update(0); },
             setControlsVisible: (v) => { nav.hidden = !v || head.controls === 0; if (nav.hidden) crtCtl.closePanel(); },
             setShowControlsButton: (v) => { showControlsBtn.hidden = !v; }, setScene: c => controls.scene(c),
+            setAgentView: (on) => controls?.setAgentView?.(Boolean(on)),
             setAspect: (m) => crtCtl.setAspect(m), isCrtEnabled: () => Boolean(crt && crt.on),
             setCrtEnabled: (v) => { if (crt) { if (v) lcd?.show(false); crt.set(v); crtBox.checked = v; crtCtl.syncChrome(); relayout(); ensureLoop(); } },
             getCrtParams: () => (crt ? crt.getParams() : {}),
@@ -248,6 +257,8 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
             sync: () => controls?.sync(), close: () => controls?.close(),
             timeline,goToChapter,pointer,lcd,surface,lens,
             monitor: monitorCtl, scene: c => controls.scene(c), views: () => controls.choices.slice(), cycleZoom: () => controls?.cycleZoom?.(),
+            isAgentView: () => Boolean(controls?.isAgentView?.()),
+            setAgentView: (on) => controls?.setAgentView?.(Boolean(on)),
             setLiveSource: (src) => {
                 liveSource = src;
                 livePinot = src && typeof src.exportSearchSnapshot === 'function' ? src : null;
@@ -460,7 +471,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
     try {
         const hasStatic = loadSegmentData(0, null);
         if (hasStatic) status.hidden = true; else status.textContent = 'Waiting for stream…';
-        controls = thControls(root, monitorCtl, crt, crtCtl,lcd,relayout,lens);
+        controls = thControls(root, monitorCtl, crt, crtCtl,lcd,relayout,lens,head);
         if(lcd&&!monitorCtl&&(!(Number(root.dataset.views)&1)||head.startLcd)) controls.scene({view:'lcd'});
         crtCtl.initFromHead();
         if (source) update(0);

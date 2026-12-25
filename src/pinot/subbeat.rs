@@ -236,9 +236,9 @@ pub(super) fn initial_run(rec: &mut super::recorder::PinotRecorder) {
     rec.pending_subbeats = entries;
 }
 
-/// Group monotonic arrival runs into single `SUBBEAT_RUN_FLAG` XOR packets,
-/// isolating the first glyph so `close()` drops only glyph 0 and keeping
-/// wide glyphs atomic and backward cursor-jump order intact.
+/// Encode arrival runs (including out-of-order row/col jumps via orthogonal
+/// `0xF2` `Up`/`Down`/`Left`/`Right` moves) into a single `SUBBEAT_RUN_FLAG`
+/// payload after isolating glyph 0 so `close()` drops only glyph 0.
 pub(super) fn initial_inline(rec: &mut super::recorder::PinotRecorder, top: u16) {
     let grid = &rec.spatial_curr.grid;
     let order = &mut rec.initial_order;
@@ -248,48 +248,35 @@ pub(super) fn initial_inline(rec: &mut super::recorder::PinotRecorder, top: u16)
     let blank = Screen::new(0, grid.cols);
     let mut entries = Vec::new();
     let mut first_done = false;
-    let mut run_start: Option<usize> = None;
-    let mut run_end: usize = 0;
-    let mut run_glyphs: usize = 0;
-    let flush = |entries: &mut Vec<SubBeatEntry>, s: usize, e: usize, glyphs: usize| {
-        let payload = super::rle::encode_cell_xor(&blank, grid, Some((s, e)));
-        if !payload.is_empty() {
-            let subtick = if glyphs > 1 { UNTIMED_RUN } else { UNTIMED };
-            entries.push(SubBeatEntry { subtick, payload });
-        }
-    };
+    let mut rest_indices = Vec::new();
+    let mut rest_glyphs = 0usize;
     for (row, col) in order.drain(..) {
         if row < top || row - top >= grid.rows || col >= grid.cols {
             continue;
         }
         let i = grid.idx(row - top, col);
         let wide = (grid.data[i][3] & attr::WIDE_LEAD) != 0;
-        let end = i + 1 + usize::from(wide);
         if !first_done {
-            flush(&mut entries, i, end, 1);
+            let end = i + 1 + usize::from(wide);
+            let p0 = super::rle::encode_cell_xor(&blank, grid, Some((i, end)));
+            if !p0.is_empty() {
+                entries.push(SubBeatEntry { subtick: UNTIMED, payload: p0 });
+            }
             first_done = true;
             continue;
         }
-        match run_start {
-            Some(_) if i == run_end => {
-                run_end = end;
-                run_glyphs += 1;
-            }
-            Some(s) => {
-                flush(&mut entries, s, run_end, run_glyphs);
-                run_start = Some(i);
-                run_end = end;
-                run_glyphs = 1;
-            }
-            None => {
-                run_start = Some(i);
-                run_end = end;
-                run_glyphs = 1;
-            }
+        rest_indices.push(i);
+        if wide && i + 1 < grid.data.len() {
+            rest_indices.push(i + 1);
         }
+        rest_glyphs += 1;
     }
-    if let Some(s) = run_start {
-        flush(&mut entries, s, run_end, run_glyphs);
+    if !rest_indices.is_empty() {
+        let payload = super::rle::encode_cell_order_xor(grid, &rest_indices);
+        if !payload.is_empty() {
+            let subtick = if rest_glyphs > 1 { UNTIMED_RUN } else { UNTIMED };
+            entries.push(SubBeatEntry { subtick, payload });
+        }
     }
     if !entries.is_empty() {
         rec.pending_subbeats = entries;

@@ -19,6 +19,7 @@ pub enum SpoolKind {
     LogicalArena = 1,
     UndoArena = 2,
     SealGroup = 3,
+    SidecarZst = 4,
 }
 
 impl SpoolKind {
@@ -28,6 +29,7 @@ impl SpoolKind {
             1 => Some(Self::LogicalArena),
             2 => Some(Self::UndoArena),
             3 => Some(Self::SealGroup),
+            4 => Some(Self::SidecarZst),
             _ => None,
         }
     }
@@ -174,6 +176,9 @@ impl SpoolDir {
             SpoolKind::SealGroup => {
                 decode_seal_group(data)?;
             }
+            SpoolKind::SidecarZst => {
+                crate::zstd_native::decompress_concatenated(data, 64 << 20)?;
+            }
         }
         Ok(())
     }
@@ -297,7 +302,7 @@ impl SpoolDir {
                         blocks_by_idx.insert(blk.block_index, blk);
                     }
                 }
-                SpoolKind::LogicalArena | SpoolKind::UndoArena => {}
+                SpoolKind::LogicalArena | SpoolKind::UndoArena | SpoolKind::SidecarZst => {}
             }
         }
 

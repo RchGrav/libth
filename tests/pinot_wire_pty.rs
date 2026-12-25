@@ -13,7 +13,7 @@ use th::pinot::{Codec, MAX_WIRE_PAYLOAD};
 #[test]
 fn handshake_and_wire_sizes_match_spec() {
     let hs = encode_handshake(caps::ROLE_CONTROL | caps::WANT_SUBBEAT);
-    assert_eq!(&hs[..8], b"PNSTRM01");
+    assert_eq!(&hs[..8], b"PNSTRM02");
     assert_eq!(decode_handshake(&hs).unwrap(), Some(caps::ROLE_CONTROL | caps::WANT_SUBBEAT));
     assert!(decode_handshake(b"THREC006!").is_err());
 
@@ -153,10 +153,10 @@ fn web_http_rfc6455_vector_keys_and_pinbin01_bundle() {
     let resp = String::from_utf8(http_ws_response("dGhlIHNhbXBsZSBub25jZQ==")).unwrap();
     assert!(resp.contains("101 Switching Protocols"));
 
-    let frame = ws_encode_binary(b"PNSTRM01\x01");
+    let frame = ws_encode_binary(b"PNSTRM02\x01");
     let (op, payload, used) = ws_decode_frame(&frame).unwrap();
     assert_eq!(op, 0x2);
-    assert_eq!(payload, b"PNSTRM01\x01");
+    assert_eq!(payload, b"PNSTRM02\x01");
     assert_eq!(used, frame.len());
 
     let keys = WebKeys::generate().unwrap();
@@ -193,8 +193,8 @@ fn bootstrap_history_export_and_loopback_web_server() {
     } else {
         panic!("expected DN_FRAME");
     }
-    if let WireFrame::History(hbytes) = core.history_frame(0, 4) {
-        let (_start, _osc8, lines) = decode_history_slice(&hbytes).unwrap();
+    if let WireFrame::History(hbytes) = core.history_frame(0, 0, 4) {
+        let (_slot, _start, _osc8, lines) = decode_history_slice(&hbytes).unwrap();
         assert_eq!(lines.len(), 4);
     } else {
         panic!("expected DN_HISTORY");

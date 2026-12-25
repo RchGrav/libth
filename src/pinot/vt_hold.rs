@@ -94,6 +94,7 @@ impl PinotVt {
         if had_sync || had_clear || self.pending_address {
             self.flush_spatial_sync(rec);
         }
+        self.try_resolve_ed3_accum(rec, true);
         self.redraw_reach = None;
         self.redraw_top = None;
     }
@@ -106,6 +107,17 @@ impl PinotVt {
         }
         if on {
             use super::vt_repaint::Repaint;
+            if self.ed3_accum.as_ref().is_some_and(|a| rec.logical.len() == a.anchor_head) {
+                self.ed3_accum = None;
+                self.repaint.on_ed3(self.band_rows);
+                if self.repaint.drawing() {
+                    self.walk_lines = Some(Vec::new());
+                    if !self.pinned_bottom { self.row_lines.fill(None); }
+                    self.tail_line_id = None;
+                    self.tail_byte_col = 0;
+                    self.tail_dirty_cr = false;
+                }
+            }
             if let Repaint::Ed3Prelude {
                 depth,
                 had_band,
@@ -179,6 +191,7 @@ impl PinotVt {
             self.release_clear_hold(rec);
         }
         if self.pending_address { self.flush_spatial_sync(rec); }
+        self.try_resolve_ed3_accum(rec, false);
         self.redraw_reach = None;
         self.redraw_top = None;
         true

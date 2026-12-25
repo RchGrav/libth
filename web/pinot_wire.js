@@ -22,6 +22,7 @@
         DN_SPOOL_CHUNK: 0x06,
         DN_FRAG: 0x07,
         DN_TIMED_FRAME: 0x08,
+        DN_SIDECAR: 0x09,
         UP_TEXT: 0x20,
         UP_KEY: 0x21,
         UP_PASTE: 0x22,
@@ -46,7 +47,7 @@
     for (let i = 1; i <= 12; i++) KEY_CODE['F' + i] = 0x0200 + i;
 
     const CHUNKABLE = new Set([
-        TAG.DN_FRAME, TAG.DN_DICT, TAG.DN_HISTORY, TAG.DN_SPOOL_CHUNK, TAG.DN_TIMED_FRAME, TAG.UP_PASTE,
+        TAG.DN_FRAME, TAG.DN_DICT, TAG.DN_HISTORY, TAG.DN_SPOOL_CHUNK, TAG.DN_TIMED_FRAME, TAG.DN_SIDECAR, TAG.UP_PASTE,
     ]);
 
     function packEnv(tag, payload) {
@@ -176,8 +177,9 @@
         putU64(p, tick);
         return packEnv(TAG.CTRL_SEEK, p);
     }
-    function encodeCtrlHistory(beforeLine, count) {
+    function encodeCtrlHistory(thaltSlot, beforeLine, count) {
         const p = [];
+        putU32(p, thaltSlot >>> 0);
         putU64(p, beforeLine);
         putU16(p, count & 0xffff);
         return packEnv(TAG.CTRL_HISTORY, p);
@@ -202,7 +204,7 @@
     }
 
     function decodePayload(t, p) {
-        if (t === TAG.DN_WELCOME && p.length === 20) {
+        if (t === TAG.DN_WELCOME && p.length === 24) {
             return {
                 type: 'welcome',
                 rows: u16(p, 0),
@@ -211,7 +213,11 @@
                 hSpatial: u16(p, 6),
                 logicalLines: u64(p, 8),
                 epoch: u32(p, 16),
+                activeThalt: u32(p, 20),
             };
+        }
+        if (t === TAG.DN_SIDECAR && p.length >= 8) {
+            return { type: 'sidecar', hour: u64(p, 0), bytes: p.subarray(8) };
         }
         if (t === TAG.DN_FRAME) return { type: 'frame', bytes: p };
         if (t === TAG.DN_DICT) return { type: 'dict', bytes: p };

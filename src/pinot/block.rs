@@ -31,6 +31,7 @@ pub struct KeyframeHeader {
     pub logical_line_head: u64,
     pub logical_tail_bytes: u32,
     pub undo_arena_offset: u64,
+    pub active_thalt: u32,
     pub term_rows: u16,
     pub term_cols: u16,
     pub spatial_h: u16,
@@ -143,6 +144,7 @@ impl BeatRecord {
             put_varint(out, kf.logical_line_head);
             put_varint(out, u64::from(kf.logical_tail_bytes));
             put_varint(out, kf.undo_arena_offset);
+            put_varint(out, u64::from(kf.active_thalt));
             out.extend_from_slice(&kf.term_rows.to_le_bytes());
             out.extend_from_slice(&kf.term_cols.to_le_bytes());
             out.extend_from_slice(&kf.spatial_h.to_le_bytes());
@@ -268,6 +270,8 @@ impl BeatRecord {
             let (lh, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
             let (tb, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
             let (uo, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+            let (at, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+            let active_thalt = u32::try_from(at).map_err(|_| Error::Corrupt)?;
             if off + 8 > src.len() { return Err(Error::Corrupt); }
             let term_rows = u16::from_le_bytes([src[off], src[off + 1]]);
             let term_cols = u16::from_le_bytes([src[off + 2], src[off + 3]]);
@@ -284,6 +288,7 @@ impl BeatRecord {
                 logical_line_head: lh,
                 logical_tail_bytes: tb as u32,
                 undo_arena_offset: uo,
+                active_thalt,
                 term_rows,
                 term_cols,
                 spatial_h,

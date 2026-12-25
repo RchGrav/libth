@@ -221,6 +221,7 @@ impl PinotRecorder {
                 logical_line_head: cur_len,
                 logical_tail_bytes: tail_bytes,
                 undo_arena_offset: undo_watermark,
+                active_thalt: self.active_thalt,
                 term_rows: s.term_rows,
                 term_cols: s.term_cols,
                 spatial_h: s.h_spatial,
@@ -230,6 +231,14 @@ impl PinotRecorder {
             });
             self.spatial_kf.copy_from(s);
             self.kf_meta = (s.term_cols, s.h_spatial, s.flags);
+            if !sub_newcomers.is_empty() {
+                let base_id = super::glyphs::GLYPH_FIRST_NON_ASCII + self.glyphs.kf_base_len() as u32;
+                glyph_adds = sub_newcomers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (base_id + i as u32, t.clone()))
+                    .collect();
+            }
             self.kf_newcomers.push(sub_newcomers);
             self.stream_bytes = 0;
             self.steps_since_anchor = 0;

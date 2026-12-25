@@ -59,8 +59,8 @@
     }
 
     const utf8CharLen = cp => (cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4);
-    const encIdx = i => (i === 255 ? 255 : i + 1);
-    const encRgb = (r, g, b) => 256 + ((r << 16) | (g << 8) | b);
+    const encIdx = i => i + 1;
+    const encRgb = (r, g, b) => 257 + ((r << 16) | (g << 8) | b);
 
     function decodeSpan(prevEnd, b, off) {
         let [d, n] = readVar(b, off); off = n;
@@ -84,9 +84,9 @@
 
     function decodeLineCompact(b, off) {
         const head = b[off++];
-        const hardNl = (head & 1) !== 0, hasSpans = (head & 2) !== 0, lenHi = head >> 2;
+        const hardNl = (head & 1) !== 0, hasSpans = (head & 2) !== 0, hasTail = (head & 4) !== 0, lenHi = head >> 3;
         let byteLen = lenHi;
-        if (lenHi === 63) { const [ex, n] = readVar(b, off); off = n; byteLen = 63 + Number(ex); }
+        if (lenHi === 31) { const [ex, n] = readVar(b, off); off = n; byteLen = 31 + Number(ex); }
         const text = dec.decode(b.subarray(off, off + byteLen)); off += byteLen;
         const spans = [];
         if (hasSpans) {
@@ -98,7 +98,27 @@
                 spans.push(sp);
             }
         }
-        return [{ hardNl, truncated: false, version: 0, prevUndo: 0, text, spans }, off];
+        const line = { hardNl, truncated: false, version: 0, prevUndo: 0, text, spans };
+        if (hasTail) {
+            const [cutLen, n1] = readVar(b, off); off = n1;
+            const [tlen, n2] = readVar(b, off); off = n2;
+            const canonicalTail = dec.decode(b.subarray(off, off + Number(tlen))); off += Number(tlen);
+            const hasTsp = b[off++];
+            const canonicalTailSpans = [];
+            if (hasTsp) {
+                const [sc, n3] = readVar(b, off); off = n3;
+                let pe = 0;
+                for (let i = 0; i < Number(sc); i++) {
+                    const [sp, m] = decodeSpan(pe, b, off); off = m;
+                    pe = sp.offset + sp.byteLen;
+                    canonicalTailSpans.push(sp);
+                }
+            }
+            line.cutLen = Number(cutLen);
+            line.canonicalTail = canonicalTail;
+            line.canonicalTailSpans = canonicalTailSpans;
+        }
+        return [line, off];
     }
 
     function decodeOsc8Table(b, off) {
@@ -317,10 +337,11 @@
             const [lh, n1] = readVar(src, off); off = n1;
             const [tb, n2] = readVar(src, off); off = n2;
             const [uo, n3] = readVar(src, off); off = n3;
+            const [at, nAt] = readVar(src, off); off = nAt;
             const termRows = u16(src, off), termCols = u16(src, off + 2), spH = u16(src, off + 4), spFl = src[off + 6], mm = src[off + 7]; off += 8;
             const [sl, n4] = readVar(src, off); off = n4;
             const snap = src.subarray(off, off + Number(sl)); off += Number(sl);
-            rec.kf = { lh: Number(lh), tb: Number(tb), uo: Number(uo), termRows, termCols, spH, spFl, mm, snap };
+            rec.kf = { lh: Number(lh), tb: Number(tb), uo: Number(uo), at: Number(at), termRows, termCols, spH, spFl, mm, snap };
         } else if (f & 2) {
             const [lh, n1] = readVar(src, off); off = n1;
             const [tb, n2] = readVar(src, off); off = n2;
@@ -385,21 +406,22 @@
     }
 
     function decodeHistorySlice(b) {
-        if (!b || b.length < 10) throw new Error('truncated history slice');
-        const startLine = u64(b, 0);
-        let [osc8, off] = decodeOsc8Table(b, 8);
+        if (!b || b.length < 14) throw new Error('truncated history slice');
+        const thaltSlot = u32(b, 0);
+        const startLine = u64(b, 4);
+        let [osc8, off] = decodeOsc8Table(b, 12);
         const [cnt, n] = readVar(b, off); off = n;
         const lines = [];
         for (let i = 0; i < Number(cnt); i++) {
             const [line, m] = decodeLineCompact(b, off); off = m;
             lines.push(line);
         }
-        return { startLine, osc8, lines };
+        return { thaltSlot, startLine, osc8, lines };
     }
 
     function parseArchive(bytes, inflate) {
         if (dec.decode(bytes.subarray(0, 8)) !== 'PINOT002') throw new Error('not PINOT002');
-        if (bytes[8] !== 6) throw new Error('unsupported PINOT002 version');
+        if (bytes[8] !== 7) throw new Error('unsupported PINOT002 version');
         const decomp = (raw, codec) => (codec === 0 ? raw : inflate(raw));
         const rows = u16(bytes, 10), cols = u16(bytes, 12), totalBeats = u64(bytes, 14);
         const lgOff = u64(bytes, bytes.length - 28), unOff = u64(bytes, bytes.length - 20), idxOff = u64(bytes, bytes.length - 12);

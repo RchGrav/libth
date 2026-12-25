@@ -17,14 +17,14 @@ const { TAG, TIMED_KIND, encodeTimedFrame, encodeCtrlResize } = wireMod;
 
 function makeKfBytes(lineText, headCount) {
     const t = new TextEncoder().encode(lineText);
-    const out = [0x09, 0x00, headCount & 0x7f, t.length, 0x00, 4, 0, 20, 0, 0, 0, 0x00, 0x00, 0x00];
-    out.push(0x00, t.length, 0x01, 0x01, 0x01, (t.length << 2) | 0x01, ...t);
+    const out = [0x09, 0x00, headCount & 0x7f, t.length, 0x00, 0x00, 4, 0, 20, 0, 0, 0, 0x00, 0x00, 0x00];
+    out.push(0x00, t.length, 0x01, 0x01, 0x01, (t.length << 3) | 0x01, ...t);
     return Uint8Array.from(out);
 }
 
 function makeAppendBeatBytes(lineText) {
     const t = new TextEncoder().encode(lineText);
-    return Uint8Array.from([0, 1, t.length, 0x01, 0x01, 0x01, (t.length << 2) | 0x01, ...t]);
+    return Uint8Array.from([0, 1, t.length, 0x01, 0x01, 0x01, (t.length << 3) | 0x01, ...t]);
 }
 
 function makeEl(tag, initial = {}) {
@@ -156,7 +156,7 @@ function bootPlayer(resizeOwner) {
     // Exported HTML runs inside a private globalThis, with no Node require.
     sandbox.globalThis = {};
     vm.createContext(sandbox);
-    for (const f of ['pinot_cells.js', 'pinot_codec.js', 'pinot_wire.js', 'pinot_step.js', 'search_dedup.js', 'pinot_reader.js', 'live.js', 'player_crt.js', 'player.js']) {
+    for (const f of ['pinot_cells.js', 'pinot_codec.js', 'pinot_wire.js', 'pinot_pointer.js', 'pinot_step.js', 'search_dedup.js', 'pinot_reader.js', 'live.js', 'player_crt.js', 'player.js']) {
         vm.runInContext(fs.readFileSync(__dirname + '/' + f, 'utf8'), sandbox, { filename: f });
     }
     const deliver = (bytes) => {

@@ -1,11 +1,13 @@
-//! Section 6 `PNSTRM01` bidirectional PTY wire protocol & frame codec (v2.0).
+//! Section 6 `PNSTRM02` bidirectional PTY wire protocol & frame codec.
 //!
-//! - 9-byte handshake: `"PNSTRM01"` (8 B) + `caps: u8`.
+//! - 9-byte handshake: `"PNSTRM02"` (8 B) + `caps: u8`.
 //! - Envelope: `tag: u8 | len: varint (LEB128) | payload[len]` (bounded to `1 MiB`).
 
-use super::logical::{LineRecord, Osc8Table};
+pub use super::wire_history::{
+    decode_handshake, decode_history_slice, encode_handshake, encode_history_slice, HistorySlice,
+};
 use super::mouse::MouseEvent;
-use super::{get_varint, put_varint, MAGIC_STREAM, MAX_WIRE_PAYLOAD};
+use super::{get_varint, put_varint, MAX_WIRE_PAYLOAD};
 use crate::{Error, Result};
 
 /// Handshake capability bits (`caps: u8`).
@@ -27,6 +29,7 @@ pub mod tag {
     pub const DN_SPOOL_CHUNK: u8 = 0x06;
     pub const DN_FRAG: u8 = 0x07;
     pub const DN_TIMED_FRAME: u8 = 0x08;
+    pub const DN_SIDECAR: u8 = 0x09;
 
     pub const UP_TEXT: u8 = 0x20;
     pub const UP_KEY: u8 = 0x21;
@@ -89,7 +92,7 @@ pub mod key_mod {
     pub const SUPER: u8 = 1 << 3;
 }
 
-/// `DN_WELCOME` initial session snapshot metadata (20 bytes, v2.0 Split-Plane).
+/// `DN_WELCOME` initial session snapshot metadata (24 bytes, `PNSTRM02`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Welcome {
     pub rows: u16,
@@ -98,22 +101,24 @@ pub struct Welcome {
     pub h_spatial: u16,
     pub logical_lines: u64,
     pub epoch: u32,
+    pub active_thalt: u32,
 }
 
 impl Welcome {
-    pub fn encode(&self) -> [u8; 20] {
-        let mut out = [0u8; 20];
+    pub fn encode(&self) -> [u8; 24] {
+        let mut out = [0u8; 24];
         out[0..2].copy_from_slice(&self.rows.to_le_bytes());
         out[2..4].copy_from_slice(&self.cols.to_le_bytes());
         out[4..6].copy_from_slice(&self.term_modes.to_le_bytes());
         out[6..8].copy_from_slice(&self.h_spatial.to_le_bytes());
         out[8..16].copy_from_slice(&self.logical_lines.to_le_bytes());
         out[16..20].copy_from_slice(&self.epoch.to_le_bytes());
+        out[20..24].copy_from_slice(&self.active_thalt.to_le_bytes());
         out
     }
 
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() != 20 {
+        if b.len() != 24 {
             return Err(Error::Corrupt);
         }
         Ok(Self {
@@ -123,6 +128,7 @@ impl Welcome {
             h_spatial: u16::from_le_bytes([b[6], b[7]]),
             logical_lines: u64::from_le_bytes(b[8..16].try_into().unwrap()),
             epoch: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+            active_thalt: u32::from_le_bytes(b[20..24].try_into().unwrap()),
         })
     }
 }
@@ -211,6 +217,10 @@ pub enum WireFrame {
         dict_bytes: Vec<u8>,
         frame_bytes: Vec<u8>,
     },
+    Sidecar {
+        hour: u64,
+        data: Vec<u8>,
+    },
     UpText(Vec<u8>),
     UpKey { code: u16, mods: u8, kind: KeyKind },
     UpPaste(Vec<u8>),
@@ -219,7 +229,7 @@ pub enum WireFrame {
     CtrlFocus(bool),
     CtrlSignal(u8),
     CtrlSeek(u64),
-    CtrlHistory { before_line: u64, count: u16 },
+    CtrlHistory { thalt_slot: u32, before_line: u64, count: u16 },
     CtrlLive,
     CtrlExport(ExportFormat),
     SpoolChunk { offset: u64, kind: u8, data: Vec<u8> },
@@ -261,6 +271,12 @@ impl WireFrame {
                 p.extend_from_slice(frame_bytes);
                 (tag::DN_TIMED_FRAME, p)
             }
+            Self::Sidecar { hour, data } => {
+                let mut p = Vec::with_capacity(8 + data.len());
+                p.extend_from_slice(&hour.to_le_bytes());
+                p.extend_from_slice(data);
+                (tag::DN_SIDECAR, p)
+            }
             Self::UpText(b) => (tag::UP_TEXT, b.clone()),
             Self::UpKey { code, mods, kind } => {
                 let c = code.to_le_bytes();
@@ -279,10 +295,11 @@ impl WireFrame {
             Self::CtrlFocus(on) => (tag::CTRL_FOCUS, vec![u8::from(*on)]),
             Self::CtrlSignal(sig) => (tag::CTRL_SIGNAL, vec![*sig]),
             Self::CtrlSeek(tick) => (tag::CTRL_SEEK, tick.to_le_bytes().to_vec()),
-            Self::CtrlHistory { before_line, count } => {
-                let mut p = [0u8; 10];
-                p[0..8].copy_from_slice(&before_line.to_le_bytes());
-                p[8..10].copy_from_slice(&count.to_le_bytes());
+            Self::CtrlHistory { thalt_slot, before_line, count } => {
+                let mut p = [0u8; 14];
+                p[0..4].copy_from_slice(&thalt_slot.to_le_bytes());
+                p[4..12].copy_from_slice(&before_line.to_le_bytes());
+                p[12..14].copy_from_slice(&count.to_le_bytes());
                 (tag::CTRL_HISTORY, p.to_vec())
             }
             Self::CtrlLive => (tag::CTRL_LIVE, Vec::new()),
@@ -377,6 +394,10 @@ impl WireFrame {
                     frame_bytes: p[dend..].to_vec(),
                 }
             }
+            tag::DN_SIDECAR if p.len() >= 8 => Self::Sidecar {
+                hour: u64::from_le_bytes(p[0..8].try_into().unwrap()),
+                data: p[8..].to_vec(),
+            },
             tag::UP_TEXT => Self::UpText(p.to_vec()),
             tag::UP_KEY if p.len() == 4 => Self::UpKey {
                 code: u16::from_le_bytes([p[0], p[1]]),
@@ -397,9 +418,10 @@ impl WireFrame {
             tag::CTRL_FOCUS if p.len() == 1 => Self::CtrlFocus(p[0] != 0),
             tag::CTRL_SIGNAL if p.len() == 1 => Self::CtrlSignal(p[0]),
             tag::CTRL_SEEK if p.len() == 8 => Self::CtrlSeek(u64::from_le_bytes(p.try_into().unwrap())),
-            tag::CTRL_HISTORY if p.len() == 10 => Self::CtrlHistory {
-                before_line: u64::from_le_bytes(p[0..8].try_into().unwrap()),
-                count: u16::from_le_bytes([p[8], p[9]]),
+            tag::CTRL_HISTORY if p.len() == 14 => Self::CtrlHistory {
+                thalt_slot: u32::from_le_bytes(p[0..4].try_into().unwrap()),
+                before_line: u64::from_le_bytes(p[4..12].try_into().unwrap()),
+                count: u16::from_le_bytes([p[12], p[13]]),
             },
             tag::CTRL_LIVE if p.is_empty() => Self::CtrlLive,
             tag::CTRL_EXPORT if p.len() == 1 => {
@@ -435,57 +457,4 @@ fn push_env(out: &mut Vec<u8>, t: u8, payload: &[u8]) {
     out.push(t);
     put_varint(out, payload.len() as u64);
     out.extend_from_slice(payload);
-}
-
-pub fn encode_handshake(cap_bits: u8) -> [u8; 9] {
-    let mut out = [0u8; 9];
-    out[..8].copy_from_slice(MAGIC_STREAM);
-    out[8] = cap_bits;
-    out
-}
-
-pub fn decode_handshake(src: &[u8]) -> Result<Option<u8>> {
-    if src.len() < 9 {
-        if !src.is_empty() && src[..src.len().min(8)] != MAGIC_STREAM[..src.len().min(8)] {
-            return Err(Error::Corrupt);
-        }
-        return Ok(None);
-    }
-    if &src[..8] != MAGIC_STREAM {
-        return Err(Error::Corrupt);
-    }
-    Ok(Some(src[8]))
-}
-
-/// Encode a `DN_HISTORY` unwrapped `LOGICAL_ARENA` slice response.
-pub fn encode_history_slice(start_line: u64, osc8: &Osc8Table, lines: &[LineRecord]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&start_line.to_le_bytes());
-    osc8.encode(&mut out);
-    put_varint(&mut out, lines.len() as u64);
-    for l in lines {
-        l.encode_compact(&mut out);
-    }
-    out
-}
-
-pub type HistorySlice = (u64, Osc8Table, Vec<LineRecord>);
-
-pub fn decode_history_slice(src: &[u8]) -> Result<HistorySlice> {
-    if src.len() < 10 {
-        return Err(Error::Corrupt);
-    }
-    let start_line = u64::from_le_bytes(src[0..8].try_into().unwrap());
-    let (osc8, mut off) = Osc8Table::decode(&src[8..])?;
-    off += 8;
-    let (cnt, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?;
-    off += n;
-    let cnt = usize::try_from(cnt).map_err(|_| Error::Corrupt)?;
-    let mut lines = Vec::with_capacity(cnt);
-    for _ in 0..cnt {
-        let (l, m) = LineRecord::decode_compact(&src[off..])?;
-        off += m;
-        lines.push(l);
-    }
-    Ok((start_line, osc8, lines))
 }

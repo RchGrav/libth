@@ -2,12 +2,14 @@ use super::*;
 pub(super) struct Source<'a> {
     pub beat: u64,
     pub initial: (u16, u16, u16),
+    pub active_thalt: u32,
     pub stored: &'a BeatRecord,
     pub transport: &'a BeatRecord,
     pub stream: usize,
     pub undo: &'a [u8],
     pub links: &'a crate::pinot::logical::Osc8Table,
     pub newcomers: &'a [String],
+    pub sidecar: Option<super::sidecar::SidecarEntry>,
 }
 struct Active {
     file: File,
@@ -21,6 +23,7 @@ pub struct ChunkWriter {
     root: PathBuf,
     session: u64,
     active: Option<Active>,
+    sidecar: super::sidecar::SidecarWriter,
     index: u32,
     base: u32,
     last: Option<u64>,
@@ -46,6 +49,7 @@ impl ChunkWriter {
             root: root.to_owned(),
             session,
             active: None,
+            sidecar: super::sidecar::SidecarWriter::new(root.to_owned()),
             index: 0,
             base: 0,
             last: None,
@@ -53,6 +57,9 @@ impl ChunkWriter {
             links: 0,
             ack_files: None,
         })
+    }
+    pub(crate) fn active_sidecar(&self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        self.sidecar.active_bytes()
     }
     pub(super) fn will_open_new_chunk(&self, beat: u64) -> bool {
         match (self.last, self.active.as_ref()) {
@@ -103,27 +110,74 @@ impl ChunkWriter {
                 }
             }
         }
+        let opening = self.will_open_new_chunk(r.beat);
+        let next_index = if self.active.is_some() && opening {
+            self.index + 1
+        } else {
+            self.index
+        };
+        let sidecar = if opening && !stored.is_keyframe() && next_index > 0 {
+            let mut slot_heads = vec![(r.active_thalt, r.logical.len() as u64, r.current_tail_bytes())];
+            let mut tails = Vec::new();
+            for (id, l) in r.logical.lines.iter().enumerate() {
+                if l.is_concealed() {
+                    tails.push((r.active_thalt, id as u64, l.cut_len, l.canonical_tail.clone(), l.canonical_tail_spans.clone()));
+                }
+            }
+            for (slot, lines) in r.thalt_slots.iter().enumerate() {
+                if slot as u32 == r.active_thalt || lines.is_empty() {
+                    continue;
+                }
+                let tb = lines.last().map_or(0, |l| l.text.len() as u32);
+                slot_heads.push((slot as u32, lines.len() as u64, tb));
+                for (id, l) in lines.iter().enumerate() {
+                    if l.is_concealed() {
+                        tails.push((slot as u32, id as u64, l.cut_len, l.canonical_tail.clone(), l.canonical_tail_spans.clone()));
+                    }
+                }
+            }
+            Some(super::sidecar::SidecarEntry::from_grid(
+                self.index + u32::from(self.active.is_some()),
+                r.beat,
+                r.active_thalt,
+                slot_heads,
+                tails,
+                r.glyphs.entries().to_vec(),
+                &r.spatial_curr.grid,
+                r.spatial_curr.term_rows,
+                r.spatial_curr.term_cols,
+                r.spatial_curr.flags,
+                r.mouse_mode,
+                r.spatial_curr.cursor,
+            ))
+        } else {
+            None
+        };
         self.write(Source {
             beat: r.beat,
             initial: (r.initial_rows(), r.initial_cols(), r.logical.inherited_rows),
+            active_thalt: r.active_thalt,
             stored: anchored.as_ref().unwrap_or(stored),
             transport: f,
             stream: if anchored.is_some() { 0 } else { r.stream_bytes },
             undo: r.undo.bytes(),
             links: &r.logical.osc8,
             newcomers: r.glyphs.newcomers(),
+            sidecar,
         })
     }
     pub(super) fn write(&mut self, source: Source<'_>) -> io::Result<()> {
         let Source {
             beat,
             initial: (rows, cols, inherited),
+            active_thalt,
             stored,
             transport: f,
             stream,
             undo,
             links,
             newcomers,
+            sidecar,
         } = source;
         if self.last.is_some_and(|last| beat <= last)
             || (self.last.is_none() && !stored.is_keyframe())
@@ -158,8 +212,15 @@ impl ChunkWriter {
                 rows,
                 cols,
                 inherited,
+                active_thalt: active_thalt.min(u16::MAX as u32) as u16,
                 flags: if chunk_prefix.is_empty() { 0 } else { FLAG_KF_NEWCOMERS },
             };
+            if self.index > 0 && !stored.is_keyframe() {
+                if let Some(mut entry) = sidecar {
+                    entry.chunk_index = self.index;
+                    self.sidecar.append(&entry)?;
+                }
+            }
             let file = unique(&self.root.join(header.name()))?;
             self.active = Some(Active {
                 file,
@@ -220,6 +281,7 @@ impl ChunkWriter {
         if let Some(a) = &self.active {
             a.file.sync_all()?;
         }
+        self.sidecar.sync()?;
         self._exclusive.sync_all()?;
         if let Some(parent) = self.root.parent() {
             File::open(parent)?.sync_all()?;
@@ -284,6 +346,7 @@ impl ChunkWriter {
                 root: root.to_owned(),
                 session,
                 active,
+                sidecar: super::sidecar::SidecarWriter::new(root.to_owned()),
                 index,
                 base,
                 last: Some(beat),

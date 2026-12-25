@@ -125,6 +125,31 @@ pub(super) fn invert_f3(src: &[u8], off: &mut usize, out: &mut Vec<u8>) -> Resul
     if delta_len == 0 {
         return Err(Error::Corrupt);
     }
+    if is_reveal && new_code == 0 && src.get(*off) == Some(&OP_CANONICAL_EXTEND) {
+        let hdr5 = *src.get(*off + 1).ok_or(Error::Corrupt)?;
+        if (hdr5 & 1) == 0 && ((hdr5 >> 1) & 7) == 0 {
+            *off += 2;
+            let new_code5 = (hdr5 >> 4) & 7;
+            let has_spans = (hdr5 & 0x80) != 0;
+            let new_m5 = read_marker(src, off, new_code5)?;
+            let ext_len = read_var_usize(src, off)?;
+            if ext_len == 0 {
+                return Err(Error::Corrupt);
+            }
+            let _ = src.get(*off..*off + ext_len).ok_or(Error::Corrupt)?;
+            *off += ext_len;
+            if has_spans {
+                let (_, m) = LineRecord::decode_spans(src.get(*off..).ok_or(Error::Corrupt)?)?;
+                *off += m;
+            }
+            out.push(OP_CANONICAL_CUT);
+            out.push((new_code5 << 1) | (old_code << 4));
+            write_marker(out, new_code5, new_m5);
+            write_marker(out, old_code, old_m);
+            put_varint(out, (delta_len + ext_len) as u64);
+            return Ok(());
+        }
+    }
     out.push(OP_CANONICAL_CUT);
     out.push(u8::from(!is_reveal) | (new_code << 1) | (old_code << 4));
     write_marker(out, new_code, new_m);

@@ -2,6 +2,7 @@
 //! Full Keyframe encoders. The damage offset is private to this instruction
 //! stream and is never the terminal cursor.
 use super::{
+    color::TRUECOLOR_BASE,
     glyphs::{GlyphTable, GLYPH_FIRST_NON_ASCII},
     layers::Screen,
     put_varint,
@@ -33,12 +34,64 @@ pub(super) fn internal(id: u32) -> Result<u32> {
     }
 }
 
-fn skip(o: &mut Vec<u8>, mut n: usize, at: usize, cols: u16) {
-    if n > 65535 {
+fn emit_dir_move(o: &mut Vec<u8>, dir: u8, mut mag: usize) {
+    while mag > 0 {
+        if mag <= 63 {
+            o.push(0xf2);
+            o.push((dir << 6) | (mag as u8 - 1));
+            break;
+        }
+        let step = mag.min(65_535);
         o.push(0xf2);
-        o.extend_from_slice(&((at / cols as usize) as u16).to_le_bytes());
-        o.extend_from_slice(&((at % cols as usize) as u16).to_le_bytes());
-    } else if n > 128 {
+        o.push((dir << 6) | 63);
+        o.extend_from_slice(&(step as u16).to_le_bytes());
+        mag -= step;
+    }
+}
+
+/// Emit exact orthogonal relative moves (`Up`/`Down`/`Left`/`Right`) from
+/// `from` to `to` without ever encoding an absolute `(row, col)` jump.
+pub(super) fn emit_orthogonal_move(o: &mut Vec<u8>, from: usize, to: usize, cols: u16) {
+    if from == to || cols == 0 {
+        return;
+    }
+    let c = usize::from(cols);
+    let (r0, c0) = (from / c, from % c);
+    let (r1, c1) = (to / c, to % c);
+    if r1 < r0 {
+        emit_dir_move(o, 0, r0 - r1);
+    } else if r1 > r0 {
+        emit_dir_move(o, 1, r1 - r0);
+    }
+    if c1 < c0 {
+        emit_dir_move(o, 2, c0 - c1);
+    } else if c1 > c0 {
+        emit_dir_move(o, 3, c1 - c0);
+    }
+}
+
+fn skip(o: &mut Vec<u8>, mut n: usize, at: usize, cols: u16) {
+    if n == 0 {
+        return;
+    }
+    if n > 128 && cols > 0 {
+        let c = usize::from(cols);
+        let pos = at - n;
+        if pos % c == at % c {
+            let dy = (at - pos) / c;
+            if (1..=63).contains(&dy) {
+                o.push(0xf2);
+                o.push((1 << 6) | (dy as u8 - 1));
+                return;
+            }
+        }
+    }
+    while n > 65_535 {
+        o.push(0xf1);
+        o.extend_from_slice(&65_535u16.to_le_bytes());
+        n -= 65_535;
+    }
+    if n > 128 {
         o.push(0xf1);
         o.extend_from_slice(&(n as u16).to_le_bytes());
     } else {
@@ -50,20 +103,31 @@ fn skip(o: &mut Vec<u8>, mut n: usize, at: usize, cols: u16) {
     }
 }
 
-#[derive(Default)]
-struct Palette([Style; 16]);
-impl Palette {
-    fn select(&mut self, slot: usize, style: Style) {
-        self.0[..=slot].rotate_right(1);
-        self.0[0] = style;
+/// Fixed 16-slot payload-local style table with round-robin overwrite.
+/// Slot 0 starts pre-populated with the default style `[0; 5]`; reusing a
+/// slot emits `0xE0 + slot` without rotating any indices.
+struct Palette {
+    slots: [Style; 16],
+    active: Style,
+    next: usize,
+}
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            slots: [[0; 5]; 16],
+            active: [0; 5],
+            next: 1,
+        }
     }
+}
+impl Palette {
     fn write(&mut self, out: &mut Vec<u8>, style: Style) {
-        if self.0[0] == style {
+        if self.active == style {
             return;
         }
-        if let Some(i) = self.0.iter().position(|s| *s == style) {
+        if let Some(i) = self.slots.iter().position(|s| *s == style) {
             out.push(0xe0 + i as u8);
-            self.select(i, style);
+            self.active = style;
         } else {
             out.push(0xf3);
             let mask = out.len();
@@ -71,15 +135,17 @@ impl Palette {
             for (i, v) in style.into_iter().enumerate() {
                 if v != 0 {
                     out[mask] |= 1 << i;
-                    if RGB[i] != 0 && (16384..=0x10000ff).contains(&v) {
+                    if RGB[i] != 0 && (16384..=0x1000100).contains(&v) {
                         out[mask] |= RGB[i];
-                        out.extend_from_slice(&(v - 256).to_le_bytes()[..3]);
+                        out.extend_from_slice(&(v - TRUECOLOR_BASE).to_le_bytes()[..3]);
                     } else {
                         put_varint(out, u64::from(v));
                     }
                 }
             }
-            self.select(15, style);
+            self.slots[self.next] = style;
+            self.next = (self.next + 1) & 15;
+            self.active = style;
         }
     }
 }
@@ -269,4 +335,36 @@ fn encode_until_counted(
         out.push(0xff);
     }
     (out, diff_cells)
+}
+
+/// Encode an ordered sequence of individual cell indices (including arbitrary
+/// backward/vertical jumps) using exact orthogonal relative moves (`0xF2`).
+pub(super) fn encode_cell_order_xor(grid: &Screen, indices: &[usize]) -> Vec<u8> {
+    if grid.cells() == 0 || indices.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut palette = Palette::default();
+    let mut pos = 0usize;
+    for &idx in indices {
+        let Some(&b) = grid.data.get(idx) else { continue; };
+        if b == [0; 6] {
+            continue;
+        }
+        let mut d = b;
+        d[0] = wire(b[0]);
+        emit_orthogonal_move(&mut out, pos, idx, grid.cols);
+        palette.write(&mut out, d[1..].try_into().unwrap());
+        if d[0] < 128 {
+            out.push(d[0] as u8);
+        } else {
+            out.push(0xf0);
+            put_varint(&mut out, u64::from(d[0] - 128));
+        }
+        pos = idx + 1;
+    }
+    if !out.is_empty() {
+        out.push(0xff);
+    }
+    out
 }

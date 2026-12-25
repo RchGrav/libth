@@ -61,6 +61,8 @@ impl PinotRecorder {
     pub const fn codec(&self) -> Codec { self.codec }
     pub const fn initial_rows(&self) -> u16 { self.initial_rows }
     pub const fn initial_cols(&self) -> u16 { self.initial_cols }
+    #[inline]
+    pub const fn active_thalt(&self) -> u32 { self.active_thalt }
 
     pub fn finish(&self) -> PinotArchive {
         let mut archive = PinotArchive::new(self.initial_rows, self.initial_cols, self.codec);
@@ -68,6 +70,15 @@ impl PinotRecorder {
         archive.blocks = self.blocks.clone();
         if !self.cur_block.records.is_empty() {
             archive.blocks.push(self.cur_block.clone());
+        }
+        // Keyframe newcomer glyphs live once in `PNGL` (`archive.kf_newcomers`);
+        // clear them from finalized block records so `finish()` matches `chunks::open`.
+        for blk in &mut archive.blocks {
+            for rec in &mut blk.records {
+                if rec.is_keyframe() {
+                    rec.glyph_adds.clear();
+                }
+            }
         }
         archive.logical = self.logical.clone();
         archive.active_thalt = self.active_thalt;

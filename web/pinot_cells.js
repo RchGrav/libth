@@ -24,32 +24,42 @@
         function xor(l, value) {
             data[at*6+l] ^= value;
         }
-        const palette = Array(16).fill([0,0,0,0,0]);
+        function stepOrthogonal(pos) {
+            const hdr = byte();
+            const dir = hdr >>> 6, lo = hdr & 0x3f;
+            const mag = lo < 63 ? lo + 1 : word();
+            if (!mag || !grid.cols) invalid();
+            const r = Math.floor(pos / grid.cols), c = pos % grid.cols;
+            if (dir === 0) { if (mag > r) invalid(); return pos - mag * grid.cols; }
+            if (dir === 1) { if (r + mag >= grid.rows) invalid(); return pos + mag * grid.cols; }
+            if (dir === 2) { if (mag > c) invalid(); return pos - mag; }
+            if (c + mag >= grid.cols) invalid();
+            return pos + mag;
+        }
+        const palette = Array.from({length: 16}, () => [0,0,0,0,0]);
+        let active = palette[0], nextSlot = 1;
         while (i < payload.length) {
             const b = byte();
             let count = 0;
             if (b < 128) { glyph = b; count = 1; }
             else if (b < 192) at += b - 127;
             else if (b < 224) count = b - 191;
-            else if (b < 240) palette.unshift(palette.splice(b & 15, 1)[0]);
+            else if (b < 240) active = palette[b & 15];
             else if (b === 240) { glyph = 128 + number(); if (glyph > 0xffffffff) invalid(); count = 1; }
             else if (b === 241) at += word();
-            else if (b === 242) {
-                const row = word(), col = word();
-                if (row >= grid.rows || col >= grid.cols) invalid();
-                at = row * grid.cols + col;
-            } else if (b === 243) {
+            else if (b === 242) at = stepOrthogonal(at);
+            else if (b === 243) {
                 const mask = byte();
-
-                palette.pop();
                 const style = [0,0,0,0,0];
                 for (let l=0; l<5; l++) {
                     if (mask & rgb[l]) {
                         if (!(mask & (1 << l))) invalid();
-                        style[l] = 256 + word() + byte() * 65536;
+                        style[l] = 257 + word() + byte() * 65536;
                     } else if (mask & (1 << l)) style[l] = number();
                 }
-                palette.unshift(style);
+                palette[nextSlot] = style;
+                nextSlot = (nextSlot + 1) & 15;
+                active = style;
             } else if (b === 245 && defGlyph) {
                 const lead = byte();
                 let s;
@@ -81,7 +91,7 @@
                     if ((w && w < 32) || w === 127) invalid();
                     xor(0, old ^ (w === 0 ? 0 : w - (w < 128 ? 31 : 32)));
                 }
-                for (let l = 1; l < 6; l++) if (palette[0][l-1]) xor(l,palette[0][l-1]);
+                for (let l = 1; l < 6; l++) if (active[l-1]) xor(l, active[l-1]);
                 at++;
             }
         }
@@ -103,7 +113,20 @@
             }
             invalid();
         }
-        const palette = Array(16).fill([0,0,0,0,0]);
+        function stepOrthogonal(pos) {
+            const hdr = byte();
+            const dir = hdr >>> 6, lo = hdr & 0x3f;
+            const mag = lo < 63 ? lo + 1 : word();
+            if (!mag || !grid.cols) invalid();
+            const r = Math.floor(pos / grid.cols), c = pos % grid.cols;
+            if (dir === 0) { if (mag > r) invalid(); return pos - mag * grid.cols; }
+            if (dir === 1) { if (r + mag >= grid.rows) invalid(); return pos + mag * grid.cols; }
+            if (dir === 2) { if (mag > c) invalid(); return pos - mag; }
+            if (c + mag >= grid.cols) invalid();
+            return pos + mag;
+        }
+        const palette = Array.from({length: 16}, () => [0,0,0,0,0]);
+        let active = palette[0], nextSlot = 1;
         const ops = [];
         let done = false;
         while (i < payload.length) {
@@ -112,29 +135,27 @@
             if (b < 128) { glyph = b; count = 1; }
             else if (b < 192) at += b - 127;
             else if (b < 224) count = b - 191;
-            else if (b < 240) palette.unshift(palette.splice(b & 15, 1)[0]);
+            else if (b < 240) active = palette[b & 15];
             else if (b === 240) { glyph = 128 + number(); if (glyph > 0xffffffff) invalid(); count = 1; }
             else if (b === 241) at += word();
-            else if (b === 242) {
-                const row = word(), col = word();
-                if (row >= grid.rows || col >= grid.cols) invalid();
-                at = row * grid.cols + col;
-            } else if (b === 243) {
+            else if (b === 242) at = stepOrthogonal(at);
+            else if (b === 243) {
                 const mask = byte();
-                palette.pop();
                 const style = [0,0,0,0,0];
                 for (let l = 0; l < 5; l++) {
                     if (mask & rgb[l]) {
                         if (!(mask & (1 << l))) invalid();
-                        style[l] = 256 + word() + byte() * 65536;
+                        style[l] = 257 + word() + byte() * 65536;
                     } else if (mask & (1 << l)) style[l] = number();
                 }
-                palette.unshift(style);
+                palette[nextSlot] = style;
+                nextSlot = (nextSlot + 1) & 15;
+                active = style;
             } else if (b === 255 && i === payload.length) { done = true; break; }
             else invalid();
             if (at + count > cells) invalid();
             while (count--) {
-                const st = palette[0];
+                const st = active;
                 ops.push([at++, glyph, st[0], st[1], st[2], st[3], st[4]]);
             }
         }

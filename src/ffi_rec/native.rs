@@ -4,14 +4,13 @@ use super::*;
 use crate::{
     cell::{Cell, Cursor, RowMeta, ROW_SOFT_WRAP, ROW_SPATIAL},
     pinot::{
-        block::BeatOp,
         chunks,
         clock::PlaybackClock,
         color::{attr, decode_color, DecodedColor},
         compose::{render_wrapped_row, wrap_line, ComposedView},
-        mouse::{MouseKind, MouseEvent},
+        mouse_spline::{project_y, PinotMouseTimeline},
         player::PinotPlayer,
-        Speed, Tick, BEAT_NS, BLOCK_BEATS,
+        Speed, Tick, BEAT_NS,
     },
     state::State,
     style::{Color, Style},
@@ -29,11 +28,11 @@ pub struct Native {
     tail: Option<Box<chunks::tail::Tail>>,
     picture: Option<ComposedView>,
     position: Option<(u64, bool)>,
-    width: u16,
+    index_key: (u16, u32, u64, u32),
     pub(crate) offsets: Vec<usize>,
     limit: usize,
     dims: Option<(u32, u32)>,
-    samples: Vec<(u64, MouseEvent)>,
+    mouse: PinotMouseTimeline,
 }
 
 fn color(v: u32) -> Color {
@@ -91,8 +90,7 @@ impl Native {
         Ok(n)
     }
     pub fn from_archive(archive: crate::pinot::archive::PinotArchive, size: u64, origin: u64) -> Result<Self> {
-        let mut samples = vec![];
-        Self::add_samples(&archive,&mut samples,0);
+        let mouse = PinotMouseTimeline::from_archive(&archive);
         Ok(Self {
             player: PinotPlayer::from_archive(archive),
             origin,
@@ -104,31 +102,12 @@ impl Native {
             link: None,tail:None,
             picture: None,
             position: None,
-            width: 0,
+            index_key: (0, 0, 0, 0),
             offsets: vec![],
             limit: 0,
             dims: None,
-            samples,
+            mouse,
         })
-    }
-    fn add_samples(archive:&crate::pinot::archive::PinotArchive,samples:&mut Vec<(u64,MouseEvent)>,first:u64){
-        let start=archive.blocks.partition_point(|b|u64::from(b.block_index)<first/u64::from(BLOCK_BEATS));
-        for b in &archive.blocks[start..] {
-            for r in &b.records {
-                if u64::from(b.block_index)*u64::from(BLOCK_BEATS)+u64::from(r.beat_in_block)<first{continue;}
-                for op in &r.ops {
-                    if let BeatOp::Mouse(events) = op {
-                        let beat = u64::from(b.block_index) * u64::from(BLOCK_BEATS) + u64::from(r.beat_in_block);
-                        // Reports within an untimed burst retain ordinal order.
-                        // Place them at interval midpoints inside this beat.
-                        samples.extend(events.iter().enumerate().map(|(i,&event)| {
-                            let dt=((2*i+1) as u128 * u128::from(BEAT_NS)).div_ceil(2*events.len() as u128);
-                            (beat.saturating_mul(BEAT_NS).saturating_add(dt as u64),event)
-                        }));
-                    }
-                }
-            }
-        }
     }
     pub fn end(&self) -> u64 {
         self.origin
@@ -171,7 +150,7 @@ impl Native {
                 if result.is_ok() {
                     self.size = size;
                     let undo_grew = self.player.archive.undo.byte_len() != prev_undo;
-                    Self::add_samples(&self.player.archive, &mut self.samples, first);
+                    self.mouse.extend_from_archive(&self.player.archive, first);
                     // Preserve cached picture/layout when pinned to a historical
                     // position whose beat didn't change on append-only tail growth.
                     // Re-seek if undo grew (patch/splice/truncate/reflow) so the
@@ -196,7 +175,7 @@ impl Native {
             next.root = self.root.clone();
             next.at = self.at;
             next.player.speed = self.player.speed;
-            (next.dims, next.width, next.limit, next.player.scroll_up) = (self.dims, self.width, self.limit, self.player.scroll_up);
+            (next.dims, next.index_key, next.limit, next.player.scroll_up) = (self.dims, self.index_key, self.limit, self.player.scroll_up);
             if let Some((t, s)) = self.position {
                 next.seek(t, s)?;
             }
@@ -222,7 +201,7 @@ impl Native {
         }
         let prev_up = self.player.scroll_up;
         let prev_top = (prev_up > 0).then(|| self.limit.saturating_sub(prev_up));
-        let prev_w = self.width;
+        let prev_w = self.index_key.0;
         self.position = None;
         self.picture = None;
         self.offsets.clear();
@@ -309,8 +288,9 @@ impl Native {
             self.limit = 0;
             return Ok(0);
         }
-        if self.width != w || self.offsets.is_empty() {
-            self.width = w;
+        let key = (w, p.active_thalt, p.logical_head, p.logical_tail_bytes);
+        if self.index_key != key || self.offsets.is_empty() {
+            self.index_key = key;
             self.offsets.clear();
             self.offsets.push(0);
             let head = p.logical_head as usize;
@@ -470,23 +450,38 @@ impl Native {
         )
     }
     pub(super) fn mouse(&self, time: u64) -> th_play_mouse_sample {
-        let elapsed = time.saturating_sub(self.origin);
-        let i = self.samples.partition_point(|s| s.0 <= elapsed);
-        let mut out = th_play_mouse_sample::default();
-        if i == 0 {
-            return out;
+        if self.position.is_some() && ((self.player.mouse_mode & 7) == 0 || self.player.scroll_up > 0) {
+            return th_play_mouse_sample::default();
         }
-        let ev = self.samples[i - 1].1;
-        (out.x, out.y) = ev.point_f64();
-        out.col = ev.col;
-        out.row = ev.row;
-        out.mods = ev.mods;
-        out.valid = 1;
-        if let Some(s) = self.samples[..i].iter().rev().find(|s| s.1.kind.is_discrete()) {
-            out.since_discrete_sec = elapsed.saturating_sub(s.0) as f64 / 1e9;
-            out.last_ctrl = s.1.kind as u8;
-            out.held = u8::from(s.1.kind == MouseKind::Press);
+        let s = self.mouse.sample(time.saturating_sub(self.origin));
+        if !s.valid { return th_play_mouse_sample::default(); }
+        let (p, sp) = (&self.player, &self.player.spatial);
+        let (view_rows, y_sp, sp_src_top, r_wrapped) = if let Some(f) = &self.picture {
+            let h = self.geometry(self.dims).map_or(f.screen.rows, |(r, _)| r);
+            if p.scroll_up > 0 {
+                let total = self.offsets.last().copied().unwrap_or(f.r_wrapped) + self.trailing_row();
+                if sp.pinned_bottom() { (h, h.saturating_sub(sp.h_spatial), sp.h_spatial.saturating_sub(h), total) }
+                else {
+                    let col_total = total + usize::from(sp.h_spatial);
+                    let v_end = col_total.saturating_sub(p.scroll_up.min(self.limit));
+                    let v_start = if col_total <= usize::from(h) { 0 } else { v_end.saturating_sub(usize::from(h)) };
+                    (h, v_end.min(total).saturating_sub(v_start.min(total)) as u16, v_start.saturating_sub(total) as u16, total)
+                }
+            } else if h == f.screen.rows {
+                (h, f.y_spatial, if sp.alt_screen() { 0 } else { sp.h_spatial.saturating_sub(h) }, f.r_wrapped)
+            } else if sp.pinned_bottom() {
+                (h, h.saturating_sub(sp.h_spatial), sp.h_spatial.saturating_sub(h), f.r_wrapped)
+            } else {
+                let v_start = (f.r_wrapped + usize::from(sp.h_spatial)).saturating_sub(usize::from(h));
+                (h, f.r_wrapped.saturating_sub(v_start) as u16, v_start.saturating_sub(f.r_wrapped) as u16, f.r_wrapped)
+            }
+        } else { (sp.term_rows, sp.term_rows.saturating_sub(sp.h_spatial), 0, 0) };
+        let py = project_y(s.y, sp.flags, sp.h_spatial, sp.term_rows, view_rows, y_sp, sp_src_top, r_wrapped, p.scroll_up);
+        let in_view = py >= 0.0 && (view_rows == 0 || py < f64::from(view_rows));
+        th_play_mouse_sample {
+            x: s.x, y: py, since_discrete_sec: s.since_discrete_sec, col: s.col,
+            row: if py <= 0.0 { 0 } else { py.floor().min(65535.0) as u16 },
+            valid: u8::from(in_view), held: s.held, mods: s.mods, last_ctrl: s.last_ctrl,
         }
-        out
     }
 }

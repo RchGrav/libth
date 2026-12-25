@@ -2,8 +2,8 @@
 
 use super::holder::{HolderConfig, HolderCore, HolderReady};
 use super::holder_io::{
-    apply_outcome, bootstrap_unix_client, broadcast_beat, broadcast_event, broadcast_spool,
-    flush_all_clients, UnixClient,
+    apply_outcome, attach_history_frames, bootstrap_unix_client, broadcast_beat, broadcast_event,
+    broadcast_spool, flush_all_clients, UnixClient,
 };
 use super::hooks::HolderHooks;
 use super::input_encode::MouseDragState;
@@ -251,7 +251,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                         Ok(Some(cb)) => {
                             c.rx.drain(..9);
                             c.client_caps = Some(cb);
-                            bootstrap_unix_client(&core, c, cb, spool.as_ref());
+                            bootstrap_unix_client(&core, c, cb, spool.as_ref(), writer.as_ref());
                         }
                         Ok(None) => {}
                         Err(_) => c.closed = true,
@@ -295,7 +295,13 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                         }
                     } else {
                         wc.queue_wire(&WireFrame::Welcome(core.welcome()));
+                        for hf in attach_history_frames(&core) {
+                            wc.queue_wire(&hf);
+                        }
                         wc.queue_wire(&core.timed_resync_frame(TimedFrameKind::LiveResync));
+                    }
+                    if let Some(Ok(Some((hour, data)))) = writer.as_ref().map(|wr| wr.active_sidecar()) {
+                        wc.queue_wire(&WireFrame::Sidecar { hour, data });
                     }
                     wc.queue_wire(&WireFrame::Event(DnEvent::ResizeOwner(is_owner)));
                     wc.flush_tx();
@@ -327,7 +333,10 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
         }
         if beat_deadline.is_some_and(|dl| Instant::now() >= dl) {
             if let Some(rec) = core.try_commit_beat() {
-        if let Some(w)=&mut writer {w.append(&core.rec,&rec)?;}
+                if let Some(w) = &mut writer { w.append(&core.rec, &rec)?; }
+                if let Some(hf) = core.pre_switch_history_frame(&rec) {
+                    broadcast_event(&mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, &hf);
+                }
                 let mut enc = Vec::new();
                 rec.encode(&mut enc);
                 broadcast_beat(&core, &mut clients, web.as_mut(), stdio.as_mut(), &mut next_frag_id, enc);

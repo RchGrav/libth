@@ -4,6 +4,7 @@ use super::logical::{LineRecord, StyleSpan};
 use super::logical_reflow::{flatten_styled, FlatSpan, LogicalReflowOp, StyleKey};
 use super::logical_reflow_anchor::split_trailing_appends;
 use super::logical_reflow_cut::{encode_f2_xor, try_encode_canonical_tail_at};
+use super::logical_reflow_cut_apply::encode_f6_tail;
 use super::put_varint;
 use std::collections::HashMap;
 
@@ -307,6 +308,13 @@ fn encode_stream(old_lines: &[LineRecord], new_lines: &[LineRecord]) -> Vec<u8> 
         }
 
         let (da, db) = found.unwrap_or((a.len() - i, b.len() - j));
+        let li_edit = a[..i].iter().filter(|&&c| c == b'\n').count();
+        if let Some(ol) = old_lines.get(li_edit).filter(|l| l.is_concealed()) {
+            let nl_in_a = a[i..i + da].contains(&b'\n');
+            if !nl_in_a {
+                encode_f6_tail(&mut out, false, ol);
+            }
+        }
         let o_sp = clip_local_spans(&a_sp, i, i + da);
         let n_sp = clip_local_spans(&b_sp, j, j + db);
         encode_f2_xor(&mut out, &a[i..i + da], &b[j..j + db], &o_sp, &n_sp);

@@ -22,13 +22,16 @@ function thPointer(root,frame,refresh) {
             return rec.mouseSlice?.atTime(t,rec.index+rec.slice*15e9,end);
         },
         paint(m,f,pad,crt,lcd,offset=0) {
-            sample=m;
-            if (!m?.valid) {icon.hidden=true;return;}
+            if (!m?.valid || (f?.pinot && (((f.mouseMode || 0) & 7) === 0 || (f.scrollUp || 0) > 0))) {
+                sample = null; icon.hidden = true; return;
+            }
+            const row = typeof thPinotPointer === 'object' && thPinotPointer?.projectY
+                ? thPinotPointer.projectY(m, f, offset) : m.y - offset;
+            sample = { ...m, projRow: row };
             if(label.hidden){
                 label.hidden=false;
                 root.querySelector('[data-settings]').hidden=false;
             }
-            const row=m.y-offset;
             icon.hidden=!input.checked||m.x>=f.cols||row<0||row>=f.rows||lcd?.info().power===0
                 ||(crt?.on&&!crt.getParams().power);
             if(icon.hidden) return;

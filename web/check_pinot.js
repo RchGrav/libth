@@ -14,7 +14,7 @@ function checkSpec133() {
     const putStr = (off, s) => { for (let i = 0; i < s.length; i++) out[off + i] = s.charCodeAt(i); };
     // Header (22 B)
     putStr(0, 'PINOT002');
-    out[8] = 6; out[9] = 0;
+    out[8] = 7; out[9] = 0;
     dv.setUint16(10, 4, true); dv.setUint16(12, 20, true);
     dv.setBigUint64(14, 1n, true);
     // Block 0 wrapper (9 B @ 22) + PNK2 (100 B @ 31)
@@ -22,13 +22,13 @@ function checkSpec133() {
     putStr(31, 'PNK2');
     dv.setUint32(35, 0, true); dv.setBigUint64(39, 0n, true);
     dv.setUint16(47, 20, true); dv.setUint16(49, 0, true);
-    const recBytes = [0x01, 0x02, 0x04, 0x01, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00];
+    const recBytes = [0x01, 0x02, 0x04, 0x01, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00];
     out.set(recBytes, 51);
     out.set([0x00, 0x14, 0x00], 68); // narrow dir: offset 20
     out[71] = 0x01; // active bitmap bit 0
     out[101] = 0x01; // keyframe bitmap bit 0
     // PNLG (40 B @ 131)
-    const pnlg = [0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x17, 0x48, 0x45, 0x4c, 0x4c, 0x4f, 0x01, 0x00, 0x05, 0x10, 0x01, 0x10, 0x54, 0x41, 0x49, 0x4c];
+    const pnlg = [0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2b, 0x48, 0x45, 0x4c, 0x4c, 0x4f, 0x01, 0x00, 0x05, 0x10, 0x01, 0x20, 0x54, 0x41, 0x49, 0x4c];
     putStr(131, 'PNLG');
     out[135] = 0; dv.setUint32(136, pnlg.length, true); dv.setUint32(140, pnlg.length, true);
     out.set(pnlg, 144);
@@ -60,8 +60,8 @@ function checkSpec133() {
 
     // Verify clipped-prefix wrapped-tail logical cursor: visible rows are "I" and "L" from "TAIL".
     const out2 = out.slice();
-    out2[64] = 1; // visible cursor
-    out2[65] = 2; // byte_offset = 2 ('I' in "TAIL")
+    out2[65] = 1; // visible cursor
+    out2[66] = 2; // byte_offset = 2 ('I' in "TAIL")
     const r2 = new (thPinotRecording(fzstd.decompress))(out2);
     r2.seekBeat(0);
     r2.resizeViewport(1, 2);
@@ -286,14 +286,161 @@ function checkWireGlyphIsolationAndLiveResync() {
 }
 checkWireGlyphIsolationAndLiveResync();
 
+function checkPointerSplineAndAgentView() {
+    const ptr = require('./pinot_pointer.js');
+    const av = require('./agent_view.js');
+    const ev = (kind, col, row) => {
+        const b = new Uint8Array(8);
+        b[0] = kind; b[1] = kind === 0 ? 3 : 0;
+        b[4] = col & 255; b[5] = col >> 8;
+        b[6] = row & 255; b[7] = row >> 8;
+        return b;
+    };
+    const mkBlock = (entries) => ({
+        index: 0,
+        map: new Map(entries.map(([bit, reports, mouseMode = 4]) => [bit, { mouseMode, ops: [{ reports }] }])),
+    });
+    const at = ptr.pointerTimeline([
+        mkBlock([
+            [0, ev(0, 79, 1), 0],
+            [1, ev(0, 79, 2), 8],
+            [2, ev(0, 2, 4), 4],
+            [3, ev(0, 10, 4), 4],
+            [4, ev(0, 10, 12), 4],
+            [14, ev(0, 20, 12), 4],
+        ]),
+    ]);
+    assert.strictEqual(at(0.5 / 16), null, 'mouseMode=0 scrollback must not emit pointer');
+    assert.strictEqual(at(1.5 / 16), null, '?1006h-only mouseMode=8 must not emit pointer');
+    const startActive = at(2.5 / 16);
+    assert(startActive && startActive.valid && Math.abs(startActive.x - 2.5) < 1e-6 && Math.abs(startActive.y - 4.5) < 1e-6, 'scrollback event pulled active pointer');
+    const mid = at(3 / 16);
+    assert(mid && mid.valid);
+    assert(mid.x > 4 && mid.x < 9.5, `expected interpolated x, got ${mid.x}`);
+    assert(mid.y >= 4.4 && mid.y <= 5.5, `L-turn overshot y: ${mid.y}`);
+    const idle = at(7 / 16);
+    assert(Math.abs(idle.x - 10.5) < 1e-6 && Math.abs(idle.y - 12.5) < 1e-6, 'idle gap drifted');
+    const fin = at(22 / 16);
+    assert.strictEqual(fin.x, 20.5);
+    assert.strictEqual(fin.y, 12.5);
+
+    // Diagonal staircase -> click follows one monotone smooth curve directly to the click.
+    const diagAt = ptr.pointerTimeline([
+        mkBlock([
+            [0, ev(0, 2, 2), 4],
+            [1, ev(0, 6, 2), 4],
+            [2, ev(0, 10, 3), 4],
+            [3, ev(0, 14, 3), 4],
+            [4, ev(1, 18, 4), 4],
+        ]),
+    ]);
+    let prevY = diagAt(0.5 / 16).y;
+    for (let s = 1; s < 16; s++) {
+        const cur = diagAt((0.5 + (s * 4) / 16) / 16);
+        assert(cur && cur.valid && cur.y > prevY, `diagonal staircase plateaued at step ${s}: ${prevY} -> ${cur?.y}`);
+        prevY = cur.y;
+    }
+    const click = diagAt(4.5 / 16);
+    assert.strictEqual(click.x, 18.5);
+    assert.strictEqual(click.y, 4.5);
+    assert.strictEqual(click.held, 1);
+    assert.strictEqual(click.sinceDiscreteSec, 0);
+
+    // Projection across all 4 modes.
+    assert.strictEqual(ptr.projectY({ y: 5.5 }, { pinot: true, spFl: 1, spH: 24, termRows: 24, rows: 24 }), 5.5);
+    assert.strictEqual(ptr.projectY({ y: 21.5 }, { pinot: true, spFl: 2, spH: 5, termRows: 24, rows: 30, ySpatial: 25, spSrcTop: 0, rWrapped: 100, scrollUp: 0 }), 27.5);
+    assert.strictEqual(ptr.projectY({ y: 21.5 }, { pinot: true, spFl: 0, spH: 5, termRows: 24, rows: 30, ySpatial: 25, spSrcTop: 0, rWrapped: 100, scrollUp: 0 }), 27.5);
+    assert.strictEqual(ptr.projectY({ y: 10.5 }, { pinot: true, spFl: 0, spH: 0, termRows: 24, rows: 24, rWrapped: 50, scrollUp: 3 }), 13.5);
+
+    // Agent View layout & footer formatting.
+    const box = av.layoutBox({ width: 1000, height: 600 }, 80, 24, 0.5, Infinity, 2, true);
+    assert(box && box.padX > 0 && box.padY > 0 && box.contentW > 0 && box.contentH > 0);
+    const lines = av.footerLinesFor(80, 24, { curCol: 12, curRow: 5, hasMouse: true, mCol: 30, mRow: 9 });
+    assert(lines.join(' ').includes('CURSOR: col 12, row 5'));
+    assert(lines.join(' ').includes('SIZE: 80x24'));
+    assert(lines.join(' ').includes('MOUSE: col 30, row 9'));
+}
+checkPointerSplineAndAgentView();
+
+// Verify JS 0xF3/0xF5 direct reverse preserves longest canonical tail & live ThaltSwitch keeps slot 0 head.
+function checkReflowReverseAndLiveThalt() {
+    const step = require('./pinot_step.js');
+    const enc = new TextEncoder();
+    const putVar = (out, v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v); };
+    // Stream: skip 6 ("task: "), 0xF3 reveal 11 ("build libth", "..." -> ""), 0xF5 extend 5 (" fast", "" -> ""), 0xFF.
+    const st = [];
+    st.push(0x80 | 5); // skip 6
+    st.push(0xf3, 0x03, 11); // reveal 11, old="...", new=""
+    st.push(0xf5, 0x00, 5, ...enc.encode(' fast')); // extend 5, old="", new=""
+    st.push(0xff);
+    const rop = { startLine: 0, oldLines: 1, newLines: 1, oldTailHard: true, newTailHard: true, stream: Uint8Array.from(st) };
+    const mkPlayer = (line) => ({
+        logicalHead: 1, tailBytes: enc.encode(line.text).length, lineOv: new Map([[0, line]]),
+        getLine(id) { return this.lineOv.get(id); }, wrapIndex: null,
+    });
+    const p = mkPlayer({ text: 'task: ...', spans: [], hardNl: true, truncated: false, cutLen: 6, canonicalTail: 'build libth', canonicalTailSpans: [] });
+    step.applyReflow(p, rop, false);
+    assert.strictEqual(p.getLine(0).text, 'task: build libth fast');
+    step.applyReflow(p, rop, true);
+    assert.strictEqual(p.getLine(0).text, 'task: ...');
+    assert.strictEqual(p.getLine(0).cutLen, 6);
+    assert.strictEqual(p.getLine(0).canonicalTail, 'build libth fast');
+
+    // Simple 0xF3 conceal direct reverse restores original visible text & drops marker.
+    const stCut = [0x80 | 5, 0xf3, 0x10, 11, 0xff];
+    const ropCut = { startLine: 0, oldLines: 1, newLines: 1, oldTailHard: true, newTailHard: true, stream: Uint8Array.from(stCut) };
+    const p2 = mkPlayer({ text: 'task: build libth', spans: [], hardNl: true, truncated: false, cutLen: 0, canonicalTail: '', canonicalTailSpans: [] });
+    step.applyReflow(p2, ropCut, false);
+    assert.strictEqual(p2.getLine(0).text, 'task: ...');
+    step.applyReflow(p2, ropCut, true);
+    assert.strictEqual(p2.getLine(0).text, 'task: build libth');
+    assert.strictEqual(p2.getLine(0).canonicalTail, '');
+
+    // Live Keyframe with [ThaltSwitch(1), LogicalAppend(["ALT_A", "ALT_B"])] preserves slot 0 head & switches immediately.
+    const live = thPinotRecording(fzstd.decompress).createLive(4, 20);
+    live.arch.logical.lines = [];
+    for (let i = 0; i < 6; i++) live.lineOv.set(i, { text: `SLOT0_${i}`, spans: [], hardNl: true, truncated: false });
+    live.logicalHead = 6; live.tailBytes = 7; live.minLoadedLine = 0; live.spH = 0; live.spFl = 0;
+    const kfBytes = [];
+    // BeatRecord flags=KEYFRAME (0x01)
+    kfBytes.push(0x01);
+    // KeyframeHeader: lh=2, tb=5, uo=0, at=0, termRows=4, termCols=20, spH=0, spFl=0, mm=0, snapLen=0
+    putVar(kfBytes, 2); putVar(kfBytes, 5); putVar(kfBytes, 0); putVar(kfBytes, 0);
+    kfBytes.push(4, 0, 20, 0, 0, 0, 0, 0);
+    putVar(kfBytes, 0);
+    // cursor: Logical(byteOffset=5, flags=1) -> tag=0x01, varint(5)
+    kfBytes.push(0x01, 5);
+    // ops count = 2: ThaltSwitch(1), LogicalAppend(["ALT_A", "ALT_B"])
+    putVar(kfBytes, 2);
+    kfBytes.push(0x09, 0x01);
+    kfBytes.push(0x01, 0x02);
+    for (const s of ['ALT_A', 'ALT_B']) {
+        kfBytes.push((s.length << 3) | 1, ...enc.encode(s));
+    }
+    live.ingestTimedFrame({ kind: 0, absTick: 64, snapshotGen: 1, dictBytes: new Uint8Array(0), frameBytes: Uint8Array.from(kfBytes) });
+    assert.strictEqual(live.activeThalt, 1);
+    assert.strictEqual(live.thaltHeads.get(0)[0], 6, 'slot 0 head was clobbered before ThaltSwitch');
+    assert.strictEqual(live.minLoadedLine, 0);
+    assert.strictEqual(live.logicalHead, 2);
+    live.scrollUp = 1;
+    live.compose();
+    const rowText = (r) => {
+        let s = '';
+        for (let c = 0; c < r.f.cols; c++) s += r.glyphs[r.f.s[0][0][c]] || ' ';
+        return s.trimEnd();
+    };
+    assert.strictEqual(rowText(live), 'ALT_A', 'scrollback source did not switch immediately to slot 1');
+}
+checkReflowReverseAndLiveThalt();
+
 const path = process.argv[2];
 if (!path) {
     console.log('check_pinot: PASS (spec 13.3)');
     process.exit(0);
 }
 const bytes = fs.readFileSync(path);
-assert.strictEqual(bytes[8], 6);
-for (const version of [1,2,3,4,5,7]) {
+assert.strictEqual(bytes[8], 7);
+for (const version of [1,2,3,4,5,6,8]) {
     const invalid = Buffer.from(bytes);
     invalid[8] = version;
     assert.throws(() => new (thPinotRecording(fzstd.decompress))(invalid), /unsupported PINOT002 version/);

@@ -41,7 +41,7 @@ function thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio) {
     };
 }
 
-function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
+function thControls(root, monitor, crt, ctl,lcd,refresh,lens,head) {
     const $ = (s) => root.querySelector(s),
         panel = $('[data-options]'),
         open = $('[data-settings]');
@@ -51,15 +51,27 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
     const view = $('[data-view]'),
         group = $('[data-crt-group]'),
         angle = $('[data-camera]');
-    const choices = [...(terminal?['terminal']:[]),...names,...(lcd?['lcd']:[])];
-    let auto=false, zoomStop=0;
+    const choices = [...(terminal?['terminal','agent']:[]),...names,...(lcd?['lcd']:[])];
+    let auto=false, zoomStop=0, agentView=Boolean(terminal && head?.agentView);
 
     const visible = !$('label[data-crt]').hidden && !!(lcd||monitor);
     if(!visible) root.dataset.controls=0;
-    view.parentNode.hidden = !visible || choices.length === 1;
+    view.parentNode.hidden = choices.length <= 1;
+    for (const name of choices) {
+        const label = name === 'terminal' ? 'Terminal' : name === 'agent' ? 'Agent view' : name === 'lcd' ? 'LCD' : cases.get(name).label;
+        view.add(new Option(label, name));
+    }
+    let agentBox = null;
+    if (terminal) {
+        const lbl = document.createElement('label');
+        lbl.dataset.agentToggle = '';
+        lbl.innerHTML = '<input type="checkbox" data-agent-view> Agent view';
+        panel.prepend(lbl);
+        agentBox = lbl.firstChild;
+        agentBox.checked = agentView;
+        agentBox.onchange = () => scene({ view: agentBox.checked ? 'agent' : 'terminal' });
+    }
     if (visible) {
-        for (const name of choices)
-            view.add(new Option(name === 'terminal' ? 'Terminal' : name==='lcd'?'LCD':cases.get(name).label, name));
         if (names.length>1) view.add(new Option('CRT · Auto','auto'));
         if (!terminal) {
             $('label[data-crt]').hidden = true;
@@ -108,13 +120,15 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
     lens.setCycle?.(() => applyMonitorStop((zoomStop + 1) % 3, 0.3));
     function sync() {
         const on = !!crt?.on, display=lcd?.active;
-        const mode = display?'lcd':on ? auto?'auto':monitor.view : 'terminal';
+        if (on || display) agentView = false;
+        const mode = display?'lcd':on ? auto?'auto':monitor.view : agentView?'agent':'terminal';
         view.value = mode;
-        root.dataset.viewMode = mode === 'terminal' ? 'terminal' : 'monitor';
+        if (agentBox) agentBox.checked = mode === 'agent';
+        root.dataset.viewMode = (mode === 'terminal' || mode === 'agent') ? 'terminal' : 'monitor';
         angle.hidden = !visible || (!display && !ctl.hasMonitorBody());
         group.hidden = !visible || !on;
-        $('[data-fit-toggle]').hidden = mode === 'terminal';
-        open.hidden = $('[data-th-jog]').hidden && $('[data-size]').hidden && group.hidden && !display && root.querySelector('[data-mouse]')?.parentElement.hidden!==false;
+        $('[data-fit-toggle]').hidden = mode === 'terminal' || mode === 'agent';
+        open.hidden = $('[data-th-jog]').hidden && $('[data-size]').hidden && group.hidden && !display && !terminal && root.querySelector('[data-mouse]')?.parentElement.hidden!==false;
     }
     let ratio=1;
     function geometry(r) {
@@ -148,7 +162,8 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
             sync();
             return true;
         }
-        if (name === 'terminal') {
+        if (name === 'terminal' || name === 'agent') {
+            agentView = name === 'agent';
             zoomStop = 0; delete root.dataset.presetTitle;
             root.dataset.viewMode = 'terminal';
             if (lcd?.active) lcd.show(false);
@@ -158,6 +173,7 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
             sync();
             return true;
         }
+        if (name) agentView = false;
         if(name&&zoom===undefined){zoomStop=0;delete root.dataset.presetTitle;if(lens.pose) lens.pose(0,0,0,duration??0.28);else lens.set(0,duration??0.28);}
         else lens.set(zoom,duration);
         if(name&&lcd?.active){lcd.show(false);refresh();}
@@ -209,7 +225,14 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens) {
         );
     }
     sync();
-    return { geometry, sync, scene, choices, cycleZoom: () => applyMonitorStop((zoomStop + 1) % 3, 0.3), resetZoom: () => { zoomStop = 0; delete root.dataset.presetTitle; }, close: () => toggle(false) };
+    return {
+        geometry, sync, scene, choices,
+        isAgentView: () => agentView,
+        setAgentView: (on) => scene({ view: on ? 'agent' : 'terminal' }),
+        cycleZoom: () => applyMonitorStop((zoomStop + 1) % 3, 0.3),
+        resetZoom: () => { zoomStop = 0; delete root.dataset.presetTitle; },
+        close: () => toggle(false),
+    };
 }
 
 function thNoSearch() {

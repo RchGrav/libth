@@ -26,7 +26,6 @@ pub(super) enum ThaltRoute {
         hunks: Vec<LogicalReflowOp>,
         appends: Vec<LineRecord>,
     },
-    SameSequenceUnanchored,
     NewBuffer,
 }
 
@@ -146,7 +145,11 @@ fn align_short_to_long(
 /// symmetrically across narrow <-> wide reflows (allowing wrapped continuations,
 /// `...` ellipses, responsive top banners, and legitimate tail appends) rather
 /// than an interleaved `Ctrl-O` expansion.
-fn sequence_matches(base: &[LineRecord], staged: &[LineRecord]) -> bool {
+fn sequence_matches(
+    base: &[LineRecord],
+    staged: &[LineRecord],
+    require_base_cov: bool,
+) -> Option<usize> {
     let mut base_info: Vec<Option<(u32, Vec<u8>)>> = Vec::with_capacity(base.len());
     let mut base_keys: Vec<(usize, u32, Vec<u8>)> = Vec::new();
     for (idx, l) in base.iter().enumerate() {
@@ -166,7 +169,7 @@ fn sequence_matches(base: &[LineRecord], staged: &[LineRecord]) -> bool {
         staged_info.push(key);
     }
     if base_keys.is_empty() || staged_keys.is_empty() {
-        return false;
+        return None;
     }
     let matched_pairs: Vec<(usize, usize)> = if base_keys.len() <= staged_keys.len() {
         align_short_to_long(&base_keys, &staged_keys)
@@ -177,11 +180,20 @@ fn sequence_matches(base: &[LineRecord], staged: &[LineRecord]) -> bool {
             .collect()
     };
     if matched_pairs.is_empty() {
-        return false;
+        return None;
     }
+    if (base_keys.len() >= 3 || staged_keys.len() >= 3) && matched_pairs.len() < 3 {
+        return None;
+    }
+    let (b_first, s_first) = matched_pairs[0];
+    let (b_last, _) = *matched_pairs.last().unwrap();
     // Symmetric check: lines strictly between matched pairs in either side must
     // be wrap fragments of the paired span, not interleaved `Ctrl-O` tool blocks.
     let (mut un_s, mut un_b, mut ex_s, mut ex_b) = (0usize, 0usize, 0usize, 0usize);
+    let s0_pos = staged_keys.partition_point(|(si, _, _)| *si < s_first);
+    un_s += s0_pos.saturating_sub(6);
+    let bl_pos = base_keys.partition_point(|(bi, _, _)| *bi <= b_last);
+    un_b += base_keys.len().saturating_sub(bl_pos);
     let concat_norm = |lines: &[LineRecord], lo: usize, hi: usize| -> Vec<u8> {
         let mut out = Vec::new();
         for l in &lines[lo..=hi] {
@@ -230,32 +242,67 @@ fn sequence_matches(base: &[LineRecord], staged: &[LineRecord]) -> bool {
     }
     let cov_b = matched_pairs.len() + ex_b;
     let cov_s = matched_pairs.len() + ex_s;
+    if require_base_cov {
+        let pre_b = base_keys.partition_point(|(bi, _, _)| *bi < b_first);
+        let tail_b = base_keys.len() - pre_b;
+        if cov_b * 2 < tail_b || (tail_b * 2 < base_keys.len() && cov_b < 16) {
+            return None;
+        }
+    }
     if cov_b * 2 < base_keys.len() && cov_s * 2 < staged_keys.len() {
-        return false;
+        return None;
     }
     let max_u_s = ((matched_pairs.len() + ex_s) / 2).max(12);
     let max_u_b = ((matched_pairs.len() + ex_b) / 2).max(12);
-    un_s <= max_u_s && un_b <= max_u_b
+    (un_s <= max_u_s && un_b <= max_u_b).then_some(b_first.saturating_sub(s_first))
 }
 
-fn encoded_cost(hunks: &[LogicalReflowOp], appends: &[LineRecord]) -> usize {
-    hunks.iter().map(|h| h.stream.len() + 8).sum::<usize>()
-        + appends.iter().map(|l| l.text.len() + 2).sum::<usize>()
+fn encoded_cost(
+    slot: usize,
+    active_slot: usize,
+    hunks: &[LogicalReflowOp],
+    appends: &[LineRecord],
+) -> usize {
+    use super::logical::varint_len;
+    let mut cost = if slot != active_slot {
+        1 + varint_len((slot ^ active_slot) as u64)
+    } else {
+        0
+    };
+    for h in hunks {
+        cost += 1
+            + 1
+            + varint_len(h.start_line)
+            + varint_len(u64::from(h.old_lines))
+            + varint_len(u64::from(h.new_lines))
+            + 1
+            + varint_len(h.stream.len() as u64)
+            + h.stream.len();
+    }
+    if !appends.is_empty() {
+        cost += 1 + varint_len(appends.len() as u64);
+        let mut scratch = Vec::new();
+        for l in appends {
+            scratch.clear();
+            l.encode_compact(&mut scratch);
+            cost += scratch.len();
+        }
+    }
+    cost
 }
 
-/// Route a staged `ED 3` buffer across all resident `thalt` buffers (`0..buffers.len()`).
+/// Route a staged `ED 3` buffer across an explicit list of resident `(slot, lines, search_base)` entries.
 ///
 /// - For slot `0`, `find_scrollback_anchor` skips any pre-application shell prefix.
 /// - Differential cost is computed **only** for buffers that pass ordered alignment.
-pub(super) fn route_staged(
-    buffers: &[(&[LineRecord], usize)],
+pub(super) fn route_staged_slots(
+    buffers: &[(u32, &[LineRecord], usize)],
     staged: &[LineRecord],
-    active_slot: usize,
+    active_slot: u32,
 ) -> ThaltRoute {
-    let mut best: Option<(usize, usize, Vec<LogicalReflowOp>, Vec<LineRecord>)> = None;
-    let mut saw_same_seq = false;
+    let mut best: Option<(u32, usize, Vec<LogicalReflowOp>, Vec<LineRecord>)> = None;
 
-    for (slot, &(lines, search_base)) in buffers.iter().enumerate() {
+    for &(slot, lines, search_base) in buffers {
         let mut active_end = lines.len();
         while active_end > search_base && lines[active_end - 1].truncated {
             active_end -= 1;
@@ -264,20 +311,23 @@ pub(super) fn route_staged(
         if slice.is_empty() {
             continue;
         }
-        let Some(rel_anchor) = find_scrollback_anchor(slice, staged) else {
-            if sequence_matches(slice, staged) {
-                saw_same_seq = true;
+        let rel_anchor = match find_scrollback_anchor(slice, staged) {
+            Some(rel) => {
+                let old_tail = &lines[search_base + rel..active_end];
+                if old_tail.len() >= 12 && sequence_matches(old_tail, staged, false).is_none() {
+                    continue;
+                }
+                rel
             }
-            continue;
+            None => match sequence_matches(slice, staged, true) {
+                Some(rel) => rel.min(slice.len()),
+                None => continue,
+            },
         };
         let anchor = search_base + rel_anchor;
         let old_tail = &lines[anchor..active_end];
-        // Reject massive interleaved expansions (e.g. `Ctrl-O`) even if their header matches!
-        if old_tail.len() >= 12 && !sequence_matches(old_tail, staged) {
-            continue;
-        }
         let (hunks, appends) = diff_lines(anchor as u64, old_tail, staged);
-        let cost = encoded_cost(&hunks, &appends);
+        let cost = encoded_cost(slot as usize, active_slot as usize, &hunks, &appends);
         let replace = match &best {
             None => true,
             Some((b_slot, b_cost, _, _)) => {
@@ -290,8 +340,7 @@ pub(super) fn route_staged(
     }
 
     match best {
-        Some((slot, _, hunks, appends)) => ThaltRoute::Match { slot, hunks, appends },
-        None if saw_same_seq => ThaltRoute::SameSequenceUnanchored,
+        Some((slot, _, hunks, appends)) => ThaltRoute::Match { slot: slot as usize, hunks, appends },
         None => ThaltRoute::NewBuffer,
     }
 }

@@ -1,6 +1,9 @@
 //! The shim carries timed live transitions. The receiver derives its own
 //! full pictures, direct differences and inverse metadata from that stream.
-use super::{writer::Source, *};
+use super::{sidecar::SidecarEntry, writer::Source, *};
+#[path = "relay_render.rs"]
+mod relay_render;
+use relay_render::render;
 use crate::pinot::{
     block::{flags, BeatOp, KeyframeHeader},
     player::PinotPlayer,
@@ -131,11 +134,13 @@ impl Receiver {
             WireFrame::Welcome(w) => {
                 check_size(w.rows, w.cols)?;
                 if self.player.is_none() {
-                    self.player = Some(PinotPlayer::from_archive(PinotArchive::new(
+                    let mut p = PinotPlayer::from_archive(PinotArchive::new(
                         w.rows,
                         w.cols,
                         Codec::Stored,
-                    )));
+                    ));
+                    p.active_thalt = w.active_thalt;
+                    self.player = Some(p);
                     if self.writer.is_none() {
                         self.writer = root.map(|root| spool(root, id)).transpose()?;
                     }
@@ -165,12 +170,27 @@ impl Receiver {
                 Ok(out)
             }
             WireFrame::History(data) => {
-                let (_, links, _) = decode_history_slice(&data).map_err(|_| invalid())?;
+                let (_, _, links, _) = decode_history_slice(&data).map_err(|_| invalid())?;
                 let p = self.player.as_mut().ok_or_else(invalid)?;
                 if links.len() < p.archive.logical.osc8.len() {
                     return Err(invalid());
                 }
                 p.archive.logical.osc8 = links;
+                Ok(vec![])
+            }
+            WireFrame::Sidecar { hour, data } => {
+                crate::zstd_native::decompress_concatenated(&data, 64 << 20).map_err(|_| invalid())?;
+                if let Some(dir) = root.map(|r| r.join(format!("{id:016x}"))) {
+                    let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
+                    let path = super::sidecar::sidecar_path(&dir, hour);
+                    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+                    let mut file = unique(&tmp)?;
+                    let res = file.write_all(&data).and_then(|_| file.sync_all()).and_then(|_| fs::rename(&tmp, &path));
+                    if res.is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                    res?;
+                }
                 Ok(vec![])
             }
             WireFrame::TimedFrame {
@@ -231,15 +251,39 @@ impl Receiver {
                         p, &f, open_chunk, &mut self.stream, &mut self.base_len, &mut self.last_rotate_kf,
                     )?;
                     writer.track_ack();
+                    let sidecar = (open_chunk && !stored.is_keyframe()).then(|| {
+                        let mut tails = Vec::new();
+                        for (&lid, l) in &p.line_overlay {
+                            if l.is_concealed() {
+                                tails.push((p.active_thalt, lid as u64, l.cut_len, l.canonical_tail.clone(), l.canonical_tail_spans.clone()));
+                            }
+                        }
+                        SidecarEntry::from_grid(
+                            0,
+                            beat,
+                            p.active_thalt,
+                            vec![(p.active_thalt, p.logical_head, p.logical_tail_bytes)],
+                            tails,
+                            p.glyphs.entries().to_vec(),
+                            &p.spatial.grid,
+                            p.spatial.term_rows,
+                            p.spatial.term_cols,
+                            p.spatial.flags,
+                            p.mouse_mode,
+                            p.spatial.cursor,
+                        )
+                    });
                     writer.write(Source {
                         beat,
                         initial: (p.archive.initial_rows, p.archive.initial_cols, 0),
+                        active_thalt: p.active_thalt,
                         stored: &stored,
                         transport: &f,
                         stream: self.stream,
                         undo: p.archive.undo.bytes(),
                         links: &p.archive.logical.osc8,
                         newcomers: p.glyphs.newcomers(),
+                        sidecar,
                     })?;
                 }
                 self.last = Some(beat);
@@ -400,6 +444,7 @@ fn store(
             logical_line_head: d.logical_line_head,
             logical_tail_bytes: d.logical_tail_bytes,
             undo_arena_offset: d.undo_arena_offset,
+            active_thalt: p.active_thalt,
             term_rows: s.term_rows,
             term_cols: s.term_cols,
             spatial_h: s.h_spatial,
@@ -429,65 +474,4 @@ fn store(
     }
     *stream = next_stream;
     Ok(f.archived_copy())
-}
-
-fn render(p: &mut PinotPlayer, f: &BeatRecord, plain: bool) -> Vec<u8> {
-    if plain
-        && p.spatial.h_spatial == 0
-        && f.ops
-            .iter()
-            .all(|op| matches!(op, BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. }))
-    {
-        let mut buf = vec![];
-        for op in &f.ops {
-            match op {
-                BeatOp::LogicalAppend(lines) => {
-                    for line in lines {
-                        crate::pinot::render_ansi::append_text(&mut buf, &line.text, &line.spans);
-                        if line.hard_newline {
-                            buf.extend_from_slice(b"\r\n")
-                        }
-                    }
-                }
-                BeatOp::LogicalExtend {
-                    utf8,
-                    hard_newline,
-                    spans,
-                } => {
-                    crate::pinot::render_ansi::append_text(&mut buf, utf8, spans);
-                    if *hard_newline {
-                        buf.extend_from_slice(b"\r\n")
-                    }
-                }
-                _ => {}
-            }
-        }
-        return buf;
-    }
-    let view = p.compose_native();
-    crate::pinot::render_ansi::render_view_ansi(&view, &p.glyphs, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pinot::vt::PinotVt;
-    #[test]
-    fn relay_preserves_live_console_style_across_a_beat() {
-        let mut vt = PinotVt::new(10, 80);
-        let mut r = PinotRecorder::new(10, 80, Codec::Stored);
-        let mut p = PinotPlayer::from_archive(PinotArchive::new(10, 80, Codec::Stored));
-        for (i, (input, expected)) in [("\x1b[31mred", "red"), ("still\x1b[0m!\r\n", "still")]
-            .into_iter()
-            .enumerate()
-        {
-            vt.feed(&mut r, input.as_bytes());
-            let f = r.commit_beat(i as u64).unwrap();
-            let out = String::from_utf8(render(&mut p, &f, true)).unwrap();
-            assert!(
-                out.contains(&format!("\x1b[0;38;5;1m{expected}\x1b[0m")),
-                "{out:?}"
-            );
-        }
-    }
 }

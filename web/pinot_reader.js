@@ -11,6 +11,7 @@ const thPinotRecording = inflate => {
     } = C;
 
     const playback = globalThis.thPinotStep || require('./pinot_step.js');
+    const ptrMod = globalThis.thPinotPointer || require('./pinot_pointer.js');
     const dedupMod = globalThis.thSpinnerDedup || require('./search_dedup.js');
     const MAX_SPATIAL_HISTORY = 4096;
 
@@ -35,7 +36,12 @@ const thPinotRecording = inflate => {
                     if (r.kf) lastFull = i;
                 }
             }
-            this.pointerAt = playback.pointerTimeline(this.arch.blocks);
+            if (this.isLive) {
+                this._livePtr = ptrMod.createLivePointer();
+                this.pointerAt = t => this._livePtr.at(t);
+            } else {
+                this.pointerAt = playback.pointerTimeline(this.arch.blocks);
+            }
             this.wPlay = this.arch.cols;
             this.hPlay = this.arch.rows;
             this.scrollUp = 0;
@@ -63,9 +69,10 @@ const thPinotRecording = inflate => {
         static createLive(rows = 24, cols = 80) { return new PinotRecording({ live: true, rows, cols }); }
         resetPicture() {
             this.wrapIndex = this.wholeBeat = this.baseGrid = null;
-            this.activeThalt = 0; this.altOverlays = new Map(); this.thaltHeads = new Map();
+            this.activeThalt = 0; this.altOverlays = new Map(); this.thaltHeads = new Map(); this.thaltMinLoaded = new Map();
             this.lineOv = new Map(); this.wrapCache = new Map();
             this.logicalHead = 0; this.tailBytes = 0; this.mouseMode = 0; this.spH = 0; this.spFl = 0;
+            this.termRows = this.arch.rows;
             this.minLoadedLine = 0; this.resyncHead = 0; this.resyncBeat = 0;
             this.grid = newGrid(0, this.arch.cols);
             this.cursor = { domain: 0, byteOffset: 0, row: 0, col: 0, flags: 1 };
@@ -90,7 +97,7 @@ const thPinotRecording = inflate => {
         unwindUndo(minOff) {
             this.wrapIndex = null;
             this.activeThalt = this.arch.activeThalt || 0;
-            this.altOverlays = new Map(); this.thaltHeads = new Map();
+            this.altOverlays = new Map(); this.thaltHeads = new Map(); this.thaltMinLoaded = new Map();
             this.lineOv.clear();
             let vHead = this.baseArena(this.activeThalt)?.lines.length || 0;
             const entries = decodeUndoEntries(this.arch.undoRaw, minOff);
@@ -116,7 +123,7 @@ const thPinotRecording = inflate => {
                 } else if (e.kind === 5) {
                     vHead = playback.applyReflow(this, e.reflow, false, vHead);
                 } else if (e.kind === 6) {
-                    this.thaltHeads.set(this.activeThalt, [vHead, 0]);
+                    this.logicalHead = vHead;
                     playback.switchThalt(this, e.delta);
                     vHead = this.logicalHead;
                 }
@@ -131,9 +138,13 @@ const thPinotRecording = inflate => {
         applyWelcome(w) {
             if (!w) return;
             this.mouseMode = w.termModes !== undefined ? (w.termModes & 0xff) : this.mouseMode;
+            if (!this._welcomed) {
+                this._welcomed = true;
+                this.activeThalt = w.activeThalt || 0;
+            }
             if (w.cols > 0 && w.rows > 0) {
                 this.arch.cols = w.cols; this.arch.rows = w.rows;
-                if (!this.logicalHead && !this.spH) { this.wPlay = w.cols; this.hPlay = w.rows; }
+                if (!this.logicalHead && !this.spH) { this.wPlay = w.cols; this.hPlay = w.rows; this.termRows = w.rows; }
             }
             this.compose();
         }
@@ -141,6 +152,20 @@ const thPinotRecording = inflate => {
             this.wrapIndex = null;
             const sl = decodeHistorySlice(hBytes);
             if (sl.osc8.length > this.arch.logical.osc8.length) this.arch.logical.osc8 = sl.osc8;
+            const slot = sl.thaltSlot || 0;
+            if (slot !== this.activeThalt) {
+                let target = this.thaltSlots.get(slot);
+                if (!target) { target = new Map(); this.thaltSlots.set(slot, target); }
+                const prevMin = this.thaltMinLoaded.get(slot) ?? Infinity;
+                if (sl.lines.length) this.thaltMinLoaded.set(slot, Math.min(prevMin, sl.startLine));
+                for (let i = 0; i < sl.lines.length; i++) {
+                    const id = sl.startLine + i;
+                    if (!target.has(id)) target.set(id, sl.lines[i]);
+                }
+                const prevHead = this.thaltHeads.get(slot)?.[0] || 0;
+                this.thaltHeads.set(slot, [Math.max(prevHead, sl.startLine + sl.lines.length), 0]);
+                return;
+            }
             this.minLoadedLine = sl.lines.length ? Math.min(this.minLoadedLine, sl.startLine) : 0;
             for (let i = 0; i < sl.lines.length; i++) {
                 const id = sl.startLine + i;
@@ -216,9 +241,14 @@ const thPinotRecording = inflate => {
             }
             const trackBeat = absBeat !== undefined ? absBeat : this.liveBeat;
             if (rec.kf) {
+                const hasSwitch = this.isLive && rec.ops.some(op => op.op === 9);
+                if (this.isLive && !hasSwitch && rec.kf.at !== undefined && rec.kf.at !== this.activeThalt) {
+                    playback.switchThalt(this, this.activeThalt ^ rec.kf.at);
+                }
                 if (!this.isLive && !skipUnwind && this.arch.undoRaw.length) this.unwindUndo(rec.kf.uo);
-                this.logicalHead = rec.kf.lh; this.tailBytes = rec.kf.tb;
+                if (!hasSwitch) { this.logicalHead = rec.kf.lh; this.tailBytes = rec.kf.tb; }
                 this.spH = rec.kf.spH; this.spFl = rec.kf.spFl;
+                this.termRows = rec.kf.termRows || this.arch.rows;
                 this.grid = newGrid(rec.kf.spH, rec.kf.termCols);
                 if (rec.glyphs) {
                     playback.syncGlyphs(this, ['', ...ASCII, ...rec.glyphs.entries]);
@@ -237,15 +267,17 @@ const thPinotRecording = inflate => {
                     return;
                 }
                 // Live full pictures can also patch, reflow, or withdraw text.
-                const n = rec.ops.reduce((v, op) => v + (op.op === 1 ? op.lines.length : op.op === 8 ? (op.reflow.newLines - op.reflow.oldLines) : 0), 0);
-                const startLine = Math.max(0, rec.kf.lh - n);
-                this.logicalHead = startLine;
-                if (this.resyncHead === 0) {
-                    this.minLoadedLine = startLine;
-                    this.resyncHead = rec.kf.lh;
-                    this.resyncBeat = trackBeat;
-                } else {
-                    this.minLoadedLine = Math.min(this.minLoadedLine, startLine);
+                if (!hasSwitch) {
+                    const n = rec.ops.reduce((v, op) => v + (op.op === 1 ? op.lines.length : op.op === 8 ? (op.reflow.newLines - op.reflow.oldLines) : 0), 0);
+                    const startLine = Math.max(0, rec.kf.lh - n);
+                    this.logicalHead = startLine;
+                    if (this.resyncHead === 0) {
+                        this.minLoadedLine = startLine;
+                        this.resyncHead = rec.kf.lh;
+                        this.resyncBeat = trackBeat;
+                    } else {
+                        this.minLoadedLine = Math.min(this.minLoadedLine, startLine);
+                    }
                 }
             }
             for (const op of rec.ops) {
@@ -288,7 +320,7 @@ const thPinotRecording = inflate => {
                 } else if (op.op === 0x08) { playback.applyReflow(this, op.reflow, false); }
                 else if (op.op === 0x09) { playback.switchThalt(this, op.delta); }
                 else if (op.op === 0x10 && (rec.flags & 128)) {
-                    this.spH = op.newH; this.spFl = op.flags; this.grid = newGrid(op.newH, op.newW); applySpatialXor(this.grid, op.kf);
+                    this.spH = op.newH; this.spFl = op.flags; this.termRows = op.newRows || this.termRows; this.grid = newGrid(op.newH, op.newW); applySpatialXor(this.grid, op.kf);
                 } else if (op.op === 0x11) applySpatialXor(this.grid, op.payload);
                 else if (op.op === 0xf4) { rotateRows(this.grid, op.top, op.bot, op.k); applySpatialXor(this.grid, op.payload); }
                 else if (op.op === 0x12) this.cursor = op;

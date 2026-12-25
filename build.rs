@@ -37,7 +37,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
         bundle(
             "reader",
-            &["mouse", "chunk", "reader", "pinot_cells", "pinot_codec", "pinot_wire", "pinot_step", "search_dedup", "pinot_reader", "history"],
+            &["mouse", "chunk", "reader", "pinot_cells", "pinot_codec", "pinot_wire", "pinot_pointer", "pinot_step", "search_dedup", "pinot_reader", "history"],
         );
         bundle("filter", &["search_worker", "search_render", "search"]);
         bundle(
@@ -45,7 +45,7 @@ fn main() {
             &["jog", "shapes", "timeline", "orchestrator", "lens", "controls", "player_crt"],
         );
         bundle("live", &["mouse_link", "stream", "live"]);
-        bundle("player", &["canvas_draw", "player"]);
+        bundle("player", &["agent_view", "canvas_draw", "player"]);
 
         #[cfg(feature = "player")]
         {

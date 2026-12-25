@@ -165,6 +165,7 @@ impl<'a> LiveCursor<'a> {
                 logical_line_head: self.logical_head,
                 logical_tail_bytes: self.logical_tail_bytes,
                 undo_arena_offset: 0,
+                active_thalt: self.active_thalt,
                 term_rows: self.spatial.term_rows,
                 term_cols: self.spatial.term_cols,
                 spatial_h: self.spatial.h_spatial,

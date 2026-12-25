@@ -187,11 +187,11 @@ fn scroll_200_lines_section_budget_and_timing() {
     assert_eq!(block.records.len(), 200);
     assert_eq!((advances.len(), cursors.len()), (398, 0));
     assert!(records.len()<=941);
-    assert_eq!(records.len(),686);
+    assert_eq!(records.len(),687);
     assert_eq!(block.encode().len(), 20 + records.len() + 401 + 60);
-    assert_eq!(a.logical.encode().len(), 6715);
+    assert_eq!(a.logical.encode().len(), 6915);
     assert_eq!(a.undo.byte_len(), 0);
-    assert_eq!(bytes.len(), 22 + 9 + 1167 + 13 + 6715 + 13 + 56);
+    assert_eq!(bytes.len(), 22 + 9 + 1168 + 13 + 6915 + 13 + 56);
     let mut p = PinotPlayer::from_archive(a);
     for b in (0..200).rev() {
         p.seek_beat(b).unwrap();

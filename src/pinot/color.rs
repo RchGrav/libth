@@ -1,9 +1,10 @@
-//! Section 5.1 Pinot color encoding:
+//! Section 5.1 Pinot v7 color encoding:
 //! - `0` = default terminal color
-//! - `1..=255` = indexed xterm palette (`0..=254` -> `1..=255`; index `255`
-//!   folds to `254` -> `255` in the 1-byte indexed range)
-//! - `>= 256` = 24-bit TrueColor `256 + ((r << 16) | (g << 8) | b)` (literal
+//! - `1..=256` = exact indexed xterm palette (`0..=255` -> `1..=256`, no folding)
+//! - `>= 257` = 24-bit TrueColor `257 + ((r << 16) | (g << 8) | b)` (literal
 //!   RGB identity is preserved independently of mutable terminal palettes).
+
+pub const TRUECOLOR_BASE: u32 = 257;
 
 const ANSI16: [u32; 16] = [
     0x000000, 0x800000, 0x008000, 0x808000,
@@ -32,22 +33,17 @@ pub fn xterm_palette_rgb(idx: u8) -> u32 {
     }
 }
 
-/// Encode an xterm 256-color index into Pinot's 1-byte range (`1..=255`).
-/// Index `255` (`#eeeeee`) folds to `254` (`#e4e4e4`) -> encoded value `255`.
+/// Encode an xterm 256-color index losslessly into `1..=256` (`0..=255` exact).
 #[inline]
 pub const fn encode_indexed(idx: u8) -> u32 {
-    if idx == 255 {
-        255
-    } else {
-        idx as u32 + 1
-    }
+    idx as u32 + 1
 }
 
 /// Encode a literal 24-bit TrueColor RGB value without folding into mutable
-/// palette indices (`256 + ((r << 16) | (g << 8) | b)`).
+/// palette indices (`257 + ((r << 16) | (g << 8) | b)`).
 #[inline]
 pub const fn encode_rgb(r: u8, g: u8, b: u8) -> u32 {
-    256 + (((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+    TRUECOLOR_BASE + (((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
 }
 
 /// Decoded color for rendering or ANSI emission.
@@ -62,9 +58,9 @@ pub enum DecodedColor {
 pub const fn decode_color(encoded: u32) -> DecodedColor {
     match encoded {
         0 => DecodedColor::Default,
-        1..=255 => DecodedColor::Indexed((encoded - 1) as u8),
+        1..=256 => DecodedColor::Indexed((encoded - 1) as u8),
         v => {
-            let rgb = v - 256;
+            let rgb = v - TRUECOLOR_BASE;
             DecodedColor::Rgb(
                 ((rgb >> 16) & 0xff) as u8,
                 ((rgb >> 8) & 0xff) as u8,

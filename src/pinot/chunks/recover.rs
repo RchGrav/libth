@@ -36,6 +36,18 @@ fn pad_missing_undo(undo: &mut crate::pinot::undo::UndoArena, mut rem: usize) ->
     Ok(())
 }
 
+fn active_arena(a: &mut PinotArchive) -> &mut crate::pinot::logical::LogicalArena {
+    if a.active_thalt == 0 {
+        &mut a.logical
+    } else {
+        let idx = (a.active_thalt - 1) as usize;
+        if a.alts.len() <= idx {
+            a.alts.resize_with(idx + 1, Default::default);
+        }
+        &mut a.alts[idx]
+    }
+}
+
 pub(super) fn apply(
     a: &mut PinotArchive,
     f: &Frame,
@@ -59,10 +71,10 @@ pub(super) fn apply(
             d.undo_arena_offset,
         )
     };
-    let mut l = &mut a.logical;
     if after_gap {
         let has_switch = r.ops.iter().any(|op| matches!(op, BeatOp::ThaltSwitch { .. }));
         if !has_switch {
+            let l = active_arena(a);
             let net_lines: i64 = r
                 .ops
                 .iter()
@@ -100,23 +112,26 @@ pub(super) fn apply(
         }
     }
     for uri in &f.links {
-        l.osc8.intern(uri);
+        a.logical.osc8.intern(uri);
+        for alt in &mut a.alts {
+            alt.osc8.intern(uri);
+        }
     }
     a.undo.append_bytes(&f.undo);
     for op in &r.ops {
         match op {
-            BeatOp::LogicalAppend(lines) => l.lines.extend_from_slice(lines),
+            BeatOp::LogicalAppend(lines) => active_arena(a).lines.extend_from_slice(lines),
             BeatOp::LogicalExtend {
                 utf8,
                 spans,
                 hard_newline,
-            } => l.extend_tail(utf8, spans, *hard_newline),
+            } => active_arena(a).extend_tail(utf8, spans, *hard_newline),
             BeatOp::LogicalTruncate {
                 new_count,
                 old_count,
                 ..
             } => {
-                let erased = l
+                let erased = active_arena(a)
                     .lines
                     .get_mut(*new_count as usize..*old_count as usize)
                     .ok_or_else(invalid)?;
@@ -133,7 +148,9 @@ pub(super) fn apply(
                 let mut line = line.clone();
                 line.version = *version;
                 line.prev_undo_off = *prev_undo_off;
-                l.patch(*target_line_id, line).ok_or_else(invalid)?;
+                active_arena(a)
+                    .patch(*target_line_id, line)
+                    .ok_or_else(invalid)?;
             }
             BeatOp::LogicalSplice {
                 target_line_id,
@@ -142,7 +159,7 @@ pub(super) fn apply(
                 old_bytes,
                 new_bytes,
             } => {
-                let line = l
+                let line = active_arena(a)
                     .lines
                     .get_mut(*target_line_id as usize)
                     .ok_or_else(invalid)?;
@@ -156,6 +173,7 @@ pub(super) fn apply(
                 line.prev_undo_off = *undo_off;
             }
             BeatOp::LogicalReflow { op, .. } => {
+                let l = active_arena(a);
                 let start = op.start_line as usize;
                 let end = start
                     .checked_add(op.old_lines as usize)
@@ -165,25 +183,16 @@ pub(super) fn apply(
                 l.lines.splice(start..end, replaced);
             }
             BeatOp::ThaltSwitch { delta } => {
-                let prev = a.active_thalt;
-                let next = prev ^ *delta;
-                let need = prev.max(next) as usize;
-                if a.alts.len() < need {
-                    a.alts.resize_with(need, Default::default);
-                }
-                if prev != 0 {
-                    std::mem::swap(&mut a.logical.lines, &mut a.alts[(prev - 1) as usize].lines);
-                }
-                if next != 0 {
-                    std::mem::swap(&mut a.logical.lines, &mut a.alts[(next - 1) as usize].lines);
-                }
-                a.active_thalt = next;
-                l = &mut a.logical;
+                // Keep slot 0 permanently in `a.logical` and slot `s >= 1`
+                // permanently in `a.alts[s - 1]` so `PinotPlayer` and PNTH
+                // read the exact same slot indices.
+                a.active_thalt ^= *delta;
+                let _ = active_arena(a);
             }
             _ => {}
         }
     }
-    if head != l.len() as u64 || off != a.undo.byte_len() + 1 {
+    if head != active_arena(a).len() as u64 || off != a.undo.byte_len() + 1 {
         return Err(invalid());
     }
     if !available {
@@ -199,7 +208,7 @@ pub(super) fn apply(
         a.blocks.push(PinotBlock::new(index, w, h, head))
     }
     if r.is_keyframe() {
-        a.kf_newcomers.push(Vec::new());
+        a.kf_newcomers.push(r.glyph_adds.iter().map(|(_, t)| t.clone()).collect());
     } else if !r.glyph_adds.is_empty() {
         if let Some(list) = a.kf_newcomers.last_mut() {
             for (_, text) in &r.glyph_adds {
@@ -207,7 +216,11 @@ pub(super) fn apply(
             }
         }
     }
-    a.blocks.last_mut().unwrap().push(r.archived_copy());
+    let mut copy = r.archived_copy();
+    if copy.is_keyframe() {
+        copy.glyph_adds.clear();
+    }
+    a.blocks.last_mut().unwrap().push(copy);
     a.total_beats = f.beat + 1;
     Ok(())
 }
@@ -226,6 +239,7 @@ fn promote(p: &mut PinotPlayer, f: &mut Frame) -> io::Result<()> {
         logical_line_head: d.logical_line_head,
         logical_tail_bytes: d.logical_tail_bytes,
         undo_arena_offset: d.undo_arena_offset,
+        active_thalt: p.active_thalt,
         term_cols: s.term_cols,
         term_rows: s.term_rows,
         spatial_h: s.h_spatial,
@@ -336,11 +350,60 @@ pub(super) fn assemble(chunks: &mut [Chunk], repair: bool) -> io::Result<PinotAr
             {
                 return Err(invalid());
             }
-            skipped[i] = chunks[i]
-                .frames
-                .iter()
-                .take_while(|f| !f.record.is_keyframe())
-                .count();
+            let sidecar = chunks[i]
+                .path
+                .parent()
+                .and_then(|dir| super::sidecar::read_sidecar_for_chunk(dir, chunks[i].h.ns, chunks[i].h.index).ok().flatten());
+            if let Some(sc) = sidecar {
+                let first_rec = &mut chunks[i].frames[0].record;
+                if let Some(d) = first_rec.differential.take() {
+                    let mut restored = sc.glyph_array.clone();
+                    for (_, t) in &first_rec.glyph_adds {
+                        restored.push(t.clone());
+                    }
+                    first_rec.keyframe = Some(KeyframeHeader {
+                        logical_line_head: d.logical_line_head,
+                        logical_tail_bytes: d.logical_tail_bytes,
+                        undo_arena_offset: d.undo_arena_offset,
+                        active_thalt: sc.active_thalt,
+                        term_rows: sc.term_rows,
+                        term_cols: sc.term_cols,
+                        spatial_h: sc.spatial_h,
+                        spatial_flags: sc.spatial_flags,
+                        mouse_mode: sc.mouse_mode,
+                        spatial_snapshot: sc.spatial_grid_raw.clone(),
+                    });
+                    // Keep the exact non-resetting glyph IDs so subsequent diffs
+                    // in this chunk resolve every ID without rebasing.
+                    first_rec.glyphs = Some(crate::pinot::glyphs::GlyphSnapshot {
+                        epoch: 0,
+                        entries: restored,
+                    });
+                    first_rec.glyph_adds.clear();
+                    first_rec.flags = flags::KEYFRAME | flags::HAS_GLYPHS;
+                    first_rec.mouse_mode = None;
+                    for (slot, line_id, cut_len, tail, spans) in sc.concealed_tails {
+                        let target = if slot == 0 {
+                            Some(&mut a.logical)
+                        } else {
+                            a.alts.get_mut((slot - 1) as usize)
+                        };
+                        if let Some(arena) = target {
+                            if let Some(line) = arena.lines.get_mut(line_id as usize) {
+                                line.cut_len = cut_len;
+                                line.canonical_tail = tail;
+                                line.canonical_tail_spans = spans;
+                            }
+                        }
+                    }
+                }
+            } else {
+                skipped[i] = chunks[i]
+                    .frames
+                    .iter()
+                    .take_while(|f| !f.record.is_keyframe())
+                    .count();
+            }
         }
         let chunk_gap = if i == 0 {
             header.index > 0

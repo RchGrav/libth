@@ -278,6 +278,7 @@ function thPlayerController(env) {
             },
             setBezel: (bezel, durationSec) => applyParams({bezel: Math.max(0, Math.min(1, Number(bezel) || 0))}, durationSec),
             setScene: hooks.scene, getViews: hooks.views, cycleZoom: hooks.cycleZoom,
+            setAgentView: (on) => hooks.setAgentView?.(Boolean(on)),
             setAspect: (mode) => setAspect(mode),
             setMonitorBody: (on) => setMonitorBody(on),
             setMonitorSvg: (idOrFamily, spec) => {
@@ -295,7 +296,8 @@ function thPlayerController(env) {
                 aspect: currentAspect,
                 monitorBody: Boolean(monitorBody && crt && crt.on && currentAspect !== 'fit-browser'),
                 crtParams: crt ? crt.getParams() : null,
-                view: hooks.lcd?.active?'lcd':crt?.on ? monitor.view : 'terminal',
+                view: hooks.lcd?.active?'lcd':crt?.on ? monitor.view : hooks.isAgentView?.()?'agent':'terminal',
+                agentView: Boolean(hooks.isAgentView?.() && !crt?.on && !hooks.lcd?.active),
                 tilt: hooks.lcd?.active?hooks.lcd.info().tilt:monitor?.tilt||0,
                 angle: hooks.lcd?.active?hooks.lcd.info().angle:monitor?.yaw||0,
                 zoom: hooks.lens.zoom,

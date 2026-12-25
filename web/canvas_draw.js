@@ -12,21 +12,29 @@ function thZoomedRatio(baseRatio, scale, boxW, boxH) {
 function thDrawCanvas(o) {
     const { ctx, canvas, frame, source, bounds, cols, rows, cellRatio, maxCellH,
             crtOn, aspect, baseRatio, scale, background, foreground, color: paletteColor,
-            fonts, drawShape, colorEmoji, everything, shown, lastLayoutKey } = o;
+            fonts, drawShape, colorEmoji, everything, shown, lastLayoutKey,
+            agentView, mouse, rowOffset } = o;
     const f = source && source.f;
     if (!f) return null;
-    // Pinot reserves 256 for literal black and carries wide-cell and
-    // decoration flags in the terminal layout until rasterization.
-    const color = f.pinot ? (v, fallback) => v === 256 ? '#000000' : paletteColor(v, fallback) : paletteColor;
+    // Pinot v7 preserves xterm palette index 255 at 256 and encodes TrueColor
+    // starting at 257; wide-cell and decoration flags stay in terminal layout.
+    const color = paletteColor;
     const reverseBit = f.pinot ? 32 : 16;
     const ratio = thZoomedRatio(baseRatio, scale, bounds.width, bounds.height);
-    const box = thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio);
+    const useAgent = Boolean(agentView && !crtOn && !bounds.lcd && typeof thAgentView === 'object' && thAgentView);
+    const mPos = useAgent ? thAgentView.resolveMouse(mouse, f, rowOffset) : null;
+    const box = useAgent
+        ? thAgentView.layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, Boolean(mPos))
+        : thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio);
     if (!box) return null;
     const { boxW, boxH, pw: pixelsWide, ph: pixelsHigh, padX, padY, contentW, contentH } = box;
     frame.style.width = boxW + 'px';
     frame.style.height = boxH + 'px';
     const padBounds = [padX / pixelsWide, padY / pixelsHigh, contentW / pixelsWide, contentH / pixelsHigh];
-    const layoutKey = `${pixelsWide}:${pixelsHigh}:${padX}:${padY}:${contentW}:${contentH}`;
+    const agentKey = useAgent
+        ? `A:${f.col},${f.row}:${mPos ? `${mPos.col},${mPos.row}` : '-'}`
+        : '';
+    const layoutKey = `${pixelsWide}:${pixelsHigh}:${padX}:${padY}:${contentW}:${contentH}:${agentKey}`;
 
     let all = everything === true || source.all || shown !== f || layoutKey !== lastLayoutKey;
     if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
@@ -97,6 +105,9 @@ function thDrawCanvas(o) {
             if (flags & 64) ctx.fillRect(x, y + Math.round(h / 2), w, line);
             if (flags & 128) ctx.fillRect(x, y + line, w, line);
         }
+    }
+    if (useAgent && (all || dirty || layoutKey !== lastLayoutKey)) {
+        thAgentView.paint(ctx, box, f, mouse, rowOffset, fonts);
     }
     ctx.globalAlpha = 1;
     source.all = false;

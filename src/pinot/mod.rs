@@ -22,6 +22,7 @@ pub mod layers;
 mod layers_copy;
 pub mod live_seek;
 pub mod logical;
+mod logical_arena;
 mod logical_reflow;
 mod logical_reflow_anchor;
 mod logical_reflow_cut;
@@ -29,7 +30,10 @@ mod logical_reflow_cut_apply;
 mod logical_reflow_diff;
 mod logical_span;
 pub mod thalt;
+mod thalt_fp;
+mod vt_accum;
 pub mod mouse;
+pub mod mouse_spline;
 pub mod player;
 mod player_ops;
 mod player_seek;
@@ -57,6 +61,7 @@ pub mod vt_modes;
 mod vt_sgr;
 pub mod wire;
 pub mod wire_frag;
+mod wire_history;
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod attach;
@@ -93,8 +98,8 @@ pub const MAGIC_GLYPHS: &[u8; 4] = b"PNGL";
 pub const MAGIC_THALT: &[u8; 4] = b"PNTH";
 /// Archive footer index magic (`PNIX`).
 pub const MAGIC_INDEX: &[u8; 4] = b"PNIX";
-/// Live bidirectional wire protocol magic (`PNSTRM01`).
-pub const MAGIC_STREAM: &[u8; 8] = b"PNSTRM01";
+/// Live bidirectional wire protocol magic (`PNSTRM02`).
+pub const MAGIC_STREAM: &[u8; 8] = b"PNSTRM02";
 /// Standalone searchable executable trailer magic (`PINBIN01`).
 pub const MAGIC_BIN_TRAILER: &[u8; 8] = b"PINBIN01";
 

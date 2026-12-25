@@ -31,7 +31,7 @@ fn power_of_two_clock_and_speed_regimes() {
 #[test]
 fn color_folding_and_flat_truecolor_cells() {
     assert_eq!(encode_indexed(254), 255);
-    assert_eq!(encode_indexed(255), 255);
+    assert_eq!(encode_indexed(255), 256);
     assert_eq!(encode_indexed(0), 1);
     assert_eq!(
         decode_color(encode_rgb(0xee, 0xee, 0xee)),
@@ -409,9 +409,9 @@ fn inline_top_zero_avoids_spatial_resize_and_emits_reversible_spatial_rotate() {
 #[test]
 fn pinot002_rejects_other_header_versions() {
     let mut bytes = PinotArchive::new(24, 80, Codec::Stored).encode().unwrap();
-    assert_eq!(bytes[8], 6);
-    assert_eq!(PinotArchive::decode(&bytes).unwrap().version, 6);
-    for version in [1, 2, 3, 4, 5, 7] {
+    assert_eq!(bytes[8], 7);
+    assert_eq!(PinotArchive::decode(&bytes).unwrap().version, 7);
+    for version in [1, 2, 3, 4, 5, 6, 8] {
         bytes[8] = version;
         assert!(matches!(PinotArchive::decode(&bytes), Err(th::Error::Unsupported)));
     }
@@ -447,8 +447,8 @@ fn dense_truecolor_snapshot_then_sparse_xor_seeks_both_ways() {
     for y in 0..16 {
         for x in 0..32 {
             let i = u32::from(y * 32 + x);
-            let fg = 256 + ((i * 0x010307) & 0xffffff);
-            let bg = 256 + ((i * 0x050b0d) & 0xffffff);
+            let fg = 257 + ((i * 0x010307) & 0xffffff);
+            let bg = 257 + ((i * 0x050b0d) & 0xffffff);
             frame.set_cell(y, x, [1, fg, bg, 0, 0, 0]);
         }
     }

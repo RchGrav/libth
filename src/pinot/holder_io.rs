@@ -84,8 +84,8 @@ pub(super) fn apply_outcome<H: HolderHooks>(
             out_frames.push(kf_f);
         }
     }
-    if let Some((before, count)) = res.history {
-        out_frames.push(core.history_frame(before, count));
+    if let Some((slot, before, count)) = res.history {
+        out_frames.push(core.history_frame(slot, before, count));
     }
     if let Some(fmt) = res.export {
         if let Some(base) = &cfg.out_path {
@@ -98,11 +98,37 @@ pub(super) fn apply_outcome<H: HolderHooks>(
     reap
 }
 
+pub(super) fn attach_history_frames<H: HolderHooks>(core: &HolderCore<H>) -> Vec<WireFrame> {
+    let mut out = Vec::new();
+    for slot in core.rec.resident_thalt_slots() {
+        let lines = if slot == core.rec.active_thalt {
+            core.rec.logical.lines.as_slice()
+        } else {
+            core.rec.thalt_slots.get(slot as usize).map_or(&[][..], Vec::as_slice)
+        };
+        if !lines.is_empty() {
+            let skip = if slot == 0 {
+                usize::from(core.rec.logical.inherited_rows).min(lines.len())
+            } else {
+                0
+            };
+            out.push(WireFrame::History(super::wire::encode_history_slice(
+                slot,
+                skip as u64,
+                &core.rec.logical.osc8,
+                &lines[skip..],
+            )));
+        }
+    }
+    out
+}
+
 pub(super) fn bootstrap_unix_client<H: HolderHooks>(
     core: &HolderCore<H>,
     client: &mut UnixClient,
     cb: u8,
     spool: Option<&SpoolTracker>,
+    writer: Option<&super::chunks::ChunkWriter>,
 ) {
     if (cb & (caps::WANT_TIMED_FRAMES | caps::WANT_CATCHUP))
         == (caps::WANT_TIMED_FRAMES | caps::WANT_CATCHUP)
@@ -112,11 +138,20 @@ pub(super) fn bootstrap_unix_client<H: HolderHooks>(
         }
     } else if (cb & caps::WANT_TIMED_FRAMES) != 0 {
         client.queue_frame(&WireFrame::Welcome(core.welcome()));
+        for hf in attach_history_frames(core) {
+            client.queue_frame(&hf);
+        }
         client.queue_frame(&core.timed_resync_frame(TimedFrameKind::LiveResync));
     } else {
         for bf in core.bootstrap_frames() {
             client.queue_frame(&bf);
         }
+        for hf in attach_history_frames(core) {
+            client.queue_frame(&hf);
+        }
+    }
+    if let Some(Ok(Some((hour, data)))) = writer.map(|w| w.active_sidecar()) {
+        client.queue_frame(&WireFrame::Sidecar { hour, data });
     }
     if let Some(sp) = spool {
         for sf in sp.pending_frames() {

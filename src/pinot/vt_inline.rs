@@ -139,9 +139,19 @@ impl PinotVt {
             .find(|&r| {
                 row_is_divider_logical(&self.primary, logical, &self.row_lines, glyphs, r)
             });
-        let Some(r_top) = r_top else {
+        let Some(mut r_top) = r_top else {
             return 0;
         };
+        if self.cursor_row < r_top && self.cursor_row >= r_bot.saturating_sub(24) {
+            if let Some(upper) = (r_bot.saturating_sub(24)..=self.cursor_row)
+                .rev()
+                .find(|&r| {
+                    row_is_divider_logical(&self.primary, logical, &self.row_lines, glyphs, r)
+                })
+            {
+                r_top = upper;
+            }
+        }
         let is_chatbox = self.cursor_row > r_top
             || self.band_rows.is_some()
             || row_starts_with_prompt_logical(
@@ -344,7 +354,7 @@ impl Performer<'_> {
             if self.vt.cursor_row < cb_top
                 && self.vt.row_lines[usize::from(self.vt.cursor_row)..usize::from(cb_top)]
                     .iter()
-                    .any(Option::is_some)
+                    .any(|s| s.is_some_and(|id| id != REPAINTED))
             {
                 self.materialize_text(self.vt.cursor_row, used);
                 self.enter_inline_spatial(cur_band);
@@ -411,9 +421,17 @@ impl Performer<'_> {
                 while r < count {
                     let mut end = r;
                     while end + 1 < count && self.vt.primary.wraps[end as usize] { end += 1; }
-                    let lr = rows_to_line_record(&self.vt.primary, &self.rec.glyphs, r, end, true);
+                    let hard_nl = !self.vt.primary.wraps[end as usize];
+                    let lr = rows_to_line_record(&self.vt.primary, &self.rec.glyphs, r, end, hard_nl);
                     if let Some(walk) = self.vt.walk_lines.as_mut() {
-                        walk.push(lr);
+                        if let Some(prev) = walk.last_mut().filter(|p| !p.hard_newline) {
+                            let base = prev.text.len() as u32;
+                            prev.text.push_str(&lr.text);
+                            prev.append_spans(&lr.spans, base);
+                            prev.hard_newline = hard_nl;
+                        } else {
+                            walk.push(lr);
+                        }
                     }
                     r = end + 1;
                 }

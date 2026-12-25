@@ -101,7 +101,7 @@ impl Capture {
             let links = &self.core.rec.logical.osc8;
             if links.len() != self.links {
                 self.links = links.len();
-                self.send(WireFrame::History(encode_history_slice(0, links, &[])))?;
+                self.send(WireFrame::History(encode_history_slice(self.core.rec.active_thalt(), 0, links, &[])))?;
             }
             let mut bytes = Vec::new();
             frame.encode(&mut bytes);
@@ -458,7 +458,7 @@ fn compare_relay_fixtures() {
                 let table = &c.rec.logical.osc8;
                 if links != table.len() {
                     links = table.len();
-                    send(WireFrame::History(encode_history_slice(0, table, &[])));
+                    send(WireFrame::History(encode_history_slice(c.rec.active_thalt(), 0, table, &[])));
                 }
                 let mut buf = vec![];
                 f.encode(&mut buf);

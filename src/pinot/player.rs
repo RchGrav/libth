@@ -178,7 +178,7 @@ impl PinotPlayer {
                     self.apply_reflow_overlay(&inv, false, Some(&mut head))?;
                 }
                 UndoEntry::ThaltSwitch { delta } => {
-                    self.thalt_heads.insert(self.active_thalt, (head as u64, 0));
+                    self.logical_head = head as u64;
                     self.switch_thalt_slot(delta);
                     head = self.logical_head as usize;
                 }
@@ -245,11 +245,11 @@ impl PinotPlayer {
                 }
             }
             self.spatial.grid.copy_from(&self.base.as_ref().unwrap().3);
-            // A full spatial picture still carries logical transitions.
-            // Archives already applied PNUN. Live peers must update their
-            // own transcript, including cuts at the text/widget seam.
             if self.archive.logical.lines.is_empty() && self.archive.alts.is_empty() {
                 let has_switch = rec.ops.iter().any(|op| matches!(op, BeatOp::ThaltSwitch { .. }));
+                if !has_switch && self.active_thalt != kf.active_thalt {
+                    self.switch_thalt_slot(self.active_thalt ^ kf.active_thalt);
+                }
                 if !has_switch {
                     let head_delta: i64 = rec.ops.iter().map(|op| match op {
                         BeatOp::LogicalAppend(ls) => ls.len() as i64,

@@ -28,10 +28,10 @@ function thSearchRowRenderer(getState) {
         const bg = typeof st.background === 'function' ? st.background() : '#16181d';
         const resolve = typeof thColors === 'function' && pal
             ? thColors(() => pal)
-            : (v, def) => (v > 256 ? '#' + ((v - 256) & 0xffffff).toString(16).padStart(6, '0') : def);
+            : (v, def) => (v > 256 ? '#' + ((v - 257) & 0xffffff).toString(16).padStart(6, '0') : def);
         return {
             fg, bg,
-            pick: (v, def, f6) => (!f6 && v === 256 ? '#000000' : resolve(v, def)),
+            pick: (v, def) => resolve(v, def),
         };
     }
 

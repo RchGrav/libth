@@ -315,23 +315,30 @@ fn lost_base_holds_last_picture_until_the_next_independent_frame() {
     let saved = fs::read(&files[1]).unwrap();
     let orphan = fs::read(&files[2]).unwrap();
     fs::remove_file(&files[1]).unwrap();
-    let check = |missing: bool| {
+    let check = |want_mid: &str| {
         let mut p = PinotPlayer::from_archive(read_chunks(&dir.0).unwrap());
         for (beat, want) in [
             (11520, "M"),
-            (7680, if missing { "A" } else { "G" }),
+            (7680, want_mid),
             (1, "A"),
         ] {
             p.seek_beat(beat).unwrap();
             assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]), want);
         }
     };
-    check(true);
+    // With the 1-hour Zstd sidecar present, chunk 2 recovers "G" across deleted chunk 1.
+    check("G");
+    // Without the sidecar too, the lost base holds "A" until the next keyframe.
+    let sc_path = dir.0.join("sidecar_0.zst");
+    let saved_sc = fs::read(&sc_path).unwrap();
+    fs::remove_file(&sc_path).unwrap();
+    check("A");
     repair_chunks(&dir.0).unwrap();
-    check(true);
+    check("A");
     assert_eq!(fs::read(&files[2]).unwrap(), orphan);
+    fs::write(&sc_path, saved_sc).unwrap();
     fs::write(&files[1], saved).unwrap();
-    check(false);
+    check("G");
 }
 
 #[test]
@@ -443,5 +450,9 @@ fn a_storage_promotion_never_bursts_the_live_stream() {
         packets.iter().max().unwrap(),
         packets.iter().sum::<usize>()
     );
-    assert_eq!(packets.iter().min(), packets.iter().max());
+    // Orthogonal `0xF2 Down(dy)` saves 1 byte on column-aligned beats (27 B vs 28 B `0xF1`).
+    let min_pkt = *packets.iter().min().unwrap();
+    let max_pkt = *packets.iter().max().unwrap();
+    assert!(max_pkt - min_pkt <= 1, "min={min_pkt} max={max_pkt}");
+    assert_eq!(max_pkt, 28);
 }

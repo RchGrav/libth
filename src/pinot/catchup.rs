@@ -29,6 +29,7 @@ pub fn build_catchup_wire_frames(
     if !arch.logical.osc8.is_empty() {
         out.push(WireFrame::History(encode_history_slice(
             0,
+            0,
             &arch.logical.osc8,
             &[],
         )));
@@ -38,6 +39,9 @@ pub fn build_catchup_wire_frames(
     if !player.archive.undo.is_empty() {
         let _ = player.unwind_logical_to_undo(1);
     }
+    player.thalt_heads.clear();
+    player.logical_head = 0;
+    player.logical_tail_bytes = 0;
     let mut cur_head = 0u64;
     let mut cur_tail_bytes = 0u32;
     let mut kf_ord = 0usize;
@@ -65,26 +69,32 @@ pub fn build_catchup_wire_frames(
             if let Some(kf) = &rec.keyframe {
                 // Archived keyframes omit LogicalAppend ops; materialize any new lines
                 // between `cur_head` and `kf.logical_line_head` for live replay.
-                let net_other: i64 = rec
+                let has_switch = rec
                     .ops
                     .iter()
-                    .map(|op| match op {
-                        BeatOp::LogicalAppend(ls) => ls.len() as i64,
-                        BeatOp::LogicalAdvance { count, .. } => *count as i64,
-                        BeatOp::LogicalReflow { op, .. } => {
-                            i64::from(op.new_lines) - i64::from(op.old_lines)
+                    .any(|op| matches!(op, BeatOp::ThaltSwitch { .. }));
+                if !has_switch {
+                    let net_other: i64 = rec
+                        .ops
+                        .iter()
+                        .map(|op| match op {
+                            BeatOp::LogicalAppend(ls) => ls.len() as i64,
+                            BeatOp::LogicalAdvance { count, .. } => *count as i64,
+                            BeatOp::LogicalReflow { op, .. } => {
+                                i64::from(op.new_lines) - i64::from(op.old_lines)
+                            }
+                            _ => 0,
+                        })
+                        .sum();
+                    let pre_kf_head = (kf.logical_line_head as i64 - net_other).max(0) as u64;
+                    if pre_kf_head > cur_head {
+                        let lines = slice_lines(&player, cur_head, pre_kf_head - cur_head, None);
+                        if !lines.is_empty() {
+                            new_ops.push(BeatOp::LogicalAppend(lines));
                         }
-                        _ => 0,
-                    })
-                    .sum();
-                let pre_kf_head = (kf.logical_line_head as i64 - net_other).max(0) as u64;
-                if pre_kf_head > cur_head {
-                    let lines = slice_lines(&player, cur_head, pre_kf_head - cur_head, None);
-                    if !lines.is_empty() {
-                        new_ops.push(BeatOp::LogicalAppend(lines));
                     }
+                    cur_head = pre_kf_head;
                 }
-                cur_head = pre_kf_head;
             }
 
             for op in &rec.ops {
@@ -257,6 +267,7 @@ mod tests {
             h_spatial: 0,
             logical_lines: arch.logical.len() as u64,
             epoch: 0,
+            active_thalt: 0,
         };
         let tail = WireFrame::TimedFrame {
             kind: TimedFrameKind::LiveResync,

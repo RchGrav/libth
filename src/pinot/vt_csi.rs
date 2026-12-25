@@ -290,29 +290,7 @@ impl Perform for Performer<'_> {
                     0 => { self.erase_row_range(r, c, cols); for rr in (r + 1)..rows { self.erase_row_range(rr, 0, cols); } }
                     1 => { for rr in 0..r { self.erase_row_range(rr, 0, cols); } self.erase_row_range(r, 0, c.saturating_add(1)); }
                     2 => { for rr in 0..rows { self.erase_row_range(rr, 0, cols); } }
-                    3 => {
-                        // `ED 3` is a non-destructive walk: preserve `LOGICAL_ARENA`
-                        // and collect any repopulated lines during this frame to diff
-                        // against existing scrollback on close (`0 B` if unchanged or bare `clear`).
-                        self.vt.cleared_lines = None;
-                        if self.vt.active == 0 && !self.vt.pinned_bottom && !self.rec.logical.lines.is_empty() {
-                            self.vt.repaint.on_ed3(self.vt.band_rows);
-                            if self.vt.repaint.drawing() {
-                                self.vt.walk_lines = Some(Vec::new());
-                                self.vt.row_lines.fill(None);
-                                self.vt.tail_line_id = None;
-                                self.vt.tail_byte_col = 0;
-                                self.vt.tail_dirty_cr = false;
-                            }
-                        }
-                        let blank = self.vt.pen.blank();
-                        for rr in 0..rows {
-                            self.vt.active_screen_mut().fill_row_range(rr, 0, cols, blank);
-                            if self.vt.active == 0 {
-                                if let Some(w) = self.vt.primary.wraps.get_mut(usize::from(rr)) { *w = false; }
-                            }
-                        }
-                    }
+                    3 => self.on_ed3_clear(rows, cols),
                     _ => {}
                 }
             }
@@ -488,6 +466,6 @@ impl Performer<'_> {
 
 impl PinotVt {
     pub(super) fn is_pure_console(&self) -> bool {
-        self.active == 0 && self.band_rows.is_none()
+        self.active == 0 && self.band_rows.is_none() && self.walk_lines.is_none()
     }
 }

@@ -221,11 +221,13 @@ function thScrollBar(root) {
 }
 
 // The page defaults apply to files without per-frame metadata.
-function thTerminalModes(root, meta, originalAgent, originalMouse) {
+function thTerminalModes(root, meta, originalAgent, originalMouse, f) {
     const flags = meta && meta.length >= 6 && meta[0] === 0 && meta[1] === 66 &&
     meta[2] === 77 && meta[3] === 54 && meta[4] === 84 ? meta[5] : null;
     root.dataset.agentHarness = flags === null ? originalAgent : flags & 1 ? 'yes' : 'no';
-    root.dataset.mouseReporting = flags === null ? originalMouse : flags & 2 ? 'on' : 'off';
+    root.dataset.mouseReporting = flags === null
+        ? (f?.pinot ? (((f.mouseMode || 0) & 7) ? 'on' : 'off') : originalMouse)
+        : flags & 2 ? 'on' : 'off';
 }
 
 // The visible grid is the single source of coordinates for the viewer,

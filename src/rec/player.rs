@@ -76,7 +76,10 @@ run.remove();
 
 /// Emit the flat live terminal player bundle (available in both `PLAYER=1` and `PLAYER=0`).
 pub(crate) fn write_live_scripts(out: &mut dyn Write, include_crt_views: bool) -> Result<()> {
-    let mut frames = vec![asset!("reader"), asset!("filter"), asset!("live"), asset!("core")];
+    let mut frames = vec![asset!("reader"), asset!("filter"), asset!("live")];
+    #[cfg(feature = "player")]
+    frames.push(asset!("pointer"));
+    frames.push(asset!("core"));
     #[cfg(feature = "player")]
     if include_crt_views {
         frames.extend_from_slice(&[

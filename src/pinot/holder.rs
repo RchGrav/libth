@@ -117,6 +117,7 @@ impl<H: HolderHooks> HolderCore<H> {
             h_spatial: self.rec.spatial_curr.h_spatial,
             logical_lines: self.rec.logical.len() as u64,
             epoch: self.rec.glyphs.epoch,
+            active_thalt: self.rec.active_thalt,
         }
     }
 
@@ -234,7 +235,9 @@ impl<H: HolderHooks> HolderCore<H> {
             }
             WireFrame::CtrlSignal(sig) => out.signal = Some(sig),
             WireFrame::CtrlSeek(tick) => out.seek = Some(tick),
-            WireFrame::CtrlHistory { before_line, count } => out.history = Some((before_line, count)),
+            WireFrame::CtrlHistory { thalt_slot, before_line, count } => {
+                out.history = Some((thalt_slot, before_line, count))
+            }
             WireFrame::CtrlLive => {
                 *client_scroll_up = 0;
                 out.live = true;
@@ -248,6 +251,7 @@ impl<H: HolderHooks> HolderCore<H> {
             | WireFrame::History(_)
             | WireFrame::Event(_)
             | WireFrame::TimedFrame { .. }
+            | WireFrame::Sidecar { .. }
             | WireFrame::SpoolChunk { .. }
             | WireFrame::Frag { .. } => {}
         }
@@ -281,6 +285,7 @@ impl<H: HolderHooks> HolderCore<H> {
                 logical_line_head: logical_head,
                 logical_tail_bytes: tail_bytes,
                 undo_arena_offset: 0,
+                active_thalt: 0,
                 term_rows: spatial.term_rows,
                 term_cols: spatial.term_cols,
                 spatial_h: spatial.h_spatial,
@@ -389,14 +394,30 @@ impl<H: HolderHooks> HolderCore<H> {
         })
     }
 
-    /// Build a real `DN_HISTORY` slice from `LOGICAL_ARENA`.
-    pub fn history_frame(&self, before_line: u64, count: u16) -> WireFrame {
-        let skip = usize::from(self.rec.logical.inherited_rows).min(self.rec.logical.len());
-        let total = self.rec.logical.len();
+    /// Build a real `DN_HISTORY` slice for `thalt_slot`.
+    pub fn history_frame(&self, thalt_slot: u32, before_line: u64, count: u16) -> WireFrame {
+        let lines = if thalt_slot == self.rec.active_thalt {
+            self.rec.logical.lines.as_slice()
+        } else {
+            self.rec.thalt_slots.get(thalt_slot as usize).map_or(&[][..], Vec::as_slice)
+        };
+        let total = lines.len();
+        let skip = if thalt_slot == 0 {
+            usize::from(self.rec.logical.inherited_rows).min(total)
+        } else {
+            0
+        };
         let end = if before_line == 0 { total } else { (before_line as usize).min(total) };
         let start = end.saturating_sub(usize::from(count)).max(skip);
-        let slice = &self.rec.logical.lines[start..end];
-        WireFrame::History(encode_history_slice(start as u64, &self.rec.logical.osc8, slice))
+        WireFrame::History(encode_history_slice(thalt_slot, start as u64, &self.rec.logical.osc8, &lines[start..end]))
+    }
+
+    pub fn pre_switch_history_frame(&self, rec: &BeatRecord) -> Option<WireFrame> {
+        rec.ops.iter().any(|op| matches!(op, BeatOp::ThaltSwitch { .. })).then(|| {
+            let slot = self.rec.active_thalt;
+            let skip = if slot == 0 { usize::from(self.rec.logical.inherited_rows).min(self.rec.logical.len()) } else { 0 };
+            WireFrame::History(encode_history_slice(slot, skip as u64, &self.rec.logical.osc8, &self.rec.logical.lines[skip..]))
+        })
     }
 
     /// Compose current live screen for log export / diagnostics.
@@ -465,7 +486,7 @@ pub struct ClientOutcome {
     pub resize: Option<(u16, u16, u16, u16)>,
     pub signal: Option<u8>,
     pub seek: Option<u64>,
-    pub history: Option<(u64, u16)>,
+    pub history: Option<(u32, u64, u16)>,
     pub live: bool,
     pub export: Option<ExportFormat>,
     pub local_scroll: Option<usize>,

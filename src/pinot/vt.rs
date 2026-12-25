@@ -63,6 +63,7 @@ pub struct PinotVt {
     /// Active `ED 3` scrollback repaint walk (collects repopulated lines for
     /// non-destructive diff against `LOGICAL_ARENA` on frame close).
     pub(super) walk_lines: Option<Vec<LineRecord>>,
+    pub(super) ed3_accum: Option<super::vt_accum::PostEd3Accum>,
     pub clear_held: bool,
     pub clear_drawn: bool,
     pub(super) clear_beats_held: u8,
@@ -112,6 +113,7 @@ impl PinotVt {
             pending_address: false,
             cleared_lines: None,
             walk_lines: None,
+            ed3_accum: None,
             clear_held: false,
             clear_drawn: false,
             clear_beats_held: 0,
@@ -337,6 +339,7 @@ impl Performer<'_> {
     }
 
     pub(super) fn line_feed(&mut self, hard_nl: bool) {
+        if !self.vt.sync_held() { self.vt.flush_ed3_prelude(self.rec); }
         // An accepted console line ends the resize interval. A spinner byte
         // or a soft wrap before the application redraws does not.
         if hard_nl && matches!(self.vt.repaint, Repaint::Resized(_)) {

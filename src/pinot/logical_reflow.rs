@@ -10,11 +10,11 @@ use super::logical_reflow_cut::{
     invert_f2, invert_f3, invert_f5, CanonicalTailMeta, OP_CANONICAL_CUT,
     OP_CANONICAL_EXTEND, OP_INLINE_XOR,
 };
-use super::logical_reflow_cut_apply::CutCtx;
+use super::logical_reflow_cut_apply::{apply_f6, invert_f6, CutCtx, OP_TAIL_META};
 use super::logical::{LineRecord, StyleSpan};
 use super::{get_varint, put_varint};
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct StyleKey {
@@ -205,25 +205,6 @@ fn read_var_usize(src: &[u8], off: &mut usize) -> Result<usize> {
     usize::try_from(v).map_err(|_| Error::Corrupt)
 }
 
-fn parse_splice_half<'a>(
-    src: &'a [u8],
-    off: &mut usize,
-    has_spans: bool,
-) -> Result<(usize, &'a [u8], Vec<StyleSpan>, usize)> {
-    let raw_start = *off;
-    let blen = read_var_usize(src, off)?;
-    let bytes = src.get(*off..*off + blen).ok_or(Error::Corrupt)?;
-    *off += blen;
-    let spans = if has_spans {
-        let (sp, m) = LineRecord::decode_spans(src.get(*off..).ok_or(Error::Corrupt)?)?;
-        *off += m;
-        sp
-    } else {
-        Vec::new()
-    };
-    Ok((raw_start, bytes, spans, *off))
-}
-
 fn invert_stream(src: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(src.len());
     let mut off = 0usize;
@@ -264,19 +245,7 @@ fn invert_stream(src: &[u8]) -> Result<Vec<u8>> {
             OP_INLINE_XOR => invert_f2(src, &mut off, &mut out)?,
             OP_CANONICAL_CUT => invert_f3(src, &mut off, &mut out)?,
             OP_CANONICAL_EXTEND => invert_f5(src, &mut off, &mut out)?,
-            0xf0 => {
-                let hdr = *src.get(off).ok_or(Error::Corrupt)?;
-                if (hdr & !3) != 0 {
-                    return Err(Error::Corrupt);
-                }
-                off += 1;
-                let (o_s, _, _, o_e) = parse_splice_half(src, &mut off, (hdr & 1) != 0)?;
-                let (n_s, _, _, n_e) = parse_splice_half(src, &mut off, (hdr & 2) != 0)?;
-                out.push(0xf0);
-                out.push(((hdr & 1) << 1) | ((hdr & 2) >> 1));
-                out.extend_from_slice(&src[n_s..n_e]);
-                out.extend_from_slice(&src[o_s..o_e]);
-            }
+            OP_TAIL_META => invert_f6(src, &mut off, &mut out)?,
             0xff if off == src.len() => {
                 out.push(0xff);
                 return Ok(out);
@@ -350,15 +319,13 @@ impl LogicalReflowOp {
         for l in old { in_bounds.push((cur_s, cur_s + l.text.len())); cur_s += l.text.len() + 1; }
         let (mut in_li, mut out_li, mut out_line_start) = (0usize, 0usize, 0usize);
         let mut out_tails: HashMap<usize, CanonicalTailMeta> = HashMap::new();
+        let mut dropped_tails: HashSet<usize> = HashSet::new();
         let mut out_bytes = Vec::with_capacity(in_bytes.len());
         let mut out_spans = Vec::with_capacity(in_spans.len());
         let (mut in_pos, mut sp_cur, mut off) = (0usize, 0usize, 0usize);
         let src = &self.stream;
         let sync_in_li = |pos: usize, li: &mut usize| {
             while *li + 1 < in_bounds.len() && pos > in_bounds[*li].1 { *li += 1; }
-        };
-        let push_out = |dst: &mut Vec<u8>, bytes: &[u8], li: &mut usize, lstart: &mut usize| {
-            for &b in bytes { dst.push(b); if b == b'\n' { *li += 1; *lstart = dst.len(); } }
         };
         while off < src.len() {
             sync_in_li(in_pos, &mut in_li);
@@ -401,7 +368,10 @@ impl LogicalReflowOp {
                         else if idx + 1 == slice.len() || slice[idx + 1] == b'\n' {
                             sync_in_li(scan, &mut in_li);
                             if let Some(sl) = old.get(in_li).filter(|l| l.is_concealed()) {
-                                if scan + 1 >= in_bounds[in_li].1 && !out_tails.contains_key(&o_cur) {
+                                if scan + 1 >= in_bounds[in_li].1
+                                    && !out_tails.contains_key(&o_cur)
+                                    && !dropped_tails.contains(&o_cur)
+                                {
                                     out_tails.insert(o_cur, CanonicalTailMeta {
                                         cut_len: sl.cut_len, tail: sl.canonical_tail.clone(), spans: sl.canonical_tail_spans.clone(),
                                     });
@@ -471,18 +441,10 @@ impl LogicalReflowOp {
                     let mut ctx = CutCtx { src, off: &mut off, in_bytes: &in_bytes, in_pos: &mut in_pos,
                         out_bytes: &mut out_bytes, out_li: &mut out_li, out_line_start: &mut out_line_start,
                         out_tails: &mut out_tails, reverse };
-                    ctx.apply_f5(&mut |s, e, sp| push_flat_span(&mut out_spans, s, e, StyleKey::from_span(sp)))?;
+                    ctx.apply_f5(old.get(in_li).ok_or(Error::Corrupt)?, &mut |s, e, sp| push_flat_span(&mut out_spans, s, e, StyleKey::from_span(sp)))?;
                 }
-                0xf0 => {
-                    let hdr = *src.get(off).ok_or(Error::Corrupt)?; off += 1;
-                    let (_, o_b, o_sp, _) = parse_splice_half(src, &mut off, (hdr & 1) != 0)?;
-                    let (_, n_b, n_sp, _) = parse_splice_half(src, &mut off, (hdr & 2) != 0)?;
-                    let (want, put, put_sp) = if reverse { (n_b, o_b, o_sp) } else { (o_b, n_b, n_sp) };
-                    if in_bytes.get(in_pos..in_pos + want.len()) != Some(want) { return Err(Error::Corrupt); }
-                    in_pos += want.len();
-                    let out_start = out_bytes.len() as u32;
-                    push_out(&mut out_bytes, put, &mut out_li, &mut out_line_start);
-                    for sp in &put_sp { let s = out_start + sp.offset; push_flat_span(&mut out_spans, s, s + sp.byte_len, StyleKey::from_span(sp)); }
+                OP_TAIL_META => {
+                    apply_f6(src, &mut off, out_li, &mut out_tails, &mut dropped_tails, reverse)?;
                 }
                 0xff if off == src.len() => {
                     if in_pos != in_bytes.len() { return Err(Error::Corrupt); }

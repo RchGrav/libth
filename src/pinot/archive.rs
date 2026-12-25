@@ -12,11 +12,12 @@ use super::{
 };
 use crate::{Error, Result};
 
-/// PINOT002 header byte at offset 8. Version 6 finalizes the spec-pure
-/// inline-glyph (`0xF5`) two-buffer RLE cascade, 64 KiB 4-minute rotation
-/// floor, frame-ordinal `PNBM`, and reversible `ED 3` `LogicalReflow`;
-/// readers reject every other version.
-pub const ARCHIVE_VERSION: u8 = 6;
+/// PINOT002 header byte at offset 8. Version 7 adds orthogonal relative
+/// spatial moves (`Up`/`Down`/`Left`/`Right`), fixed round-robin style slots,
+/// exact palette color 255 (`TRUECOLOR_BASE = 257`), compact concealed-tail
+/// `LineRecord`s, `PNCH007` 1-hour Zstd sidecars, and `PNSTRM02` `active_thalt`
+/// synchronization; readers reject every other version.
+pub const ARCHIVE_VERSION: u8 = 7;
 
 /// One `PNIX` footer index entry mapping `block_index` to file offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2,6 +2,7 @@
 //! decoders for `Screen` grids and progressive sub-beat runs.
 
 use super::{
+    color::TRUECOLOR_BASE,
     get_varint,
     glyphs::{GlyphTable, GLYPH_FIRST_NON_ASCII, MAX_GRAPHEME_BYTES},
     layers::Screen,
@@ -118,10 +119,16 @@ pub(crate) fn count_inline_glyphs(mut src: &[u8]) -> usize {
                 src = &src[2..];
             }
             0xf2 => {
-                if src.len() < 4 {
+                let Some((&hdr, tail)) = src.split_first() else {
                     break;
+                };
+                src = tail;
+                if (hdr & 0x3f) == 63 {
+                    if src.len() < 2 {
+                        break;
+                    }
+                    src = &src[2..];
                 }
-                src = &src[4..];
             }
             0xf3 => {
                 let Some((&mask, tail)) = src.split_first() else {
@@ -154,14 +161,54 @@ pub(crate) fn count_inline_glyphs(mut src: &[u8]) -> usize {
 
 struct StyleReader {
     values: [Style; 16],
-    order: [u8; 16],
+    next: usize,
+}
+impl Default for StyleReader {
+    fn default() -> Self {
+        Self {
+            values: [[0; 5]; 16],
+            next: 1,
+        }
+    }
 }
 impl StyleReader {
-    fn select(&mut self, i: usize) -> usize {
-        let slot = self.order[i];
-        self.order.copy_within(..i, 1);
-        self.order[0] = slot;
-        slot as usize
+    #[inline]
+    fn push(&mut self, style: Style) {
+        self.values[self.next] = style;
+        self.next = (self.next + 1) & 15;
+    }
+}
+
+fn step_orthogonal(
+    at: usize,
+    cols: usize,
+    rows: usize,
+    allow_back: bool,
+    src: &mut &[u8],
+) -> Result<usize> {
+    let (&hdr, tail) = src.split_first().ok_or(Error::Corrupt)?;
+    *src = tail;
+    let dir = hdr >> 6;
+    let lo = hdr & 0x3f;
+    let mag = if lo < 63 {
+        usize::from(lo) + 1
+    } else {
+        let w = usize::from(word(src)?);
+        if w == 0 {
+            return Err(Error::Corrupt);
+        }
+        w
+    };
+    if cols == 0 {
+        return Err(Error::Corrupt);
+    }
+    let (r, c) = (at / cols, at % cols);
+    match dir {
+        0 if allow_back && mag <= r => Ok(at - mag * cols),
+        1 if r.checked_add(mag).is_some_and(|nr| nr < rows) => Ok(at + mag * cols),
+        2 if allow_back && mag <= c => Ok(at - mag),
+        3 if c.checked_add(mag).is_some_and(|nc| nc < cols) => Ok(at + mag),
+        _ => Err(Error::Corrupt),
     }
 }
 
@@ -174,10 +221,7 @@ fn apply<const FULL: bool>(
         return Ok(());
     }
     let size = grid.cells();
-    let mut p = StyleReader {
-        values: [[0; 5]; 16],
-        order: std::array::from_fn(|i| i as u8),
-    };
+    let mut p = StyleReader::default();
     let mut active = [0; 5];
     let mut at = 0usize;
     let mut glyph = 0u32;
@@ -210,8 +254,7 @@ fn apply<const FULL: bool>(
             }
             192..=223 => usize::from(b - 191),
             224..=239 => {
-                let slot = p.select(usize::from(b & 15));
-                active = p.values[slot];
+                active = p.values[usize::from(b & 15)];
                 0
             }
             0xf0 => {
@@ -223,16 +266,7 @@ fn apply<const FULL: bool>(
                 0
             }
             0xf2 => {
-                let y = word(&mut src)?;
-                let x = word(&mut src)?;
-                if x >= grid.cols || y >= grid.rows {
-                    return Err(Error::Corrupt);
-                }
-                let offset = grid.idx(y, x);
-                if FULL && offset < at {
-                    return Err(Error::Corrupt);
-                }
-                at = offset;
+                at = step_orthogonal(at, usize::from(grid.cols), usize::from(grid.rows), !FULL, &mut src)?;
                 0
             }
             0xf3 => {
@@ -242,8 +276,8 @@ fn apply<const FULL: bool>(
                 if mask == 0x63 {
                     let (&[a, b, c, d, e, f], tail) =
                         src.split_first_chunk::<6>().ok_or(Error::Corrupt)?;
-                    style[0] = 256 + u32::from_le_bytes([a, b, c, 0]);
-                    style[1] = 256 + u32::from_le_bytes([d, e, f, 0]);
+                    style[0] = TRUECOLOR_BASE + u32::from_le_bytes([a, b, c, 0]);
+                    style[1] = TRUECOLOR_BASE + u32::from_le_bytes([d, e, f, 0]);
                     src = tail;
                 } else {
                     for (i, v) in style.iter_mut().enumerate() {
@@ -253,15 +287,14 @@ fn apply<const FULL: bool>(
                             }
                             let (&[r, g, b], tail) =
                                 src.split_first_chunk::<3>().ok_or(Error::Corrupt)?;
-                            *v = 256 + u32::from_le_bytes([r, g, b, 0]);
+                            *v = TRUECOLOR_BASE + u32::from_le_bytes([r, g, b, 0]);
                             src = tail;
                         } else if mask & (1 << i) != 0 {
                             *v = number(&mut src)?;
                         }
                     }
                 }
-                let slot = p.select(15);
-                p.values[slot] = style;
+                p.push(style);
                 active = style;
                 0
             }
@@ -313,10 +346,7 @@ pub(crate) fn decode_xor_cells(
         return Ok(Vec::new());
     }
     let size = usize::from(cols) * usize::from(rows);
-    let mut p = StyleReader {
-        values: [[0; 5]; 16],
-        order: std::array::from_fn(|i| i as u8),
-    };
+    let mut p = StyleReader::default();
     let mut active = [0; 5];
     let mut at = 0usize;
     let mut glyph = 0u32;
@@ -334,8 +364,7 @@ pub(crate) fn decode_xor_cells(
             }
             192..=223 => usize::from(b - 191),
             224..=239 => {
-                let slot = p.select(usize::from(b & 15));
-                active = p.values[slot];
+                active = p.values[usize::from(b & 15)];
                 0
             }
             0xf0 => {
@@ -347,12 +376,7 @@ pub(crate) fn decode_xor_cells(
                 0
             }
             0xf2 => {
-                let y = word(&mut src)?;
-                let x = word(&mut src)?;
-                if x >= cols || y >= rows {
-                    return Err(Error::Corrupt);
-                }
-                at = usize::from(y) * usize::from(cols) + usize::from(x);
+                at = step_orthogonal(at, usize::from(cols), usize::from(rows), true, &mut src)?;
                 0
             }
             0xf3 => {
@@ -366,14 +390,13 @@ pub(crate) fn decode_xor_cells(
                         }
                         let (&[r, g, b], tail) =
                             src.split_first_chunk::<3>().ok_or(Error::Corrupt)?;
-                        *v = 256 + u32::from_le_bytes([r, g, b, 0]);
+                        *v = TRUECOLOR_BASE + u32::from_le_bytes([r, g, b, 0]);
                         src = tail;
                     } else if mask & (1 << i) != 0 {
                         *v = number(&mut src)?;
                     }
                 }
-                let slot = p.select(15);
-                p.values[slot] = style;
+                p.push(style);
                 active = style;
                 0
             }

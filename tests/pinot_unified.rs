@@ -40,7 +40,8 @@ fn one_frame_per_change_with_direct_recovery_across_four_minute_boundaries() {
     let mut p = PinotPlayer::from_archive(a);
     for i in (0..=52u64).rev() {
         p.seek_beat(i * 960 + 12).unwrap();
-        assert!(p.last_seek_ops <= 11, "seek {i} used {} ops", p.last_seek_ops);
+        // Orthogonal 0xF2 Down(49) trims 1 B from direct diff on row 49, shifting the last anchor from beat 43 to 51.
+        assert!(p.last_seek_ops <= 12, "seek {i} used {} ops", p.last_seek_ops);
         assert!(
             matches!(p.spatial.cursor, CursorState::Spatial{row:49,col,..} if u64::from(col)==i)
         );

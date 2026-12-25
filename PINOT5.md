@@ -2,8 +2,8 @@
 
 The file names, flag values and offsets below document the working encoder.
 The recording format differs from earlier PINOT002 archives. The archive
-version field is 6. Readers reject other PINOT002 versions. Preserve the
-original files when testing this branch.
+version field is 7 (`PINOT002` v7, `PNCH007`, `PNSTRM02`). Readers reject
+other PINOT002 versions. Preserve the original files when testing this branch.
 
 ## Storage
 
@@ -22,12 +22,12 @@ The header uses little-endian integers.
 
 | Byte offset | Bytes | Field |
 |---|---:|---|
-| 0 | 7 | PNCH006 |
+| 0 | 7 | PNCH007 |
 | 7 | 1 | Flags (`0x01 = FLAG_KF_NEWCOMERS` length-prefixed newcomer list follows header) |
 | 8 | 2 | Initial rows |
 | 10 | 2 | Initial columns |
 | 12 | 2 | Inherited rows |
-| 14 | 2 | Reserved |
+| 14 | 2 | Active `thalt` slot (`u16 LE`) |
 | 16 | 8 | Session start in ns |
 | 24 | 8 | First change in ns relative to session start |
 | 32 | 8 | Window number |
@@ -43,6 +43,12 @@ bits across multi-hour silent gaps). An interrupted tail exposes the last
 complete record. Use `pinotcord repair DIR` on a stopped recording.
 The exclusive directory lock prevents repair while a writer is active.
 
+When a 4-minute chunk (`index > 0`) opens on a differential (`< 50%`, no full
+keyframe), the writer emits a non-resetting recovery snapshot into a 1-hour
+concatenated Zstd sidecar (`sidecar_<hour>.zst`, `SIDECAR_HOUR_BEATS = 57_600`)
+without resetting the running glyph array, rotating to the next sidecar file
+every hour of monotonic time.
+
 Gap repair writes a `.ekey` next to the preceding file and a `.skey` next
 to the following file when those pictures can be reconstructed, padding any
 missing `PNLG` lines with truncated stubs and `PNUN` byte offsets with valid
@@ -52,13 +58,17 @@ preserves both neighboring files. A restored chunk takes precedence.
 ## Terminal transport
 
 For remote terminal recordings the shim sends a session origin (u64 LE)
-and a Pinot wire packet in a SHIM_REC_PINOT record. The holder publishes
-a welcome on a mode change, link definitions when needed and a timed
-transition on a change. The source writes its own recording and the
-receiving relay constructs its own index, full frames, differentials and
-inverse data from the received transitions. SSH byte streams and login
-sessions still pass bytes directly. Linked recording range reads use kind
-4 with a u64 length per chunk. The shim and relay need matching builds.
+and a Pinot wire packet (`PNSTRM02`) in a SHIM_REC_PINOT record. `DN_WELCOME`
+is 24 bytes carrying `active_thalt: u32 LE`; `KeyframeHeader` encodes
+`active_thalt: varint`; `CTRL_HISTORY` is 14 bytes carrying `thalt_slot: u32 LE`;
+`DN_HISTORY` prefixes `thalt_slot: u32 LE`; `DN_SIDECAR = 0x09` delivers the
+active `sidecar_<hour>.zst` (`SpoolKind::SidecarZst = 4`) on remote connect;
+and the holder pushes pre-switch `DN_HISTORY` slices before switching active
+tracks. The source writes its own recording and the receiving relay constructs
+its own index, full frames, differentials and inverse data from the received
+transitions. SSH byte streams and login sessions still pass bytes directly.
+Linked recording range reads use kind 4 with a u64 length per chunk. The shim
+and relay need matching builds.
 
 The writer uses ordinary file writes through the OS page cache. The
 receiving shim relay checks durability at its batched acknowledgment
@@ -76,14 +86,18 @@ the holder. The browser currently retains this history in memory.
 The private damage offset moves across cells. Literal XOR uses ASCII codes
 for printable characters. High bits select skip, repeat, style or extended
 instructions. F0 carries a varint equal to the glyph XOR minus 128. The first 128
-custom glyphs on a blank cell cost one index byte after F0. F1 skips a u16 distance.
-F2 addresses a row and column with two u16 values. F3 uses five low mask
-bits for foreground, background, attributes, underline color and link.
-Three high bits select packed RGB for foreground, background and underline.
-The remaining present fields are varints. F4 rotates a scroll band and
-applies a residual. Reverse applies the residual then the inverse rotation.
-FF ends a nonempty cell stream. See `src/pinot/rle.rs` and
-`web/pinot_cells.js` for the matching decoders.
+custom glyphs on a blank cell cost one index byte after F0. F1 skips a u16
+distance (chained when exceeding 65,535). F2 emits orthogonal relative moves
+(`Up`/`Down`/`Left`/`Right` only; `dir = hdr >> 6`, `lo = hdr & 0x3F`, optional
+`u16 LE` when `lo == 63`) — there are no row-start or absolute `(row, col)`
+jumps in the spatial plane, and `\r\n` is reserved strictly for logical
+scrollback. F3 uses five low mask bits for foreground, background, attributes,
+underline color and link. Three high bits select packed RGB for foreground,
+background and underline. The style table (`0xE0..=0xEF`) uses 16 fixed slots
+with round-robin overwrite (`slot 0 = default`, `next = 1`, no move-to-front
+rotation on reuse). F4 rotates a scroll band and applies a residual. Reverse
+applies the residual then the inverse rotation. FF ends a nonempty cell stream.
+See `src/pinot/rle.rs` and `web/pinot_cells.js` for the matching decoders.
 
 A separate cursor descriptor selects logical byte offset or spatial
 coordinates. Spatial coordinates pack row above column in 7+9, 11+13 or
@@ -102,8 +116,8 @@ resize, or alternate-screen barriers, or strictly when `2 * direct_rle > kf_rle`
 `diff_from_kf` populated, `SpatialXor`/`SpatialRotate` stripped) when
 `direct_rle < stream_since_last_diff` (or on frame 0 of a newly rotated chunk
 file `index > 0` so every file depends only on `header.base`), resetting
-`stream_since_last_diff` to zero. Literal 24-bit TrueColor (`>= 256`) is
-preserved distinct from mutable palette indices `1..=255`.
+`stream_since_last_diff` to zero. Palette color `255` is stored distinctly
+(`1..=256`); literal 24-bit TrueColor starts at `TRUECOLOR_BASE = 257`.
 
 Bit 7 (`SUBBEAT_RUN_FLAG = 0x80`) of `SubBeatEntry.subtick` marks a single
 contiguous progressive cell run so initial intra-beat overstrikes (`a -> ab ->
@@ -143,13 +157,19 @@ The ordinal resolves writes at a common tick. Input with no separate
 timestamps can only provide order and interpolated timing.
 
 A display clear (`ED 2`) holds existing spatial cells and diffs only changed
-cells (keeping earlier scrollback). A history clear (`ED 3`) is non-destructive
-and uses two-stage staging: incoming scrollback is buffered while active
-history stays intact, bare `clear` is a 0 B no-op preserving `LOGICAL_ARENA`,
-and complete dumps route across resident `thalt` buffers (`thalt1`, `thalt2`,
-...) via `FNV-1a 32-bit` line-prefix alignment (one match reconciles, multiple
-matches pick the lowest sequential differential cost, no match allocates the next
-`thalt` buffer). Switching emits self-inverse `BeatOp::ThaltSwitch` (`[0x09][varint(prev ^ next)]`,
+cells (keeping earlier scrollback). Every history clear (`CSI 3 J` / `ED 3`) is
+a uniform reversible history-track boundary (no scroll floor), preserving
+display cells while supporting primary-buffer `DECSTBM` partial-region pushes
+above a reserved lower spatial area. Unbraced `CSI 3 J` reads (without
+`?2026h..l`) accumulate provisionally as a 1D normalized fingerprint (controls
+and whitespace collapsed to single spaces, up to half the primary buffer cell
+capacity) across reads/beats before deciding whether to reuse a cached track
+or branch. Live RAM retains up to 16 cached histories (`MAX_CACHED_HISTORIES = 16`)
+with LRU eviction of 1D fingerprints while the recording preserves full
+histories for lossless rewind. In-place primary-buffer rewrites without
+`CSI 3 J` stay on the active scrollback track, drop stale concealed endings
+going forward, and retain prior text + hidden endings in `PNUN` for exact
+rewind. Switching emits self-inverse `BeatOp::ThaltSwitch` (`[0x09][varint(prev ^ next)]`,
 2 B for indices `< 128`) and local `UndoEntry::ThaltSwitch` (`0x06`), with
 optional `"PNTH"` persistence between `PNGL` and `PNIX` when alternate buffers
 or concealed canonical tails exist.
@@ -159,12 +179,16 @@ unchanged lines and `StyleSpan`s skip via `0x80..=0xBF` / `0xF1` (`0 B` span
 overhead), soft-wrap toggles use 1-byte `0x00..=0x7F`, repeated borders use
 `0xC0..=0xDF` / `0xF4`, non-truncation middle edits use self-inverse `0xF2`
 (`old_padded ^ new_padded`), known-tail narrow/wide truncations use `0xF3`
-(`CONCEAL` / `REVEAL`, `0` text bytes sent), and first-ever tail widenings use
-`0xF5` (`CANONICAL_EXTEND`, inverting to `0xF3` in `PNUN` with `0` duplicated
-text bytes). Legacy `0xF0` splice decoding remains supported for existing
-recordings. Multi-`thalt` Search indexes canonical longest text across all
-resident `thalt` buffers. Raw-PTY (`ONLCR = 0`) bare `\n` followed by `CUB`
-(`ESC[nD`) preserves column indentation.
+(`CONCEAL` / `REVEAL`, `0` text bytes sent), first-ever tail widenings use
+`0xF5` (`CANONICAL_EXTEND`, concealing back to the longest learned suffix on
+rewind with `0` duplicated text bytes), and `0xF6` (`OP_TAIL_META`, `hdr = 0`
+drop / `hdr = 1` restore) records reversible tail-metadata drops on in-place
+rewrites. The redundant double-stored `0xF0` reflow splice opcode is deleted
+and rejected as corrupt. Compact `LineRecord` headers reserve bit `2` for
+`LINE_HEAD_HAS_TAIL` (`LINE_HEAD_LEN_ESC = 31`, length shifted `<< 3`).
+Multi-`thalt` Search indexes canonical longest text across all resident
+`thalt` buffers. Raw-PTY (`ONLCR = 0`) bare `\n` followed by `CUB` (`ESC[nD`)
+preserves column indentation.
 
 ### Measured 5-trace `pinot_cost` results (release, before compression)
 

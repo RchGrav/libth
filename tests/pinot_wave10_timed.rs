@@ -229,10 +229,12 @@ fn web_server_ws_bootstraps_timed_resync_ignores_spool_and_streams_while_detache
         }
     }
     assert!(matches!(initial[0], WireFrame::Welcome(_)));
-    assert!(matches!(
-        initial[1],
-        WireFrame::TimedFrame { kind: TimedFrameKind::LiveResync, .. }
-    ));
+    let resync_idx = initial
+        .iter()
+        .position(|f| matches!(f, WireFrame::TimedFrame { kind: TimedFrameKind::LiveResync, .. }))
+        .expect("WS bootstrap must include LiveResync");
+    assert!(resync_idx >= 1);
+    assert!(initial[1..resync_idx].iter().all(|f| matches!(f, WireFrame::History(_))));
     assert!(initial.iter().all(|f| !matches!(f, WireFrame::SpoolChunk { .. })));
 
     // Browser-sent spool tags (0x06, 0x47, 0x48) must be ignored (no tombstone reap!).

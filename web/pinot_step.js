@@ -138,7 +138,7 @@
             if (o.op===16) replace=true;
         }
         const entry={r,at,lines,replace:replace?cloneGrid(p.grid):null,oldBase:r.kf?(p.baseGrid?cloneGrid(p.baseGrid):null):undefined,oldH:p.spH,oldW:p.grid.cols,
-            oldFl:p.spFl,cursor:p.cursor,mouse:p.mouseMode,head:p.logicalHead,tail:p.tailBytes,
+            oldFl:p.spFl,oldTermRows:p.termRows||p.arch.rows,cursor:p.cursor,mouse:p.mouseMode,head:p.logicalHead,tail:p.tailBytes,
             dict:r.glyphs || r.kf || ((r.flags & 0xc0) === 0xc0) || kind===2 ? wg.slice() : null,
             adds:r.glyphAdds.map(([id])=>[id,wg[id]]),len:wg.length};
         if (kind===2 && last && at===last.at) {
@@ -148,12 +148,13 @@
                 for (let i=last.r.ops.length-1;i>=0;i--) { const o=last.r.ops[i]; if (o.op===17||o.op===244) applySpatialXor(prev,o.payload); if (o.op===244) rotateRows(prev,o.top,o.bot,-o.k); }
                 entry.replace=prev;
             }
-            Object.assign(entry,{oldH:last.oldH,oldW:last.oldW,oldFl:last.oldFl,cursor:last.cursor,mouse:last.mouse,head:last.head,tail:last.tail});
+            Object.assign(entry,{oldH:last.oldH,oldW:last.oldW,oldFl:last.oldFl,oldTermRows:last.oldTermRows,cursor:last.cursor,mouse:last.mouse,head:last.head,tail:last.tail});
             if (last.oldBase!==undefined) entry.oldBase=last.oldBase;
             if (last.lines.size) entry.lines=last.lines;
             if (last.dict) entry.dict=last.dict;
             log[log.length-1]=entry;
         } else log.push(entry);
+        p._livePtr?.pushBeat(at,r);
     }
     function cloneGrid(g) { return {rows:g.rows,cols:g.cols,data:g.data.slice()}; }
     function reverseLive(v,e) {
@@ -161,6 +162,11 @@
         if (e.oldBase!==undefined) v.baseGrid=e.oldBase?cloneGrid(e.oldBase):null;
         for (let i=e.r.ops.length-1;i>=0;i--) {
             const o=e.r.ops[i];
+            if (o.op===1) {
+                for (let k=0;k<o.lines.length;k++) {
+                    if (v.logicalHead>0) { v.logicalHead--; v.lineOv.delete(v.logicalHead); }
+                }
+            }
             if (o.op===8) applyReflow(v,o.reflow,true);
             if (o.op===9) switchThalt(v,o.delta);
             if (!e.replace && (o.op===17 || o.op===244)) applySpatialXor(v.grid,o.payload);
@@ -174,7 +180,7 @@
             syncGlyphs(v);
         }
         for (const [id,line] of e.lines) if (line) v.lineOv.set(id,line);
-        v.spH=e.oldH; v.spFl=e.oldFl; v.cursor=e.cursor; v.mouseMode=e.mouse;
+        v.spH=e.oldH; v.spFl=e.oldFl; v.termRows=e.oldTermRows||v.arch.rows; v.cursor=e.cursor; v.mouseMode=e.mouse;
         v.logicalHead=e.head; v.tailBytes=e.tail;
     }
     function rewind(p,tick) {
@@ -195,12 +201,15 @@
             v.altOverlays=new Map();
             for (const [k,m] of (p.altOverlays||[])) v.altOverlays.set(k,new Map(m));
             v.thaltHeads=new Map(p.thaltHeads||[]);
+            v.thaltMinLoaded=new Map(p.thaltMinLoaded||[]);
+            v.minLoadedLine=p.minLoadedLine||0;
             v.receivedLog=log; v.index=log.length-1;
             v.grid=cloneGrid(p.grid);
             v.baseGrid=p.baseGrid?cloneGrid(p.baseGrid):null;
             v.lineOv=new Map(p.lineOv);
             syncGlyphs(v,(p.wireGlyphs || p.glyphs).slice());
-            for(const k of ['spH','spFl','cursor','mouseMode','tailBytes','logicalHead']) v[k]=p[k]; v.scrollUp=prevScroll;
+            v.pointerAt=p.pointerAt;
+            for(const k of ['spH','spFl','termRows','cursor','mouseMode','tailBytes','logicalHead']) v[k]=p[k]; v.scrollUp=prevScroll;
         }
         const back=v.index>target;
         while (v.index>target) reverseLive(v,log[v.index--]);
@@ -215,37 +224,9 @@
         p.detached=true; p.preview=v;
         return true;
     }
-    // Assign untimed reports their ordinal midpoints within the recorded beat.
-    // Resolve a scrub by time so a backward seek also restores held buttons.
+    const ptrMod = root.thPinotPointer || (typeof require !== 'undefined' ? require('./pinot_pointer.js') : null);
     function pointerTimeline(blocks) {
-        const points=[];
-        let held=0, click=-Infinity;
-        for (const block of blocks) for (const [bit,rec] of block.map) {
-            const beat=block.index*BLOCK_BEATS+bit;
-            for (const {reports:b} of rec.ops) {
-                if (!b?.length) continue;
-                for (let i=0;i<b.length;i+=8) {
-                    const kind=b[i], button=b[i+1], q=b[i+3];
-                    if (kind>6 || button>3) throw new Error('invalid pointer event');
-                    if (kind===1) held|=1<<button;
-                    if (kind===2) held=button===3?0:held&~(1<<button);
-                    const time=(beat+(i+4)/b.length)/16;
-                    if (kind) click=time;
-                    const x=(b[i+4]|b[i+5]<<8)+(q?((q>>4)+.5)/16:.5);
-                    const y=(b[i+6]|b[i+7]<<8)+(q?((q&15)+.5)/16:.5);
-                    points.push({time,valid:true,x,y,held,mods:b[i+2],click});
-                }
-            }
-        }
-        return t=>{
-            let lo=0,hi=points.length;
-            while (lo<hi) {
-                const mid=(lo+hi)>>>1;
-                if (points[mid].time<=t) lo=mid+1; else hi=mid;
-            }
-            const p=points[lo-1];
-            return p?{...p,sinceDiscreteSec:t-p.click}:null;
-        };
+        return ptrMod.pointerTimeline(blocks);
     }
     function decodeReflow(b, off) {
         const [startLine, n1] = readVar(b, off);
@@ -295,9 +276,11 @@
         const prev = p.activeThalt || 0, next = prev ^ delta;
         (p.altOverlays ??= new Map()).set(prev, p.lineOv);
         (p.thaltHeads ??= new Map()).set(prev, [p.logicalHead, p.tailBytes]);
+        (p.thaltMinLoaded ??= new Map()).set(prev, p.minLoadedLine || 0);
         p.activeThalt = next;
         p.lineOv = p.altOverlays.get(next) || new Map();
         p.altOverlays.delete(next);
+        p.minLoadedLine = p.thaltMinLoaded.get(next) || 0;
         const saved = p.thaltHeads.get(next);
         if (saved) { [p.logicalHead, p.tailBytes] = saved; }
         else {
@@ -331,7 +314,7 @@
                 }
             }
         }
-        const inBytes = Uint8Array.from(flatParts), outBytes = [], outSpans = [], outTails = new Map(), s = rop.stream;
+        const inBytes = Uint8Array.from(flatParts), outBytes = [], outSpans = [], outTails = new Map(), droppedTails = new Set(), s = rop.stream;
         let inPos = 0, spCur = 0, off = 0, inLi = 0, outLi = 0, outLineStart = 0;
         const syncIn = () => { while (inLi + 1 < inBounds.length && inPos > inBounds[inLi][1]) inLi++; };
         const pushOut = b => { for (let k = 0; k < b.length; k++) { outBytes.push(b[k]); if (b[k] === 10) { outLi++; outLineStart = outBytes.length; } } };
@@ -363,7 +346,7 @@
                     else if (k + 1 === inEnd || inBytes[k + 1] === 10) {
                         while (inLi + 1 < inBounds.length && k > inBounds[inLi][1]) inLi++;
                         const sl = oldLines[inLi];
-                        if (sl?.canonicalTail && k + 1 >= inBounds[inLi][1] && !outTails.has(outLi)) {
+                        if (sl?.canonicalTail && k + 1 >= inBounds[inLi][1] && !outTails.has(outLi) && !droppedTails.has(outLi)) {
                             outTails.set(outLi, { cutLen: sl.cutLen || 0, tail: sl.canonicalTail, spans: sl.canonicalTailSpans || [] });
                         }
                     }
@@ -404,6 +387,7 @@
                 const [newM, o2] = readEllipsis(s, o1, (hdr >> 4) & 7);
                 const [dLenB, o3] = readVar(s, o2); off = o3;
                 const dLen = Number(dLenB), doReveal = Boolean(hdr & 1) !== Boolean(rev), cutPos = outBytes.length - outLineStart;
+                const [inM, outM] = rev ? [newM, oldM] : [oldM, newM];
                 const curTail = outTails.get(outLi) || { cutLen: cutPos, tail: oldLines[inLi]?.canonicalTail || '', spans: oldLines[inLi]?.canonicalTailSpans || [] };
                 outTails.delete(outLi);
                 if (!doReveal) {
@@ -417,14 +401,14 @@
                     }
                     const mergedSp = hSp.concat((curTail.spans || []).map(sp => ({ ...sp, offset: sp.offset + dLen })));
                     outTails.set(outLi, { cutLen: cutPos, tail: hidden + curTail.tail, spans: mergedSp });
-                    inPos += dLen + oldM.length; pushOut(newM);
+                    inPos += dLen + inM.length; pushOut(outM);
                 } else {
                     const tailBytes = enc.encode(curTail.tail), outStart = outBytes.length;
                     for (let k = 0; k < dLen; k++) outBytes.push(tailBytes[k]);
                     const [revSp, remSp] = splitTailSpans(curTail.spans, dLen);
                     for (const sp of revSp) pushFlatSpan(outSpans, outStart + sp.offset, outStart + sp.offset + sp.byteLen, sp);
                     if (dLen < tailBytes.length) outTails.set(outLi, { cutLen: cutPos + dLen, tail: dec.decode(tailBytes.subarray(dLen)), spans: remSp });
-                    inPos += oldM.length; pushOut(newM);
+                    inPos += inM.length; pushOut(outM);
                 }
             } else if (op === 0xf5) {
                 const hdr = s[off++];
@@ -441,18 +425,39 @@
                     for (const sp of extSp) pushFlatSpan(outSpans, outStart + sp.offset, outStart + sp.offset + sp.byteLen, sp);
                     inPos += oldM.length; pushOut(newM);
                 } else {
-                    outTails.set(outLi, { cutLen: cutPos, tail: dec.decode(extB), spans: extSp });
+                    const inTail = oldLines[inLi]?.canonicalTail || '', inTailSp = oldLines[inLi]?.canonicalTailSpans || [];
+                    const extText = dec.decode(extB);
+                    const extPlusInTail = extText + inTail;
+                    const extPlusInSp = extSp.concat(inTailSp.map(sp => ({ ...sp, offset: sp.offset + eLen })));
+                    const prev = outTails.get(outLi);
+                    if (prev) {
+                        const revBytes = enc.encode(prev.tail), inTailBytes = enc.encode(inTail);
+                        const revLen = Math.max(0, revBytes.length - inTailBytes.length);
+                        const revPrefix = dec.decode(revBytes.subarray(0, revLen));
+                        const [headSp] = splitTailSpans(prev.spans, revLen);
+                        const fullSp = headSp.concat(extPlusInSp.map(sp => ({ ...sp, offset: sp.offset + revLen })));
+                        outTails.set(outLi, { cutLen: prev.cutLen, tail: revPrefix + extPlusInTail, spans: fullSp });
+                    } else {
+                        outTails.set(outLi, { cutLen: cutPos, tail: extPlusInTail, spans: extPlusInSp });
+                    }
                     inPos += eLen + newM.length; pushOut(oldM);
                 }
-            } else if (op === 0xf0) {
+            } else if (op === 0xf6) {
                 const hdr = s[off++];
-                const [oB, oSp, n1] = readSpliceHalf(s, off, (hdr & 1) !== 0, decodeSpan);
-                const [nB, nSp, n2] = readSpliceHalf(s, n1, (hdr & 2) !== 0, decodeSpan);
-                off = n2;
-                const want = rev ? nB : oB, put = rev ? oB : nB, putSp = rev ? oSp : nSp, outStart = outBytes.length;
-                inPos += want.length;
-                pushOut(put);
-                for (const sp of putSp) pushFlatSpan(outSpans, outStart + sp.offset, outStart + sp.offset + sp.byteLen, sp);
+                const [clB, o1] = readVar(s, off);
+                const [tlB, o2] = readVar(s, o1);
+                const tlen = Number(tlB);
+                const tail = dec.decode(s.subarray(o2, o2 + tlen)); off = o2 + tlen;
+                const hasSp = s[off++];
+                const spans = [];
+                if (hasSp) { const [sc, a1] = readVar(s, off); off = a1; let pe = 0; for (let k = 0; k < Number(sc); k++) { const [sp, a2] = decodeSpan(pe, s, off); off = a2; pe = sp.offset + sp.byteLen; spans.push(sp); } }
+                if ((hdr !== 0) !== Boolean(rev)) {
+                    droppedTails.delete(outLi);
+                    outTails.set(outLi, { cutLen: Number(clB), tail, spans });
+                } else {
+                    outTails.delete(outLi);
+                    droppedTails.add(outLi);
+                }
             } else if (op === 0xff) break;
             else throw new Error('invalid reflow stream op ' + op);
         }
@@ -527,7 +532,7 @@
                 for (const o of rr.ops) {
                     if (o.op === 0x11) applySpatialXor(p.grid, o.payload);
                     else if (o.op === 0xf4) { rotateRows(p.grid, o.top, o.bot, o.k); applySpatialXor(p.grid, o.payload); }
-                    else if (o.op === 0x10) { p.spH = o.newH; p.spFl = o.flags; p.grid = { rows: o.newH, cols: o.newW, data: new Uint32Array(o.newH * o.newW * 6) }; applySpatialXor(p.grid, o.kf); }
+                    else if (o.op === 0x10) { p.spH = o.newH; p.spFl = o.flags; p.termRows = o.newRows || p.termRows; p.grid = { rows: o.newH, cols: o.newW, data: new Uint32Array(o.newH * o.newW * 6) }; applySpatialXor(p.grid, o.kf); }
                 }
                 if ((rr.flags & 0xc0) === 0xc0) repackFromGrid(p);
             }
@@ -546,7 +551,7 @@
             if (!p.grid.flat) { p.blitSpatial(scr, 0, 0, h, w); p.grid.flat = scr; }
             const cr = Math.min(Math.max(0, h - 1), p.cursor.row || 0);
             const cc = Math.min(Math.max(0, w - 1), p.cursor.col || 0);
-            p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, p.spH), mouseMode: p.mouseMode};
+            p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags: cFlags, cursor: [cr, cc, cFlags], s: [scr, scr], ySpatial: 0, visibleSpatial: Math.min(h, p.spH), mouseMode: p.mouseMode, termRows: p.termRows || p.arch.rows, spH: p.spH, spFl: p.spFl, spSrcTop: 0, topRow: 0, scrollUp: p.scrollUp};
             return p.f;
         }
         const {allWrapped, tailLine, tailWrapCount} = wrapped(p, w);
@@ -609,7 +614,7 @@
             cr = Math.min(Math.max(0, h - 1), Math.max(0, (rWrapped - tailWrapCount) + lr - startIdx));
             cc = Math.min(Math.max(0, w - 1), lc);
         }
-        p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: p.mouseMode};
+        p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: p.mouseMode, termRows: p.termRows || p.arch.rows, spH: p.spH, spFl: p.spFl, spSrcTop: spSrcTop, topRow: startIdx, scrollUp: p.scrollUp};
         return p.f;
     }
     root.thPinotStep = {step, direct, wrapped, syncGlyphs, repackFromGrid, pointerTimeline, remember, rewind, decodeReflow, applyReflow, switchThalt, canonicalText, replaySeek, composeViewport};

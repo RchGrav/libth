@@ -1,11 +1,84 @@
-//! Application helpers (`0xF2`, `0xF3`, `0xF5`) for `LogicalReflowOp::apply`.
+//! Application helpers (`0xF2`, `0xF3`, `0xF5`, `0xF6`) and `0xF6` reversible
+//! concealed-tail drop/restore codec for `LogicalReflowOp`.
 
 use super::logical::{LineRecord, StyleSpan};
 use super::logical_reflow_cut::{
     parse_f2, parse_f3, parse_f5, prepend_tail_spans, split_tail_spans, CanonicalTailMeta,
 };
+use super::{get_varint, put_varint};
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub(super) const OP_TAIL_META: u8 = 0xf6;
+
+pub(super) fn encode_f6_tail(out: &mut Vec<u8>, restore: bool, line: &LineRecord) {
+    out.push(OP_TAIL_META);
+    out.push(u8::from(restore));
+    put_varint(out, u64::from(line.cut_len));
+    put_varint(out, line.canonical_tail.len() as u64);
+    out.extend_from_slice(line.canonical_tail.as_bytes());
+    if line.canonical_tail_spans.is_empty() {
+        out.push(0);
+    } else {
+        out.push(1);
+        LineRecord::encode_spans(&line.canonical_tail_spans, out);
+    }
+}
+
+pub(super) fn parse_f6(src: &[u8], off: &mut usize) -> Result<(bool, CanonicalTailMeta)> {
+    let hdr = *src.get(*off).ok_or(Error::Corrupt)?;
+    if hdr > 1 {
+        return Err(Error::Corrupt);
+    }
+    *off += 1;
+    let (cl, n) = get_varint(src.get(*off..).ok_or(Error::Corrupt)?).ok_or(Error::Corrupt)?;
+    *off += n;
+    let cut_len = u32::try_from(cl).map_err(|_| Error::Corrupt)?;
+    let (tlen, n) = get_varint(src.get(*off..).ok_or(Error::Corrupt)?).ok_or(Error::Corrupt)?;
+    *off += n;
+    let tlen = usize::try_from(tlen).map_err(|_| Error::Corrupt)?;
+    let tail_bytes = src.get(*off..*off + tlen).ok_or(Error::Corrupt)?;
+    *off += tlen;
+    let tail = std::str::from_utf8(tail_bytes).map_err(|_| Error::Corrupt)?.to_owned();
+    let has_sp = *src.get(*off).ok_or(Error::Corrupt)?;
+    *off += 1;
+    let spans = if has_sp != 0 {
+        let (sp, m) = LineRecord::decode_spans(src.get(*off..).ok_or(Error::Corrupt)?)?;
+        *off += m;
+        sp
+    } else {
+        Vec::new()
+    };
+    Ok((hdr != 0, CanonicalTailMeta { cut_len, tail, spans }))
+}
+
+pub(super) fn invert_f6(src: &[u8], off: &mut usize, out: &mut Vec<u8>) -> Result<()> {
+    let start = *off;
+    let (restore, _) = parse_f6(src, off)?;
+    out.push(OP_TAIL_META);
+    out.push(u8::from(!restore));
+    out.extend_from_slice(&src[start + 1..*off]);
+    Ok(())
+}
+
+pub(super) fn apply_f6(
+    src: &[u8],
+    off: &mut usize,
+    out_li: usize,
+    out_tails: &mut HashMap<usize, CanonicalTailMeta>,
+    dropped_tails: &mut HashSet<usize>,
+    reverse: bool,
+) -> Result<()> {
+    let (is_restore, meta) = parse_f6(src, off)?;
+    if is_restore ^ reverse {
+        dropped_tails.remove(&out_li);
+        out_tails.insert(out_li, meta);
+    } else {
+        out_tails.remove(&out_li);
+        dropped_tails.insert(out_li);
+    }
+    Ok(())
+}
 
 pub(super) struct CutCtx<'a> {
     pub src: &'a [u8],
@@ -68,6 +141,7 @@ impl CutCtx<'_> {
     ) -> Result<()> {
         let (is_reveal, old_m, new_m, delta_len) = parse_f3(self.src, self.off)?;
         let do_reveal = is_reveal ^ self.reverse;
+        let (in_m, out_m) = if self.reverse { (new_m, old_m) } else { (old_m, new_m) };
         let cut_pos = (self.out_bytes.len() - *self.out_line_start) as u32;
         let cur_tail = self.out_tails.remove(self.out_li).unwrap_or_else(|| CanonicalTailMeta {
             cut_len: cut_pos,
@@ -77,7 +151,7 @@ impl CutCtx<'_> {
         if !do_reveal {
             let seg = self.in_bytes.get(*self.in_pos..*self.in_pos + delta_len).ok_or(Error::Corrupt)?;
             let hidden = std::str::from_utf8(seg).map_err(|_| Error::Corrupt)?;
-            if self.in_bytes.get(*self.in_pos + delta_len..*self.in_pos + delta_len + old_m.len()) != Some(old_m) {
+            if self.in_bytes.get(*self.in_pos + delta_len..*self.in_pos + delta_len + in_m.len()) != Some(in_m) {
                 return Err(Error::Corrupt);
             }
             let mut merged = String::with_capacity(hidden.len() + cur_tail.tail.len());
@@ -85,10 +159,10 @@ impl CutCtx<'_> {
             merged.push_str(&cur_tail.tail);
             let merged_sp = prepend_tail_spans(in_line_spans, delta_len as u32, &cur_tail.spans);
             self.out_tails.insert(*self.out_li, CanonicalTailMeta { cut_len: cut_pos, tail: merged, spans: merged_sp });
-            *self.in_pos += delta_len + old_m.len();
-            self.push_out(new_m);
+            *self.in_pos += delta_len + in_m.len();
+            self.push_out(out_m);
         } else {
-            if self.in_bytes.get(*self.in_pos..*self.in_pos + old_m.len()) != Some(old_m) {
+            if self.in_bytes.get(*self.in_pos..*self.in_pos + in_m.len()) != Some(in_m) {
                 return Err(Error::Corrupt);
             }
             if cur_tail.tail.len() < delta_len || !cur_tail.tail.is_char_boundary(delta_len) {
@@ -107,14 +181,15 @@ impl CutCtx<'_> {
                     spans: rem_sp,
                 });
             }
-            *self.in_pos += old_m.len();
-            self.push_out(new_m);
+            *self.in_pos += in_m.len();
+            self.push_out(out_m);
         }
         Ok(())
     }
 
     pub(super) fn apply_f5(
         &mut self,
+        in_line: &LineRecord,
         add_span: &mut impl FnMut(u32, u32, &StyleSpan),
     ) -> Result<()> {
         let p = parse_f5(self.src, self.off)?;
@@ -137,7 +212,23 @@ impl CutCtx<'_> {
                 return Err(Error::Corrupt);
             }
             let hidden = std::str::from_utf8(seg).map_err(|_| Error::Corrupt)?;
-            self.out_tails.insert(*self.out_li, CanonicalTailMeta { cut_len: cut_pos, tail: hidden.to_owned(), spans: ext_spans });
+            let mut ext_plus_in_tail = String::with_capacity(hidden.len() + in_line.canonical_tail.len());
+            ext_plus_in_tail.push_str(hidden);
+            ext_plus_in_tail.push_str(&in_line.canonical_tail);
+            let ext_plus_in_sp = prepend_tail_spans(&ext_spans, ext_bytes.len() as u32, &in_line.canonical_tail_spans);
+            if let Some(prev) = self.out_tails.remove(self.out_li) {
+                let rev_len = prev.tail.len().saturating_sub(in_line.canonical_tail.len());
+                let mut full_tail = String::with_capacity(rev_len + ext_plus_in_tail.len());
+                full_tail.push_str(&prev.tail[..rev_len]);
+                full_tail.push_str(&ext_plus_in_tail);
+                let (mut full_sp, _) = split_tail_spans(&prev.spans, rev_len);
+                for sp in ext_plus_in_sp {
+                    full_sp.push(StyleSpan { offset: sp.offset.saturating_add(rev_len as u32), ..sp });
+                }
+                self.out_tails.insert(*self.out_li, CanonicalTailMeta { cut_len: prev.cut_len, tail: full_tail, spans: full_sp });
+            } else {
+                self.out_tails.insert(*self.out_li, CanonicalTailMeta { cut_len: cut_pos, tail: ext_plus_in_tail, spans: ext_plus_in_sp });
+            }
             *self.in_pos += ext_bytes.len() + new_m.len();
             self.push_out(old_m);
         }

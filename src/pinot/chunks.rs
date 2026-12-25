@@ -22,6 +22,7 @@ pub(crate) mod linked;
 mod selection;
 pub use selection::at_time;
 mod recover;
+pub(crate) mod sidecar;
 pub(crate) mod tail;
 pub(crate) mod relay;
 use recover::assemble;
@@ -76,6 +77,7 @@ struct Header {
     rows: u16,
     cols: u16,
     inherited: u16,
+    active_thalt: u16,
     session: u64,
     ns: u64,
     window: u64,
@@ -84,9 +86,9 @@ struct Header {
 }
 impl Header {
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
-        out.write_all(b"PNCH006")?;
+        out.write_all(b"PNCH007")?;
         out.write_all(&[self.flags])?;
-        for n in [self.rows, self.cols, self.inherited, 0] {
+        for n in [self.rows, self.cols, self.inherited, self.active_thalt] {
             out.write_all(&n.to_le_bytes())?;
         }
         for n in [self.session, self.ns, self.window] {
@@ -98,7 +100,7 @@ impl Header {
         Ok(())
     }
     fn read(v: &[u8]) -> io::Result<Self> {
-        if v.len() < HEADER || &v[..7] != b"PNCH006" {
+        if v.len() < HEADER || &v[..7] != b"PNCH007" {
             return Err(invalid());
         }
         let small = |at: usize| u16::from_le_bytes(v[at..at + 2].try_into().unwrap());
@@ -108,6 +110,7 @@ impl Header {
             rows: small(8),
             cols: small(10),
             inherited: small(12),
+            active_thalt: small(14),
             session: big(16),
             ns: big(24),
             window: big(32),

@@ -49,10 +49,29 @@ impl PinotRecorder {
         self.logical_gen = self.logical_gen.wrapping_add(1);
     }
 
+    pub(super) fn resident_thalt_slots(&self) -> Vec<u32> {
+        let mut slots = self.thalt_lru.resident_slots().to_vec();
+        if !slots.contains(&self.active_thalt) {
+            slots.push(self.active_thalt);
+        }
+        slots
+    }
+
+    pub(super) fn next_thalt_slot(&self) -> u32 {
+        self.thalt_slots.len().max(self.active_thalt as usize + 1) as u32
+    }
+
+    pub(super) fn refresh_thalt_fingerprint(&mut self, rows: u16, cols: u16) {
+        let cap = super::thalt_fp::half_buffer_cap(rows, cols);
+        let fp = super::thalt_fp::Fingerprint1D::from_lines(&self.logical.lines, cap);
+        self.thalt_lru.touch_with_fp(self.active_thalt, fp);
+    }
+
     /// Switch the active resident `thalt` buffer, emitting self-inverse
     /// `BeatOp::ThaltSwitch` (`[0x09][prev ^ next]`) and `UndoEntry::ThaltSwitch` (`0x06`).
     pub(super) fn switch_thalt(&mut self, next: u32) {
         if next == self.active_thalt {
+            self.thalt_lru.touch(next);
             return;
         }
         self.flush_pending_logical_ops();
@@ -61,9 +80,17 @@ impl PinotRecorder {
         if self.thalt_slots.len() < need {
             self.thalt_slots.resize_with(need, Vec::new);
         }
+        let cap = super::thalt_fp::half_buffer_cap(
+            self.spatial_curr.term_rows,
+            self.spatial_curr.term_cols,
+        );
+        let prev_fp = super::thalt_fp::Fingerprint1D::from_lines(&self.logical.lines, cap);
+        self.thalt_lru.touch_with_fp(prev, prev_fp);
         std::mem::swap(&mut self.logical.lines, &mut self.thalt_slots[prev as usize]);
         std::mem::swap(&mut self.logical.lines, &mut self.thalt_slots[next as usize]);
         self.active_thalt = next;
+        let next_fp = super::thalt_fp::Fingerprint1D::from_lines(&self.logical.lines, cap);
+        self.thalt_lru.touch_with_fp(next, next_fp);
         let delta = prev ^ next;
         self.undo.push(&UndoEntry::ThaltSwitch { delta });
         self.undo_gen = self.undo_gen.wrapping_add(1);

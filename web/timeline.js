@@ -63,7 +63,7 @@ function thSegments(root,bytes) {
 function thColors(palette) {
     return (value, def) => {
         if (value > 0 && value <= 256) return palette()[value - 1];
-        if (value > 256) return '#' + ((value - 256) & 0xffffff).toString(16).padStart(6, '0');
+        if (value > 256) return '#' + ((value - 257) & 0xffffff).toString(16).padStart(6, '0');
         return def;
     };
 }

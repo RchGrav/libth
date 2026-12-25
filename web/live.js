@@ -343,7 +343,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
             if (typeof hooks.onLiveTimeline === 'function') hooks.onLiveTimeline(pinotRec.endNs / 1e9);
             if (pinotRec.minLoadedLine > 0 && !historyInFlight) {
                 historyInFlight = true;
-                if (!emit(wire.encodeCtrlHistory(pinotRec.minLoadedLine, 512), {type: 'history', beforeLine: pinotRec.minLoadedLine, count: 512})) {
+                if (!emit(wire.encodeCtrlHistory(pinotRec.activeThalt || 0, pinotRec.minLoadedLine, 512), {type: 'history', beforeLine: pinotRec.minLoadedLine, count: 512})) {
                     historyInFlight = false;
                 }
             }
@@ -417,7 +417,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 emit(wire.encodeCtrlSeek(tick), {type: 'seek', tick});
             },
             requestHistory(beforeLine, count = 128) {
-                if (usePinot) emit(wire.encodeCtrlHistory(beforeLine, count), {type: 'history', beforeLine, count});
+                if (usePinot) emit(wire.encodeCtrlHistory(pinotRec.activeThalt || 0, beforeLine, count), {type: 'history', beforeLine, count});
             },
             feed(bytes) {
                 if (usePinot) return feedPinot(bytes);

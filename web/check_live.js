@@ -267,13 +267,13 @@ const { encodeTimedFrame, encodeUpPaste, encodeCtrlLive, encodeCtrlSeek, encodeC
 // 2) DN_TIMED_FRAME Live, SeekPreview isolation, LiveResync atomic restore, silent gap abs_tick, lineCreatedBeat.
 function makeKfBytes(lineText, lh = 1) {
     const t = new TextEncoder().encode(lineText);
-    const hdr = [0x01, lh, t.length, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-    const ops = [0x00, t.length, 0x01, 0x01, 0x01, (t.length << 2) | 0x01, ...t];
+    const hdr = [0x01, lh, t.length, 0x00, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    const ops = [0x00, t.length, 0x01, 0x01, 0x01, (t.length << 3) | 0x01, ...t];
     return Uint8Array.from([...hdr, ...ops]);
 }
 function makeAppendBeatBytes(lineText) {
     const t = new TextEncoder().encode(lineText);
-    return Uint8Array.from([0, 1, t.length, 0x01, 0x01, 0x01, (t.length << 2) | 0x01, ...t]);
+    return Uint8Array.from([0, 1, t.length, 0x01, 0x01, 0x01, (t.length << 3) | 0x01, ...t]);
 }
 {
     const psandbox = {
