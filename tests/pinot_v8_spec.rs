@@ -310,3 +310,58 @@ fn html_export_clip_slices_archive_smaller() {
     let part_len = fs::metadata(&part_out).unwrap().len();
     assert!(part_len < full_len, "expected clipped html ({part_len}) < full html ({full_len})");
 }
+
+#[test]
+fn rebuild_kf_newcomers_uses_v8_glyph_snapshot_base_and_is_idempotent() {
+    use th::pinot::block::{flags, BeatRecord, KeyframeHeader, PinotBlock};
+    use th::pinot::glyphs::{GlyphSnapshot, GLYPH_FIRST_NON_ASCII};
+
+    let mut vt = PinotVt::new(6, 40);
+    let mut rec = PinotRecorder::new(6, 40, Codec::Stored);
+    vt.feed(&mut rec, "\x1b[?1049hHEADER-01234567890123456789 ★".as_bytes());
+    let r0 = rec.commit_beat(0).unwrap();
+    assert!(r0.is_keyframe() && r0.glyphs.is_some());
+    vt.feed(&mut rec, "\x1b[1;30H⚡".as_bytes());
+    let r1 = rec.commit_beat(1).unwrap();
+    assert!(
+        !r1.is_keyframe() && !r1.glyph_adds.is_empty(),
+        "kf={} adds={:?}",
+        r1.is_keyframe(),
+        r1.glyph_adds
+    );
+
+    let mut arch = PinotArchive::new(6, 40, Codec::Stored);
+    let mut blk = PinotBlock::new(0, 40, 6, 0);
+    blk.push(r0);
+    blk.push(r1);
+    blk.push(BeatRecord {
+        beat_in_block: 2,
+        flags: flags::KEYFRAME | flags::SPARE_KEYFRAME,
+        keyframe: Some(KeyframeHeader {
+            kf_major: 0,
+            kf_minor: 1,
+            term_rows: 6,
+            term_cols: 40,
+            spatial_h: 6,
+            ..Default::default()
+        }),
+        glyphs: Some(GlyphSnapshot {
+            epoch: 0,
+            entries: vec!["★".into(), "⚡".into()],
+        }),
+        ..Default::default()
+    });
+    blk.push(BeatRecord {
+        beat_in_block: 3,
+        glyph_adds: vec![(GLYPH_FIRST_NON_ASCII + 2, "☀".into())],
+        ..Default::default()
+    });
+    arch.blocks.push(blk);
+
+    arch.rebuild_kf_newcomers();
+    assert_eq!(arch.kf_newcomers, vec![vec!["⚡".to_string(), "☀".to_string()]]);
+
+    // Calling rebuild_kf_newcomers repeatedly must remain idempotent.
+    arch.rebuild_kf_newcomers();
+    assert_eq!(arch.kf_newcomers, vec![vec!["⚡".to_string(), "☀".to_string()]]);
+}

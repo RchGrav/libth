@@ -316,16 +316,22 @@ impl PinotArchive {
             .find(|&i| self.blocks[i].records.iter().any(|r| r.is_keyframe()))
     }
 
-    /// Reconstruct or top up `kf_newcomers` from `blocks` (`0xF5` inline counts + `glyph_adds`).
+    /// Reconstruct or top up `kf_newcomers` from `blocks` (`GlyphSnapshot` / `0xF5` base + `glyph_adds`).
     pub fn rebuild_kf_newcomers(&mut self) {
         use super::glyphs::GLYPH_FIRST_NON_ASCII;
         let prev = std::mem::take(&mut self.kf_newcomers);
         let mut ord = 0usize;
-        let mut inline_base = 0usize;
+        let mut kf_base = 0usize;
         for blk in &self.blocks {
             for rec in &blk.records {
                 if let Some(kf) = &rec.keyframe {
-                    inline_base = super::rle_decode::count_inline_glyphs(&kf.spatial_snapshot);
+                    if rec.is_spare_keyframe() {
+                        continue;
+                    }
+                    kf_base = rec.glyphs.as_ref().map_or_else(
+                        || super::rle_decode::count_inline_glyphs(&kf.spatial_snapshot),
+                        |g| g.entries.len(),
+                    );
                     let seed = prev.get(ord).cloned().unwrap_or_default();
                     self.kf_newcomers.push(seed);
                     ord += 1;
@@ -335,13 +341,14 @@ impl PinotArchive {
                             let Some(slot) = id.checked_sub(GLYPH_FIRST_NON_ASCII) else {
                                 continue;
                             };
-                            let Some(rel) = (slot as usize).checked_sub(inline_base) else {
-                                continue;
-                            };
-                            if rel == list.len() {
+                            if let Some(rel) = (slot as usize).checked_sub(kf_base) {
+                                if rel == list.len() {
+                                    list.push(text.clone());
+                                } else if rel < list.len() && list[rel].is_empty() {
+                                    list[rel].clone_from(text);
+                                }
+                            } else if !list.iter().any(|s| s == text) {
                                 list.push(text.clone());
-                            } else if rel < list.len() && list[rel].is_empty() {
-                                list[rel].clone_from(text);
                             }
                         }
                     }
