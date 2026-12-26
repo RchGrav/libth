@@ -51,26 +51,27 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens,head) {
     const view = $('[data-view]'),
         group = $('[data-crt-group]'),
         angle = $('[data-camera]');
-    const choices = [...(terminal?['terminal','agent']:[]),...names,...(lcd?['lcd']:[])];
-    let auto=false, zoomStop=0, agentView=Boolean(terminal && head?.agentView);
+    const choices = [...(terminal?['terminal']:[]),...names,...(lcd?['lcd']:[])];
+    let auto=false, zoomStop=0, aiView=Boolean(head?.aiView ?? head?.agentView);
 
     const visible = !$('label[data-crt]').hidden && !!(lcd||monitor);
     if(!visible) root.dataset.controls=0;
     view.parentNode.hidden = choices.length <= 1;
     for (const name of choices) {
-        const label = name === 'terminal' ? 'Terminal' : name === 'agent' ? 'Agent view' : name === 'lcd' ? 'LCD' : cases.get(name).label;
+        const label = name === 'terminal' ? 'Terminal' : name === 'lcd' ? 'LCD' : cases.get(name).label;
         view.add(new Option(label, name));
     }
-    let agentBox = null;
-    if (terminal) {
-        const lbl = document.createElement('label');
-        lbl.dataset.agentToggle = '';
-        lbl.innerHTML = '<input type="checkbox" data-agent-view> Agent view';
-        panel.prepend(lbl);
-        agentBox = lbl.firstChild;
-        agentBox.checked = agentView;
-        agentBox.onchange = () => scene({ view: agentBox.checked ? 'agent' : 'terminal' });
-    }
+    const aiLbl = document.createElement('label');
+    aiLbl.dataset.agentToggle = '';
+    aiLbl.innerHTML = '<input type="checkbox" data-agent-view> AI View';
+    panel.prepend(aiLbl);
+    const agentBox = aiLbl.firstChild;
+    agentBox.checked = aiView;
+    agentBox.onchange = () => {
+        aiView = agentBox.checked;
+        sync();
+        refresh();
+    };
     if (visible) {
         if (names.length>1) view.add(new Option('CRT · Auto','auto'));
         if (!terminal) {
@@ -120,15 +121,14 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens,head) {
     lens.setCycle?.(() => applyMonitorStop((zoomStop + 1) % 3, 0.3));
     function sync() {
         const on = !!crt?.on, display=lcd?.active;
-        if (on || display) agentView = false;
-        const mode = display?'lcd':on ? auto?'auto':monitor.view : agentView?'agent':'terminal';
+        const mode = display?'lcd':on ? auto?'auto':monitor.view : 'terminal';
         view.value = mode;
-        if (agentBox) agentBox.checked = mode === 'agent';
-        root.dataset.viewMode = (mode === 'terminal' || mode === 'agent') ? 'terminal' : 'monitor';
+        agentBox.checked = aiView;
+        root.dataset.viewMode = (mode === 'terminal' && !aiView) ? 'terminal' : 'monitor';
         angle.hidden = !visible || (!display && !ctl.hasMonitorBody());
         group.hidden = !visible || !on;
-        $('[data-fit-toggle]').hidden = mode === 'terminal' || mode === 'agent';
-        open.hidden = $('[data-th-jog]').hidden && $('[data-size]').hidden && group.hidden && !display && !terminal && root.querySelector('[data-mouse]')?.parentElement.hidden!==false;
+        $('[data-fit-toggle]').hidden = mode === 'terminal' && !aiView;
+        open.hidden = false;
     }
     let ratio=1;
     function geometry(r) {
@@ -144,6 +144,16 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens,head) {
     }
     function scene(c={}) {
         let {view:name,zoom,angle:degrees,duration}=c;
+        const wasFlat = !crt?.on && !lcd?.active;
+        if (c.aiView !== undefined || c.agentView !== undefined) {
+            aiView = Boolean(c.aiView ?? c.agentView);
+            agentBox.checked = aiView;
+        }
+        if (name === 'agent' || name === 'ai') {
+            aiView = true;
+            agentBox.checked = true;
+            name = (lcd?.active || crt?.on) ? undefined : 'terminal';
+        }
         if(name==='auto'&&!names.length) return false;
         if(name!==undefined&&name!=='auto'&&!choices.includes(name)) return false;
         if(name!==undefined) auto=name==='auto';
@@ -155,17 +165,17 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens,head) {
             else lens.set(zoom,duration);
             if(crt?.on) ctl.disable();
             lcd.show(true);
-            if(entering&&c.reveal&&ratio>=1&&(c.mode||lcd.info().mode).toLowerCase()==='transition'){
+            const doReveal = entering && (c.reveal ?? wasFlat) && c.reveal !== false;
+            if(doReveal){
                 lcd.set({flat:1});
-                lcd.set({...c,flat:0,duration:c.duration??1.25});
+                lcd.set({...c,flat:0,duration:c.duration??1.15});
             }else if(!lcd.set(c)) return false;
             sync();
             return true;
         }
-        if (name === 'terminal' || name === 'agent') {
-            agentView = name === 'agent';
+        if (name === 'terminal') {
             zoomStop = 0; delete root.dataset.presetTitle;
-            root.dataset.viewMode = 'terminal';
+            root.dataset.viewMode = aiView ? 'monitor' : 'terminal';
             if (lcd?.active) lcd.show(false);
             if (crt?.on) ctl.disable();
             if (lens.pose) lens.pose(0, 0, 0, duration ?? 0.28); else lens.set(0, duration ?? 0.28);
@@ -173,21 +183,28 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens,head) {
             sync();
             return true;
         }
-        if (name) agentView = false;
         if(name&&zoom===undefined){zoomStop=0;delete root.dataset.presetTitle;if(lens.pose) lens.pose(0,0,0,duration??0.28);else lens.set(0,duration??0.28);}
         else lens.set(zoom,duration);
         if(name&&lcd?.active){lcd.show(false);refresh();}
         if (name&&monitor) {
+            const doReveal = (c.reveal ?? wasFlat) && c.reveal !== false && (c.duration === undefined || c.duration > 0);
+            const dur = doReveal ? (c.duration ?? 1.1) : (c.duration || 0);
             monitor.select(name);
             ctl.setAspect(name === 'wide' ? '16:9' : '4:3');
             ctl.setMonitorBody(true);
-            if (!crt.on) ctl.applyProfile(ctl.getProfile() === 'modern' ? 'classic' : ctl.getProfile());
+            if (!crt.on || c.reveal === true) {
+                ctl.applyProfile(ctl.getProfile() === 'modern' ? 'classic' : ctl.getProfile(), undefined, dur);
+                if (doReveal && monitor.morph) monitor.morph(1, 0, dur);
+            } else if (monitor.morph) {
+                monitor.morph(0, 0, 0);
+            }
         }
         if (degrees !== undefined || c.tilt!==undefined) monitor?.camera(degrees, duration, c.tilt);
         sync();
+        if (!name) refresh();
         return true;
     }
-    view.onchange = () => scene({view:view.value,reveal:view.value==='lcd'&&!crt?.on});
+    view.onchange = () => scene({view:view.value,reveal:!crt?.on&&!lcd?.active});
     $('[data-angle]').oninput=e=>scene({angle:+e.target.value});
     $('[data-home]').onclick=()=>{zoomStop=0;delete root.dataset.presetTitle;scene({zoom:0,angle:0,tilt:0,duration:.36});};
     function toggle(on) {
@@ -225,10 +242,18 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens,head) {
         );
     }
     sync();
+    const setAiView = (on) => {
+        aiView = Boolean(on);
+        agentBox.checked = aiView;
+        sync();
+        refresh();
+    };
     return {
         geometry, sync, scene, choices,
-        isAgentView: () => agentView,
-        setAgentView: (on) => scene({ view: on ? 'agent' : 'terminal' }),
+        isAiView: () => aiView,
+        setAiView,
+        isAgentView: () => aiView,
+        setAgentView: setAiView,
         cycleZoom: () => applyMonitorStop((zoomStop + 1) % 3, 0.3),
         resetZoom: () => { zoomStop = 0; delete root.dataset.presetTitle; },
         close: () => toggle(false),

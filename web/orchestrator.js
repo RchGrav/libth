@@ -145,6 +145,8 @@
                 if (host.setAspect) host.setAspect(c.mode || c.aspect || '4:3');
             } else if (act === 'chapter') {
                 host.chapter?.(Number(c.index));
+            } else if (act === 'ai-view' || act === 'agent-view') {
+                host.setAgentView?.(c.enabled !== false);
             } else if (act === 'scene') {
                 host.setScene(c);
             } else if (act === 'crt') {

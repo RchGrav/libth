@@ -13,8 +13,7 @@ cases.set('classic', {
     palette: ['e3dfce d5d1bf c4c0ae', '969280 999686 858170 615f57', 'fffbe8 d8d4c3 b8b4a4'],
     ground:885,
     base: ({ rect, path }) =>
-        rect(160, 824, 680, 61, 13, 'wall') +
-        rect(151, 835, 698, 42, 12, 'shell', '#635f53', 2) +
+        rect(151, 835, 698, 50, 12, 'shell', '#635f53', 2) +
         rect(238, 756, 524, 79, 10, 'wall') +
         path('M239 816H761', null, '#47453e', 4),
     front: ({ rect, path, vents, light, key, control }) =>

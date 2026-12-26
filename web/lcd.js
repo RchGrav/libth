@@ -237,17 +237,21 @@ function thLcd(root,stage,frame,source,lens,refresh) {
         if(mode.value!=='Manual') rest=p;
         const cos=Math.abs(Math.cos(rest*rad)),sin=Math.abs(Math.sin(rest*rad));
         const reserve=(140+35*sin)/mm+.085;
-        const fw=.87*Math.min((ar>2 ? .88 : 1)*sw/(cos+sin/ar),sh/(sin+cos/ar+reserve));
+        const zScale=lens?.baseScale||1, swZ=sw*zScale, shZ=sh*zScale;
+        const baseFw=.87*Math.min((ar>2 ? .88 : 1)*sw/(cos+sin/ar),sh/(sin+cos/ar+reserve));
+        const fw=baseFw*zScale;
         const spanW=fw*chord(arc)/chord(half);
-        const w=spanW+(sw-spanW)*z,h=fw/ar+(sh-fw/ar)*z;
+        const w=spanW+(swZ-spanW)*z,h=fw/ar+(shZ-fw/ar)*z;
         const unit=fw/mm, tall=fw*(sin+cos/ar);
-        const floor=Math.min(.45*sh,.5*(tall+fw*(.08+80/mm)));
+        const floor=Math.min(.45*shZ,.5*(tall+fw*(.08+80/mm)));
         const center=(floor-tall/2-fw*.08-height*unit)*(1-z);
         // Rotate around the rear mounting plate, keeping its center on the post.
         const depth=Math.tan(arc/2)/2+.068, dist=3+depth;
         const X=-dist*Math.sin(a),Y=dist*Math.sin(t)*Math.cos(a);
-        Object.assign(panel.style,{width:w+'px',height:h+'px',transform:
-            `translate(-50%,-50%) translateY(${center}px) perspective(${w*3}px) translateZ(${-w*depth}px) rotateY(${angle}deg) rotateX(${tilt}deg) translateZ(${w*depth}px) rotateZ(${p}deg)`});
+        const tfm=(angle===0&&tilt===0)
+            ? `translate(-50%,-50%) translateY(${center}px)${p?` rotateZ(${p}deg)`:''}`
+            : `translate(-50%,-50%) translateY(${center}px) perspective(${w*3}px) translateZ(${-w*depth}px) rotateY(${angle}deg) rotateX(${tilt}deg) translateZ(${w*depth}px) rotateZ(${p}deg)`;
+        Object.assign(panel.style,{width:w+'px',height:h+'px',transform:tfm});
         const key=[w,h,arc,angle,tilt,p].join();
         if(key!==cache){
             cache=key;
@@ -258,7 +262,7 @@ function thLcd(root,stage,frame,source,lens,refresh) {
         turn=state.content;
         const sideways=Math.abs(turn)>45;
         const width=sideways?h:w,heightPx=sideways?w:h;
-        return dim={w,h,unit,width,height:heightPx,fitW:sideways?fw/ar:fw,fitH:sideways?fw:fw/ar,lcd:true};
+        return dim={w,h,unit,width,height:heightPx,fitW:sideways?baseFw/ar:baseFw,fitH:sideways?baseFw:baseFw/ar,zScale,lcd:true};
     }
     // The pointer has its own layer. Reprojecting every column for a
     // pointer-only frame can cost more than the entire frame budget.
@@ -304,9 +308,8 @@ function thLcd(root,stage,frame,source,lens,refresh) {
         if(!e.isPrimary||e.button||e.target.closest('[data-hw]')||root.hasAttribute('data-search')) return;
         const [u,v]=local(e),side=Math.min(u,1-u),end=Math.min(v,1-v);
         const edge=Math.min(side,end)<.1;
-        if(root.dataset.live && !edge && !e.altKey) return;
-        // Yield zoomed/panned interior drags to thLens 2D pan; edges keep pivot/angle/tilt.
-        if(!edge && (lens.isZoomedOrPanned?.() || e.shiftKey)) return;
+        // Let plain left-drags inside the LCD screen select terminal text; edges pivot/angle/tilt.
+        if(!edge && !e.altKey) return;
         const center=frame.querySelector('[data-hub]')||frame.appendChild(document.createElement('i'));
         center.dataset.hub='';
         center.style.cssText='position:absolute;left:50%;top:50%;pointer-events:none';

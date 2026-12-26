@@ -10,12 +10,14 @@ function thMonitor(root, stage, frame, lens, resize) {
     let model,
         yaw = 0,
         tilt = 0,
+        flat = 0,
         front,
         side,
         skin,
         base,
         floor,
         pose,
+        shellKey,
         lastKey;
     const names = [...cases.keys()];
     let selected = names[0];
@@ -52,6 +54,7 @@ function thMonitor(root, stage, frame, lens, resize) {
         if (key === lastKey) return;
         lastKey = key;
         pose = null;
+        shellKey = null;
         model = cases.get(name);
         const spec = model && thMonitorSvg.lookup(profile);
         if (spec) {
@@ -144,9 +147,12 @@ function thMonitor(root, stage, frame, lens, resize) {
     }
     function place() {
         if (!model) return;
-        const signature = [stage.clientWidth, stage.clientHeight, yaw, tilt].join();
+        const zScale = lens?.baseScale || 1;
+        const f = Math.max(0, Math.min(1, flat));
+        const sw = stage.clientWidth, sh = stage.clientHeight;
+        const signature = [sw, sh, yaw, tilt, zScale.toFixed(4), f.toFixed(4)].join();
         if (pose?.signature === signature) return pose;
-        const { height: h, depth: d, w, h: gh } = model;
+        const { height: h, depth: d, x, y, w, h: gh, r } = model;
         // The Classic shell pivots on its cradle. The viewer orbits the
         // entire assembly after the stop, or immediately on rigid cases.
         const mount=base?Math.max(-4,Math.min(8,tilt)):0;
@@ -158,102 +164,199 @@ function thMonitor(root, stage, frame, lens, resize) {
         const sm=Math.sin(mount*rad), cm=Math.cos(mount*rad);
         const pivot=base?255:d/2, hinge=814-h/2, dist=8000;
         // This is also the CSS matrix used for interactive SVG and glass.
-        function project(x,y,z,moving=false){
-            y-=h/2;
-            z=pivot-z;
+        function project(px,py,pz,moving=false){
+            py-=h/2;
+            pz=pivot-pz;
             if(moving&&mount){
-                const dy=y-hinge;
-                y=hinge+dy*cm-z*sm;
-                z=dy*sm+z*cm;
+                const dy=py-hinge;
+                py=hinge+dy*cm-pz*sm;
+                pz=dy*sm+pz*cm;
             }
-            const depth=z*c-x*s, camZ=dist+pivot-y*st-depth*ct, k=dist/camZ;
-            x=k*(x*c+z*s);
-            y=k*(y*ct-depth*st);
-            const pt=[+(500+x).toFixed(2),+(h/2+y).toFixed(2)];
-            pt.z=camZ;
-            return pt;
+            const depth=pz*c-px*s, camZ=dist+pivot-py*st-depth*ct, k=dist/camZ;
+            const out=[+(500+k*(px*c+pz*s)).toFixed(2),+(h/2+k*(py*ct-depth*st)).toFixed(2)];
+            out.z=camZ;
+            return out;
         }
-        let runs,caps,contact='';
-        function section([z,top,bottom,R,w=500],off,moving){
-            const points=[];
+        // Subdivide long flat edges so global Painter's sort never misorders wide quads.
+        const EDGE_SUB = 5;
+        function section([z,top,bottom,R,hw=500],off,moving){
+            const raw=[], pts=[];
             for(let i=0;i<20;i++){
                 const b=(i-Math.floor(i/5))*Math.PI/8;
-                const x=i<5||i>14?w-R:R-w;
-                const y=i<10?bottom-R:top+R;
-                points.push(project(off+x+R*Math.cos(b),y+R*Math.sin(b),z,moving));
+                const cx=i<5||i>14?hw-R:R-hw;
+                const cy=i<10?bottom-R:top+R;
+                raw.push([off+cx+R*Math.cos(b),cy+R*Math.sin(b)]);
             }
-            return points;
+            for(let i=0;i<20;i++){
+                const a=raw[i], b=raw[(i+1)%20], isFlat=(i%5===4);
+                const segN=isFlat?EDGE_SUB:1;
+                const nx=b[1]-a[1], ny=-(b[0]-a[0]);
+                const band=Math.round(1.5+Math.sin(Math.atan2(ny,nx))*1.49);
+                for(let sub=0;sub<segN;sub++){
+                    const t=sub/segN;
+                    const ux=a[0]+(b[0]-a[0])*t, uy=a[1]+(b[1]-a[1])*t;
+                    const pt=project(ux,uy,z,moving);
+                    pt.b=band;
+                    pt.isBot=(i===4);
+                    pts.push(pt);
+                }
+            }
+            return pts;
         }
-        // Closed strips share exact vertices at every bevel and join.
-        // Paint slices strictly back-to-front so rear underside faces never overdraw nearer walls.
+        function polyPath(verts){ return 'M'+verts.join('L')+'Z'; }
+        function faceArea(verts){
+            let sum=0;
+            for(let i=0,n=verts.length;i<n;i++){
+                const a=verts[i], b=verts[(i+1)%n];
+                sum+=(b[0]-a[0])*(b[1]+a[1]);
+            }
+            return sum;
+        }
+        // Collect all front-facing quads and caps across every slice, then sort globally back-to-front.
+        let quads, contact='';
         function solid(rows,off=0,moving=false){
             const sections=rows.map(row=>section(row,off,moving));
             if(!sections.length) return;
-            caps+='M'+sections[0].join('L')+'Z';
+            const n=sections[0].length;
             for(let k=0;k<sections.length-1;k++){
                 if(rows[k+1][2]===model.ground){
-                    const prev=sections[k],next=sections[k+1];
-                    contact+='M'+[prev[4],prev[5],next[5],next[4]].join('L')+'Z';
+                    const prev=sections[k], next=sections[k+1];
+                    for(let i=0;i<n;i++){
+                        if(!prev[i].isBot) continue;
+                        const j=(i+1)%n;
+                        contact+='M'+[prev[i],prev[j],next[j],next[i]].join('L')+'Z';
+                    }
                 }
             }
-            for(let k=sections.length-2;k>=0;k--){
-                const prev=sections[k],next=sections[k+1],quads=[];
-                for(let i=0;i<20;i++){
-                    const j=(i+1)%20,A=prev[i],B=prev[j],C=next[j],D=next[i];
+            const cap0=sections[0];
+            if(faceArea(cap0)<0){
+                let z0=0; for(const p of cap0) z0+=p.z;
+                quads.push({band:2,z:z0/n,d:polyPath(cap0)});
+            }
+            const capN=sections[sections.length-1];
+            if(faceArea(capN)>0){
+                let zN=0; for(const p of capN) zN+=p.z;
+                quads.push({band:2,z:zN/n,d:polyPath(capN.slice().reverse())});
+            }
+            for(let k=0;k<sections.length-1;k++){
+                const prev=sections[k], next=sections[k+1];
+                for(let i=0;i<n;i++){
+                    const j=(i+1)%n, A=prev[i], B=prev[j], C=next[j], D=next[i];
                     if((B[0]-A[0])*(D[1]-A[1])>(B[1]-A[1])*(D[0]-A[0])) continue;
-                    const band=Math.round(1.5+Math.sin((i+.5)*Math.PI/10)*1.49);
-                    quads.push({band,z:A.z+B.z+C.z+D.z,d:'M'+[A,B,C,D].join('L')+'Z'});
+                    quads.push({band:A.b,z:(A.z+B.z+C.z+D.z)*0.25,d:'M'+[A,B,C,D].join('L')+'Z'});
                 }
+            }
+        }
+        function shell(solids,moving,isSupports=false){
+            quads=[];
+            const ordered=solids.length<=1?solids:solids.slice().sort((itemA,itemB)=>{
+                const [rA,xA=0]=itemA, [rB,xB=0]=itemB;
+                if(isSupports){
+                    const topA=Math.min(rA[0][1],rA[rA.length-1][1]), botA=Math.max(rA[0][2],rA[rA.length-1][2]);
+                    const topB=Math.min(rB[0][1],rB[rB.length-1][1]), botB=Math.max(rB[0][2],rB[rB.length-1][2]);
+                    if(botA<=topB+2 || botB<=topA+2){
+                        const seamY=botA<=topB+2?topB:topA;
+                        const viewFromAbove=project(0,seamY,0,moving)[1]<project(0,seamY,Math.max(1,d*0.5),moving)[1];
+                        return viewFromAbove?topB-topA:topA-topB;
+                    }
+                }
+                const zA=project(xA,(rA[0][1]+rA[0][2]+rA[rA.length-1][1]+rA[rA.length-1][2])/4,(rA[0][0]+rA[rA.length-1][0])/2,moving).z;
+                const zB=project(xB,(rB[0][1]+rB[0][2]+rB[rB.length-1][1]+rB[rB.length-1][2])/4,(rB[0][0]+rB[rB.length-1][0])/2,moving).z;
+                return zB-zA;
+            });
+            const colors=model.palette[1].split(' ');
+            colors[0]=model.palette[0].split(' ')[1];
+            let svgOut='';
+            for(const [rows,ox] of ordered){
+                quads=[];
+                solid(rows,ox,moving);
                 quads.sort((a,b)=>b.z-a.z);
+                const runs=[];
                 for(const q of quads){
                     const last=runs[runs.length-1];
                     if(last&&last.band===q.band) last.d+=q.d;
                     else runs.push({band:q.band,d:q.d});
                 }
+                svgOut+=runs.map(rn=>path(rn.d,'#'+colors[rn.band],'#'+colors[rn.band],.85)).join('');
             }
+            return svgOut;
         }
-        function shell(solids,moving){
-            runs=[];caps='';
-            const ordered=solids.length<=1?solids:solids.map(item=>{
-                const [rows,x=0]=item,r0=rows[0],r1=rows[rows.length-1];
-                return {item,z:project(x,(r0[1]+r0[2]+r1[1]+r1[2])/4,(r0[0]+r1[0])/2,moving).z};
-            }).sort((a,b)=>b.z-a.z).map(e=>e.item);
-            for(const [rows,x] of ordered) solid(rows,x,moving);
-            const colors=model.palette[1].split(' ');
-            colors[0]=model.palette[0].split(' ')[1];
-            return path(caps,'#'+colors[2])+runs.map(r=>path(r.d,'#'+colors[r.band],'#'+colors[r.band],.85)).join('');
-        }
-        if(d){
-            const supports=shell(model.supports,false);
+        const curShellKey=[yaw.toFixed(2),tilt.toFixed(2)].join();
+        if(d && shellKey!==curShellKey){
+            shellKey=curShellKey;
+            const supports=shell(model.supports,false,true);
             floor.innerHTML='<g data-shadow>'+path(contact,'#000a','#000a',26)+path(contact,'#000','#000',6)+'</g>'+supports;
-            skin.innerHTML=shell(model.solids,true);
+            skin.innerHTML=shell(model.solids,true,false);
         }
-        // Keep the lens and the orbit center fixed while the user turns the case.
-        const scale=.92*Math.min(stage.clientWidth/1100,stage.clientHeight/(h+45));
+        // Keep the lens and orbit center fixed while scaling homogeneously by baseScale
+        // so browsers never downsample a 3D perspective RenderSurface when zooming in.
+        const fitScale=.92*Math.min(sw/1100,sh/(h+45));
+        const caseScale=fitScale*zScale;
+        const bw=caseScale*1000+(sw*zScale-caseScale*1000)*f;
+        const bh=caseScale*h+(sh*zScale-caseScale*h)*f;
         Object.assign(body.style,{
-            width:scale*1000+'px',height:scale*h+'px',transform:'translate(-50%,-50%)',
+            width:bw+'px',height:bh+'px',transform:'translate(-50%,-50%)',
         });
-        const view=`perspective(${dist*scale}px) translateZ(${-pivot*scale}px) rotateX(${pitch}deg) rotateY(${yaw}deg)`;
-        const depth=` translateZ(${pivot*scale}px)`;
-        if(base) base.style.transform=view+depth;
-        const face=view+(mount?` translateY(${hinge*scale}px) rotateX(${mount}deg) translateY(${-hinge*scale}px)`:'')+depth;
-        front.style.transform=face;
-        Object.assign(side.style,{
-            width:d/10+'%', left:'50%',
-            transform:face+` translateX(${(s>0?-500:500)*scale}px) rotateY(90deg)`,
-            visibility:d&&Math.abs(s)*(dist+pivot)*ct>500?'visible':'hidden',
+        Object.assign(glass.style,{
+            left:(x/10)*(1-f)+'%',
+            top:(100*y/h)*(1-f)+'%',
+            width:(w/10+(100-w/10)*f)+'%',
+            height:(100*gh/h+(100-100*gh/h)*f)+'%',
+            borderRadius:f>0.99?'0':`${(100*r/w)*(1-f)}% / ${(100*r/gh)*(1-f)}%`,
         });
+        const op=Math.max(0,1-f*1.15);
+        front.firstChild.style.opacity=side.style.opacity=floor.style.opacity=skin.style.opacity=op;
+        if(base) base.style.opacity=op;
+        if(yaw===0 && pitch===0 && mount===0){
+            front.style.transform='';
+            if(base) base.style.transform='';
+            side.style.visibility='hidden';
+        } else {
+            const view=`perspective(${dist*caseScale}px) translateZ(${-pivot*caseScale}px) rotateX(${pitch}deg) rotateY(${yaw}deg)`;
+            const depth=` translateZ(${pivot*caseScale}px)`;
+            if(base) base.style.transform=view+depth;
+            const face=view+(mount?` translateY(${hinge*caseScale}px) rotateX(${mount}deg) translateY(${-hinge*caseScale}px)`:'')+depth;
+            front.style.transform=face;
+            Object.assign(side.style,{
+                width:d/10+'%', left:'50%',
+                transform:face+` translateX(${(s>0?-500:500)*caseScale}px) rotateY(90deg)`,
+                visibility:d&&Math.abs(s)*(dist+pivot)*ct>500?'visible':'hidden',
+            });
+        }
         // Zoom changes magnification, never the line wrapping of the recording.
         return (pose = {
             signature,
-            width: w * scale,
-            height: gh * scale,
-            fitW: w * scale,
-            fitH: gh * scale,
+            width: bw * ((w / 1000) + (1 - w / 1000) * f),
+            height: bh * ((gh / h) + (1 - gh / h) * f),
+            fitW: w * fitScale,
+            fitH: gh * fitScale,
+            zScale,
             perspective: (w * 0.5 * s) / dist,
         });
     }
-    let anim;
+    let anim, morphAnim;
+    function morph(fromFlat = 1, toFlat = 0, duration = 1.05) {
+        cancelAnimationFrame(morphAnim);
+        morphAnim = 0;
+        const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (!(duration > 0) || !Number.isFinite(duration) || reduced) {
+            flat = toFlat;
+            resize();
+            return;
+        }
+        const start = performance.now();
+        flat = fromFlat;
+        const step = (now) => {
+            const t = Math.min(1, Math.max(0, (now - start) / (1000 * duration)));
+            const u = t * t * (3 - 2 * t);
+            flat = fromFlat + (toFlat - fromFlat) * u;
+            if (t === 1) { morphAnim = 0; flat = toFlat; resize(); return; }
+            place();
+            morphAnim = requestAnimationFrame(step);
+        };
+        place();
+        morphAnim = requestAnimationFrame(step);
+    }
     function camera(a, duration = 0, pitch) {
         cancelAnimationFrame(anim);
         anim = 0;
@@ -284,12 +387,11 @@ function thMonitor(root, stage, frame, lens, resize) {
     stage.addEventListener('pointerdown', (e) => {
         if (!model || e.button || root.hasAttribute('data-search') || !body.contains(e.target))
             return;
-        if (root.dataset.live && e.target.closest('[data-frame]') && !e.altKey) return;
         if (e.target.closest('[data-hw]')) return;
-        // Let zoomed/panned screen drags pan 2D via thLens; bezel drags still yaw/tilt.
-        if (e.target.closest('[data-frame]') && (lens.isZoomedOrPanned?.() || e.shiftKey)) return;
+        // Let plain left-drags inside [data-frame] select terminal text; bezel drags orbit/tilt.
+        if (e.target.closest('[data-frame]') && !e.altKey) return;
         e._thClaimed = true;
-        drag = [e.clientX, yaw, e.clientY, tilt, body.offsetWidth*lens.scale, body.offsetHeight*lens.scale];
+        drag = [e.clientX, yaw, e.clientY, tilt, body.offsetWidth*(lens.scale/(lens.baseScale||1)), body.offsetHeight*(lens.scale/(lens.baseScale||1))];
     });
     stage.addEventListener('pointermove', (e) => {
         if (!drag || !(e.buttons & 1)) return;
@@ -323,7 +425,7 @@ function thMonitor(root, stage, frame, lens, resize) {
         return { width, height, fitW: width, fitH: height };
     }
     return {
-        camera,layout,syncDials,
+        camera,morph,layout,syncDials,
         get tilt(){return tilt;},
         names,
         select(name) {
@@ -331,6 +433,7 @@ function thMonitor(root, stage, frame, lens, resize) {
         },
         invalidate() {
             lastKey = null;
+            shellKey = null;
         },
         get view() {
             return selected;

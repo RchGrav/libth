@@ -71,21 +71,35 @@ assert(3840 * clampedRatio <= 4096 + 1e-6, `ratio exceeded 4096px: ${clampedRati
 const box = thBox({ width: 3840, height: 2160, fitH: 2160 }, 120, 40, 0.5, Infinity, false, '4:3', 8);
 assert(box.pw <= 4096 && box.ph <= 4096, `thBox exceeded 4096px: ${box.pw}x${box.ph}`);
 
-// Verify pointer drag-pan works when zoomed (ignoring UI controls).
+// Verify pointer drag-pan: plain left-drag inside [data-frame] yields to terminal
+// text selection, while Alt+drag inside [data-frame] and backdrop drag pan 2D.
 lens.set(1, 0, { clientX: 500, clientY: 300 });
-const mkEvt = (clientX, clientY, buttons = 1) => ({
-    isPrimary: true, button: 0, buttons, pointerId: 1, clientX, clientY, shiftKey: false,
+const mkEvt = (clientX, clientY, buttons = 1, extra = {}) => ({
+    isPrimary: true, button: 0, buttons, pointerId: 1, clientX, clientY, shiftKey: false, altKey: false,
     target: { closest: (s) => (s === '[data-frame]' ? {} : null) },
+    ...extra,
 });
 for (const fn of listeners.pointerdown || []) fn(mkEvt(400, 300));
 for (const fn of listeners.pointermove || []) fn(mkEvt(480, 240));
 for (const fn of listeners.pointerup || []) fn(mkEvt(480, 240, 0));
-assert(lens.x > 0 && lens.y < 0, `expected 2D drag pan, got ${lens.x},${lens.y}`);
+assert.strictEqual(lens.x, 0, 'plain left-drag inside [data-frame] must yield to text selection');
+assert.strictEqual(lens.y, 0, 'plain left-drag inside [data-frame] must yield to text selection');
+
+for (const fn of listeners.pointerdown || []) fn(mkEvt(400, 300, 1, { altKey: true }));
+for (const fn of listeners.pointermove || []) fn(mkEvt(480, 240, 1, { altKey: true }));
+for (const fn of listeners.pointerup || []) fn(mkEvt(480, 240, 0, { altKey: true }));
+assert(lens.x > 0 && lens.y < 0, `expected 2D Alt+drag pan, got ${lens.x},${lens.y}`);
+
+// Verify setBaseScale removes ancestor scale() from stage.style.transform when committed.
+lens.setBaseScale(2);
+assert.strictEqual(lens.baseScale, 2);
+assert(!stage.style.transform.includes('scale('), `expected no ancestor scale at baseScale==scale, got ${stage.style.transform}`);
+lens.setBaseScale(1);
 
 // Verify claimed bezel/edge/stand drags do not trigger pan or steal pointer capture while zoomed.
 const prevX = lens.x, prevY = lens.y, prevCaptures = captures;
 const claimedEvt = (clientX, clientY, buttons = 1) => ({
-    ...mkEvt(clientX, clientY, buttons), _thClaimed: true,
+    ...mkEvt(clientX, clientY, buttons, { altKey: true }), _thClaimed: true,
 });
 for (const fn of listeners.pointerdown || []) fn(claimedEvt(400, 300));
 for (const fn of listeners.pointermove || []) fn(claimedEvt(520, 420));

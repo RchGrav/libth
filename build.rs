@@ -45,7 +45,7 @@ fn main() {
             &["jog", "shapes", "timeline", "orchestrator", "lens", "controls", "player_crt"],
         );
         bundle("live", &["mouse_link", "live"]);
-        bundle("player", &["agent_view", "canvas_draw", "player"]);
+        bundle("player", &["agent_view", "selection", "canvas_draw", "player"]);
 
         #[cfg(feature = "player")]
         {

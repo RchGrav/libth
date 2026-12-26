@@ -180,15 +180,19 @@ const thPinotRecording = inflate => {
         }
         recordSpatialSearch(absBeat) {
             const g = this.grid, { rows, cols } = g, alt = (this.spFl & 1) !== 0;
-            if (!rows || !cols) { if (!alt) this._inlineSpatial.length = 0; return; }
+            if (!rows || !cols) { if (!alt) this._inlineSpatial.length = 0; this._spatialActive = null; return; }
             if (this._spatialLast.length !== rows) { this._spatialLast = new Array(rows); this._spatialRowHash = []; }
+            if (!this._spatialActive || this._spatialActive.length !== rows) this._spatialActive = new Array(rows);
             if (!alt && this._inlineSpatial.length > rows) this._inlineSpatial.length = rows;
             const at = absBeat * BEAT_NS;
             for (let y = 0; y < rows; y++) {
                 let rh = 0x811c9dc5;
                 const rStart = y * cols * 6, rEnd = rStart + cols * 6;
                 for (let k = rStart; k < rEnd; k++) rh = Math.imul(rh ^ (g.data[k] | 0), 0x01000193) >>> 0;
-                if (this._spatialRowHash[y] === rh) continue;
+                if (this._spatialRowHash[y] === rh) {
+                    if (this._spatialActive[y]) this._spatialActive[y].endAt = at;
+                    continue;
+                }
                 this._spatialRowHash[y] = rh;
                 const spans = [];
                 let s = '', bytePos = 0;
@@ -209,6 +213,7 @@ const thPinotRecording = inflate => {
                 if (text !== this._spatialLast[y]) {
                     this._spatialLast[y] = text;
                     if (!text) {
+                        this._spatialActive[y] = null;
                         if (!alt) this._inlineSpatial[y] = null;
                         else this._spatialDedup.clearRow(y);
                         continue;
@@ -217,9 +222,12 @@ const thPinotRecording = inflate => {
                     while (spans.length && spans[spans.length - 1].offset >= maxB) spans.pop();
                     const tail = spans[spans.length - 1];
                     if (tail && tail.offset + tail.byteLen > maxB) tail.byteLen = maxB - tail.offset;
-                    const hit = { text, spans: spans.length ? spans : undefined, at, line: y };
+                    const hit = { text, spans: spans.length ? spans : undefined, startAt: at, at, endAt: at, line: y };
+                    this._spatialActive[y] = hit;
                     if (!alt) this._inlineSpatial[y] = hit;
                     else this._spatialDedup.push(hit, y);
+                } else if (this._spatialActive[y]) {
+                    this._spatialActive[y].endAt = at;
                 }
             }
         }
@@ -400,7 +408,8 @@ const thPinotRecording = inflate => {
                 }
             }
             const spatial = this.spatialHistory.concat(this._inlineSpatial.filter(Boolean));
-            return { sessionGen: this.sessionGen, endNs: this.endNs, rows: this.hPlay, cols: this.wPlay, lines, spatial };
+            const activeBeats = this.received ? this.received.map(e => e.at) : [];
+            return { sessionGen: this.sessionGen, endNs: this.endNs, rows: this.hPlay, cols: this.wPlay, lines, spatial, activeBeats };
         }
 
         seekBeat(target) {

@@ -1,6 +1,6 @@
-// Runs in an isolated worker. A batch yields through a message, so a full
-// page cannot end discovery and edits can arrive between batches.
-// Preserve offsets in the original string for highlighting.
+// Runs in an isolated worker. Indexes Pinot logical lines and spatial rows
+// with active visibility spans [startAt, endAt] so type-to-search jumps to
+// matching frames and playback can loop exclusively across matching frames.
 function thFold(text, offsets) {
     let s='', i=0;
     for (const c of text) {
@@ -12,12 +12,15 @@ function thFold(text, offsets) {
     if (offsets) offsets.push(i);
     return s;
 }
+globalThis.thFold = thFold;
+
 function thSearchWorker() {
     const beat = 62500000, decode = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
     const channel = new MessageChannel();
-    let rec, pinot, liveSnap, scope, scan, done, bounds, generation = 0, sessionGen = 0, query = '', edge = 0;
+    let pinot, liveSnap, scope, scan, done, bounds, generation = 0, sessionGen = 0, query = '', edge = 0;
     let stages = [[]], matches = [], target, examples = [], nextExId = 0, height = 20;
-    let floor=0, scanned=0, scans=0, issue='', requestedLine;
+    let floor=0, scanned=0, scans=0, issue='', requestedLine, currentActiveBeats=[];
+
     function profile(text) {
         const terms = new Set();
         for (const [word] of text.matchAll(/[a-zA-Z0-9]{2,}/g)) {
@@ -40,17 +43,14 @@ function thSearchWorker() {
     }
     function refine(r, common) {
         r.depth=common;
-        const folded=common<query.length?thFold(r.text):"";
+        const folded=common<query.length?thFold(r.text):'';
         for (let i=common;i<query.length;) {
             i+=query.codePointAt(i)>0xffff?2:1;
             if (!folded.includes(query.slice(0,i))) break;
             r.depth=i;
         }
     }
-    // Use the same thresholds and Unicode boundaries as the native worker.
-    function retained() {
-        return stages.reduce((n,bucket)=>n+bucket.length,0);
-    }
+    function retained() { return stages.reduce((n,b)=>n+b.length,0); }
     function reclaim() {
         let remaining=retained();
         const count=stages[query.length].length;
@@ -68,6 +68,7 @@ function thSearchWorker() {
     function restart() {
         bounds=null;
         floor=scanned=0;
+        currentActiveBeats=[];
         stages=Array.from({length:query.length+1},()=>[]);
         matches=[];
         scan=discover();
@@ -88,6 +89,54 @@ function thSearchWorker() {
         if (!target && lo && lo < matches.length && anchor.at - matches[lo - 1].at < matches[lo].at - anchor.at) lo--;
         return Math.min(lo, matches.length - 1);
     }
+
+    // Merge matching [startAt, endAt] spans and intersect with active recording beats
+    // so playback skips non-matching beats instantaneously and loops through matches.
+    function buildFrames(list) {
+        if (!query.length || !list.length) return { frames: [], onsets: [] };
+        const ivs = list.map(r => [r.startAt ?? r.at, Math.max(r.startAt ?? r.at, r.endAt ?? r.at), r.op, r.line]);
+        ivs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        const merged = [];
+        for (const iv of ivs) {
+            const last = merged[merged.length - 1];
+            if (last && iv[0] <= last[1] + beat) {
+                if (iv[1] > last[1]) last[1] = iv[1];
+            } else {
+                merged.push([iv[0], iv[1], iv[2], iv[3]]);
+            }
+        }
+        const frames = [];
+        const beats = currentActiveBeats;
+        const upper = (ns) => {
+            let lo = 0, hi = beats.length;
+            while (lo < hi) {
+                const m = (lo + hi) >>> 1;
+                if (beats[m] * beat < ns) lo = m + 1;
+                else hi = m;
+            }
+            return lo;
+        };
+        let lastAt = -1;
+        for (const [sNs, eNs, op, line] of merged) {
+            if (beats.length) {
+                let bi = upper(sNs), added = 0;
+                while (bi < beats.length && beats[bi] * beat <= eNs) {
+                    const at = beats[bi++] * beat;
+                    if (at > lastAt) { frames.push({ at, op, line }); lastAt = at; added++; }
+                }
+                if (!added && sNs > lastAt) { frames.push({ at: sNs, op, line }); lastAt = sNs; }
+            } else if (sNs > lastAt) {
+                frames.push({ at: sNs, op, line });
+                lastAt = sNs;
+            }
+        }
+        const onsets = [];
+        for (let i = 0; i < frames.length; i++) {
+            if (i === 0 || frames[i].at - frames[i - 1].at > beat) onsets.push(i);
+        }
+        return { frames, onsets };
+    }
+
     function publish() {
         if (done && requestedLine!==undefined) {
             const item=matches.find(r=>r.line===requestedLine);
@@ -98,13 +147,19 @@ function thSearchWorker() {
         const index = selected();
         if (done && matches[index]) target = matches[index];
         const first = Math.max(0, Math.min(index - Math.floor(height / 2), matches.length - height));
-        postMessage({generation, sessionGen, done, issue, bounds, first, rows: matches.slice(first, first + height), index: index - first,
+        const { frames, onsets } = buildFrames(matches);
+        postMessage({
+            generation, sessionGen, done, issue, bounds, first,
+            rows: matches.slice(first, first + height), index: index - first,
             count: matches.length, examples: examples.length,
             excluded: examples.map(e => ({id: e.id, text: e.text})),
-            center: scope.center, retained: retained(), scans, prefixChars: Array.from(query.slice(0,floor)).length});
+            frames, onsets,
+            center: scope.center, retained: retained(), scans,
+            prefixChars: Array.from(query.slice(0, floor)).length,
+        });
     }
+
     function utf8Len(ch) { const cp = ch.codePointAt(0); return cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4; }
-    function utf8LenSum(s) { let n = 0; for (const ch of s) n += utf8Len(ch); return n; }
     function pushSpan(spans, off, len, fg, bg, attrs, ul, f6) {
         if (!fg && !bg && !attrs && !ul) return;
         const last = spans[spans.length - 1];
@@ -118,84 +173,32 @@ function thSearchWorker() {
         if (last && last.offset + last.byteLen > maxBytes) last.byteLen = maxBytes - last.offset;
         return spans.length ? spans : undefined;
     }
-    function f6Attrs(a) { return (a & 7) | (((a >> 8) & 7) ? 8 : 0) | ((a & 16) ? 32 : 0) | ((a & 192) << 1); }
-    function physicalSpans(y, end = Infinity) {
-        const f = rec.f, cells = f.s[f.active], spans = [];
-        let text = '', wide = false, bytePos = 0;
-        if (y >= f.rows) return {text: '', spans};
-        for (let x = 0; x < end && x < f.cols; x++) {
-            const i = y * f.cols + x, rawAttr = cells[3][i], glyph = rec.glyphs[cells[0][i]];
-            const ch = (rawAttr & 32 ? '' : glyph) || (wide ? '' : ' '), bLen = ch ? utf8Len(ch) : 0;
-            if (bLen) { pushSpan(spans, bytePos, bLen, cells[1][i], cells[2][i], f6Attrs(rawAttr), cells[4][i], true); bytePos += bLen; }
-            text += ch; wide = !!glyph && (rawAttr >> 12 & 3) === 2;
-        }
-        return {text, spans};
-    }
-    function rowSpans(y) {
-        if (thWraps(rec.f, y - 1)) return {text: '', spans: undefined};
-        let text = '', spans = [], base = 0;
-        do {
-            const p = physicalSpans(y);
-            for (const sp of p.spans) spans.push({...sp, offset: sp.offset + base});
-            text += p.text; base += utf8LenSum(p.text);
-        } while (thWraps(rec.f, y++) && y < rec.f.rows);
-        const trimmed = text.replace(/ +$/, '');
-        return {text: trimmed, spans: clipSpans(spans, base - (text.length - trimmed.length))};
-    }
-    function* outward(n, pivot) {
-        for (let d = 0; d < Math.max(n - pivot, pivot); d++) {
-            if (pivot > d) yield pivot - d - 1;
-            if (pivot + d < n) yield pivot + d;
-        }
-    }
-    function move(e) {
-        const b = e.offset / beat, slice = Math.floor(b / 3840);
-        if (rec.index !== e.index || rec.slice !== slice || (rec.inside && e.move < 0x80000000) ||
-            (e.move >= 0x80000000 && rec.rd.i > e.move - 0x80000000)) rec.enter(e.index, slice);
-        rec.to(b % 3840, 0, e.move);
-    }
-    function* region() {
-        return;
-    }
-    function peekNextBeat(r) {
-        const rd = r.rd, top = r.marks.at(-1);
-        if (!rd || !top || rd.i >= rd.end) return null;
-        const op = rd.b[rd.i];
-        if (op === 243) return null;
-        if (op === 224) return top.beat + 1;
-        if (op === 225) {
-            let pos = rd.i + 1, delta = 0, shift = 0;
-            while (pos < rd.end && shift <= 28) {
-                const byte = rd.b[pos++];
-                delta |= (byte & 0x7f) << shift;
-                if ((byte & 0x80) === 0) return top.beat + delta;
-                shift += 7;
-            }
-            return top.beat + 1;
-        }
-        return top.beat;
-    }
+
     function* pinotScreens() {
         if (!pinot) return;
         const blocks = pinot.arch.blocks, firstBeatBySlot = new Map(), prevLhBySlot = new Map();
         const getFirstBeat = s => { let a = firstBeatBySlot.get(s); if (!a) { a = []; firstBeatBySlot.set(s, a); } return a; };
-        let curSlot = 0;
+        let curSlot = 0, lastBeatNs = 0;
         for (const blk of blocks) {
             const base = blk.index * 240;
             for (let bit = 0; bit < 240; bit++) {
                 if (!(blk.activeBm[bit >> 3] & (1 << (bit & 7)))) continue;
                 const r = blk.map.get(bit);
                 if (!r) continue;
+                const absBeat = base + bit;
+                currentActiveBeats.push(absBeat);
+                lastBeatNs = absBeat * beat;
                 for (const o of r.ops) if (o.op === 9) curSlot ^= o.delta;
                 const lh = r.kf ? r.kf.lh : r.differential ? r.differential.lh : 0;
                 const prevLh = prevLhBySlot.get(curSlot) || 0;
                 if (lh > prevLh) {
-                    const t = (base + bit) * beat, fb = getFirstBeat(curSlot);
+                    const t = absBeat * beat, fb = getFirstBeat(curSlot);
                     for (let id = prevLh; id < lh; id++) fb[id] = t;
                     prevLhBySlot.set(curSlot, lh);
                 }
             }
         }
+        const visRows = Math.max(1, pinot.arch.rows || 24);
         const seenLine = new Set();
         const dedup = globalThis.thSpinnerDedup;
         const logCo = dedup?.createCoalescer(3), spCo = dedup?.createSpatialCoalescer(3);
@@ -206,8 +209,13 @@ function thSearchWorker() {
             const key = `${slot}:${id}\0${full}`;
             if (seenLine.has(key)) return null;
             seenLine.add(key);
-            const t = firstBeatBySlot.get(slot)?.[id] ?? fallbackAt;
-            return {text: full, spans: l.spans?.length ? l.spans : undefined, at: t, op: id, line: id, time: t};
+            const fb = firstBeatBySlot.get(slot);
+            const t = fb?.[id] ?? fallbackAt;
+            const offT = fb?.[id + visRows];
+            const endAt = slot === 0
+                ? (offT !== undefined ? Math.max(t, offT - beat) : Math.max(t, lastBeatNs))
+                : t;
+            return {text: full, spans: l.spans?.length ? l.spans : undefined, startAt: t, at: t, endAt, op: id, line: id, time: t};
         };
         function* pubLog(h) { if (h) { if (logCo) yield* logCo.push(h); else yield h; } }
         for (let i = 0; i < pinot.arch.logical.lines.length; i++) yield* pubLog(emitLine(0, i, pinot.arch.logical.lines[i], 0));
@@ -217,7 +225,7 @@ function thSearchWorker() {
             for (let i = 0; i < lines.length; i++) yield* pubLog(emitLine(k + 1, i, lines[i], 0));
         }
         for (const [i, l] of pinot.lineOv) yield* pubLog(emitLine(pinot.activeThalt || 0, i, l, 0));
-        let before = [], inlineLatest = [], activeSeen = 0, lastRows = 0, lastCols = 0;
+        let before = [], activeRowHit = [], inlineLatest = [], activeSeen = 0, lastRows = 0, lastCols = 0;
         for (const blk of blocks) {
             const base = blk.index * 240;
             for (let bit = 0; bit < 240; bit++) {
@@ -229,8 +237,17 @@ function thSearchWorker() {
                 if (r.ops.some(o => o.op === 3 || o.op === 7 || o.op === 8 || o.op === 9))
                     for (const [id, l] of pinot.lineOv) yield* pubLog(emitLine(pinot.activeThalt || 0, id, l, at));
                 const g = pinot.grid, {rows, cols, data: d} = g, alt = (pinot.spFl & 1) !== 0;
-                if (!rows || !cols || !d) { if (!alt) inlineLatest.length = 0; continue; }
-                if (rows !== lastRows || cols !== lastCols) { before = []; if (!alt && inlineLatest.length > rows) inlineLatest.length = rows; lastRows = rows; lastCols = cols; }
+                if (!rows || !cols || !d) {
+                    activeRowHit = [];
+                    if (!alt) inlineLatest.length = 0;
+                    continue;
+                }
+                if (rows !== lastRows || cols !== lastCols) {
+                    before = [];
+                    activeRowHit = [];
+                    if (!alt && inlineLatest.length > rows) inlineLatest.length = rows;
+                    lastRows = rows; lastCols = cols;
+                }
                 for (let y = 0; y < rows; y++) {
                     const rowOff = y * cols, spans = [];
                     let s = '', bytePos = 0;
@@ -244,9 +261,12 @@ function thSearchWorker() {
                     const text = s.replace(/ +$/, '');
                     if (text !== before[y]) {
                         before[y] = text;
-                        const hit = text ? {text, spans: clipSpans(spans, bytePos - (s.length - text.length)), at, op: Number.MAX_SAFE_INTEGER - 1, line: y, time: at} : null;
+                        const hit = text ? {text, spans: clipSpans(spans, bytePos - (s.length - text.length)), startAt: at, at, endAt: at, op: Number.MAX_SAFE_INTEGER - 1, line: y, time: at} : null;
+                        activeRowHit[y] = hit;
                         if (alt) { if (spCo) yield* spCo.push(hit, y); else if (hit) yield hit; }
                         else inlineLatest[y] = hit;
+                    } else if (activeRowHit[y]) {
+                        activeRowHit[y].endAt = at;
                     }
                 }
                 if (++activeSeen % 64 === 0) yield null;
@@ -258,112 +278,29 @@ function thSearchWorker() {
         for (const hit of inlineLatest) if (hit) { if (inCo) yield* inCo.push(hit); else yield hit; }
         if (inCo) yield* inCo.flush();
     }
-    function* screens() {
-        if (!rec) return;
-        const windows = [];
-        for (let i=0; i<rec.starts.length; i++) {
-            const start=rec.starts[i], c=rec.chunk(start);
-            const end=Math.min(scope.end+1,rec.starts[i+1] ?? Infinity,start+c.offsets.length*3840*beat);
-            if (end>scope.start) windows.push({start,t:Math.max(start,scope.start),end});
-        }
-        let pivot=0;
-        while (pivot<windows.length && windows[pivot].t<=scope.center) pivot++;
-        for (const i of outward(windows.length,pivot)) {
-            const {start,t:windowStart,end}=windows[i], c=rec.chunk(start);
-            const t=windowStart+Math.floor(Math.max(0,scope.start-windowStart)/beat)*beat;
-            if (t>=end || t>=start+c.offsets.length*3840*beat) continue;
-            let before=[];
-            if (t>scope.start && t>rec.starts[0]) {
-                rec.show((t-1)/1e9,false);
-                before=Array.from({length:rec.f.rows},(_,y)=>row(y));
-            }
-            rec.show(t/1e9,false);
-            c.events ??= c.scrolls.map(ref=>({...ref,index:start,at:start+ref.offset}));
-            let j=0;
-            while (j<c.events.length && c.events[j].at<t) j++;
-            for (let time=t;time<end;) {
-                const at=Math.max(scope.start,time), last=Math.min(scope.end,time+beat-1);
-                let moved=false, hadStops=false;
-                if (!(c.events[j]?.at<=time)) {
-                    rec.show(time/1e9,false);
-                    const mark=rec.marks.at(-1), stops=[];
-                    if (rec.index+(rec.slice*3840+mark.beat)*beat===time) {
-                        let written=false;
-                        rec.count(mark.pos,(op,n,horizontal)=>{
-                            if (horizontal) return;
-                            if ([226,227,241,244,238].includes(op)) {
-                                if (written) stops.push(n);
-                                written=false;
-                            }
-                            written ||= op<224 || [244,234,236].includes(op);
-                        });
-                    }
-                    const finalFrame={active:rec.f.active,extra:rec.f.extra};
-                    if (stops.length) hadStops=true;
-                    for (const op of stops) {
-                        const e={index:start,offset:time-start,move:op};
-                        move(e);
-                        const line=rec.f.row;
-                        if(thWraps(finalFrame,line-1) || thWraps(finalFrame,line)) continue;
-                        const rs=rowSpans(line);
-                        if (before[line]!==rs.text) {
-                            before[line]=rs.text;
-                            yield {text:rs.text,spans:rs.spans,at,op,line,index:start,offset:e.offset};
-                        }
-                    }
-                }
-                while (j<c.events.length && c.events[j].at<=time) {
-                    const e=c.events[j++];
-                    if (!e.k) continue;
-                    moved=true;
-                    move(e);
-                    const first=e.k>0?e.top:e.bottom+1+e.k;
-                    for (let y=first;y<first+Math.abs(e.k);y++) {
-                        const rs=rowSpans(y);
-                        if (before[y]!==rs.text) yield {text:rs.text,spans:rs.spans,at,op:e.move,line:y,index:start,offset:e.offset};
-                    }
-                    const old=before.slice();
-                    for (let y=e.top;y<=e.bottom;y++)
-                        before[y]=y+e.k>=e.top && y+e.k<=e.bottom ? old[y+e.k] : '';
-                }
-                if (hadStops || moved) rec.show(time/1e9,false);
-                const full=rec.all || before.length!==rec.f.rows;
-                before.length=rec.f.rows;
-                for (let line=0;line<rec.f.rows;line++) {
-                    if (!full && !rec.rows[line]) continue;
-                    rec.rows[line]=0;
-                    const rs=rowSpans(line);
-                    if (rs.text!==before[line]) {
-                        before[line]=rs.text;
-                        yield {text:rs.text,spans:rs.spans,at:last,op:Number.MAX_SAFE_INTEGER-1,line,time};
-                    }
-                }
-                rec.all=false;
-                yield null;
-                const nextEv=c.events[j]?.at ?? end;
-                const nb=peekNextBeat(rec);
-                const nextRec=nb===null ? end : rec.index+(rec.slice*3840+nb)*beat;
-                time=Math.max(time+beat, Math.min(end, nextEv, nextRec));
-            }
-        }
-    }
+
     function* liveSnapshotScreens() {
         if (!liveSnap) return;
+        currentActiveBeats = Array.isArray(liveSnap.activeBeats) ? liveSnap.activeBeats : [];
+        const endNs = liveSnap.endNs || 0;
         const lCo = globalThis.thSpinnerDedup?.createCoalescer();
         for (const l of liveSnap.lines || []) if (l?.text) {
-            const h = {text: l.text, spans: l.spans?.length ? l.spans : undefined, at: l.at || 0, op: l.id ?? 0, line: l.id ?? 0, time: l.at || 0};
+            const at = l.at || 0;
+            const h = {text: l.text, spans: l.spans?.length ? l.spans : undefined, startAt: at, at, endAt: Math.max(at, endNs), op: l.id ?? 0, line: l.id ?? 0, time: at};
             if (lCo) yield* lCo.push(h); else yield h;
         }
         if (lCo) yield* lCo.flush();
-        for (const s of liveSnap.spatial || []) if (s?.text)
-            yield {text: s.text, spans: s.spans?.length ? s.spans : undefined, at: s.at || 0, op: Number.MAX_SAFE_INTEGER - 1, line: s.line ?? 0, time: s.at || 0};
+        for (const s of liveSnap.spatial || []) if (s?.text) {
+            const st = s.startAt ?? s.at ?? 0, en = s.endAt ?? s.at ?? st;
+            yield {text: s.text, spans: s.spans?.length ? s.spans : undefined, startAt: st, at: s.at || st, endAt: Math.max(st, en), op: Number.MAX_SAFE_INTEGER - 1, line: s.line ?? 0, time: s.at || st};
+        }
     }
+
     function* discover() {
         if (liveSnap) yield* liveSnapshotScreens();
         else if (pinot) yield* pinotScreens();
-        else if (scope.region) yield* region();
-        else yield* screens();
     }
+
     let scheduled=false;
     function batch() {
         if (done) return;
@@ -406,16 +343,13 @@ function thSearchWorker() {
             if (liveSnapshot) {
                 liveSnap = liveSnapshot;
                 pinot = null;
-                rec = null;
             } else if (pinotB64 && typeof thPinotRecording === 'function') {
                 pinot = new (thPinotRecording(fzstd.decompress))(decode(pinotB64));
                 liveSnap = null;
-                rec = null;
             }
         }
         if (d.scope) {
             scope=d.scope;
-            if (rec) rec.endNs=scope.end;
             if (d.source && !scope.region && scope.center===scope.end) edge=1;
             query=d.query;
             restart();
@@ -446,8 +380,7 @@ function thSearchWorker() {
             if (!examples.length) issue='Nothing to undo';
             else {examples.pop();filter=true;}
         }
-        else if (key==='unexclude-all') {examples=[];filter=true;}
-        else if (key==='Ctrl-r') {examples=[];filter=true;}
+        else if (key==='unexclude-all' || key==='Ctrl-r') {examples=[];filter=true;}
         else if (key==='goto') requestedLine=d.line;
         if (d.query!==query) {
             let common=0;

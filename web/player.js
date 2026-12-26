@@ -3,7 +3,13 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
     'use strict';
     const root = document.currentScript.parentElement;
     const $ = (sel) => root.querySelector(sel);
-    const stage = $('[data-stage]'), lens = thLens(root, stage, () => { if (source) drawCursor(0, draw(true)); });
+    const stage = $('[data-stage]'), lens = thLens(root, stage, () => {
+        if (!source) return;
+        const has3d = Boolean(crt?.on || lcd?.active);
+        lens.setBaseScale?.(has3d ? Math.max(1, lens.scale) : 1);
+        relayout();
+        drawCursor(0, draw(true));
+    });
     const frame = $('[data-frame]'), canvas = $('canvas');
     const cursor = $('[data-cursor]'), button = $('[data-playback]'), speed = $('[data-speed] select');
     const seek = $('[data-scrub]'), time = $('[data-time]'), status = $('[role=status]');
@@ -92,13 +98,14 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
         if (!f) return;
         const aspect = crtCtl ? crtCtl.getAspect() : '4:3', crtOn = Boolean(crt && crt.on);
         if (crt) crt.setExternalHousing(crtCtl.hasMonitorBody());
-        const agentOn = Boolean(controls?.isAgentView?.() && !crtOn && !lcd?.active);
+        const agentOn = Boolean(controls?.isAgentView?.());
         const res = thDrawCanvas({
             ctx, canvas, frame, source, bounds: bounds(), cols: f.cols, rows: f.rows,
-            cellRatio, maxCellH: isFullscreenTerminal() ? Infinity : ((livePinot || recording?.history?.terminal()) && !size.disabled ? cellHeight() : Infinity),
+            cellRatio, maxCellH: (isFullscreenTerminal() || crtOn || lcd?.active) ? Infinity : ((livePinot || recording?.history?.terminal()) && !size.disabled ? cellHeight() : Infinity),
             crtOn, aspect, baseRatio: window.devicePixelRatio || 1, scale: isFullscreenTerminal() ? 1 : lens.scale,
             background, foreground, color, fonts, drawShape, colorEmoji, everything, shown, lastLayoutKey,
             agentView: agentOn, mouse: currentMouse, rowOffset: source.rowOffset || 0,
+            selection: selection?.range || null, highlight: search.needle?.() || '',
         });
         if (!res) return false;
         padBounds = res.padBounds; lastLayoutKey = res.layoutKey; shown = res.shown;
@@ -107,9 +114,10 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
     function drawCursor(dtSec, dirty) {
         if (!source || !source.f) return;
         const {cols, rows, col, row, flags} = source.f, [px, py, pw, ph] = padBounds;
-        const liveIdle = Boolean(liveSource && !playing), shape = (flags >> 2) & 3;
+        const aiOn = Boolean(controls?.isAgentView?.());
+        const liveIdle = Boolean((liveSource && !playing) || aiOn), shape = (flags >> 2) & 3;
         cursor.hidden = !(flags & 1) || col >= cols || row >= rows || (!liveIdle && (flags & 2) && elapsed % 1 >= 0.5);
-        const blink = Boolean(liveIdle && (flags & 2) && !cursor.hidden);
+        const blink = Boolean(liveSource && !playing && !aiOn && (flags & 2) && !cursor.hidden);
         cursor.toggleAttribute?.('data-blink', blink);
         if (blink && dirty) { cursor.style.animation = 'none'; void cursor.offsetWidth; cursor.style.animation = ''; }
         const left = px + (col / cols) * pw, top = py + ((row + (shape === 1 ? 0.85 : 0)) / rows) * ph;
@@ -143,6 +151,11 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
         elapsed = Math.max(0, Math.min(duration, timeline.offset + (at - segFrom))); update(0);
     }, fail);
     let originalAgent = root.dataset.agentHarness, originalMouse = root.dataset.mouseReporting;
+    const selection = typeof thSelection === 'function' ? thSelection(
+        root, frame, () => source,
+        (e) => Boolean(liveSource && !livePinot?.detached && ((source?.f?.mouseMode || 0) & 7) && !e.shiftKey),
+        () => { if (source) drawCursor(0, draw(true)); },
+    ) : null;
     const surface=thSurface(stage,root,lens,()=>[source,liveSource||root.hasAttribute('data-search')?null:
         recording?.history],()=>{search.resume();update(0);},fail);
 
@@ -178,7 +191,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
             source = search.paint(source);
             drawCursor(dtSec || 0, draw());
             source = original;
-            pointer?.paint(isRewound ? liveMouse : null, source.f, padBounds, crt, lcd?.active ? lcd : null, source.rowOffset || 0);
+            pointer?.paint((isRewound && !controls?.isAgentView?.()) ? liveMouse : null, source.f, padBounds, crt, lcd?.active ? lcd : null, source.rowOffset || 0);
             if (livePinot) syncLiveTimeline(livePinot.endNs / 1e9);
             else time.value = 'LIVE';
             return;
@@ -216,7 +229,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
         source = search.paint(source);
         drawCursor(dtSec || 0, draw());
         source = original;
-        pointer?.paint(mouse,source.f,padBounds,crt,lcd?.active?lcd:null,source.rowOffset);
+        pointer?.paint(controls?.isAgentView?.() ? null : mouse,source.f,padBounds,crt,lcd?.active?lcd:null,source.rowOffset);
         if (changed) timeline.notify();
         seek.value = elapsed;
         seek.style.setProperty('--pos', (duration ? 100 * elapsed / duration : 0) + '%');
@@ -307,10 +320,12 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
         search.resume();
         const rate = jog.rate();
         if (rate === 0 || duration === 0) return;
+        const mFrames = search.matchFrames?.();
         if (liveSession?.isLive?.()) {
-            if (rate > 0) { elapsed = 0; liveSession.seek(0, false); }
+            if (mFrames?.length) { liveSession.detachLive(); elapsed = mFrames[0].at / 1e9; }
+            else if (rate > 0) { elapsed = 0; liveSession.seek(0, false); }
             else liveSession.detachLive();
-        } else {
+        } else if (!mFrames?.length) {
             if (elapsed === duration && rate > 0) elapsed = 0;
             if (elapsed === 0 && rate < 0) elapsed = duration;
         }
@@ -344,18 +359,26 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
                 if (rate === 0) {
                     stop();
                 } else {
-                    const target = advanceClock(elapsed, duration, rate, dt ? previousTime : now, now);
-                    if (livePinot && liveSession) {
-                        const res = thJog.liveStep(livePinot, elapsed, target, $('[data-idle]'));
-                        if (res.atLiveEdge) { stop(); liveSession.snapLive(); update(0); }
-                        else { elapsed = res.elapsed; liveSession.seek(elapsed, false); update(dt); if (rate < 0 && !elapsed) { stop(); update(0); } }
-                    } else {
-                        elapsed = skipIdle(recording, elapsed, target, timeline.offset, segFrom, segTo);
-                        if (recording?.seekBeat) recording.playRate = Math.abs(rate);
+                    const hitStep = search.stepPlay?.(elapsed, dt, rate);
+                    if (hitStep) {
+                        elapsed = hitStep.sec;
+                        if (livePinot && liveSession) liveSession.seek(elapsed, false);
+                        else if (recording?.seekBeat) recording.playRate = Math.abs(rate);
                         update(dt);
-                        if ((rate > 0 ? elapsed === duration : !elapsed) && !(orchestrator?.isActive() && orchestrator.onSegmentEnded())) {
-                            if (loopPlayback && duration > 0) elapsed = rate > 0 ? 0 : duration;
-                            else { stop(); update(0); }
+                    } else {
+                        const target = advanceClock(elapsed, duration, rate, dt ? previousTime : now, now);
+                        if (livePinot && liveSession) {
+                            const res = thJog.liveStep(livePinot, elapsed, target, $('[data-idle]'));
+                            if (res.atLiveEdge) { stop(); liveSession.snapLive(); update(0); }
+                            else { elapsed = res.elapsed; liveSession.seek(elapsed, false); update(dt); if (rate < 0 && !elapsed) { stop(); update(0); } }
+                        } else {
+                            elapsed = skipIdle(recording, elapsed, target, timeline.offset, segFrom, segTo);
+                            if (recording?.seekBeat) recording.playRate = Math.abs(rate);
+                            update(dt);
+                            if ((rate > 0 ? elapsed === duration : !elapsed) && !(orchestrator?.isActive() && orchestrator.onSegmentEnded())) {
+                                if (loopPlayback && duration > 0) elapsed = rate > 0 ? 0 : duration;
+                                else { stop(); update(0); }
+                            }
                         }
                     }
                 }

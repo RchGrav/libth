@@ -17,27 +17,35 @@
         return String(Math.max(0, n | 0)).length;
     }
 
-    function footerLinesFor(cols, rows, mouseInfo) {
+    function footerSegmentsFor(cols, rows, mouseInfo) {
         const segs = [
-            `CURSOR: col ${mouseInfo.curCol}, row ${mouseInfo.curRow}`,
-            `SIZE: ${cols}x${rows}`,
+            { text: `CURSOR: col ${mouseInfo.curCol}, row ${mouseInfo.curRow}`, isMouse: false },
+            { text: `SIZE: ${cols}x${rows}`, isMouse: false },
         ];
         if (mouseInfo.hasMouse) {
-            segs.push(`MOUSE: col ${mouseInfo.mCol}, row ${mouseInfo.mRow}`);
+            segs.push({ text: `MOUSE: col ${mouseInfo.mCol}, row ${mouseInfo.mRow}`, isMouse: true });
         }
         let avail = Math.max(1, cols);
-        for (const s of segs) if (s.length > avail) avail = s.length;
-        const lines = [];
-        let cur = '';
+        for (const s of segs) if (s.text.length > avail) avail = s.text.length;
+        const placed = [];
+        let line = 0, col = 0, maxCols = 0;
         for (const s of segs) {
-            if (cur && cur.length + 3 + s.length > avail) {
-                lines.push(cur);
-                cur = s;
-            } else {
-                cur = cur ? `${cur}   ${s}` : s;
-            }
+            if (col > 0 && col + 3 + s.text.length > avail) { line++; col = 0; }
+            if (col > 0) col += 3;
+            placed.push({ text: s.text, line, col, isMouse: s.isMouse });
+            col += s.text.length;
+            if (col > maxCols) maxCols = col;
         }
-        if (cur) lines.push(cur);
+        return { segments: placed, linesCount: line + 1, maxCols };
+    }
+
+    function footerLinesFor(cols, rows, mouseInfo) {
+        const info = footerSegmentsFor(cols, rows, mouseInfo);
+        const lines = Array.from({ length: info.linesCount }, () => '');
+        for (const seg of info.segments) {
+            if (lines[seg.line].length < seg.col) lines[seg.line] += ' '.repeat(seg.col - lines[seg.line].length);
+            lines[seg.line] += seg.text;
+        }
         return lines;
     }
 
@@ -46,23 +54,48 @@
         const topBandRows = 1 + 10 / 16;
         const lmCols = leftBandCols + 1;
         const tmRows = topBandRows + 1;
-        const footLines = footerLinesFor(cols, rows, {
+        const info = footerSegmentsFor(cols, rows, {
             curCol: Math.max(0, cols - 1),
             curRow: Math.max(0, rows - 1),
             hasMouse: Boolean(hasMouse),
             mCol: Math.max(0, cols - 1),
             mRow: Math.max(0, rows - 1),
         });
-        const footChars = footLines.reduce((m, l) => Math.max(m, l.length), 0);
-        const totalCols = lmCols + Math.max(cols, footChars);
-        const totalRows = tmRows + rows + 1 + footLines.length;
-        return { leftBandCols, topBandRows, lmCols, tmRows, footRows: footLines.length, totalCols, totalRows };
+        const totalCols = lmCols + Math.max(cols, info.maxCols);
+        const totalRows = tmRows + rows + 1 + info.linesCount;
+        return { leftBandCols, topBandRows, lmCols, tmRows, footRows: info.linesCount, totalCols, totalRows };
     }
 
-    function layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, hasMouse) {
+    function layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, hasMouse, fixedScreen) {
         const { width: availW, height: availH } = bounds;
         if (!availW || !availH || !cols || !rows) return null;
         const m = metrics(cols, rows, hasMouse);
+        if (fixedScreen) {
+            let pw = Math.max(1, Math.round(availW * ratio));
+            let ph = Math.max(1, Math.round(availH * ratio));
+            if (pw > MAX_PX || ph > MAX_PX) {
+                const k = MAX_PX / Math.max(pw, ph);
+                pw = Math.max(1, Math.round(pw * k));
+                ph = Math.max(1, Math.round(ph * k));
+            }
+            const insetX = bounds.lcd ? 0.96 : 0.91, insetY = bounds.lcd ? 0.96 : 0.89;
+            const ch = Math.min((ph * insetY) / m.totalRows, (pw * insetX) / (m.totalCols * cellRatio));
+            const cw = ch * cellRatio;
+            const ox = Math.floor((pw - m.totalCols * cw) / 2);
+            const oy = Math.floor((ph - m.totalRows * ch) / 2);
+            return {
+                boxW: availW, boxH: availH, pw, ph,
+                ox, oy,
+                padX: Math.round(ox + m.lmCols * cw),
+                padY: Math.round(oy + m.tmRows * ch),
+                contentW: Math.max(1, Math.round(cols * cw)),
+                contentH: Math.max(1, Math.round(rows * ch)),
+                bl: Math.round(m.leftBandCols * cw),
+                bt: Math.round(m.topBandRows * ch),
+                cw, ch,
+                metrics: m,
+            };
+        }
         const maxH = Number.isFinite(maxCellH) ? maxCellH : Infinity;
         const cellHCss = Math.min(maxH, availH / m.totalRows, availW / (m.totalCols * cellRatio));
         const boxW = m.totalCols * cellHCss * cellRatio;
@@ -81,7 +114,7 @@
         const contentW = Math.max(1, Math.round(cols * cw));
         const contentH = Math.max(1, Math.round(rows * ch));
         return {
-            boxW, boxH, pw, ph, padX, padY, contentW, contentH,
+            boxW, boxH, pw, ph, ox: 0, oy: 0, padX, padY, contentW, contentH,
             bl: Math.round(m.leftBandCols * cw),
             bt: Math.round(m.topBandRows * ch),
             cw, ch,
@@ -119,7 +152,7 @@
 
     function resolveMouse(mouse, f, offset) {
         if (!mouse?.valid || !f) return null;
-        if (f.pinot && (((f.mouseMode || 0) & 7) === 0 || (f.scrollUp || 0) > 0)) return null;
+        if (f.pinot && (f.scrollUp || 0) > 0) return null;
         const row = typeof root.thPinotPointer?.projectY === 'function'
             ? root.thPinotPointer.projectY(mouse, f, offset || 0)
             : mouse.y - (offset || 0);
@@ -134,34 +167,36 @@
         };
     }
 
-    function paint(ctx, box, f, mouse, offset, fonts) {
+    function paint(ctx, box, f, mouse, offset, fonts, themeBg) {
         const { pw, ph, padX: lm, padY: tm, contentW, contentH, bl, bt, cw, ch } = box;
+        const ox = box.ox || 0, oy = box.oy || 0;
         const cols = f.cols, rows = f.rows;
         const s = Math.max(1, ch / 16);
         const tick = 8 * s;
-        const axisY = bt - tick - s;
-        const axisX = bl - tick - s;
+        const axisY = oy + bt - tick - s;
+        const axisX = ox + bl - tick - s;
         const mPos = resolveMouse(mouse, f, offset);
         const curCol = Math.max(0, Math.min(cols - 1, f.col | 0));
         const curRow = Math.max(0, Math.min(rows - 1, f.row | 0));
+        const bg = themeBg || '#16181d';
 
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.globalAlpha = 1;
 
-        // Ruler band backgrounds (leaving the 1-cell gutter and viewport intact).
-        ctx.fillStyle = RULER_BG;
-        ctx.fillRect(0, 0, lm + contentW, bt);
-        ctx.fillRect(0, 0, bl, tm + contentH);
-
-        // Clear footer area below viewport.
-        ctx.fillStyle = '#000000';
+        // Outer margins / footer / 1-cell gutter match terminal theme background (src/screen/render.c).
+        ctx.fillStyle = bg;
+        if (oy > 0) ctx.fillRect(0, 0, pw, oy);
+        if (ox > 0) ctx.fillRect(0, 0, ox, ph);
         ctx.fillRect(0, tm + contentH, pw, ph - (tm + contentH));
         ctx.fillRect(lm + contentW, 0, pw - (lm + contentW), tm + contentH);
+        ctx.fillRect(ox + bl, oy + bt, lm - (ox + bl), tm + contentH - (oy + bt));
+        ctx.fillRect(ox + bl, oy + bt, lm + contentW - (ox + bl), tm - (oy + bt));
 
-        // Gutter around ruler bands.
-        ctx.fillRect(bl, bt, lm - bl, tm + contentH - bt);
-        ctx.fillRect(bl, bt, lm + contentW - bl, tm - bt);
+        // Ruler band backgrounds (leaving the 1-cell gutter and viewport intact).
+        ctx.fillStyle = RULER_BG;
+        ctx.fillRect(ox, oy, lm + contentW - ox, bt);
+        ctx.fillRect(ox, oy, bl, tm + contentH - oy);
 
         // Axis rules.
         ctx.fillStyle = RULER_FG;
@@ -216,7 +251,7 @@
             const ty = tm + mk.row * ch + ch / 2 - s;
             ctx.fillRect(axisX - s, ty, tick + 2 * s, 2 * s);
             ctx.fillStyle = RULER_BG;
-            ctx.fillRect(0, tm + mk.row * ch, axisX - s, ch);
+            ctx.fillRect(ox, tm + mk.row * ch, axisX - ox - s, ch);
             ctx.fillStyle = mk.color;
             ctx.textAlign = 'right';
             ctx.fillText(String(mk.row), axisX - s * 2, tm + mk.row * ch + ch / 2);
@@ -240,21 +275,21 @@
             ctx.globalAlpha = 1;
         }
 
-        // Status footer below a 1-cell blank gutter.
-        const lines = footerLinesFor(cols, rows, {
+        // Status footer below a 1-cell blank gutter (MOUSE segment colored cyan).
+        const foot = footerSegmentsFor(cols, rows, {
             curCol, curRow,
             hasMouse: Boolean(mPos),
             mCol: mPos ? mPos.col : 0,
             mRow: mPos ? mPos.row : 0,
         });
-        ctx.fillStyle = RULER_FG;
         ctx.textAlign = 'left';
-        lines.forEach((line, i) => {
-            ctx.fillText(line, lm, tm + contentH + (1.5 + i) * ch);
-        });
+        for (const seg of foot.segments) {
+            ctx.fillStyle = seg.isMouse ? MOUSE_MARK : RULER_FG;
+            ctx.fillText(seg.text, lm + seg.col * cw, tm + contentH + (1.5 + seg.line) * ch);
+        }
         ctx.restore();
     }
 
-    root.thAgentView = { metrics, layoutBox, paint, footerLinesFor, resolveMouse };
+    root.thAgentView = { metrics, layoutBox, paint, footerLinesFor, footerSegmentsFor, resolveMouse };
     if (typeof module !== 'undefined') module.exports = root.thAgentView;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

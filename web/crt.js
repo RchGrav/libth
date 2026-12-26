@@ -177,8 +177,9 @@ function thCrt(frame, source) {
             }
 
             vec2 px = 1.0 / max(vec2(1.0), uSize);
-            vec2 ca = (sampleUv - 0.5) * uOptics.x * 0.014;
-            vec2 conv = vec2(uOptics.y, uOptics.z) * 0.006;
+            float optScale = min(1.0, 960.0 / max(1.0, uSize.x));
+            vec2 ca = (sampleUv - 0.5) * uOptics.x * 0.014 * optScale;
+            vec2 conv = vec2(uOptics.y, uOptics.z) * 0.006 * optScale;
             vec4 sG = texture2D(uTex, sampleUv);
             float r = texture2D(uTex, clamp(sampleUv + ca + conv, 0.0, 1.0)).r;
             float g = sG.g;
@@ -187,7 +188,7 @@ function thCrt(frame, source) {
 
             // Composite / RF horizontal YIQ chroma low-pass bleed (keeps luma sharper than color)
             if (uAnalog.w > 0.001) {
-                float dx1 = px.x * (1.8 + uAnalog.w * 2.4);
+                float dx1 = px.x * (1.8 + uAnalog.w * 2.4) * (uSize.x / max(1.0, min(uSize.x, 960.0)));
                 float dx2 = dx1 * 2.1;
                 vec3 cL1 = texture2D(uTex, clamp(sampleUv - vec2(dx1, 0.0), 0.0, 1.0)).rgb;
                 vec3 cR1 = texture2D(uTex, clamp(sampleUv + vec2(dx1, 0.0), 0.0, 1.0)).rgb;
@@ -232,7 +233,7 @@ function thCrt(frame, source) {
             }
 
             if (uScanlines > 0.001) {
-                float sl = 0.5 + 0.5 * sin(uv.y * uSize.y * 3.14159);
+                float sl = 0.5 + 0.5 * sin(uv.y * min(uSize.y, 720.0) * 3.14159);
                 col *= 1.0 - uScanlines * (0.45 + 0.55 * sl);
             }
 

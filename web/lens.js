@@ -4,7 +4,7 @@
 function thLens(root, stage, onSettle) {
     const slider = root.querySelector('[data-zoom]'), key = root.querySelector('[data-fit-toggle]');
     const port = stage.parentElement;
-    let zoom = 0, x = 0, y = 0, anim = 0, settleTimer = 0, panDrag = null, onCycle = null;
+    let zoom = 0, x = 0, y = 0, baseScale = 1, anim = 0, settleTimer = 0, panDrag = null, onCycle = null;
     let wheelZoom = false, manualPan = false, clickCand = null;
 
     const isZoomedOrPanned = () =>
@@ -25,7 +25,10 @@ function thLens(root, stage, onSettle) {
 
     function paint() {
         const scale = 2 ** zoom;
-        stage.style.transform = `translate(${100 * x}%,${100 * y}%) scale(${scale})`;
+        const eff = scale / baseScale;
+        stage.style.transform = Math.abs(eff - 1) < 1e-4
+            ? `translate(${100 * x}%,${100 * y}%)`
+            : `translate(${100 * x}%,${100 * y}%) scale(${eff})`;
         if (slider) {
             slider.value = zoom;
             slider.setAttribute?.('aria-valuetext', scale.toFixed(2) + '\u00d7');
@@ -40,6 +43,13 @@ function thLens(root, stage, onSettle) {
             else if (isZoomedOrPanned()) port.style.cursor = 'grab';
             else port.style.cursor = '';
         }
+    }
+
+    function setBaseScale(s) {
+        const next = Number.isFinite(s) && s > 0 ? s : 1;
+        if (Math.abs(next - baseScale) < 1e-4) return;
+        baseScale = next;
+        paint();
     }
 
     function scheduleSettle(immediate) {
@@ -98,6 +108,7 @@ function thLens(root, stage, onSettle) {
             const nx = e ? dx + (u - dx) * k : u * (1 - s);
             const ny = e ? dy + (v - dy) * k : v * (1 - s);
             [x, y] = clampPan(nx, ny, 2 ** zoom);
+            if (t === 1 && zoom <= 0 && baseScale !== 1) baseScale = 1;
             paint();
             if (t === 1) scheduleSettle(dur > 0 || Math.abs(zoom - a) > 0.25);
         }
@@ -124,6 +135,7 @@ function thLens(root, stage, onSettle) {
             zoom = t === 1 ? z : a + (z - a) * s;
             x = t === 1 ? gx : u + (gx - u) * s;
             y = t === 1 ? gy : v + (gy - v) * s;
+            if (t === 1 && zoom <= 0 && baseScale !== 1) baseScale = 1;
             paint();
             if (t === 1) scheduleSettle(dur > 0 || Math.abs(zoom - a) > 0.25);
         }
@@ -165,6 +177,7 @@ function thLens(root, stage, onSettle) {
             anim = 0;
             zoom = z;
             [x, y] = clampPan(tx, ty, 2 ** z);
+            if (zoom <= 0 && baseScale !== 1) baseScale = 1;
             paint();
             scheduleSettle(false);
         } else {
@@ -241,19 +254,20 @@ function thLens(root, stage, onSettle) {
 
     if (port && port.addEventListener) {
         port.addEventListener('pointerdown', (e) => {
-            if (isFlatTerminalLocked() || e._thClaimed || !e.isPrimary || e.button || root.hasAttribute?.('data-search')) return;
+            if (isFlatTerminalLocked() || e._thClaimed || !e.isPrimary || (e.button !== 0 && e.button !== 1) || root.hasAttribute?.('data-search')) return;
             if (isUiTarget(e.target)) return;
             const inFrame = Boolean(e.target?.closest?.('[data-frame]'));
-            if (root.dataset?.live && inFrame && !e.altKey) return;
-            if (!isZoomedOrPanned() && !e.shiftKey) return;
+            // Plain primary drag inside [data-frame] belongs to terminal text selection.
+            if (inFrame && !e.altKey && e.button !== 1) return;
+            if (!isZoomedOrPanned() && !e.shiftKey && !e.altKey && e.button !== 1) return;
             // Yield unshifted bezel/edge drags to monitor.js (CRT housing) and lcd.js (panel pivot/rig).
             const hasHousing = Boolean(root.hasAttribute?.('data-housing') || root.hasAttribute?.('data-lcd-on'));
-            if (hasHousing && !inFrame && !e.shiftKey && zoom <= 1e-3) return;
+            if (hasHousing && !inFrame && !e.shiftKey && e.button !== 1 && zoom <= 1e-3) return;
             panDrag = { id: e.pointerId, lx: e.clientX, ly: e.clientY, active: false };
         });
         port.addEventListener('pointermove', (e) => {
             if (!panDrag || panDrag.id !== e.pointerId) return;
-            if (!(e.buttons & 1)) { panDrag = null; paint(); return; }
+            if (!(e.buttons & 5)) { panDrag = null; paint(); return; }
             const dx = e.clientX - panDrag.lx, dy = e.clientY - panDrag.ly;
             if (!panDrag.active) {
                 if (Math.hypot(dx, dy) < 3) return;
@@ -294,9 +308,11 @@ function thLens(root, stage, onSettle) {
         zoomTo,
         panBy,
         recenter,
+        setBaseScale,
         setCycle(fn) { onCycle = fn; },
         isZoomedOrPanned,
         get wheelZoom() { return wheelZoom && !isFlatTerminalLocked(); },
+        get baseScale() { return baseScale; },
         get zoom() { return zoom; },
         get scale() { return 2 ** zoom; },
         get x() { return x; },

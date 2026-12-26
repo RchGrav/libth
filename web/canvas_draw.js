@@ -9,11 +9,51 @@ function thZoomedRatio(baseRatio, scale, boxW, boxH) {
     return Math.min(raw, TH_MAX_BACKING_PX / maxDim);
 }
 
+function thFoldFallback(text, offsets) {
+    if (typeof thFold === 'function') return thFold(text, offsets);
+    let s = '', i = 0;
+    for (const c of text) {
+        const v = /[\p{P}]/u.test(c) ? '' : /\s/u.test(c) ? (s.endsWith(' ') ? '' : ' ') : c.toLowerCase();
+        if (offsets) for (let j = 0; j < v.length; j++) offsets.push(i);
+        i += c.length;
+        s += v;
+    }
+    if (offsets) offsets.push(i);
+    return s;
+}
+
+function thHighlightCols(layers, glyphs, first, cols, isPinot, needle) {
+    if (!needle) return null;
+    const colStart = [];
+    let rowStr = '', wide = false;
+    for (let c = 0; c < cols; c++) {
+        const i = first + c;
+        const ch = glyphs[layers[0][i]] || (wide ? '' : ' ');
+        for (let k = 0; k < ch.length; k++) colStart.push(c);
+        rowStr += ch;
+        wide = isPinot ? !!(layers[3][i] & 2048) : ((layers[3][i] >> 12) & 3) === 2;
+    }
+    const offsets = [], folded = thFoldFallback(rowStr, offsets);
+    const hits = [];
+    let from = 0;
+    while (from <= folded.length - needle.length) {
+        const idx = folded.indexOf(needle, from);
+        if (idx < 0) break;
+        const s0 = offsets[idx], s1 = offsets[idx + needle.length] ?? rowStr.length;
+        if (s1 > s0 && s0 < colStart.length) {
+            const c0 = colStart[s0], c1 = s1 < colStart.length ? colStart[s1] : cols;
+            hits.push([c0, Math.max(c0 + 1, c1)]);
+        }
+        from = idx + Math.max(1, needle.length);
+    }
+    return hits.length ? hits : null;
+}
+
 function thDrawCanvas(o) {
     const { ctx, canvas, frame, source, bounds, cols, rows, cellRatio, maxCellH,
             crtOn, aspect, baseRatio, scale, background, foreground, color: paletteColor,
             fonts, drawShape, colorEmoji, everything, shown, lastLayoutKey,
-            agentView, mouse, rowOffset } = o;
+            agentView, mouse, rowOffset, selection, highlight } = o;
     const f = source && source.f;
     if (!f) return null;
     // Pinot v8 preserves xterm palette index 255 at 256 and encodes TrueColor
@@ -21,10 +61,11 @@ function thDrawCanvas(o) {
     const color = paletteColor;
     const reverseBit = f.pinot ? 32 : 16;
     const ratio = thZoomedRatio(baseRatio, scale, bounds.width, bounds.height);
-    const useAgent = Boolean(agentView && !crtOn && !bounds.lcd && typeof thAgentView === 'object' && thAgentView);
+    const fixedScreen = Boolean(bounds.lcd || (crtOn && aspect !== 'fit-browser'));
+    const useAgent = Boolean(agentView && typeof thAgentView === 'object' && thAgentView);
     const mPos = useAgent ? thAgentView.resolveMouse(mouse, f, rowOffset) : null;
     const box = useAgent
-        ? thAgentView.layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, Boolean(mPos))
+        ? thAgentView.layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, Boolean(mPos), fixedScreen)
         : thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio);
     if (!box) return null;
     const { boxW, boxH, pw: pixelsWide, ph: pixelsHigh, padX, padY, contentW, contentH } = box;
@@ -34,7 +75,8 @@ function thDrawCanvas(o) {
     const agentKey = useAgent
         ? `A:${f.col},${f.row}:${mPos ? `${mPos.col},${mPos.row}` : '-'}`
         : '';
-    const layoutKey = `${pixelsWide}:${pixelsHigh}:${padX}:${padY}:${contentW}:${contentH}:${agentKey}`;
+    const selKey = selection ? `${selection.r0},${selection.c0}:${selection.r1},${selection.c1}` : '';
+    const layoutKey = `${pixelsWide}:${pixelsHigh}:${padX}:${padY}:${contentW}:${contentH}:${agentKey}:${selKey}:${highlight || ''}`;
 
     let all = everything === true || source.all || shown !== f || layoutKey !== lastLayoutKey;
     if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
@@ -76,6 +118,26 @@ function thDrawCanvas(o) {
             if (bg !== background) { ctx.fillStyle = bg; fill(edgeX(column), y, edgeX(end), y + h); }
             column = end;
         }
+        if (highlight) {
+            const hits = thHighlightCols(layers, glyphs, first, cols, Boolean(f.pinot), highlight);
+            if (hits) {
+                const barH = Math.max(2, line * 2);
+                for (const [c0, c1] of hits) {
+                    const x0 = edgeX(c0), x1 = edgeX(c1);
+                    ctx.fillStyle = '#fde0473b';
+                    ctx.fillRect(x0, y, x1 - x0, h);
+                    ctx.fillStyle = '#fde047';
+                    ctx.fillRect(x0, y + h - barH, x1 - x0, barH);
+                }
+            }
+        }
+        if (selection && row >= selection.r0 && row <= selection.r1) {
+            const c0 = row === selection.r0 ? selection.c0 : 0;
+            const c1 = row === selection.r1 ? Math.min(cols - 1, selection.c1) : cols - 1;
+            const x0 = edgeX(c0), x1 = edgeX(c1 + 1);
+            ctx.fillStyle = '#38bdf855';
+            ctx.fillRect(x0, y, x1 - x0, h);
+        }
         for (let column = 0; column < cols; column++) {
             const i = first + column, attr = layers[3][i];
             const flags = f.pinot ? (attr & 7) | ((attr & 224) >> 1) : attr & 255;
@@ -107,7 +169,7 @@ function thDrawCanvas(o) {
         }
     }
     if (useAgent && (all || dirty || layoutKey !== lastLayoutKey)) {
-        thAgentView.paint(ctx, box, f, mouse, rowOffset, fonts);
+        thAgentView.paint(ctx, box, f, mouse, rowOffset, fonts, background);
     }
     ctx.globalAlpha = 1;
     source.all = false;

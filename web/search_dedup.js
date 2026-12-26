@@ -64,6 +64,12 @@
     }
 
     function copyInto(dst, src, prof) {
+        if (src.startAt !== undefined || dst.startAt !== undefined) {
+            dst.startAt = Math.min(dst.startAt ?? dst.at, src.startAt ?? src.at);
+        }
+        if (src.endAt !== undefined || dst.endAt !== undefined) {
+            dst.endAt = Math.max(dst.endAt ?? dst.at, src.endAt ?? src.at);
+        }
         dst.text = src.text;
         dst.spans = src.spans;
         dst.at = src.at;
