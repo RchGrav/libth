@@ -252,6 +252,17 @@ impl PinotRecorder {
     }
 
     pub fn capture_subbeat(&mut self) -> Option<SubBeatEntry> {
+        let cur_beat = self.mono_ns / super::BEAT_NS;
+        let beat_ceil = cur_beat
+            .saturating_add(1)
+            .saturating_mul(super::BEAT_NS)
+            .saturating_sub(1_000);
+        if cur_beat == self.beat {
+            self.mono_ns = self
+                .mono_ns
+                .saturating_add(super::BEAT_NS / 64)
+                .min(beat_ceil);
+        }
         self.capture_subbeat_kind(false)
     }
 

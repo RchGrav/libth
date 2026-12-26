@@ -42,6 +42,7 @@ pub struct PinotRecorder {
     pub(super) pending_subbeats: Vec<SubBeatEntry>,
     pub(super) pending_subbeats_burst: bool,
     pub(super) spinners: super::spinner::SpinnerTracker,
+    pub(super) mono_ns: u64,
     pub(super) last_band_top: u16,
     /// Deferred `(active, vt_row, col, glyph_id)` updates synced back into `PinotVt`.
     pub(super) vt_cell_sync: Vec<(u8, u16, u16, u32)>,
@@ -101,6 +102,7 @@ impl PinotRecorder {
             pending_subbeats: Vec::new(),
             pending_subbeats_burst: false,
             spinners: super::spinner::SpinnerTracker::default(),
+            mono_ns: 0,
             last_band_top: 0,
             vt_cell_sync: Vec::new(),
             pending_resize_barrier: false,
@@ -277,6 +279,11 @@ impl PinotRecorder {
 
     pub fn has_active_spinners(&self) -> bool {
         self.spinners.has_active()
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    pub(super) fn set_monotonic_ns(&mut self, elapsed_ns: u64) {
+        self.mono_ns = self.mono_ns.max(elapsed_ns);
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]

@@ -125,13 +125,11 @@ impl PinotVt {
     pub fn active_screen(&self) -> &Screen {
         if self.active == 0 { &self.primary } else { &self.alt }
     }
-
     #[inline]
     pub(super) fn active_screen_mut(&mut self) -> &mut Screen {
         self.synced = None;
         if self.active == 0 { &mut self.primary } else { &mut self.alt }
     }
-
     #[inline]
     pub(super) fn edit(&mut self, row:u16, col:u16, count:usize) -> &mut Screen {
         let at = usize::from(row)*usize::from(self.primary.cols)+usize::from(col);
@@ -139,7 +137,6 @@ impl PinotVt {
         self.edits.end=self.edits.end.max(at+count);
         if self.active == 0 { &mut self.primary } else { &mut self.alt }
     }
-
     pub(super) fn sync_active_glyphs(&mut self, _glyphs: &mut super::glyphs::GlyphTable) {}
 
     pub fn feed(&mut self, rec: &mut PinotRecorder, bytes: &[u8]) {
@@ -147,11 +144,12 @@ impl PinotVt {
         self.sync_active_glyphs(&mut rec.glyphs);
         let mut parser = std::mem::take(&mut self.parser);
         let mut perf = Performer { vt: self, rec };
-        parser.advance(&mut perf, bytes);
-        self.parser = parser;
-        if !self.hold_active() && !self.pending_address {
-            self.flush_spatial_sync(rec);
+        for &b in bytes {
+            parser.advance(&mut perf, std::slice::from_ref(&b));
+            perf.rec.spinners.on_cursor_row(perf.vt.active, perf.vt.cursor_row, &perf.rec.glyphs);
         }
+        self.parser = parser;
+        if !self.hold_active() && !self.pending_address { self.flush_spatial_sync(rec); }
     }
 
     pub fn take_query_replies(&mut self) -> Vec<Vec<u8>> {
@@ -441,21 +439,21 @@ impl Performer<'_> {
             if self.vt.row_lines[r as usize].is_none(){self.vt.row_bytes[r as usize]=self.vt.tail_byte_col;}
         } else if w == 2 {
             self.rec.spinners.invalidate_row_range(self.vt.active, r, c, c + 2);
-            self.rec.spinners.on_other_cell_write(self.vt.active, r, c);
             let gid = self.rec.glyphs.intern(s);
             self.vt.edit(r,c,1).set_cell(r, c, pen.with_glyph(gid, attr::WIDE_LEAD));
             if c + 1 < cols { self.vt.edit(r,c+1,1).set_cell(r, c + 1, pen.with_glyph(0, attr::WIDE_TRAIL)); }
         } else {
             let old = self.vt.active_screen().get_cell(r, c);
-            let sw = self.rec.spinners.on_cell_write(
-                self.vt.active, r, c, old, s, style, &self.rec.glyphs, self.rec.pending_subbeats.len(),
-            );
+            let sw = self.rec.spinners.check_active_write(self.vt.active, r, c, s, style, self.rec.mono_ns);
             if matches!(sw, super::spinner::SpinnerWrite::Keep(_)) { keep_spinner = true; }
             else {
                 let cell = pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0);
                 if old != cell {
-                    self.rec.spinners.on_other_cell_write(self.vt.active, r, c);
                     self.vt.edit(r,c,1).set_cell(r, c, cell);
+                    self.rec.spinners.on_actual_damage(
+                        self.vt.active, r, c, old, cell[0], s, style,
+                        &self.rec.glyphs, self.rec.pending_subbeats.len(), self.rec.mono_ns,
+                    );
                 }
             }
         }

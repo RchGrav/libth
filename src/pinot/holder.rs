@@ -125,6 +125,7 @@ impl<H: HolderHooks> HolderCore<H> {
         }
         let filtered = self.hooks.filter_pty_output(raw);
         let bytes = filtered.as_deref().unwrap_or(raw);
+        self.rec.set_monotonic_ns(elapsed_ns);
         self.vt.feed(&mut self.rec, bytes);
         self.beat_dirty = true;
     }

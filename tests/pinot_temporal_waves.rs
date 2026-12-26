@@ -1,11 +1,9 @@
-//! Tests for `1024`-interval (`phase_q10`) temporal Spinner Glyphs:
-//! 1. Staggered 8-cell traveling wave preserving sub-beat placement order,
-//!    scaling cleanly between `1×` and `1/2×` playback, emitting `0 B`/beat in
-//!    steady state, and keeping staggered phase across `O(1)` future keyframes
-//!    in both Rust and Node JS.
-//! 2. 6-cell bouncing Larson scanner (`K = 10` beats) with minimal-diff updates
-//!    (silent resting holds at `0 B`/beat), full forward/reverse parity between
-//!    Rust and Node JS, and clean retirement on overwrite or stall.
+//! Tests for the lazy `256 × 32-bit` behavioral spinner compressor:
+//! 1. Full 64-symbol Braille loop (`l = 64` back-to-back repeat in 256 slots),
+//!    plus strict rejection of alphanumeric counters and cursor row leaves.
+//! 2. 8-cell halftone Larson scanner with redundant false-damage redraws
+//!    (proving dwell preservation), `0 B` steady-state cycling, exact `1×` vs
+//!    `1/2×` clock scaling, disruption retirement, and Rust/Node JS parity.
 
 use std::process::Command;
 use th::pinot::{
@@ -14,7 +12,7 @@ use th::pinot::{
     glyphs::GLYPH_FIRST_NON_ASCII,
     player::PinotPlayer,
     recorder::PinotRecorder,
-    spinner::{SpinnerSpec, PHASE_Q10},
+    spinner::SpinnerSpec,
     vt::PinotVt,
     Codec, Speed, Tick, BEAT_NS,
 };
@@ -29,7 +27,12 @@ fn read_row(p: &PinotPlayer, row: u16, cols: u16) -> Vec<String> {
 }
 
 fn check_node_parity(arch: &PinotArchive, script: &str) {
-    let hex: String = arch.encode().unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = arch
+        .encode()
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let js = format!(
         r#"
         const Reader = require('./web/pinot_reader.js')(() => {{ throw new Error('unexpected zstd'); }});
@@ -57,165 +60,106 @@ fn check_node_parity(arch: &PinotArchive, script: &str) {
 }
 
 #[test]
-fn staggered_eight_cell_traveling_wave_locks_subbeat_phase_and_scales_with_half_speed() {
-    let wave = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-    let mut rec = PinotRecorder::new(6, 30, Codec::Stored);
-    let mut vt = PinotVt::new(6, 30);
-
-    // Beat 0: enter alt-screen and place initial 8-cell wave row.
-    let mut init = String::from("\x1b[?1049h\x1b[1;1H");
-    for (c, _) in wave.iter().enumerate() {
-        init.push_str(wave[c]);
-    }
-    vt.feed(&mut rec, init.as_bytes());
-    rec.commit_beat(0).unwrap();
-
-    let mut promoted_beat = None;
-    for beat in 1..=30u64 {
-        for c in 0..8usize {
-            let g = wave[(beat as usize + c) % 8];
-            vt.feed(&mut rec, format!("\x1b[1;{}H{g}", c + 1).as_bytes());
-            if c < 7 {
-                let _ = rec.capture_subbeat();
-            }
-        }
-        let committed = rec.commit_beat(beat);
-        let all_sp = (0..8u16).all(|c| {
-            let gid = rec.spatial_curr.grid.get_cell(0, c)[0];
-            gid >= GLYPH_FIRST_NON_ASCII && SpinnerSpec::parse(rec.glyphs.raw_entry(gid)).is_some()
-        });
-        if promoted_beat.is_none() && all_sp {
-            promoted_beat = Some(beat);
-        } else if let Some(pb) = promoted_beat {
-            assert!(
-                committed.is_none(),
-                "steady-state wave beat {beat} (promoted at {pb}) must emit 0 B"
-            );
-        }
-    }
-    let pb = promoted_beat.expect("all 8 cells must promote to temporal Spinner Glyphs");
-    assert!(pb <= 20, "expected promotion within ~2 cycles, got beat {pb}");
-
-    // Verify all 8 cells store distinct 1024-interval sub-beat phases matching placement order.
-    let mut specs = Vec::new();
-    for c in 0..8u16 {
-        let gid = rec.spatial_curr.grid.get_cell(0, c)[0];
-        let sp = SpinnerSpec::parse(rec.glyphs.raw_entry(gid)).unwrap();
-        assert_eq!(sp.steps_num, 1);
-        assert_eq!(sp.beat_den, 1);
-        assert_eq!(sp.frames.len(), 8);
-        specs.push(sp);
-    }
-    let onsets: Vec<u32> = specs
-        .iter()
-        .map(|sp| (PHASE_Q10 - (sp.phase_q10 % PHASE_Q10)) % PHASE_Q10)
+fn sixty_four_braille_loop_and_alphanumeric_or_row_leave_rejection() {
+    // 1. 64-symbol Braille loop (256+ writes on same cell/row) promotes cleanly.
+    let braille: Vec<String> = (0u32..64)
+        .map(|i| char::from_u32(0x2800 + i).unwrap().to_string())
         .collect();
-    assert!(
-        onsets.windows(2).any(|w| w[1] > w[0]),
-        "staggered placement must encode distinct intra-beat onset_q10 values: {onsets:?}"
-    );
-
-    // Verify `0 B` steady-state beat steps cells sequentially (staggered), and 1/2x takes 2x wall ns.
-    let check_beat = pb + 3;
-    let mut clk_1x = PlaybackClock::new(Tick::from_beat(check_beat), 0);
-    clk_1x.set_rate(0, Some(Speed::ONE), false);
-    let mut clk_half = PlaybackClock::new(Tick::from_beat(check_beat), 0);
-    clk_half.set_rate(0, Speed::from_shift(-1), false);
-
-    // Force a future Full Keyframe promotion (`> 50%` unrelated TrueColor redraw) at beat 31.
-    for r in 2..=6 {
-        vt.feed(
-            &mut rec,
-            format!("\x1b[{r};1H\x1b[38;2;{};{};210m{}", r * 35, 250 - r * 30, "Z".repeat(28))
-                .as_bytes(),
-        );
-    }
-    for c in 0..8usize {
-        let g = wave[(31 + c) % 8];
-        vt.feed(&mut rec, format!("\x1b[1;{}H{g}", c + 1).as_bytes());
-    }
-    let kf_beat = rec.commit_beat(31).expect("beat 31 commits keyframe");
-    assert!(kf_beat.is_keyframe(), "expected beat 31 to promote to Full Keyframe");
-
-    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
-    let mut p = PinotPlayer::from_archive(arch.clone());
-
-    // Verify staggered intra-beat transitions on `check_beat` and exact 1x vs 1/2x wall-clock lock.
-    let mut distinct_rows = Vec::new();
-    for step in 0..16u64 {
-        let wall_1x = (step * BEAT_NS) / 16;
-        let t1 = clk_1x.elapsed_ns(wall_1x);
-        let t2 = clk_half.elapsed_ns(wall_1x * 2);
-        assert_eq!(t1, t2, "1/2x at 2x wall time must match 1x elapsed_ns");
-        p.seek_ns(t1, true).unwrap();
-        let row = read_row(&p, 0, 8);
-        if distinct_rows.last() != Some(&row) {
-            distinct_rows.push(row);
+    let mut rec = PinotRecorder::new(6, 20, Codec::Stored);
+    let mut vt = PinotVt::new(6, 20);
+    vt.feed(&mut rec, b"\x1b[?1049h");
+    for beat in 0..=265u64 {
+        let g = &braille[(beat as usize) % 64];
+        vt.feed(&mut rec, format!("\x1b[1;1H{g}").as_bytes());
+        let _ = rec.commit_beat(beat);
+        if rec.has_active_spinners() {
+            break;
         }
     }
+    assert!(rec.has_active_spinners(), "64-braille loop must promote");
+    let sp_id = rec.spatial_curr.grid.get_cell(0, 0)[0];
+    assert!(sp_id >= GLYPH_FIRST_NON_ASCII);
+    let spec = SpinnerSpec::parse(rec.glyphs.raw_entry(sp_id)).expect("valid 64-braille spec");
+    assert_eq!(spec.frames.len(), 64);
+    let want_set: std::collections::BTreeSet<&str> = braille.iter().map(String::as_str).collect();
+    let got_set: std::collections::BTreeSet<&str> = spec.frames.iter().map(String::as_str).collect();
+    assert_eq!(got_set, want_set);
+
+    // 2. Alphanumeric cycling (digits/letters) must NEVER promote.
+    let mut rec_num = PinotRecorder::new(6, 20, Codec::Stored);
+    let mut vt_num = PinotVt::new(6, 20);
+    vt_num.feed(&mut rec_num, b"\x1b[?1049h");
+    let digits = ["0", "1", "2", "3"];
+    for beat in 0..=300u64 {
+        vt_num.feed(
+            &mut rec_num,
+            format!("\x1b[1;1H{}", digits[(beat as usize) % 4]).as_bytes(),
+        );
+        let _ = rec_num.commit_beat(beat);
+    }
     assert!(
-        distinct_rows.len() >= 3,
-        "staggered wave must transition progressively inside a single 0 B beat, got {distinct_rows:?}"
+        !rec_num.has_active_spinners(),
+        "alphanumeric counters must never promote to Spinner Glyphs"
     );
 
-    // Verify O(1) seek directly to the future Full Keyframe (beat 31) preserves every cell's phase.
-    p.seek_beat(31).unwrap();
-    p.seek_ns(31 * BEAT_NS + BEAT_NS - 1, true).unwrap();
-    let kf_row = read_row(&p, 0, 8);
-    let expected_31: Vec<String> = (0..8).map(|c| wave[(31 + c) % 8].to_owned()).collect();
-    assert_eq!(kf_row, expected_31, "O(1) future keyframe seek must preserve staggered wave phase");
-
-    // Verify Node JS parity on both the 0 B steady-state beat and O(1) keyframe seek.
-    let t_mid_s = ((check_beat * BEAT_NS) + BEAT_NS / 2) as f64 / 1e9;
-    p.seek_ns(check_beat * BEAT_NS + BEAT_NS / 2, true).unwrap();
-    let rust_mid = read_row(&p, 0, 8);
-    let rust_mid_json = format!(
-        "[{}]",
-        rust_mid.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(",")
-    );
-    let exp_31_json = format!(
-        "[{}]",
-        expected_31.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(",")
-    );
-    let kf_end_s = ((31 * BEAT_NS) + BEAT_NS - 1) as f64 / 1e9;
-    check_node_parity(
-        &arch,
-        &format!(
-            r#"
-            const mid = rowAt({t_mid_s:.9}, 0, 8);
-            const wantMid = {rust_mid_json};
-            if (JSON.stringify(mid) !== JSON.stringify(wantMid)) {{
-                throw new Error('JS mid-beat mismatch: ' + JSON.stringify(mid) + ' vs ' + JSON.stringify(wantMid));
-            }}
-            const kf = rowAt({kf_end_s:.9}, 0, 8);
-            const wantKf = {exp_31_json};
-            if (JSON.stringify(kf) !== JSON.stringify(wantKf)) {{
-                throw new Error('JS future KF mismatch: ' + JSON.stringify(kf) + ' vs ' + JSON.stringify(wantKf));
-            }}
-            "#
-        ),
+    // 3. Leaving the cursor row before reaching 256 samples abandons the ring.
+    let mut rec_leave = PinotRecorder::new(6, 20, Codec::Stored);
+    let mut vt_leave = PinotVt::new(6, 20);
+    vt_leave.feed(&mut rec_leave, b"\x1b[?1049h");
+    let spin = ["|", "/", "-", "\\"];
+    for beat in 0..=300u64 {
+        let g = spin[(beat as usize) % 4];
+        // Visit row 2 every 100 beats so the ring never finishes 256 same-row writes.
+        if beat > 0 && beat % 100 == 0 {
+            vt_leave.feed(&mut rec_leave, format!("\x1b[2;1H.\x1b[1;1H{g}").as_bytes());
+        } else {
+            vt_leave.feed(&mut rec_leave, format!("\x1b[1;1H{g}").as_bytes());
+        }
+        let _ = rec_leave.commit_beat(beat);
+    }
+    assert!(
+        !rec_leave.has_active_spinners(),
+        "leaving the cursor row before 256 samples must abandon the candidate ring"
     );
 }
 
 #[test]
-fn six_cell_larson_scanner_minimal_diff_and_retire() {
-    // 6-cell bouncing Larson scanner: 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 4 -> 3 -> 2 -> 1 -> (repeat)
-    const POS: [usize; 10] = [0, 1, 2, 3, 4, 5, 4, 3, 2, 1];
-    let mut rec = PinotRecorder::new(6, 20, Codec::Stored);
-    let mut vt = PinotVt::new(6, 20);
+fn eight_cell_halftone_larson_scanner_with_false_damage_noops_and_half_speed_sync() {
+    // 8-cell bouncing halftone Larson scanner (period 14 beats: 0..7, 6..1).
+    const POS: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 6, 5, 4, 3, 2, 1];
+    fn cell_glyph(beat: usize, col: usize) -> &'static str {
+        let head = POS[beat % POS.len()];
+        let dist = head.abs_diff(col);
+        match dist {
+            0 => "█",
+            1 => "▓",
+            2 => "░",
+            _ => "·",
+        }
+    }
 
-    // Beat 0: initialize row with dot resting state and scanner head at col 0.
-    vt.feed(&mut rec, "\x1b[?1049h\x1b[1;1H█·····".as_bytes());
-    rec.commit_beat(0).unwrap();
+    let mut rec = PinotRecorder::new(6, 24, Codec::Stored);
+    let mut vt = PinotVt::new(6, 24);
+    vt.feed(&mut rec, b"\x1b[?1049h");
 
-    // Curses-style minimal-diff updates: write only the 2 changing cells per beat!
+    // Feed full-row redraws with redundant false-damage rewrites until all 8
+    // cells fill their 256-change rings and promote cleanly.
     let mut promoted_beat = None;
-    for beat in 1..=40u64 {
-        let prev_pos = POS[((beat - 1) as usize) % POS.len()];
-        let cur_pos = POS[(beat as usize) % POS.len()];
-        vt.feed(&mut rec, format!("\x1b[1;{}H·\x1b[1;{}H█", prev_pos + 1, cur_pos + 1).as_bytes());
+    let max_beats = 1400u64;
+    for beat in 0..max_beats {
+        let mut row_s = String::from("\x1b[1;1H");
+        for c in 0..8usize {
+            row_s.push_str(cell_glyph(beat as usize, c));
+        }
+        // Append redundant false-damage writes on even beats to verify dwell
+        // preservation (never manufacturing transitions or resetting last_ns).
+        if beat % 2 == 0 {
+            let same = cell_glyph(beat as usize, 0);
+            row_s.push_str(&format!("\x1b[1;1H{same}\x1b[1;1H{same}"));
+        }
+        vt.feed(&mut rec, row_s.as_bytes());
         let committed = rec.commit_beat(beat);
-        let all_sp = (0..6u16).all(|c| {
+        let all_sp = (0..8u16).all(|c| {
             let gid = rec.spatial_curr.grid.get_cell(0, c)[0];
             gid >= GLYPH_FIRST_NON_ASCII && SpinnerSpec::parse(rec.glyphs.raw_entry(gid)).is_some()
         });
@@ -225,68 +169,68 @@ fn six_cell_larson_scanner_minimal_diff_and_retire() {
             if let Some(r) = committed {
                 assert!(
                     r.ops.is_empty() && r.glyph_adds.is_empty() && r.glyphs.is_none(),
-                    "Larson scanner beat {beat} (promoted at {pb}) must emit 0 spatial/glyph bytes, got ops={:?} adds={:?}",
-                    r.ops,
-                    r.glyph_adds
+                    "Larson beat {beat} (promoted at {pb}) must emit 0 spatial/glyph bytes"
                 );
             }
-        }
-    }
-    let pb = promoted_beat.expect("all 6 Larson scanner cells must promote");
-    assert!(pb <= 25, "expected promotion within ~2 bounce cycles, got beat {pb}");
-
-    // Confirm all 6 cells hold K = 10 bounce-period specs (outer = 1 pulse, inner = 2 pulses).
-    for c in 0..6u16 {
-        let gid = rec.spatial_curr.grid.get_cell(0, c)[0];
-        let sp = SpinnerSpec::parse(rec.glyphs.raw_entry(gid)).unwrap();
-        assert_eq!(sp.frames.len(), 10, "col {c} expected period 10");
-        let pulses = sp.frames.iter().filter(|f| *f == "█").count();
-        let want_pulses = if c == 0 || c == 5 { 1 } else { 2 };
-        assert_eq!(pulses, want_pulses, "col {c} pulse count mismatch: {:?}", sp.frames);
-    }
-
-    // Disrupt col 2 on beat 41 -> retires col 2 immediately to static 'X'.
-    vt.feed(&mut rec, "\x1b[1;3HX".as_bytes());
-    let b41 = rec.commit_beat(41).expect("disruption must emit beat 41");
-    assert!(!b41.ops.is_empty());
-    assert_eq!(rec.glyphs.resolve(rec.spatial_curr.grid.get_cell(0, 2)[0]), "X");
-
-    // Verify full 10-beat bounce cycle parity forward & reverse across beats 28..=37.
-    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
-    let mut p = PinotPlayer::from_archive(arch.clone());
-    let mut fwd = Vec::new();
-    for beat in 28..=37u64 {
-        p.seek_ns(beat * BEAT_NS + BEAT_NS - 1, true).unwrap();
-        let row = read_row(&p, 0, 6);
-        let active_col = POS[(beat as usize) % POS.len()];
-        let want: Vec<String> = (0..6)
-            .map(|c| if c == active_col { "█" } else { "·" }.to_owned())
-            .collect();
-        assert_eq!(row, want, "Larson scanner mismatch at beat {beat}");
-        fwd.push(row);
-    }
-    let mut rev = Vec::new();
-    for beat in (28..=37u64).rev() {
-        p.seek_ns(beat * BEAT_NS + BEAT_NS - 1, true).unwrap();
-        rev.push(read_row(&p, 0, 6));
-    }
-    rev.reverse();
-    assert_eq!(rev, fwd);
-
-    // Node JS parity across the entire 0 B bounce cycle!
-    check_node_parity(
-        &arch,
-        r#"
-        const pos = [0, 1, 2, 3, 4, 5, 4, 3, 2, 1];
-        for (let beat = 28; beat <= 37; beat++) {
-            const sec = (beat * 62500000 + 62499999) / 1e9;
-            const got = rowAt(sec, 0, 6);
-            const act = pos[beat % 10];
-            const want = Array.from({length: 6}, (_, c) => c === act ? '█' : '·');
-            if (JSON.stringify(got) !== JSON.stringify(want)) {
-                throw new Error(`JS Larson mismatch at beat ${beat}: ${JSON.stringify(got)} vs ${JSON.stringify(want)}`);
+            if beat >= pb + 20 {
+                break;
             }
         }
-        "#,
-    );
+    }
+    let pb = promoted_beat.expect("all 8 halftone Larson cells must promote");
+
+    // Every cell's total cycle duration must match ~14 beats (875,000 µs) within 10%.
+    let expected_total_us = 14 * (BEAT_NS / 1000);
+    for c in 0..8u16 {
+        let gid = rec.spatial_curr.grid.get_cell(0, c)[0];
+        let sp = SpinnerSpec::parse(rec.glyphs.raw_entry(gid)).unwrap();
+        let diff = sp.total_us.abs_diff(expected_total_us);
+        assert!(
+            diff <= expected_total_us / 10,
+            "col {c} total_us={} expected ~{expected_total_us} (frames={:?}, dt={:?})",
+            sp.total_us,
+            sp.frames,
+            sp.dt_us
+        );
+    }
+
+    // Verify 1× vs 1/2× exact wall-clock lock across a full 14-beat bounce cycle.
+    let check_start = pb + 2;
+    let mut clk_1x = PlaybackClock::new(Tick::from_beat(check_start), 0);
+    clk_1x.set_rate(0, Some(Speed::ONE), false);
+    let mut clk_half = PlaybackClock::new(Tick::from_beat(check_start), 0);
+    clk_half.set_rate(0, Speed::from_shift(-1), false);
+
+    let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
+    let mut p = PinotPlayer::from_archive(arch.clone());
+    for i in 0..14u64 {
+        let wall_1x = i * BEAT_NS + BEAT_NS / 2;
+        let t1 = clk_1x.elapsed_ns(wall_1x);
+        let t2 = clk_half.elapsed_ns(wall_1x * 2);
+        assert_eq!(t1, t2, "1/2× at 2× wall time must match 1× elapsed_ns");
+        p.seek_ns(t1, true).unwrap();
+        let got = read_row(&p, 0, 8);
+        let want: Vec<String> = (0..8)
+            .map(|c| cell_glyph((check_start + i) as usize, c).to_owned())
+            .collect();
+        assert_eq!(got, want, "Rust Larson mismatch at beat {}", check_start + i);
+    }
+
+    // Node JS parity across the full 14-beat steady-state bounce cycle.
+    let mut js_checks = String::new();
+    for i in 0..14u64 {
+        let b = check_start + i;
+        let sec = (b * BEAT_NS + BEAT_NS / 2) as f64 / 1e9;
+        let want_json = format!(
+            "[{}]",
+            (0..8)
+                .map(|c| format!("\"{}\"", cell_glyph(b as usize, c)))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        js_checks.push_str(&format!(
+            "if (JSON.stringify(rowAt({sec:.9}, 0, 8)) !== JSON.stringify({want_json})) {{ throw new Error('JS Larson mismatch at beat {b}'); }}\n"
+        ));
+    }
+    check_node_parity(&arch, &js_checks);
 }

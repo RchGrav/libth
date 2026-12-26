@@ -215,6 +215,24 @@ impl GlyphTable {
         }
     }
 
+    /// Read-only lookup of an already-interned glyph ID without mutating state.
+    pub fn lookup_id(&self, text: &str) -> Option<u32> {
+        if text.is_empty() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        if bytes.len() == 1 && (0x20..=0x7e).contains(&bytes[0]) {
+            return Some(u32::from(bytes[0] - 0x1f));
+        }
+        if !self.index_pending {
+            return self.index.get(text).copied();
+        }
+        self.entries
+            .iter()
+            .position(|e| e == text)
+            .map(|i| GLYPH_FIRST_NON_ASCII + i as u32)
+    }
+
     #[inline]
     pub(super) fn intern_at(&mut self, text: &str, old: u32) -> u32 {
         if let Some(i) = old.checked_sub(GLYPH_FIRST_NON_ASCII) {

@@ -114,24 +114,41 @@
         if (c1 < 1) return null;
         const c2 = body.indexOf(':', c1 + 1);
         if (c2 <= c1 + 1) return null;
-        const rateS = body.slice(0, c1);
-        const slash = rateS.indexOf('/');
-        const stepsNum = Number(slash < 0 ? rateS : rateS.slice(0, slash));
-        const beatDen = slash < 0 ? 1 : Number(rateS.slice(slash + 1));
-        const phaseQ10 = Number(body.slice(c1 + 1, c2));
+        const phaseS = body.slice(0, c1);
+        const dtS = body.slice(c1 + 1, c2);
         const frames = body.slice(c2 + 1).split('\x1f');
-        if (!Number.isInteger(stepsNum) || stepsNum < 1 || !Number.isInteger(beatDen) || beatDen < 1 ||
-            !Number.isInteger(phaseQ10) || frames.length < 2 || frames.length > 32 ||
-            phaseQ10 < 0 || phaseQ10 >= frames.length * 1024 ||
+        if (!/^\d+$/.test(phaseS) || frames.length < 2 || frames.length > 128 ||
             frames.some(f => !f) || frames.every(f => f === frames[0])) return null;
-        return { stepsNum, beatDen, phaseQ10, frames };
+        let dtUs;
+        if (dtS.includes(',')) {
+            const parts = dtS.split(',');
+            if (parts.length !== frames.length || parts.some(s => !/^\d+$/.test(s))) return null;
+            dtUs = parts.map(BigInt);
+        } else {
+            if (!/^\d+$/.test(dtS)) return null;
+            const d = BigInt(dtS);
+            dtUs = frames.map(() => d);
+        }
+        if (dtUs.some(d => d <= 0n)) return null;
+        const cumUs = [];
+        let totalUs = 0n;
+        for (const d of dtUs) { totalUs += d; cumUs.push(totalUs); }
+        const phaseUs = BigInt(phaseS);
+        if (totalUs <= 0n || phaseUs < 0n || phaseUs >= totalUs) return null;
+        return { phaseUs, totalUs, cumUs, frames };
     }
     function evalSpinner(sp, tNsBig) {
-        const k = BigInt(sp.frames.length), pQ10 = k * 1024n;
-        const denNs = BigInt(sp.beatDen) * BigInt(BEAT_NS);
-        const tMod = (tNsBig >= 0n ? tNsBig : 0n) % (k * denNs);
-        const advQ10 = (tMod * BigInt(sp.stepsNum) * 1024n) / denNs;
-        return sp.frames[Number(((BigInt(sp.phaseQ10) + advQ10) % pQ10) >> 10n)];
+        const totalNs = sp.totalUs * 1000n;
+        const phaseNs = sp.phaseUs * 1000n;
+        const tNs = tNsBig >= 0n ? tNsBig : 0n;
+        const posUs = (((tNs % totalNs) + phaseNs) % totalNs) / 1000n;
+        let lo = 0, hi = sp.cumUs.length;
+        while (lo < hi) {
+            const m = (lo + hi) >>> 1;
+            if (sp.cumUs[m] <= posUs) lo = m + 1;
+            else hi = m;
+        }
+        return sp.frames[Math.min(lo, sp.frames.length - 1)];
     }
     function syncGlyphs(p, wire) {
         if (wire) p.wireGlyphs = wire;

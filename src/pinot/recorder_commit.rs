@@ -100,6 +100,7 @@ impl PinotRecorder {
                 || self.spatial_curr.grid.data.iter().all(|c| *c == [0; 6]))
         {
             self.changed_cells = None;
+            self.mono_ns = self.mono_ns.max(beat.saturating_add(1).saturating_mul(super::BEAT_NS));
             return None;
         }
 
@@ -328,6 +329,7 @@ impl PinotRecorder {
         self.last_mouse_mode = self.mouse_mode;
         self.committed_any = true;
         self.beat = beat;
+        self.mono_ns = self.mono_ns.max(beat.saturating_add(1).saturating_mul(super::BEAT_NS));
         Some(rec)
     }
 }

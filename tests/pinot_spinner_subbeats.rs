@@ -50,8 +50,7 @@ fn freebsd_twiddle_5400fps_promotes_spinner_and_emits_zero_bytes_steady_state() 
     let raw = rec.glyphs.raw_entry(sp_id);
     let spec = SpinnerSpec::parse(raw).expect("valid SpinnerSpec");
     assert_eq!(spec.frames, vec!["|", "/", "-", "\\"]);
-    assert_eq!(spec.beat_den, 1);
-    assert!(spec.steps_num >= 335, "expected ~336 steps/beat, got {}", spec.steps_num);
+    assert!(spec.dt_us.iter().all(|&d| (150..=300).contains(&d)), "unexpected dt_us: {:?}", spec.dt_us);
     assert!(
         !b0.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(v) if v.len() > 2)),
         "spinner sub-beats must collapse into Spinner Glyph on beat 0"
@@ -84,7 +83,7 @@ fn freebsd_twiddle_5400fps_promotes_spinner_and_emits_zero_bytes_steady_state() 
     let mut p = PinotPlayer::from_archive(arch.clone());
     p.seek_ns(BEAT_NS, true).unwrap();
     let mut seen_fwd = Vec::new();
-    let step_ns = BEAT_NS / u64::from(spec.steps_num);
+    let step_ns = spec.dt_us[0] * 1_000;
     for i in 0..8u64 {
         let t = BEAT_NS + i * step_ns + step_ns / 2;
         p.seek_ns(t, true).unwrap();
@@ -125,7 +124,7 @@ fn freebsd_twiddle_5400fps_promotes_spinner_and_emits_zero_bytes_steady_state() 
         const buf = Buffer.from('{hex}', 'hex');
         const r = new Reader(new Uint8Array(buf));
         r.playRate = 1;
-        const stepS = (1 / 16) / {spb};
+        const stepS = {step_us} / 1e6;
         const out = [];
         for (let i = 0; i < 8; i++) {{
             r.show(1 / 16 + i * stepS + stepS / 2);
@@ -141,7 +140,7 @@ fn freebsd_twiddle_5400fps_promotes_spinner_and_emits_zero_bytes_steady_state() 
         r.show(9 / 16);
         if (r.grid.data[0] >= 96) throw new Error('expected retired static glyph at beat 9');
         "#,
-        spb = spec.steps_num
+        step_us = spec.dt_us[0]
     );
     let status = Command::new("node").args(["-e", &js]).status().expect("node");
     assert!(status.success(), "JS Spinner Glyph check failed");
@@ -152,7 +151,7 @@ fn spinner_disruption_by_overwrite_retires_to_new_glyph() {
     let mut rec = PinotRecorder::new(6, 24, Codec::Stored);
     let mut vt = PinotVt::new(6, 24);
     let mut init = Vec::from(b"\x1b[?1049h".as_slice());
-    init.extend_from_slice(&build_twiddle_burst(12));
+    init.extend_from_slice(&build_twiddle_burst(70));
     vt.feed(&mut rec, &init);
     let _ = rec.commit_beat(0).unwrap();
     assert!(rec.has_active_spinners());
