@@ -5,6 +5,7 @@ function thLens(root, stage, onSettle) {
     const slider = root.querySelector('[data-zoom]'), key = root.querySelector('[data-fit-toggle]');
     const port = stage.parentElement;
     let zoom = 0, x = 0, y = 0, anim = 0, settleTimer = 0, panDrag = null, onCycle = null;
+    let wheelZoom = false, manualPan = false, clickCand = null;
 
     const isZoomedOrPanned = () =>
         Math.abs(zoom) > 1e-3 || Math.abs(x) > 1e-3 || Math.abs(y) > 1e-3;
@@ -51,8 +52,29 @@ function thLens(root, stage, onSettle) {
     const cancelRaf = (id) => { if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id); };
     const reqRaf = (fn) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : 0);
 
+    function screenIdealPan(zTarget) {
+        if (zTarget <= 0) return [0, 0];
+        const box = port?.getBoundingClientRect?.();
+        const surf = root.hasAttribute?.('data-lcd-on') && root.querySelector?.('[data-surface]');
+        const sRect = surf?.getBoundingClientRect?.();
+        const fRect = (sRect?.width && sRect?.height)
+            ? sRect : root.querySelector?.('[data-frame]')?.getBoundingClientRect?.();
+        if (!box?.width || !box?.height || !fRect?.width || !fRect?.height) return [0, 0];
+        const sCur = 2 ** zoom, bw = box.width, bh = box.height;
+        const portCx = box.left + bw / 2, portCy = box.top + bh / 2;
+        const dx0 = ((fRect.left + fRect.width / 2 - portCx) - x * bw) / sCur;
+        const dy0 = ((fRect.top + fRect.height / 2 - portCy) - y * bh) / sCur;
+        const w0 = (fRect.width / sCur) * 1.05, h0 = (fRect.height / sCur) * 1.07;
+        const sFit = Math.max(1.18, Math.min(2.6, 0.95 * Math.min(bw / Math.max(1, w0), bh / Math.max(1, h0))));
+        const zRamp = Math.max(0.25, Math.min(0.85, Math.log2(sFit)));
+        const u = Math.min(1, Math.max(0, zTarget / zRamp)), w = u * (2 - u);
+        const sNext = 2 ** zTarget;
+        return [w * (-(sNext * dx0) / bw), w * (-(sNext * dy0) / bh)];
+    }
+
     function set(z, duration, e) {
         if (!Number.isFinite(z)) return;
+        manualPan = false;
         if (isFlatTerminalLocked()) { z = 0; duration = 0; e = undefined; }
         cancelRaf(anim);
         z = Math.max(-1, Math.min(2, z));
@@ -84,6 +106,7 @@ function thLens(root, stage, onSettle) {
 
     function pose(z, tx = 0, ty = 0, duration = 0.3) {
         if (!Number.isFinite(z)) return;
+        manualPan = false;
         if (isFlatTerminalLocked()) { z = 0; tx = 0; ty = 0; duration = 0; }
         cancelRaf(anim);
         z = Math.max(-1, Math.min(2, z));
@@ -107,8 +130,53 @@ function thLens(root, stage, onSettle) {
         step(start);
     }
 
+    function zoomTo(zRaw, duration = 0) {
+        if (!Number.isFinite(zRaw)) return;
+        if (isFlatTerminalLocked()) { wheelZoom = false; pose(0, 0, 0, 0); return; }
+        delete root.dataset.presetTitle;
+        const z = Math.max(-1, Math.min(2, zRaw));
+        const [ix1, iy1] = screenIdealPan(z);
+        let tx = ix1, ty = iy1;
+        if (manualPan) {
+            const [ix0, iy0] = screenIdealPan(zoom);
+            let rx = x - ix0, ry = y - iy0;
+            if (z <= 0) {
+                if (zoom > 0) { rx = 0; ry = 0; manualPan = false; }
+                else if (z < zoom) {
+                    const k = (1 + z) / Math.max(1e-3, 1 + zoom);
+                    rx *= k; ry *= k;
+                    if (k <= 1e-3) manualPan = false;
+                } else if (z > zoom) {
+                    const k = (-z) / Math.max(1e-3, -zoom);
+                    rx *= k; ry *= k;
+                    if (k <= 1e-3) manualPan = false;
+                }
+            } else if (z < zoom) {
+                const k = z / Math.max(1e-3, zoom);
+                rx *= k; ry *= k;
+            } else if (z > zoom) {
+                const k = 2 ** (z - zoom);
+                rx *= k; ry *= k;
+            }
+            tx = ix1 + rx; ty = iy1 + ry;
+        }
+        if (!(duration > 0)) {
+            cancelRaf(anim);
+            anim = 0;
+            zoom = z;
+            [x, y] = clampPan(tx, ty, 2 ** z);
+            paint();
+            scheduleSettle(false);
+        } else {
+            const keepManual = manualPan;
+            pose(z, tx, ty, duration);
+            manualPan = keepManual;
+        }
+    }
+
     function panBy(dxPx, dyPx) {
         if (isFlatTerminalLocked()) return;
+        if (dxPx || dyPx) manualPan = true;
         const box = port?.getBoundingClientRect?.();
         const bw = box?.width || 1, bh = box?.height || 1;
         [x, y] = clampPan(x + dxPx / bw, y + dyPx / bh, 2 ** zoom);
@@ -116,6 +184,7 @@ function thLens(root, stage, onSettle) {
     }
 
     function recenter(duration = 0.28) {
+        manualPan = false;
         cancelRaf(anim);
         const start = typeof performance !== 'undefined' ? performance.now() : 0;
         const u = x, v = y;
@@ -135,7 +204,39 @@ function thLens(root, stage, onSettle) {
     }
 
     function isUiTarget(target) {
-        return Boolean(target?.closest?.('nav, [data-hw], [data-show-controls], button, input, select'));
+        return Boolean(target?.closest?.('nav, [data-hw], [data-show-controls], [data-search-ui], button, input, select'));
+    }
+
+    const wheelHost = root?.addEventListener ? root : port;
+    if (wheelHost && wheelHost.addEventListener) {
+        wheelHost.addEventListener('pointerdown', (e) => {
+            if (isFlatTerminalLocked() || !e.isPrimary || e.button || root.hasAttribute?.('data-search') || isUiTarget(e.target)) {
+                clickCand = null;
+                return;
+            }
+            clickCand = { id: e.pointerId, x: e.clientX, y: e.clientY, outside: !e.target?.closest?.('[data-frame]') };
+        });
+        wheelHost.addEventListener('pointerup', (e) => {
+            if (!clickCand || clickCand.id !== e.pointerId) return;
+            const c = clickCand;
+            clickCand = null;
+            if (!isFlatTerminalLocked() && Math.hypot(e.clientX - c.x, e.clientY - c.y) < 5) {
+                wheelZoom = c.outside;
+            }
+        });
+        wheelHost.addEventListener('pointercancel', (e) => {
+            if (clickCand && clickCand.id === e.pointerId) clickCand = null;
+        });
+        wheelHost.addEventListener('wheel', (e) => {
+            if (isFlatTerminalLocked()) { wheelZoom = false; return; }
+            if (!wheelZoom || !e.deltaY || root.hasAttribute?.('data-search') || isUiTarget(e.target)) return;
+            e.preventDefault();
+            e.stopImmediatePropagation?.();
+            e.stopPropagation?.();
+            const raw = e.deltaMode === 1 ? e.deltaY * 0.04 : e.deltaMode === 2 ? e.deltaY * 0.5 : e.deltaY * 0.0015;
+            const dz = -Math.max(-0.35, Math.min(0.35, raw));
+            zoomTo(zoom + dz, 0);
+        }, { capture: true, passive: false });
     }
 
     if (port && port.addEventListener) {
@@ -183,20 +284,19 @@ function thLens(root, stage, onSettle) {
     }
 
     if (slider) {
-        slider.oninput = () => {
-            const b = port?.getBoundingClientRect?.() || { x: 0, y: 0, width: 1, height: 1 };
-            set(+slider.value, 0, { clientX: b.x + b.width / 2, clientY: b.y + b.height / 2 });
-        };
+        slider.oninput = () => zoomTo(+slider.value, 0);
     }
     if (key) key.onclick = () => (onCycle ? onCycle() : set(isZoomedOrPanned() ? 0 : 1, 0.3));
 
     return {
         set,
         pose,
+        zoomTo,
         panBy,
         recenter,
         setCycle(fn) { onCycle = fn; },
         isZoomedOrPanned,
+        get wheelZoom() { return wheelZoom && !isFlatTerminalLocked(); },
         get zoom() { return zoom; },
         get scale() { return 2 ** zoom; },
         get x() { return x; },

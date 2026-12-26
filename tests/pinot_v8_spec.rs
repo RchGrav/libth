@@ -245,7 +245,7 @@ fn rejects_old_pnch007_and_pinot_v7_as_unsupported() {
     header[8..10].copy_from_slice(&24u16.to_le_bytes());
     header[10..12].copy_from_slice(&80u16.to_le_bytes());
     fs::write(dir.0.join("0_0"), header).unwrap();
-    let err = read_chunks(&dir.0).err().expect("PNCH007 must be rejected");
+    let err = read_chunks(&dir.0).expect_err("PNCH007 must be rejected");
     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
 
     // Build a minimal Pinot v8 archive and flip header version byte to 7.
