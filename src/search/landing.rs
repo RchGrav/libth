@@ -64,8 +64,10 @@ impl Hit {
             }
         }
         let mut state = State::new(1, 1)?;
+        let d = Some((rows, cols));
         view.seek_step(self.at, self.op)?;
-        view.fill(&mut state, Some((rows, cols)))?;
+        view.focus_line(self.line, d)?;
+        view.fill(&mut state, d)?;
         Ok(Landing { state, playback_ns: self.at })
     }
 }

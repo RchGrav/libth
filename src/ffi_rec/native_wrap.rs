@@ -33,6 +33,24 @@ impl super::native::Native {
         self.set_native_picture();
         Ok(())
     }
+
+    pub fn focus_line(&mut self, line: u64, d: Option<(u32, u32)>) -> Result<()> {
+        if line > 0
+            && (line as usize) <= self.player.logical_head as usize
+            && !self.player.spatial.alt_screen()
+        {
+            let (vh, vw) = self.geometry(d)?;
+            let limit = self.index(vh, vw)?;
+            if let Some(&off) = self.offsets.get((line as usize) - 1) {
+                if limit > off {
+                    self.player.scroll_up = limit
+                        .saturating_sub(off.saturating_sub(usize::from(vh) / 2))
+                        .min(limit);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn compose_wrapped(
