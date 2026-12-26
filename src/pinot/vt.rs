@@ -143,6 +143,7 @@ impl PinotVt {
     pub(super) fn sync_active_glyphs(&mut self, _glyphs: &mut super::glyphs::GlyphTable) {}
 
     pub fn feed(&mut self, rec: &mut PinotRecorder, bytes: &[u8]) {
+        self.apply_spinner_sync(rec);
         self.sync_active_glyphs(&mut rec.glyphs);
         let mut parser = std::mem::take(&mut self.parser);
         let mut perf = Performer { vt: self, rec };
@@ -166,7 +167,8 @@ impl PinotVt {
         self.synced = None;
         self.repaint = Repaint::Idle;
         if self.resize_inline(rec, rows, cols) { return; }
-        if self.active == 0 && !self.pinned_bottom && !rec.logical.lines.is_empty() {
+        let had_transcript = self.active == 0 && !self.pinned_bottom && !rec.logical.lines.is_empty();
+        if had_transcript {
             self.repaint = Repaint::Resized(0);
         }
         self.row_lines = vec![None; rows as usize];
@@ -187,6 +189,9 @@ impl PinotVt {
         self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
         self.wrap_next = false;
         self.max_touched_row = self.cursor_row;
+        if had_transcript {
+            self.row_lines[..usize::from(self.cursor_row)].fill(Some(super::vt_repaint::REPAINTED));
+        }
         if self.active != 0 {
             rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, false);
         } else if let Some((_, h)) = self.band() {
@@ -225,6 +230,7 @@ impl PinotVt {
             }
         }
         if let Some((top, h_sp)) = self.band() {
+            rec.last_band_top = top;
             if h_sp!=1 || self.pinned_bottom {rec.overwrite_row=false;}
             self.publish_prefix(rec, top);
             if !self.pinned_bottom && !self.primary.data.is_empty() {
@@ -270,9 +276,12 @@ impl Performer<'_> {
 
     pub(super) fn ensure_tail_line(&mut self) -> u64 {
         if let Some(id) = self.vt.tail_line_id {
-            if (id as usize) < self.rec.logical.lines.len()
-                && !self.rec.logical.lines[id as usize].hard_newline
-                && !self.rec.logical.lines[id as usize].truncated
+            if self
+                .rec
+                .logical
+                .lines
+                .get(id as usize)
+                .is_some_and(|l| !l.hard_newline && !l.truncated)
             {
                 return id;
             }
@@ -407,52 +416,54 @@ impl Performer<'_> {
             self.rec.initial_order.push((r,c));
         }
         let overstrike = std::mem::take(&mut self.vt.overwrite);
-        let editing=self.pure_console() && self.vt.tail_line_id.is_some_and(|id|
-            self.vt.tail_byte_col<self.rec.logical.lines[id as usize].text.len());
-        if (overstrike || editing || self.rec.overwrite_row) && !self.vt.hold_active() {
+        let style = [pen.fg, pen.bg, pen.attrs, pen.ul_color, pen.link];
+        let sp_next = w == 1 && !self.pure_console() && !self.vt.hold_active()
+            && self.rec.spinners.matches_expected_next(self.vt.active, r, c, s, style);
+        let editing = self.pure_console()
+            && self.vt.tail_line_id.and_then(|id| self.rec.logical.lines.get(id as usize))
+                .is_some_and(|l| self.vt.tail_byte_col < l.text.len());
+        if !sp_next && (overstrike || editing || self.rec.overwrite_row) && !self.vt.hold_active() {
             let old=self.vt.active_screen().get_cell(r,c);
             if editing || (old[0]!=0 && self.rec.glyphs.resolve(old[0]) != s) {
-                // A relative overwrite is an inline picture even when
-                // a whole burst, including LF, arrives in one PTY read.
                 let first_run = self.pure_console() && c == 0 && !self.rec.overwrite_row
                     && self.vt.tail_line_id.is_some_and(|id| id >= self.rec.committed_logical_len);
-                if self.pure_console() {
-                    self.begin_overwrite();
-                }else{self.vt.flush_spatial_sync(self.rec);}
-                self.rec.capture_subbeat(super::subbeat::UNTIMED);
+                if self.pure_console() { self.begin_overwrite(); } else { self.vt.flush_spatial_sync(self.rec); }
+                self.rec.capture_burst_subbeat();
                 if first_run { super::subbeat::initial_run(self.rec); }
-                else if let Some((top,_))=self.vt.band() {
-                    super::subbeat::initial_inline(self.rec,top);
-                }
+                else if let Some((top,_))=self.vt.band() { super::subbeat::initial_inline(self.rec,top); }
             }
         }
         const VISIBLE_BLANK_ATTRS: u32 = attr::UNDERLINE | attr::REVERSE | attr::STRIKE;
         let is_plain_space = ch == ' ' && (pen.attrs & VISIBLE_BLANK_ATTRS) == 0 && pen.link == 0;
-        if self.vt.clear_held && (!is_plain_space || pen.bg != 0) {
-            self.vt.clear_drawn = true;
-        }
+        if self.vt.clear_held && (!is_plain_space || pen.bg != 0) { self.vt.clear_drawn = true; }
+        let mut keep_spinner = false;
         if self.pure_console(){
             if self.vt.row_lines[r as usize].is_none(){self.vt.row_bytes[r as usize]=self.vt.tail_byte_col;}
         } else if w == 2 {
+            self.rec.spinners.invalidate_row_range(self.vt.active, r, c, c + 2);
+            self.rec.spinners.on_other_cell_write(self.vt.active, r, c);
             let gid = self.rec.glyphs.intern(s);
             self.vt.edit(r,c,1).set_cell(r, c, pen.with_glyph(gid, attr::WIDE_LEAD));
-            if c + 1 < cols {
-                self.vt.edit(r,c+1,1).set_cell(r, c + 1, pen.with_glyph(0, attr::WIDE_TRAIL));
-            }
-        } else if self.vt.active != 0 {
-            let old = self.vt.alt.get_cell(r, c);
-            let cell = pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0);
-            if old != cell { self.vt.edit(r,c,1).set_cell(r, c, cell); }
+            if c + 1 < cols { self.vt.edit(r,c+1,1).set_cell(r, c + 1, pen.with_glyph(0, attr::WIDE_TRAIL)); }
         } else {
-            let old = self.vt.primary.get_cell(r, c);
-            let cell = pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0);
-            if old != cell { self.vt.edit(r,c,1).set_cell(r, c, cell); }
+            let old = self.vt.active_screen().get_cell(r, c);
+            let sw = self.rec.spinners.on_cell_write(
+                self.vt.active, r, c, old, s, style, &self.rec.glyphs, self.rec.pending_subbeats.len(),
+            );
+            if matches!(sw, super::spinner::SpinnerWrite::Keep(_)) { keep_spinner = true; }
+            else {
+                let cell = pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0);
+                if old != cell {
+                    self.rec.spinners.on_other_cell_write(self.vt.active, r, c);
+                    self.vt.edit(r,c,1).set_cell(r, c, cell);
+                }
+            }
         }
-        if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| r < top) {
+        if !keep_spinner && self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| r < top) {
             self.vt.prefix_dirty = true;
             self.vt.prefix_edited = true;
         }
-        if self.vt.active == 0 && r > self.vt.max_touched_row {
+        if !keep_spinner && self.vt.active == 0 && r > self.vt.max_touched_row {
             self.vt.prefix_dirty |= self.vt.band_rows.is_some();
             self.vt.max_touched_row = r;
         }

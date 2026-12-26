@@ -19,7 +19,6 @@ use th::pinot::{
 };
 use th::Error;
 
-const SUBBEAT_RUN_FLAG: u8 = 0x80;
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -99,11 +98,11 @@ fn decision1_and_7_orthogonal_f2_non_monotonic_subbeat_and_round_robin_palette()
     rec.commit_beat(0).unwrap();
 
     vt.feed(&mut rec, b"\x1b[0m\x1b[6;1HFIVE");
-    rec.capture_subbeat(3).unwrap();
+    rec.capture_subbeat().unwrap();
     vt.feed(&mut rec, b"\x1b[2;1HONE");
-    rec.capture_subbeat(7).unwrap();
+    rec.capture_subbeat().unwrap();
     vt.feed(&mut rec, b"\x1b[4;1HTHREE");
-    rec.capture_subbeat(11).unwrap();
+    rec.capture_subbeat().unwrap();
     let b1 = rec.commit_beat(1).unwrap();
     assert!(b1.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(v) if v.len() == 3)));
 
@@ -255,9 +254,9 @@ fn spinner_subbeat_braille_survives_promoted_keyframe_chunk_roundtrip() {
 
     // 7 distinct non-ASCII Braille glyphs in one beat with enough TrueColor redraw delta to force >50% keyframe promotion.
     let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦"];
-    for (i, g) in frames.iter().enumerate() {
+    for g in frames {
         vt.feed(&mut rec, format!("\x1b[1;1H{g}").as_bytes());
-        rec.capture_subbeat(((i + 1) * 2) as u8).unwrap();
+        rec.capture_subbeat().unwrap();
     }
     for r in 2..=6 {
         vt.feed(&mut rec, format!("\x1b[{r};1H\x1b[38;2;{};{};200m{}", r * 30, 255 - r * 20, "Z".repeat(30)).as_bytes());
@@ -280,8 +279,6 @@ fn spinner_subbeat_braille_survives_promoted_keyframe_chunk_roundtrip() {
     // Ensure every sub-beat resolves cleanly against player glyph table.
     let mut work = p.spatial.grid.clone();
     for entry in subs.iter().rev() {
-        let tick = entry.subtick & !SUBBEAT_RUN_FLAG;
-        assert!(tick < 16);
         apply_spatial_xor(&mut work, &entry.payload).unwrap();
     }
 }

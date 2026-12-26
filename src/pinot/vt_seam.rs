@@ -232,6 +232,9 @@ impl PinotVt {
     }
 
     pub(super) fn align_prefix_seam(&mut self, rec: &mut PinotRecorder, stop: u16) -> bool {
+        if self.scroll_top != 0 || self.pinned_bottom {
+            return false;
+        }
         let active_ids: Vec<u64> = rec
             .logical
             .lines
@@ -239,7 +242,7 @@ impl PinotVt {
             .enumerate()
             .rev()
             .filter(|(_, l)| !l.truncated)
-            .take(3)
+            .take(usize::from(stop))
             .map(|(i, _)| i as u64)
             .collect();
         if active_ids.len() < 3 {
@@ -248,6 +251,24 @@ impl PinotVt {
         let mut vis: Vec<(u16, u16, LineRecord)> = Vec::new();
         let mut r = 0u16;
         while r < stop {
+            if !self.primary.contains(r) {
+                let Some(id) = self.row_lines[r as usize].filter(|&id| id != REPAINTED) else {
+                    return false;
+                };
+                let Some(old) = rec.logical.lines.get(id as usize) else {
+                    return false;
+                };
+                let mut end = r;
+                while end + 1 < stop
+                    && !self.primary.contains(end + 1)
+                    && self.row_lines[end as usize + 1] == Some(id)
+                {
+                    end += 1;
+                }
+                vis.push((r, end + 1, old.clone()));
+                r = end + 1;
+                continue;
+            }
             let mut end = r;
             while end + 1 < stop && self.primary.wraps[end as usize] {
                 end += 1;
@@ -276,7 +297,10 @@ impl PinotVt {
         }
         let mut matched_end: Option<usize> = None;
         for end_idx in (3..=n).rev() {
-            let ok = (0..3).all(|k| {
+            if active_ids.len() < end_idx {
+                continue;
+            }
+            let ok = (0..end_idx).all(|k| {
                 let id = active_ids[k] as usize;
                 vis[end_idx - 1 - k].2.text == rec.logical.lines[id].text
             });
@@ -288,7 +312,7 @@ impl PinotVt {
         let Some(end_idx) = matched_end else {
             return false;
         };
-        for k in 0..3 {
+        for k in 0..end_idx {
             let id = active_ids[k];
             let (s, e, ref lr) = vis[end_idx - 1 - k];
             if rec.logical.lines[id as usize].spans != lr.spans {
@@ -296,6 +320,17 @@ impl PinotVt {
             }
             self.row_lines[s as usize..e as usize].fill(Some(id));
             self.row_bytes[s as usize] = 0;
+            if e > s + 1 {
+                let wrapped = super::compose::wrap_line(
+                    id,
+                    &rec.logical.lines[id as usize],
+                    self.primary.cols,
+                    None,
+                );
+                for (off, wr) in wrapped.iter().enumerate().take((e - s) as usize) {
+                    self.row_bytes[s as usize + off] = wr.byte_start;
+                }
+            }
         }
         for (s, e, lr) in vis.into_iter().skip(end_idx) {
             let id = rec.logical_append(lr);

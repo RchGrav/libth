@@ -37,6 +37,12 @@
     function step(p, target) {
         let at = p.wholeBeat;
         if (at == null || (!p.playRate && target !== at) || p.playRate >= 128) return false;
+        if (p._beatEnd?.beat === at && p._beatEnd.unwound > 0) {
+            p.spH = p._beatEnd.spH; p.spFl = p._beatEnd.spFl; p.termRows = p._beatEnd.termRows;
+            p.grid = { rows: p._beatEnd.spH, cols: p._beatEnd.cols, data: p._beatEnd.data.slice() };
+            p.logicalHead = p._beatEnd.logicalHead; p.tailBytes = p._beatEnd.tailBytes;
+            p._beatEnd.unwound = 0;
+        }
         const back = target < at;
         let changed = false;
         while (at !== target) {
@@ -69,6 +75,7 @@
             p.logicalHead=meta.lh; p.tailBytes=meta.tb;
         }
         p.wholeBeat = target;
+        p._beatEnd = { beat: target, spH: p.spH, spFl: p.spFl, termRows: p.termRows, cols: p.grid.cols, data: p.grid.data.slice(), logicalHead: p.logicalHead, tailBytes: p.tailBytes, unwound: 0 };
         if (changed || p.paintScroll !== p.scrollUp) { p.compose(); p.all = true; }
         return true;
     }
@@ -100,9 +107,29 @@
         return {allWrapped: cache.rows, tailLine: tail >= 0 ? p.getLine(tail) : null,
             tailWrapCount: tail < 0 ? 0 : cache.rows.length - cache.offsets[tail]};
     }
+    function parseSpinner(raw) {
+        if (!raw || raw.charCodeAt(0) !== 0x1f) return null;
+        const body = raw.slice(1);
+        const c1 = body.indexOf(':');
+        if (c1 < 1) return null;
+        const c2 = body.indexOf(':', c1 + 1);
+        if (c2 <= c1 + 1) return null;
+        const stepsPerBeat = Number(body.slice(0, c1));
+        const phase0 = Number(body.slice(c1 + 1, c2));
+        const frames = body.slice(c2 + 1).split('\x1f');
+        if (!Number.isInteger(stepsPerBeat) || stepsPerBeat < 1 || !Number.isInteger(phase0) ||
+            frames.length < 2 || frames.length > 16 || phase0 < 0 || phase0 >= frames.length ||
+            frames.some(f => !f)) return null;
+        return { stepsPerBeat, phase0, frames };
+    }
     function syncGlyphs(p, wire) {
         if (wire) p.wireGlyphs = wire;
         p.glyphs = p.wireGlyphs.slice();
+        p.spinners = new Map();
+        for (let i = 96; i < p.wireGlyphs.length; i++) {
+            const sp = parseSpinner(p.wireGlyphs[i]);
+            if (sp) { p.spinners.set(i, sp); p.glyphs[i] = sp.frames[sp.phase0]; }
+        }
         p.glyphIdx = new Map(p.glyphs.map((g, i) => [g, i]));
     }
 
@@ -202,9 +229,19 @@
         if (back) v.wrapIndex=null;
         v.liveBeat=beat; v.endNs=p.endNs;
         v.compose();
-        if (log[target].at===beat && (tick&63) && log[target].r.ops.some(o=>o.pictures)) {
-            v.reversePictures(log[target].r,tick&63,null,log[target]);
-            v.partial=true;
+        const sub = tick & 15;
+        if (log[target].at === beat && sub && log[target].r.ops.some(o => o.pictures)) {
+            const rec = log[target].r;
+            const probeGrid = { rows: v.spH, cols: v.grid.cols };
+            let total = 0;
+            for (const op of rec.ops) {
+                if (op.op === 0x10) { probeGrid.rows = op.newH; probeGrid.cols = op.newW; }
+                else if (op.op === 0x13) for (const pic of op.pictures) total += pic.isRun ? applySpatialXor.countRun(probeGrid, pic.payload) : 1;
+            }
+            const k = Math.min(total, Math.floor(((sub / 16) * (total + 1))));
+            const unwindSteps = total - k;
+            if (unwindSteps > 0) v.reversePictures(rec, unwindSteps, log[target]);
+            v.partial = true;
         }
         p.detached=true; p.preview=v;
         return true;
@@ -483,12 +520,44 @@
         p.wrapIndex = null;
         return nextHead;
     }
+    function loadSpanGlyphs(p, blocks, baseMajor, k, kb, maxBi, maxBit) {
+        for (let bi = maxBi; bi < blocks.length; bi++) {
+            const blk = blocks[bi], startBit = bi === maxBi ? maxBit : 0;
+            const hit = bmNext(blk.kfBm, startBit);
+            if (hit >= 0) {
+                const nr = blk.map.get(hit);
+                if (nr?.kf && nr.glyphs) {
+                    const sameSpare = nr.kf.kfMajor === baseMajor && nr.kf.kfMinor > 0;
+                    const nextMajor = nr.kf.kfMajor === baseMajor + 1 && nr.kf.kfMinor === 0;
+                    if (sameSpare || nextMajor) {
+                        syncGlyphs(p, ['', ...ASCII, ...nr.glyphs.entries]);
+                        return;
+                    }
+                }
+                break;
+            }
+        }
+        for (let bi = k; bi <= maxBi; bi++) {
+            const blk = blocks[bi], lo = bi === k ? kb + 1 : 0, hi = bi === maxBi ? maxBit : BLOCK_BEATS - 1;
+            for (let j = lo; j <= hi; j++) {
+                const rr = blk.map.get(j);
+                if (!rr) continue;
+                if (rr.glyphs) syncGlyphs(p, ['', ...ASCII, ...rr.glyphs.entries]);
+                else if (rr.glyphAdds.length) {
+                    const wg = p.wireGlyphs;
+                    for (const [id, txt] of rr.glyphAdds) wg[id] = txt;
+                    syncGlyphs(p);
+                }
+            }
+        }
+    }
     function replaySeek(p, blocks, k, kb, tPos, bit, target) {
         const full = blocks[k].map.get(kb), base = blocks[k].index * BLOCK_BEATS + kb;
         const r = blocks[tPos].map.get(bit), d = r.differential;
         p.unwindUndo(d ? d.uo : full.kf.uo);
         p.applyRec(full, base, true);
         if (!d) return;
+        loadSpanGlyphs(p, blocks, d.baseKfMajor ?? 0, k, kb, tPos, bit);
         let anchor = null, startPos = [k, kb + 1];
         const fullIsSpare = (full.flags & 0x40) !== 0;
         if (!fullIsSpare) {
@@ -513,12 +582,6 @@
             for (let j = lo; j <= hi; j++) {
                 const rr = blk.map.get(j);
                 if (!rr) continue;
-                if (rr.glyphs) syncGlyphs(p, ['', ...ASCII, ...rr.glyphs.entries]);
-                else if (rr.glyphAdds.length) {
-                    const wg = p.wireGlyphs;
-                    for (const [id, txt] of rr.glyphAdds) wg[id] = txt;
-                    syncGlyphs(p);
-                }
                 for (const o of rr.ops) {
                     if (o.op === 0x11) applySpatialXor(p.grid, o.payload);
                     else if (o.op === 0xf4) { rotateRows(p.grid, o.top, o.bot, o.k); applySpatialXor(p.grid, o.payload); }

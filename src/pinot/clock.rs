@@ -33,6 +33,11 @@ impl PlaybackClock {
         Tick((self.at(now_ns) / SCALE) as u64)
     }
 
+    /// Continuous elapsed playback time in nanoseconds without 16-tick quantization.
+    pub fn elapsed_ns(&self, now_ns: u64) -> u64 {
+        ((self.at(now_ns) * u128::from(super::SUBBEAT_NS)) / SCALE) as u64
+    }
+
     /// Count the midpoint events reached within the current fractional tick.
     pub fn ordinal(&self, now_ns: u64, count: u64) -> u64 {
         let fraction = self.at(now_ns) % SCALE;

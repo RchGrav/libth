@@ -259,6 +259,32 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
         }
     }
     if let Some(d) = &target.differential {
+        // Resolve complete fixed-slot glyph table for the landing span before
+        // skipping over any direct differential anchor.
+        let mut loaded_future = false;
+        if let Some(&(_, nb, ni)) = rec.full_locations.get(kf_ord + 1) {
+            if let Some(snap) = &block(nb).records[ni].glyphs {
+                cur_state.glyphs.restore_snapshot(snap);
+                cur_state.glyphs.kf_major = k.kf_major;
+                cur_state.glyphs.epoch = k.kf_major;
+                loaded_future = true;
+            }
+        }
+        if !loaded_future {
+            for b in kf_pos..=pos {
+                let lo = if b == kf_pos { kf_i + 1 } else { 0 };
+                let hi = if b == pos { slot } else { block(b).records.len() };
+                for r in block(b).records.get(lo..hi).unwrap_or(&[]) {
+                    if let Some(snap) = &r.glyphs {
+                        cur_state.glyphs.restore_snapshot(snap);
+                    } else if !r.glyph_adds.is_empty() {
+                        for (id, text) in &r.glyph_adds {
+                            cur_state.glyphs.apply_additions(*id, std::slice::from_ref(text));
+                        }
+                    }
+                }
+            }
+        }
         // Jump to latest direct differential anchor in `(kf ..= target]`, then
         // replay only the remaining compact `LIVE_STEP` transport transitions.
         let mut anchor: Option<(usize, usize)> = None;
@@ -289,13 +315,6 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
             let lo = if b == step_from.0 { step_from.1 } else { 0 };
             let hi = if b == pos { slot } else { block(b).records.len() };
             for r in block(b).records.get(lo..hi).unwrap_or(&[]) {
-                if let Some(snap) = &r.glyphs {
-                    cur_state.glyphs.restore_snapshot(snap);
-                } else if !r.glyph_adds.is_empty() {
-                    for (id, text) in &r.glyph_adds {
-                        cur_state.glyphs.apply_additions(*id, std::slice::from_ref(text));
-                    }
-                }
                 for op in &r.ops {
                     match op {
                         BeatOp::SpatialXor(p) => {
@@ -334,7 +353,8 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
 pub fn seek_recorder_tick(rec: &PinotRecorder, tick: Tick) -> Result<LiveSeekFrame> {
     let (mut st, target) = seek_whole_beat(rec, tick.beat())?;
     if let Some(frame) = target.filter(|_| tick.sub() != 0) {
-        let n=super::subbeat::reverse(&mut st.spatial, frame, &rec.undo, Some(tick.sub()), None, None)?;
+        let sub_ns = (u64::from(tick.sub()) * super::BEAT_NS) / 16;
+        let n = super::subbeat::reverse(&mut st.spatial, frame, &rec.undo, Some(sub_ns), None)?;
         if n>0 {
             st.logical_head=st.logical_head.saturating_sub(n);
             st.logical_tail_bytes=st.logical_head.checked_sub(1).and_then(|id|st.line(id as usize)).map_or(0,|l|l.text.len() as u32);

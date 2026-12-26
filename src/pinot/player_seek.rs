@@ -141,8 +141,10 @@ impl PinotPlayer {
                 if frec.is_keyframe() {
                     let fkf_ord = self.kf_ordinals.get(&(fb, frec.beat_in_block)).copied();
                     self.apply_picture_with_ord(frec, fkf_ord)?;
+                    self.load_span_glyphs(blocks, d.base_kf_major, (bp, kf_idx), (fb, fi));
                     self.last_seek_ops += 1;
                 } else if let Some(fd) = &frec.differential {
+                    self.load_span_glyphs(blocks, d.base_kf_major, (bp, kf_idx), (fb, fi));
                     if !fd.diff_from_kf.is_empty() && self.spatial.h_spatial > 0 {
                         super::rotation::apply(&mut self.spatial.grid, &fd.diff_from_kf, false)?;
                     }
@@ -166,22 +168,8 @@ impl PinotPlayer {
                     }
                 }
             } else {
+                self.load_span_glyphs(blocks, d.base_kf_major, (bp, kf_idx), (sp_tp, t_idx));
                 if let Some((ap, ai)) = anchor {
-                    // Preserve exact fixed-slot newcomer IDs introduced between the
-                    // Full Keyframe and this direct anchor before decoding `diff_from_kf`.
-                    for (b, blk) in blocks.iter().enumerate().take(ap + 1).skip(bp) {
-                        let lo = if b == bp { kf_idx + 1 } else { 0 };
-                        let hi = if b == ap { ai + 1 } else { blk.records.len() };
-                        for r in blk.records.get(lo..hi).unwrap_or(&[]) {
-                            if let Some(snap) = &r.glyphs {
-                                self.glyphs.restore_snapshot(snap);
-                            } else if !r.glyph_adds.is_empty() {
-                                for (id, text) in &r.glyph_adds {
-                                    self.glyphs.apply_additions(*id, std::slice::from_ref(text));
-                                }
-                            }
-                        }
-                    }
                     let arec = &blocks[ap].records[ai];
                     if let Some(ad) = &arec.differential {
                         if !ad.diff_from_kf.is_empty() && self.spatial.h_spatial > 0 {
@@ -201,15 +189,6 @@ impl PinotPlayer {
                     };
                     for r in blk.records.get(lo..hi).unwrap_or(&[]) {
                         let mut applied = false;
-                        if let Some(snap) = &r.glyphs {
-                            self.glyphs.restore_snapshot(snap);
-                            applied = true;
-                        } else if !r.glyph_adds.is_empty() {
-                            for (id, text) in &r.glyph_adds {
-                                self.glyphs.apply_additions(*id, std::slice::from_ref(text));
-                            }
-                            applied = true;
-                        }
                         for op in &r.ops {
                             if matches!(
                                 op,
@@ -240,5 +219,53 @@ impl PinotPlayer {
         }
         self.pos = Tick::from_beat(target);
         Ok(())
+    }
+
+    /// Ensure `self.glyphs` holds the complete stable fixed-slot table for
+    /// major span `base_major` covering `(kf_pos ..= max_pos]`.
+    fn load_span_glyphs(
+        &mut self,
+        blocks: &[PinotBlock],
+        base_major: u32,
+        (kf_b, kf_i): (usize, usize),
+        (max_b, max_i): (usize, usize),
+    ) {
+        // Prefer the future Spare `M.n` or next Major `(M+1).0` snapshot in O(1).
+        for (b, blk) in blocks.iter().enumerate().skip(max_b) {
+            let start_bit = if b == max_b {
+                blk.records.get(max_i).map_or(0, |r| r.beat_in_block)
+            } else {
+                0
+            };
+            if let Some(hit) = super::bitmap_next_set(&blk.keyframe_bitmap, start_bit) {
+                if let Some(r) = blk.get_beat(hit) {
+                    if let (Some(kf), Some(snap)) = (&r.keyframe, &r.glyphs) {
+                        let same_span_spare = kf.kf_major == base_major && kf.kf_minor > 0;
+                        let next_major = kf.kf_major == base_major.saturating_add(1) && kf.kf_minor == 0;
+                        if same_span_spare || next_major {
+                            self.glyphs.restore_snapshot(snap);
+                            self.glyphs.kf_major = base_major;
+                            self.glyphs.epoch = base_major;
+                            return;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        // Trailing open span: apply every newcomer addition from `(kf ..= max]`.
+        for (b, blk) in blocks.iter().enumerate().take(max_b + 1).skip(kf_b) {
+            let lo = if b == kf_b { kf_i + 1 } else { 0 };
+            let hi = if b == max_b { max_i + 1 } else { blk.records.len() };
+            for r in blk.records.get(lo..hi).unwrap_or(&[]) {
+                if let Some(snap) = &r.glyphs {
+                    self.glyphs.restore_snapshot(snap);
+                } else if !r.glyph_adds.is_empty() {
+                    for (id, text) in &r.glyph_adds {
+                        self.glyphs.apply_additions(*id, std::slice::from_ref(text));
+                    }
+                }
+            }
+        }
     }
 }

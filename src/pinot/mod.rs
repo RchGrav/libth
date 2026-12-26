@@ -49,6 +49,7 @@ pub mod render_ansi;
 pub mod rle;
 mod rle_decode;
 pub mod search_pinot;
+pub mod spinner;
 pub mod undo;
 pub mod vt;
 mod vt_csi;

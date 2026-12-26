@@ -97,9 +97,9 @@
         }
         invalid();
     }
-    applySpatialXor.peelRun = function(grid, payload, prevTick, endTick, s, state) {
-        if (!payload?.length) return { stopped: false, changed: false };
-        const cells = grid.rows * grid.cols, data = grid.data;
+    function decodeRunOps(grid, payload) {
+        if (!payload?.length) return { ops: [], starts: [] };
+        const cells = grid.rows * grid.cols;
         let i = 0, at = 0, glyph = 0;
         const invalid = () => { throw new Error('invalid cell instruction'); };
         function byte() { return i < payload.length ? payload[i++] : invalid(); }
@@ -167,27 +167,37 @@
                 ops[m + 1][0] === ops[m][0] + 1 && (ops[m + 1][4] & 0x1000) !== 0;
             m += wide ? 2 : 1;
         }
-        const k = starts.length, span = Math.max(0, endTick - prevTick);
+        return { ops, starts };
+    }
+    applySpatialXor.countRun = function(grid, payload) {
+        if (!payload?.length) return 1;
+        try { return Math.max(1, decodeRunOps(grid, payload).starts.length); }
+        catch { return 1; }
+    };
+    applySpatialXor.peelRun = function(grid, payload, state) {
+        if (!payload?.length) return { stopped: false, changed: false, count: 0 };
+        const data = grid.data;
+        const { ops, starts } = decodeRunOps(grid, payload);
+        const k = starts.length;
         let changed = false;
         for (let j = k - 1; j >= 0; j--) {
-            const gt = prevTick + Math.ceil(((j + 1) * span) / Math.max(1, k));
-            if (s !== null && (gt < s || (gt === s && !state.undo))) return { stopped: true, changed };
-            if (s !== null && gt === s) state.undo--;
+            if (state && state.remaining <= 0) return { stopped: true, changed, count: k };
             const end = j + 1 < k ? starts[j + 1] : ops.length;
             for (let m = starts[j]; m < end; m++) {
                 const op = ops[m], base = op[0] * 6;
                 if (op[1]) {
                     const old = data[base];
                     const w = ((old === 0 ? 0 : old + (old < 96 ? 31 : 32)) ^ op[1]) >>> 0;
-                    if ((w && w < 32) || w === 127) invalid();
+                    if ((w && w < 32) || w === 127) throw new Error('invalid cell instruction');
                     data[base] ^= old ^ (w === 0 ? 0 : w - (w < 128 ? 31 : 32));
                 }
                 for (let l = 1; l < 6; l++) if (op[l + 1]) data[base + l] ^= op[l + 1];
             }
+            if (state) state.remaining--;
             grid.flat = null;
             changed = true;
         }
-        return { stopped: false, changed };
+        return { stopped: state ? state.remaining <= 0 : false, changed, count: k };
     };
     root.thPinotCells = applySpatialXor;
     if (typeof module !== 'undefined') module.exports = applySpatialXor;

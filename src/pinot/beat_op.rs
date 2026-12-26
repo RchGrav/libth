@@ -24,13 +24,11 @@ pub mod opcode {
     pub const SPATIAL_ROTATE: u8 = 0xf4;
 }
 
-/// Optional intra-beat sub-tick spatial XOR delta (`3.90625 ms` = `256 Hz` resolution).
-/// Bit 7 (`SUBBEAT_RUN_FLAG`) marks a single contiguous progressive cell run.
-pub const SUBBEAT_RUN_FLAG: u8 = 0x80;
-
+/// Optional intra-beat unindexed spatial XOR delta, ordered chronologically
+/// and smoothed evenly across the `62.5 ms` beat during playback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubBeatEntry {
-    pub subtick: u8,
+    pub is_run: bool,
     pub payload: Vec<u8>,
 }
 
@@ -176,8 +174,7 @@ impl BeatOp {
                 out.push(opcode::SUBBEAT);
                 put_varint(out, entries.len() as u64);
                 for sb in entries {
-                    out.push((sb.subtick & 15) | (sb.subtick & SUBBEAT_RUN_FLAG));
-                    put_varint(out, sb.payload.len() as u64);
+                    put_varint(out, ((sb.payload.len() as u64) << 1) | u64::from(sb.is_run));
                     out.extend_from_slice(&sb.payload);
                 }
             }
@@ -317,11 +314,11 @@ impl BeatOp {
                 let (cnt, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
                 let mut entries = Vec::with_capacity(usize::try_from(cnt).map_err(|_| Error::Corrupt)?);
                 for _ in 0..cnt {
-                    let subtick = *src.get(off).ok_or(Error::Corrupt)?; off += 1;
-                    let (slen, m) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += m;
-                    let slen = usize::try_from(slen).map_err(|_| Error::Corrupt)?;
+                    let (tag, m) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += m;
+                    let is_run = (tag & 1) != 0;
+                    let slen = usize::try_from(tag >> 1).map_err(|_| Error::Corrupt)?;
                     if off + slen > src.len() { return Err(Error::Corrupt); }
-                    entries.push(SubBeatEntry { subtick, payload: src[off..off + slen].to_vec() });
+                    entries.push(SubBeatEntry { is_run, payload: src[off..off + slen].to_vec() });
                     off += slen;
                 }
                 Ok((Self::SubBeat(entries), off))

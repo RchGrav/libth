@@ -44,7 +44,7 @@ fn the_recorder_has_room_for_two_owned_spatial_states() {
     r.commit_beat(0).unwrap();
     for i in 1..=32 {
         r.spatial_curr.grid.set_cell(0, i, [2, 0, 0, 0, 0, 0]);
-        r.capture_subbeat(10).unwrap();
+        r.capture_subbeat().unwrap();
         r.spatial_curr.grid.set_cell(0, i, [3, 0, 0, 0, 0, 0]);
         r.commit_beat(u64::from(i)).unwrap();
         assert_eq!(COUNT.load(Relaxed), 2);

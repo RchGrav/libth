@@ -289,16 +289,16 @@ fn dirty_gen_spool_captures_same_line_span_edits_and_skips_dup_final_snapshot() 
 }
 
 #[test]
-fn zero_clone_live_seek_matches_player_and_applies_subticks() {
+fn zero_clone_live_seek_matches_player_and_applies_subbeats() {
     let mut rec = PinotRecorder::new(6, 20, Codec::Stored);
     let mut vt = PinotVt::new(6, 20);
     vt.feed(&mut rec, b"\x1b[?1049h\x1b[1;1HA");
     rec.commit_beat(0).unwrap();
 
     vt.feed(&mut rec, b"\x1b[1;1HB");
-    assert!(rec.capture_subbeat(16).is_some());
+    assert!(rec.capture_subbeat().is_some());
     vt.feed(&mut rec, b"\x1b[1;1HC");
-    assert!(rec.capture_subbeat(12).is_some());
+    assert!(rec.capture_subbeat().is_some());
     rec.commit_beat(1).unwrap();
 
     let cell_char = |sf: th::pinot::live_seek::LiveSeekFrame| -> String {
@@ -311,7 +311,8 @@ fn zero_clone_live_seek_matches_player_and_applies_subticks() {
 
     assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(0, 0)).unwrap()), "A");
     assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 0)).unwrap()), "C");
-    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 4)).unwrap()), "B");
+    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 1)).unwrap()), "A");
+    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 7)).unwrap()), "B");
     assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 12)).unwrap()), "C");
 }
 

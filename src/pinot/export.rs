@@ -168,10 +168,10 @@ pub fn write_mp4_frames<W: std::io::Write>(
     mut w: W,
 ) -> std::result::Result<u64, String> {
     use super::player::PinotPlayer;
-    use super::raster::rasterize_rgb24;
+    use super::raster::rasterize_rgb24_at;
 
     let mut player = PinotPlayer::from_archive(archive.clone());
-    let mut last_rgb = rasterize_rgb24(&player.compose_native(), &player.glyphs).2;
+    let mut last_rgb = rasterize_rgb24_at(&player.compose_native(), &player.glyphs, 0).2;
     let mut next_beat = 0u64;
     for blk in &archive.blocks {
         let base = u64::from(blk.block_index) * u64::from(super::BLOCK_BEATS);
@@ -183,7 +183,7 @@ pub fn write_mp4_frames<W: std::io::Write>(
             }
             player.apply_forward(rec).map_err(|e| format!("decode error: {e:?}"))?;
             let view = player.compose_native();
-            last_rgb = rasterize_rgb24(&view, &player.glyphs).2;
+            last_rgb = rasterize_rgb24_at(&view, &player.glyphs, abs.saturating_mul(super::BEAT_NS)).2;
             w.write_all(&last_rgb).map_err(|e| format!("ffmpeg pipe error: {e}"))?;
             next_beat = abs.saturating_add(1);
         }

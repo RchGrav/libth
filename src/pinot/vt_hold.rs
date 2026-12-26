@@ -38,7 +38,7 @@ impl PinotVt {
                 return;
             }
             self.release_clear_hold(rec);
-            rec.capture_subbeat(super::subbeat::UNTIMED);
+            rec.capture_burst_subbeat();
         }
         self.clear_held = true;
         self.clear_drawn = false;
@@ -70,10 +70,10 @@ impl PinotVt {
             self.flush_spatial_sync(rec);
             self.redraw_reach = None;
             self.redraw_top = None;
-            rec.capture_subbeat(super::subbeat::UNTIMED);
+            rec.capture_burst_subbeat();
         } else if self.clear_held {
             self.release_clear_hold(rec);
-            rec.capture_subbeat(super::subbeat::UNTIMED);
+            rec.capture_burst_subbeat();
         }
     }
 
@@ -150,14 +150,14 @@ impl PinotVt {
             if self.clear_held {
                 if self.clear_drawn {
                     self.release_clear_hold(rec);
-                    rec.capture_subbeat(super::subbeat::UNTIMED);
+                    rec.capture_burst_subbeat();
                 } else {
                     self.clear_held = false;
                     self.clear_beats_held = 0;
                 }
             } else if self.active != 0 && rec.spatial_curr.h_spatial > 0 && rec.changed_cells.is_some() {
                 self.flush_spatial_sync(rec);
-                rec.capture_subbeat(super::subbeat::UNTIMED);
+                rec.capture_burst_subbeat();
             }
             self.modes.set(mode::SYNC_UPDATE, true);
         } else {

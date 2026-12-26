@@ -1,30 +1,29 @@
-//! A beat stores the final state. A transition at `t` takes us from the
-//! picture before `t` to the one at `t`. The same XOR works in reverse.
-//! Bit 7 (`SUBBEAT_RUN_FLAG`) marks a single contiguous progressive cell run
-//! so initial overstrikes (`a -> ab -> abc`) cost 1 XOR packet instead of `N`.
+//! Unindexed, strictly ordered intra-beat sub-beat transitions.
+//!
+//! A beat stores its final state. Each `SubBeatEntry` is a self-inverse XOR
+//! from the picture before that step to the one after it. `is_run` marks a
+//! single contiguous progressive cell run so `a -> ab -> abc` costs 1 XOR
+//! packet instead of `N`. During playback, transitions are smoothed evenly
+//! across the `62.5 ms` beat (`BEAT_NS`) at the viewer's native refresh rate.
 use super::{
-    beat_op::SUBBEAT_RUN_FLAG,
     block::{BeatOp, BeatRecord, SubBeatEntry},
     color::attr,
     layers::{Screen, SpatialState},
     rle::{apply_spatial_xor, decode_xor_cells, xor_one_cell},
     undo::{UndoArena, UndoEntry},
+    BEAT_NS,
 };
 use crate::{Error, Result};
 
-/// Only in memory while collecting a burst without individual timestamps.
-pub(super) const UNTIMED: u8 = 0x7f;
-pub(super) const UNTIMED_RUN: u8 = UNTIMED | SUBBEAT_RUN_FLAG;
-
-pub(super) fn close(group: &mut Vec<SubBeatEntry>, last: Vec<u8>) {
-    let burst = (group[0].subtick & 0x7f) == UNTIMED;
-    if burst {
-        // The first picture is visible from the start of the interval.
+pub(super) fn close(group: &mut Vec<SubBeatEntry>, last: Vec<u8>, burst: bool) {
+    // In internal before-write burst capture, the first picture is visible from
+    // the start of the beat; never unwind back into the previous beat's picture.
+    if burst && !group.is_empty() {
         group.remove(0);
     }
     if burst || !last.is_empty() {
         group.push(SubBeatEntry {
-            subtick: if burst { UNTIMED } else { 15 },
+            is_run: false,
             payload: last,
         });
     }
@@ -32,7 +31,7 @@ pub(super) fn close(group: &mut Vec<SubBeatEntry>, last: Vec<u8>) {
 
 type RunGlyphs = (Vec<(usize, [u32; 6])>, Vec<usize>);
 
-/// Decode a `SUBBEAT_RUN_FLAG` payload and return `(cell_ops, glyph_starts)`,
+/// Decode an `is_run` payload and return `(cell_ops, glyph_starts)`,
 /// grouping paired `WIDE_LEAD` + `WIDE_TRAIL` cells as a single glyph step.
 fn split_run_glyphs(cols: u16, rows: u16, payload: &[u8]) -> Result<RunGlyphs> {
     let ops = decode_xor_cells(cols, rows, payload)?;
@@ -50,7 +49,7 @@ fn split_run_glyphs(cols: u16, rows: u16, payload: &[u8]) -> Result<RunGlyphs> {
 }
 
 fn entry_step_count(entry: &SubBeatEntry, cols: u16, rows: u16) -> usize {
-    if (entry.subtick & SUBBEAT_RUN_FLAG) == 0 {
+    if !entry.is_run {
         return 1;
     }
     split_run_glyphs(cols, rows, &entry.payload)
@@ -58,123 +57,197 @@ fn entry_step_count(entry: &SubBeatEntry, cols: u16, rows: u16) -> usize {
         .unwrap_or(1)
 }
 
-pub(super) fn resolve_times_with_dims(ops: &mut [BeatOp], final_cols: u16, final_rows: u16) {
-    let (mut cur_cols, mut cur_rows) = (final_cols, final_rows);
+/// Total ordered transition steps across all `BeatOp::SubBeat` entries in
+/// `frame.ops`, resolving the active `(cols, rows)` geometry for each run.
+pub(super) fn total_steps(
+    frame: &BeatRecord,
+    undo: &UndoArena,
+    final_cols: u16,
+    final_rows: u16,
+) -> usize {
     let mut total = 0usize;
-    for op in ops.iter() {
+    let mut cur = (final_cols, final_rows);
+    let mut barrier: Option<u64> = None;
+    for (i, op) in frame.ops.iter().enumerate().rev() {
         match op {
-            BeatOp::SpatialResize { new_w, new_h_spatial, .. } => {
-                cur_cols = *new_w;
-                cur_rows = *new_h_spatial;
+            BeatOp::SpatialResize { prev_spatial_undo_off, .. } => {
+                barrier = Some(*prev_spatial_undo_off);
             }
-            BeatOp::SubBeat(g) => {
-                for entry in g {
-                    total += entry_step_count(entry, cur_cols, cur_rows);
+            BeatOp::SubBeat(group) => {
+                for entry in group.iter().rev() {
+                    if let Some(off) = barrier.take() {
+                        if let Some(BeatOp::SpatialResize {
+                            new_w, new_h_spatial, ..
+                        }) = frame.ops[..i]
+                            .iter()
+                            .rev()
+                            .find(|op| matches!(op, BeatOp::SpatialResize { .. }))
+                        {
+                            cur = (*new_w, *new_h_spatial);
+                        } else if let Ok(UndoEntry::SpatialResize {
+                            old_w, old_h_spatial, ..
+                        }) = undo.get(off)
+                        {
+                            cur = (old_w, old_h_spatial);
+                        }
+                    }
+                    total += entry_step_count(entry, cur.0, cur.1);
                 }
             }
             _ => {}
         }
     }
-    let (mut cur_cols, mut cur_rows) = (final_cols, final_rows);
-    let mut n = 0usize;
-    for op in ops {
-        match op {
-            BeatOp::SpatialResize { new_w, new_h_spatial, .. } => {
-                cur_cols = *new_w;
-                cur_rows = *new_h_spatial;
+    total
+}
+
+/// Map `ns_in_beat` (`0 <= ns < BEAT_NS`) to the number of steps to unwind from
+/// the end-of-beat state across `P = total + 1` evenly spaced pictures.
+#[inline]
+pub(super) fn steps_to_unwind(total: usize, ns_in_beat: u64) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let pictures = (total + 1) as u128;
+    let k = ((u128::from(ns_in_beat.min(BEAT_NS)) * pictures) / u128::from(BEAT_NS)) as usize;
+    total.saturating_sub(k.min(total))
+}
+
+/// Re-apply the last `unwound_steps` self-inverse sub-beat transitions in
+/// forward chronological order on a non-resize beat to restore the end-of-beat
+/// grid with zero extra `Screen` allocations and valid intermediate cells.
+pub(super) fn reapply_unwound_no_resize(
+    grid: &mut Screen,
+    frame: &BeatRecord,
+    mut unwound_steps: usize,
+) -> Result<()> {
+    if unwound_steps == 0 {
+        return Ok(());
+    }
+    enum UndoRef<'a> {
+        Whole(&'a [u8]),
+        RunSlice { payload: &'a [u8], start_g: usize },
+    }
+    let mut stack: Vec<UndoRef<'_>> = Vec::new();
+    'collect: for op in frame.ops.iter().rev() {
+        if let BeatOp::SubBeat(group) = op {
+            for entry in group.iter().rev() {
+                if unwound_steps == 0 {
+                    break 'collect;
+                }
+                if entry.is_run {
+                    let (_, starts) = split_run_glyphs(grid.cols, grid.rows, &entry.payload)?;
+                    let take = unwound_steps.min(starts.len());
+                    stack.push(UndoRef::RunSlice {
+                        payload: &entry.payload,
+                        start_g: starts.len() - take,
+                    });
+                    unwound_steps -= take;
+                } else {
+                    stack.push(UndoRef::Whole(&entry.payload));
+                    unwound_steps -= 1;
+                }
             }
-            BeatOp::SubBeat(g) => {
-                for entry in g {
-                    let flag = entry.subtick & SUBBEAT_RUN_FLAG;
-                    let k = entry_step_count(entry, cur_cols, cur_rows);
-                    n += k;
-                    if (entry.subtick & 0x7f) == UNTIMED {
-                        entry.subtick = ((n * 16).div_ceil(total + 1).min(15) as u8) | flag;
+        }
+    }
+    for item in stack.into_iter().rev() {
+        match item {
+            UndoRef::Whole(payload) => apply_spatial_xor(grid, payload)?,
+            UndoRef::RunSlice { payload, start_g } => {
+                let (ops, starts) = split_run_glyphs(grid.cols, grid.rows, payload)?;
+                for j in start_g..starts.len() {
+                    let end = starts.get(j + 1).copied().unwrap_or(ops.len());
+                    for &(cell_idx, delta) in &ops[starts[j]..end] {
+                        xor_one_cell(grid, cell_idx, delta)?;
                     }
                 }
             }
-            _ => {}
         }
     }
+    Ok(())
+}
+
+fn apply_resize_barrier(
+    state: &mut SpatialState,
+    frame: &BeatRecord,
+    op_idx: usize,
+    off: u64,
+    undo: &UndoArena,
+) -> Result<u64> {
+    if let Some(BeatOp::SpatialResize {
+        new_w,
+        new_h_spatial,
+        new_term_rows,
+        flags,
+        ..
+    }) = frame.ops[..op_idx]
+        .iter()
+        .rev()
+        .find(|op| matches!(op, BeatOp::SpatialResize { .. }))
+    {
+        state.resize_spatial(*new_w, *new_h_spatial, *new_term_rows, *flags);
+    } else if let UndoEntry::SpatialResize {
+        old_w,
+        old_h_spatial,
+        old_term_rows,
+        old_flags,
+        ..
+    } = undo.get(off)?
+    {
+        state.resize_spatial(old_w, old_h_spatial, old_term_rows, old_flags);
+    } else {
+        return Err(Error::Corrupt);
+    }
+    Ok(u64::from(state.h_spatial == 1 && !state.alt_screen()))
 }
 
 pub(super) fn reverse(
     state: &mut SpatialState,
     frame: &BeatRecord,
     undo: &UndoArena,
-    sub: Option<u8>,
-    clock: Option<(&super::clock::PlaybackClock, u64)>,
+    ns_in_beat: Option<u64>,
     mut pictures: Option<&mut Vec<Screen>>,
 ) -> Result<u64> {
-    let mut withdrawn = 0;
-    let mut back = 0;
-    if let (Some(t), Some((clock, ns))) = (sub, clock) {
-        let n = frame
-            .ops
-            .iter()
-            .map(|op| match op {
-                BeatOp::SubBeat(group) => group.iter().filter(|e| (e.subtick & 15) == t).count() as u64,
-                _ => 0,
-            })
-            .sum::<u64>();
-        if n > 1 {
-            back = n - clock.ordinal(ns, n);
+    let mut remaining = match ns_in_beat {
+        Some(ns) => {
+            let total = total_steps(frame, undo, state.grid.cols, state.grid.rows);
+            let u = steps_to_unwind(total, ns);
+            if u == 0 {
+                return Ok(0);
+            }
+            Some(u)
         }
-    }
+        None => None,
+    };
+    let mut withdrawn = 0u64;
     let mut barrier = None;
     for (i, op) in frame.ops.iter().enumerate().rev() {
         match op {
-            BeatOp::SpatialResize { prev_spatial_undo_off, .. } => barrier = Some(*prev_spatial_undo_off),
+            BeatOp::SpatialResize {
+                prev_spatial_undo_off, ..
+            } => barrier = Some(*prev_spatial_undo_off),
             BeatOp::SubBeat(group) => {
-                for (idx, entry) in group.iter().enumerate().rev() {
-                    let prev_tick = if idx == 0 { 0 } else { group[idx - 1].subtick & 15 };
-                    let tick = entry.subtick & 15;
-                    let is_run = (entry.subtick & SUBBEAT_RUN_FLAG) != 0;
-                    if let Some(t) = sub {
-                        if tick < t || (tick == t && back == 0) {
-                            return Ok(withdrawn);
-                        }
-                        if !is_run && tick == t {
-                            back -= 1;
-                        }
+                for entry in group.iter().rev() {
+                    if remaining == Some(0) {
+                        return Ok(withdrawn);
                     }
                     // A group closed by a resize ends against an empty grid
                     // in the outgoing geometry. Never XOR across dimensions.
                     if let Some(off) = barrier.take() {
-                        if let Some(BeatOp::SpatialResize {
-                            new_w, new_h_spatial, new_term_rows, flags, ..
-                        }) = frame.ops[..i].iter().rev().find(|op| matches!(op, BeatOp::SpatialResize { .. }))
-                        {
-                            state.resize_spatial(*new_w, *new_h_spatial, *new_term_rows, *flags);
-                        } else if let UndoEntry::SpatialResize {
-                            old_w, old_h_spatial, old_term_rows, old_flags, ..
-                        } = undo.get(off)?
-                        {
-                            state.resize_spatial(old_w, old_h_spatial, old_term_rows, old_flags);
-                        } else {
-                            return Err(Error::Corrupt);
-                        }
-                        if state.h_spatial == 1 && !state.alt_screen() {
-                            withdrawn += 1;
-                        }
+                        withdrawn += apply_resize_barrier(state, frame, i, off, undo)?;
                     }
-                    if is_run {
-                        let (ops, starts) = split_run_glyphs(state.grid.cols, state.grid.rows, &entry.payload)?;
-                        let k = starts.len();
-                        let span = usize::from(tick.saturating_sub(prev_tick));
-                        for j in (0..k).rev() {
-                            let gt = prev_tick + (((j + 1) * span).div_ceil(k.max(1)) as u8);
-                            if let Some(t) = sub {
-                                if gt < t || (gt == t && back == 0) {
-                                    return Ok(withdrawn);
-                                }
-                                if gt == t {
-                                    back -= 1;
-                                }
+                    if entry.is_run {
+                        let (ops, starts) =
+                            split_run_glyphs(state.grid.cols, state.grid.rows, &entry.payload)?;
+                        for j in (0..starts.len()).rev() {
+                            if remaining == Some(0) {
+                                return Ok(withdrawn);
                             }
                             let end = starts.get(j + 1).copied().unwrap_or(ops.len());
                             for &(cell_idx, delta) in &ops[starts[j]..end] {
                                 xor_one_cell(&mut state.grid, cell_idx, delta)?;
+                            }
+                            if let Some(r) = remaining.as_mut() {
+                                *r -= 1;
                             }
                             if let Some(out) = pictures.as_deref_mut() {
                                 out.push(state.grid.clone());
@@ -182,6 +255,9 @@ pub(super) fn reverse(
                         }
                     } else {
                         apply_spatial_xor(&mut state.grid, &entry.payload)?;
+                        if let Some(r) = remaining.as_mut() {
+                            *r -= 1;
+                        }
                         if let Some(out) = pictures.as_deref_mut() {
                             out.push(state.grid.clone());
                         }
@@ -203,33 +279,21 @@ pub(super) fn reverse_count(
     if unwind_ops == 0 {
         return Ok(0);
     }
-    let mut withdrawn = 0;
+    let mut withdrawn = 0u64;
     let mut barrier = None;
     for (i, op) in frame.ops.iter().enumerate().rev() {
         match op {
-            BeatOp::SpatialResize { prev_spatial_undo_off, .. } => barrier = Some(*prev_spatial_undo_off),
+            BeatOp::SpatialResize {
+                prev_spatial_undo_off, ..
+            } => barrier = Some(*prev_spatial_undo_off),
             BeatOp::SubBeat(group) => {
                 for entry in group.iter().rev() {
                     if let Some(off) = barrier.take() {
-                        if let Some(BeatOp::SpatialResize {
-                            new_w, new_h_spatial, new_term_rows, flags, ..
-                        }) = frame.ops[..i].iter().rev().find(|op| matches!(op, BeatOp::SpatialResize { .. }))
-                        {
-                            state.resize_spatial(*new_w, *new_h_spatial, *new_term_rows, *flags);
-                        } else if let UndoEntry::SpatialResize {
-                            old_w, old_h_spatial, old_term_rows, old_flags, ..
-                        } = undo.get(off)?
-                        {
-                            state.resize_spatial(old_w, old_h_spatial, old_term_rows, old_flags);
-                        } else {
-                            return Err(Error::Corrupt);
-                        }
-                        if state.h_spatial == 1 && !state.alt_screen() {
-                            withdrawn += 1;
-                        }
+                        withdrawn += apply_resize_barrier(state, frame, i, off, undo)?;
                     }
-                    if (entry.subtick & SUBBEAT_RUN_FLAG) != 0 {
-                        let (ops, _) = split_run_glyphs(state.grid.cols, state.grid.rows, &entry.payload)?;
+                    if entry.is_run {
+                        let (ops, _) =
+                            split_run_glyphs(state.grid.cols, state.grid.rows, &entry.payload)?;
                         for &(cell_idx, delta) in ops.iter().rev() {
                             xor_one_cell(&mut state.grid, cell_idx, delta)?;
                         }
@@ -264,7 +328,7 @@ fn count_glyphs(grid: &Screen, lo: usize, hi: usize) -> usize {
 }
 
 /// Encode a new console line overwritten in-beat as a dropped first glyph
-/// (`UNTIMED`, keeping glyph 0 visible at `t = 0`) plus ONE `SUBBEAT_RUN_FLAG`
+/// (keeping glyph 0 visible from the start of the beat) plus ONE `is_run`
 /// XOR packet for the remaining contiguous run.
 pub(super) fn initial_run(rec: &mut super::recorder::PinotRecorder) {
     let grid = &rec.spatial_curr.grid;
@@ -278,21 +342,27 @@ pub(super) fn initial_run(rec: &mut super::recorder::PinotRecorder) {
     let first_end = (first_idx + 1 + usize::from(first_wide)).min(grid.data.len());
     let blank = Screen::new(0, grid.cols);
     let p0 = super::rle::encode_cell_xor(&blank, grid, Some((first_idx, first_end)));
-    let mut entries = vec![SubBeatEntry { subtick: UNTIMED, payload: p0 }];
+    let mut entries = vec![SubBeatEntry {
+        is_run: false,
+        payload: p0,
+    }];
     let rest_count = count_glyphs(grid, first_end, grid.data.len());
     if rest_count > 0 {
         let rest = super::rle::encode_cell_xor(&blank, grid, Some((first_end, grid.data.len())));
         if !rest.is_empty() {
-            let subtick = if rest_count > 1 { UNTIMED_RUN } else { UNTIMED };
-            entries.push(SubBeatEntry { subtick, payload: rest });
+            entries.push(SubBeatEntry {
+                is_run: rest_count > 1,
+                payload: rest,
+            });
         }
     }
     rec.pending_subbeats = entries;
+    rec.pending_subbeats_burst = true;
 }
 
 /// Encode arrival runs (including out-of-order row/col jumps via orthogonal
-/// `0xF2` `Up`/`Down`/`Left`/`Right` moves) into a single `SUBBEAT_RUN_FLAG`
-/// payload after isolating glyph 0 so `close()` drops only glyph 0.
+/// `0xF2` `Up`/`Down`/`Left`/`Right` moves) into a single `is_run` payload
+/// after isolating glyph 0 so `close()` drops only glyph 0.
 pub(super) fn initial_inline(rec: &mut super::recorder::PinotRecorder, top: u16) {
     let grid = &rec.spatial_curr.grid;
     let order = &mut rec.initial_order;
@@ -314,7 +384,10 @@ pub(super) fn initial_inline(rec: &mut super::recorder::PinotRecorder, top: u16)
             let end = i + 1 + usize::from(wide);
             let p0 = super::rle::encode_cell_xor(&blank, grid, Some((i, end)));
             if !p0.is_empty() {
-                entries.push(SubBeatEntry { subtick: UNTIMED, payload: p0 });
+                entries.push(SubBeatEntry {
+                    is_run: false,
+                    payload: p0,
+                });
             }
             first_done = true;
             continue;
@@ -328,11 +401,14 @@ pub(super) fn initial_inline(rec: &mut super::recorder::PinotRecorder, top: u16)
     if !rest_indices.is_empty() {
         let payload = super::rle::encode_cell_order_xor(grid, &rest_indices);
         if !payload.is_empty() {
-            let subtick = if rest_glyphs > 1 { UNTIMED_RUN } else { UNTIMED };
-            entries.push(SubBeatEntry { subtick, payload });
+            entries.push(SubBeatEntry {
+                is_run: rest_glyphs > 1,
+                payload,
+            });
         }
     }
     if !entries.is_empty() {
         rec.pending_subbeats = entries;
+        rec.pending_subbeats_burst = true;
     }
 }

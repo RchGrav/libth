@@ -18,6 +18,11 @@ pub fn frame_pixel_size(rows: u16, cols: u16) -> (u32, u32) {
 
 /// Rasterize `view` into a packed RGB24 buffer of size `width * height * 3`.
 pub fn rasterize_rgb24(view: &ComposedView, glyphs: &GlyphTable) -> (u32, u32, Vec<u8>) {
+    rasterize_rgb24_at(view, glyphs, 0)
+}
+
+/// Rasterize `view` at absolute playback time `elapsed_ns`.
+pub fn rasterize_rgb24_at(view: &ComposedView, glyphs: &GlyphTable, elapsed_ns: u64) -> (u32, u32, Vec<u8>) {
     let screen = &view.screen;
     let (w, h) = frame_pixel_size(screen.rows, screen.cols);
     let mut buf = vec![0u8; (w * h * 3) as usize];
@@ -39,7 +44,7 @@ pub fn rasterize_rgb24(view: &ComposedView, glyphs: &GlyphTable) -> (u32, u32, V
             fill_rect(&mut buf, w, h, (x0, y0, CELL_W, CELL_H), bg);
             let gid = cell[L_GLYPH];
             if gid == 0 { continue; }
-            if let Some(ch) = glyphs.resolve(gid).chars().next() {
+            if let Some(ch) = glyphs.resolve_at(gid, elapsed_ns).chars().next() {
                 if ch != ' ' {
                     draw_glyph_block(&mut buf, w, h, x0, y0, ch, fg);
                 }

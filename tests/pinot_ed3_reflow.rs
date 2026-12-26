@@ -7,10 +7,8 @@ use th::pinot::{
     player::PinotPlayer,
     recorder::PinotRecorder,
     vt::PinotVt,
-    Codec, Speed, Tick,
+    Codec, Speed, Tick, BEAT_NS,
 };
-
-const SUBBEAT_RUN_FLAG: u8 = 0x80;
 
 fn active_lines(p: &PinotPlayer) -> Vec<String> {
     (0..p.logical_head as usize)
@@ -154,12 +152,12 @@ fn subbeat_run_flag_encodes_40_char_initial_run_in_one_packet() {
             _ => None,
         })
         .flatten()
-        .filter(|e| (e.subtick & SUBBEAT_RUN_FLAG) != 0)
+        .filter(|e| e.is_run)
         .collect();
     assert_eq!(
         run_entries.len(),
         1,
-        "expected exactly 1 SUBBEAT_RUN_FLAG packet for the 39-char tail run, got {run_entries:?}"
+        "expected exactly 1 is_run packet for the 39-char tail run, got {run_entries:?}"
     );
 
     let encoded = rec.finish().encode().unwrap();
@@ -176,8 +174,8 @@ fn subbeat_run_flag_encodes_40_char_initial_run_in_one_packet() {
     let mut p = PinotPlayer::from_archive(archive);
     p.speed = Speed::from_shift(-7).unwrap();
     let mut seen_widths = Vec::new();
-    for t in 0..64 {
-        p.step_to(Tick::new(0, t)).unwrap();
+    for t in 0..64u64 {
+        p.seek_ns((t * BEAT_NS) / 64, true).unwrap();
         let v = p.compose_native();
         let text: String = (0..40)
             .map(|c| p.glyphs.resolve(v.screen.get_cell(0, c)[0]))

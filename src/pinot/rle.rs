@@ -186,7 +186,7 @@ pub fn encode_combined_keyframe(grid: &Screen, glyphs: &GlyphTable) -> Vec<u8> {
         let inline_text = if b[0] >= GLYPH_FIRST_NON_ASCII {
             let slot = (b[0] - GLYPH_FIRST_NON_ASCII) as usize;
             if slot == seen_slots {
-                let s = glyphs.resolve(b[0]);
+                let s = glyphs.raw_entry(b[0]);
                 if !s.is_empty() {
                     seen_slots += 1;
                     Some(s)

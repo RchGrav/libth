@@ -12,7 +12,7 @@ use crate::pinot::block::{flags, BeatRecord, KeyframeHeader, PinotBlock};
 use crate::pinot::logical::LogicalArena;
 use crate::pinot::player::PinotPlayer;
 use crate::pinot::undo::UndoArena;
-use crate::pinot::{bitmap_set, rle, Codec, BEAT_HZ, BLOCK_BEATS};
+use crate::pinot::{rle, Codec, BEAT_HZ, BLOCK_BEATS};
 use crate::Result;
 
 /// Return a borrowed or sliced `PinotArchive` for `range_s` along with the
@@ -85,8 +85,7 @@ pub(super) fn clip_archive(
         let bidx = (rel_b / u64::from(BLOCK_BEATS)) as u32;
         rec.beat_in_block = (rel_b % u64::from(BLOCK_BEATS)) as u16;
         let blk = out_blocks.entry(bidx).or_insert_with(|| PinotBlock::new(bidx, w, h_sp, lhead));
-        bitmap_set(&mut blk.active_bitmap, rec.beat_in_block);
-        blk.records.push(rec);
+        blk.push(rec);
     };
     let track_head = |slot: u32, h: u64, map: &mut BTreeMap<u32, usize>| {
         let e = map.entry(slot).or_insert(0);
@@ -215,6 +214,31 @@ pub(super) fn clip_archive(
     let mut sliced = PinotArchive::new(init_rows, init_cols, Codec::Zstd);
     sliced.total_beats = (b1 - b0).max(1);
     sliced.blocks = out_blocks.into_values().collect();
+    if b0 > 0 {
+        for blk in &mut sliced.blocks {
+            for rec in &mut blk.records {
+                if let Some(snap) = rec.glyphs.as_mut() {
+                    for entry in &mut snap.entries {
+                        if let Some(shifted) = crate::pinot::spinner::shift_clip_entry(entry, b0) {
+                            *entry = shifted;
+                        }
+                    }
+                }
+                for (_, text) in &mut rec.glyph_adds {
+                    if let Some(shifted) = crate::pinot::spinner::shift_clip_entry(text, b0) {
+                        *text = shifted;
+                    }
+                }
+            }
+        }
+        for list in &mut clipped_newcomers {
+            for entry in list {
+                if let Some(shifted) = crate::pinot::spinner::shift_clip_entry(entry, b0) {
+                    *entry = shifted;
+                }
+            }
+        }
+    }
     sliced.logical = logical;
     sliced.undo = undo;
     sliced.kf_newcomers = clipped_newcomers;

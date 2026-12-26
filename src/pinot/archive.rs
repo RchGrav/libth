@@ -342,13 +342,10 @@ impl PinotArchive {
                                 continue;
                             };
                             if let Some(rel) = (slot as usize).checked_sub(kf_base) {
-                                if rel == list.len() {
-                                    list.push(text.clone());
-                                } else if rel < list.len() && list[rel].is_empty() {
-                                    list[rel].clone_from(text);
+                                if rel >= list.len() {
+                                    list.resize(rel + 1, String::new());
                                 }
-                            } else if !list.iter().any(|s| s == text) {
-                                list.push(text.clone());
+                                list[rel].clone_from(text);
                             }
                         }
                     }

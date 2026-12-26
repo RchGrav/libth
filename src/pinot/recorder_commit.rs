@@ -26,6 +26,9 @@ impl PinotRecorder {
             || self.pending_resize_barrier
             || self.pending_alt_barrier;
         let geometry = self.keyframe_geometry_differs();
+        if self.pending_spatial_resize.is_none() {
+            self.apply_spinner_actions(beat);
+        }
         let unchanged = std::mem::take(&mut self.band_compared)
             && self.changed_cells.is_none()
             && self.pending_subbeats.is_empty()
@@ -216,8 +219,18 @@ impl PinotRecorder {
             }
             if !adds.is_empty() {
                 if let Some(last_kf_list) = self.kf_newcomers.last_mut() {
-                    for (_, text) in &adds {
-                        last_kf_list.push(text.clone());
+                    let kf_base = self.glyphs.kf_base_len();
+                    for (id, text) in &adds {
+                        let Some(slot) = id.checked_sub(super::glyphs::GLYPH_FIRST_NON_ASCII)
+                        else {
+                            continue;
+                        };
+                        if let Some(rel) = (slot as usize).checked_sub(kf_base) {
+                            if rel >= last_kf_list.len() {
+                                last_kf_list.resize(rel + 1, String::new());
+                            }
+                            last_kf_list[rel].clone_from(text);
+                        }
                     }
                 }
                 glyph_adds = adds;
@@ -263,11 +276,6 @@ impl PinotRecorder {
         if !subbeats.is_empty() {
             ops.push(BeatOp::SubBeat(subbeats));
         }
-        super::subbeat::resolve_times_with_dims(
-            &mut ops,
-            self.spatial_curr.term_cols,
-            self.spatial_curr.h_spatial,
-        );
         if !mouse_events.is_empty() {
             ops.push(BeatOp::Mouse(mouse_events));
         }

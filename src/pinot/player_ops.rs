@@ -327,27 +327,24 @@ impl PinotPlayer {
         Ok(())
     }
 
-    pub(super) fn seek_subbeat(
-        &mut self,
-        beat: u64,
-        sub: u8,
-        clock: Option<(&super::clock::PlaybackClock, u64)>,
-    ) -> Result<()> {
-        self.seek_beat(beat)?;
+    pub(super) fn unwind_cached_subbeat(&mut self, beat: u64, ns_in_beat: u64) -> Result<()> {
         if let Some(frame) = self
             .archive
             .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
             .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
         {
-            let withdrawn=super::subbeat::reverse(&mut self.spatial, frame, &self.archive.undo, Some(sub), clock, None)?;
+            let withdrawn =
+                super::subbeat::reverse(&mut self.spatial, frame, &self.archive.undo, Some(ns_in_beat), None)?;
             // Before the terminating LF the inline row has not graduated.
-            if withdrawn>0 {
-                self.logical_head=self.logical_head.saturating_sub(withdrawn);
-                self.logical_tail_bytes=self.logical_head.checked_sub(1)
-                    .and_then(|id|self.get_line(id as usize)).map_or(0,|l|l.text.len() as u32);
+            if withdrawn > 0 {
+                self.logical_head = self.logical_head.saturating_sub(withdrawn);
+                self.logical_tail_bytes = self
+                    .logical_head
+                    .checked_sub(1)
+                    .and_then(|id| self.get_line(id as usize))
+                    .map_or(0, |l| l.text.len() as u32);
             }
         }
-        self.pos = super::Tick::new(beat, sub);
         self.at_beat = false;
         Ok(())
     }
@@ -368,7 +365,7 @@ impl PinotPlayer {
             if let super::block::BeatOp::SubBeat(group) = op {
                 for entry in group {
                     if !seen_first {
-                        first_is_run = (entry.subtick & super::beat_op::SUBBEAT_RUN_FLAG) != 0;
+                        first_is_run = entry.is_run;
                         seen_first = true;
                     }
                     total += 1;
@@ -430,7 +427,7 @@ impl PinotPlayer {
         };
         let mut pictures = vec![self.spatial.grid.clone()];
         let mut state = self.spatial.clone();
-        super::subbeat::reverse(&mut state, frame, &self.archive.undo, None, None, Some(&mut pictures))?;
+        super::subbeat::reverse(&mut state, frame, &self.archive.undo, None, Some(&mut pictures))?;
         pictures.reverse();
         Ok(pictures)
     }

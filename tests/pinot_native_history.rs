@@ -161,3 +161,127 @@ fn same_relative_widget_after_short_or_scrolled_text_and_resize() {
         }
     }
 }
+
+#[test]
+fn scroll_regions_and_alt_screen_agree_across_arbitrary_read_splits() {
+    let mut seq = Vec::new();
+    for i in 1..=30 {
+        seq.extend_from_slice(format!("{i}\r\n").as_bytes());
+    }
+    seq.extend_from_slice(b"\x1b[5;14r\x1b[14;1H");
+    let mut markers = Vec::new();
+    for i in 1..=15 {
+        seq.extend_from_slice(format!("region {i}\r\n").as_bytes());
+        if matches!(i, 6 | 10 | 14) {
+            markers.push(seq.len());
+        }
+    }
+    seq.extend_from_slice(b"\x1b[5;1H\x1bM\x1bM\x1bMreverse");
+    seq.extend_from_slice(b"\x1b[8;1H\x1b[3Linserted\x1b[11;1H\x1b[2Mdeleted");
+    seq.extend_from_slice(b"\x1b[r\x1b[?1049h\x1b[H");
+    for i in 100..=140 {
+        seq.extend_from_slice(format!("{i}\r\n").as_bytes());
+    }
+    seq.extend_from_slice(b"alternate");
+    markers.push(seq.len());
+    seq.extend_from_slice(b"\x1b[?1049l\x1b[1;6r\x1b[6;1H");
+    for i in 1..=3 {
+        seq.extend_from_slice(format!("top {i}\r\n").as_bytes());
+    }
+    seq.extend_from_slice(b"\x1b[r\x1b[20;1Hend");
+
+    let run = |byte_split: bool| -> Vec<String> {
+        let mut rec = PinotRecorder::new(20, 30, Codec::Stored);
+        let mut vt = PinotVt::new(20, 30);
+        let mut beat = 0u64;
+        if byte_split {
+            for (idx, b) in seq.iter().enumerate() {
+                vt.feed(&mut rec, std::slice::from_ref(b));
+                if markers.contains(&(idx + 1)) {
+                    vt.on_beat_boundary(&mut rec);
+                    let _ = rec.commit_beat(beat);
+                    beat += 1;
+                }
+            }
+        } else {
+            vt.feed(&mut rec, &seq);
+        }
+        vt.finish(&mut rec);
+        let _ = rec.commit_beat(beat);
+        let mut p = PinotPlayer::from_archive(PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap());
+        p.seek_beat(beat).unwrap();
+        let view = p.compose(30, 20);
+        th::pinot::search_pinot::dump_view_text(&view, &p.glyphs)
+            .lines()
+            .map(|l| l.trim_end().to_owned())
+            .collect()
+    };
+
+    let bulk = run(false);
+    let split = run(true);
+    assert_eq!(split, bulk);
+    assert_eq!(bulk[0], "15");
+    assert_eq!(bulk[1], "reverse");
+    assert_eq!(bulk[2], "top 1");
+    assert_eq!(bulk[7], "inserted");
+    assert_eq!(bulk[10], "deleted9");
+    assert_eq!(bulk[19], "end");
+}
+
+#[test]
+fn ed3_thalt_promotion_followed_by_prompt_resize_reflow_preserves_lines() {
+    let mut rec = PinotRecorder::new(24, 49, Codec::Stored);
+    let mut vt = PinotVt::new(24, 49);
+    vt.feed(&mut rec, b"init\r\n\x1b[H\x1b[2J\x1b[3J");
+    let mut want: Vec<String> = Vec::new();
+    for i in 1..=19 {
+        let line = format!("{i:02}-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        vt.feed(&mut rec, format!("{line}\r\n").as_bytes());
+        want.push(line);
+    }
+    vt.feed(
+        &mut rec,
+        b"\x1b[32mdemo@laptop-work\x1b[m:\x1b[34m~/backmux-dir\x1b[m$ ",
+    );
+    assert!(vt.on_beat_boundary(&mut rec));
+    let _ = rec.commit_beat(0);
+
+    let prompt = b"\x1b[32mdemo@laptop-work\x1b[m:\x1b[34m~/backmux-dir\x1b[m$ ";
+    let mut prev_cols = 49usize;
+    for (idx, cols) in [18u16, 17, 15, 11, 9, 18, 34, 49].into_iter().enumerate() {
+        vt.on_resize(&mut rec, 24, cols);
+        let up = 32usize.div_ceil(prev_cols).saturating_sub(1);
+        let mut redraw = Vec::from(b"\r\x1b[K");
+        for _ in 0..up {
+            redraw.extend_from_slice(b"\x1b[A\x1b[K");
+        }
+        redraw.push(b'\r');
+        redraw.extend_from_slice(prompt);
+        vt.feed(&mut rec, &redraw);
+        vt.on_beat_boundary(&mut rec);
+        let _ = rec.commit_beat(idx as u64 + 1);
+        prev_cols = usize::from(cols);
+    }
+    vt.feed(&mut rec, b"\r\r\nexit\r\n");
+    vt.finish(&mut rec);
+    let _ = rec.commit_beat(10);
+
+    let blanks = rec
+        .logical
+        .lines
+        .iter()
+        .filter(|l| !l.truncated && l.text.is_empty())
+        .count();
+    assert_eq!(blanks, 0, "unexpected blank lines: {:?}", rec.logical.lines);
+    let mut p = PinotPlayer::from_archive(PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap());
+    p.seek_beat(10).unwrap();
+    let view = p.compose(47, 24);
+    let got: Vec<String> = th::pinot::search_pinot::dump_view_text(&view, &p.glyphs)
+        .lines()
+        .map(|l| l.trim_end().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    want.push("demo@laptop-work:~/backmux-dir$".to_owned());
+    want.push("exit".to_owned());
+    assert_eq!(got, want);
+}

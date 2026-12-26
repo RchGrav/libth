@@ -25,6 +25,7 @@ pub struct th_rec_cell {
 }
 
 mod native;
+mod native_mouse;
 mod native_wrap;
 mod relay;
 pub use native::Native as PinotViewport;

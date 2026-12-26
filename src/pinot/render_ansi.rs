@@ -8,6 +8,11 @@ use std::fmt::Write as _;
 
 /// Render a `ComposedView` into ANSI escape bytes inside `?2026` sync brackets.
 pub fn render_view_ansi(view: &ComposedView, glyphs: &GlyphTable, hud: Option<&str>) -> Vec<u8> {
+    render_view_ansi_at(view, glyphs, hud, 0)
+}
+
+/// Render a `ComposedView` at absolute playback time `elapsed_ns`.
+pub fn render_view_ansi_at(view: &ComposedView, glyphs: &GlyphTable, hud: Option<&str>, elapsed_ns: u64) -> Vec<u8> {
     let screen = &view.screen;
     let rows = screen.rows;
     let cols = screen.cols;
@@ -36,7 +41,7 @@ pub fn render_view_ansi(view: &ComposedView, glyphs: &GlyphTable, hud: Option<&s
             if gid == 0 {
                 out.push(' ');
             } else {
-                out.push_str(glyphs.resolve(gid));
+                out.push_str(glyphs.resolve_at(gid, elapsed_ns));
             }
         }
     }

@@ -251,7 +251,15 @@ impl PinotRecorder {
         self.pending_subbeats.len()
     }
 
-    pub fn capture_subbeat(&mut self, subtick: u8) -> Option<SubBeatEntry> {
+    pub fn capture_subbeat(&mut self) -> Option<SubBeatEntry> {
+        self.capture_subbeat_kind(false)
+    }
+
+    pub(super) fn capture_burst_subbeat(&mut self) -> Option<SubBeatEntry> {
+        self.capture_subbeat_kind(true)
+    }
+
+    fn capture_subbeat_kind(&mut self, burst: bool) -> Option<SubBeatEntry> {
         if self.spatial_curr.h_spatial == 0 || (self.band_compared && self.changed_cells.is_none())
         {
             return None;
@@ -265,7 +273,13 @@ impl PinotRecorder {
             return None;
         }
         apply_spatial_xor(&mut self.spatial_kf.grid, &payload).expect("recorder's own sub-beat");
-        let entry = SubBeatEntry { subtick, payload };
+        if self.pending_subbeats.is_empty() {
+            self.pending_subbeats_burst = burst;
+        }
+        let entry = SubBeatEntry {
+            is_run: false,
+            payload,
+        };
         self.pending_subbeats.push(entry.clone());
         Some(entry)
     }
@@ -423,7 +437,8 @@ impl PinotRecorder {
                 apply_spatial_xor(g, &step.payload).expect("undo sub-beat");
             }
         }
-        super::subbeat::close(&mut steps, end);
+        let burst = std::mem::replace(&mut self.pending_subbeats_burst, false);
+        super::subbeat::close(&mut steps, end, burst);
         steps
     }
 }

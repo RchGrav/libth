@@ -40,6 +40,11 @@ pub struct PinotRecorder {
     pub(super) initial_order: Vec<(u16, u16)>,
     pub(super) pending_picture_ops: Vec<BeatOp>,
     pub(super) pending_subbeats: Vec<SubBeatEntry>,
+    pub(super) pending_subbeats_burst: bool,
+    pub(super) spinners: super::spinner::SpinnerTracker,
+    pub(super) last_band_top: u16,
+    /// Deferred `(active, vt_row, col, glyph_id)` updates synced back into `PinotVt`.
+    pub(super) vt_cell_sync: Vec<(u8, u16, u16, u32)>,
     pub(super) pending_resize_barrier: bool,
     pub(super) pending_alt_barrier: bool,
     pub(super) last_mouse_mode: u8,
@@ -94,6 +99,10 @@ impl PinotRecorder {
             overwrite_row: false,
             pending_picture_ops: Vec::new(),
             pending_subbeats: Vec::new(),
+            pending_subbeats_burst: false,
+            spinners: super::spinner::SpinnerTracker::default(),
+            last_band_top: 0,
+            vt_cell_sync: Vec::new(),
             pending_resize_barrier: false,
             pending_alt_barrier: false,
             last_mouse_mode: 0,
@@ -246,6 +255,10 @@ impl PinotRecorder {
         }
         let term_resized = self.spatial_curr.term_cols != new_w
             || self.spatial_curr.term_rows != new_term_rows;
+        if self.spatial_curr.h_spatial != clamped_h || term_resized || is_alt {
+            self.spinners.clear_all();
+            self.vt_cell_sync.clear();
+        }
         self.spatial_kf
             .resize_spatial(new_w, clamped_h, new_term_rows, new_flags);
         self.spatial_curr
@@ -260,6 +273,10 @@ impl PinotRecorder {
 
     pub fn current_tail_bytes(&self) -> u32 {
         self.logical.lines.last().map_or(0, |l| l.text.len() as u32)
+    }
+
+    pub fn has_active_spinners(&self) -> bool {
+        self.spinners.has_active()
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]

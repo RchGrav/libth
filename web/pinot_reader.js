@@ -436,6 +436,7 @@ const thPinotRecording = inflate => {
                 kb = bmPrev(blocks[k].kfBm, BLOCK_BEATS - 1);
             }
             playback.replaySeek(this, blocks, k, kb, tPos, bit, target);
+            this._beatEnd = { beat: target, spH: this.spH, spFl: this.spFl, termRows: this.termRows, cols: this.grid.cols, data: this.grid.data.slice(), logicalHead: this.logicalHead, tailBytes: this.tailBytes, unwound: 0 };
             this.compose();
             this.all = true;
         }
@@ -479,32 +480,74 @@ const thPinotRecording = inflate => {
             return this.compose();
         }
 
-        seekSubbeat(beat, sub, fraction) {
-            const s = sub & 15;
+        syncSpinners(seconds) {
+            if (!this.spinners?.size) return false;
+            const tNs = Math.max(0, Math.round(seconds * 1e9));
+            const beat = Math.floor(tNs / BEAT_NS);
+            const rem = tNs - beat * BEAT_NS;
+            let changed = false;
+            for (const [id, sp] of this.spinners) {
+                const k = sp.frames.length;
+                const sub = Math.floor((rem * sp.stepsPerBeat) / BEAT_NS);
+                const idx = (sp.phase0 + (beat % k) * (sp.stepsPerBeat % k) + sub) % k;
+                const next = sp.frames[idx];
+                if (this.glyphs[id] !== next) { this.glyphs[id] = next; changed = true; }
+            }
+            if (changed) this.all = true;
+            return changed;
+        }
+
+        seekSubbeat(beat, frac) {
             const block = this.byBlock.get(Math.floor(beat / BLOCK_BEATS));
             const rec = block?.map.get(beat % BLOCK_BEATS);
-            this.seekBeat(beat);
-            if (rec) this.reversePictures(rec,s,fraction);
-        }
-        reversePictures(rec,s,fraction,geometry) {
-            let undo = 0;
-            if (fraction != null) {
-                let count = 0;
-                for (const op of rec.ops) if (op.pictures)
-                    for (const pic of op.pictures) if ((pic.subtick & 15) === s) count++;
-                if (count > 1) undo = count - Math.floor(count * fraction + .5);
+            if (!rec?.ops.some(op => op.op === 0x13)) {
+                this.seekBeat(beat);
+                return;
             }
+            if (this.wholeBeat !== beat || this._beatEnd?.beat !== beat) {
+                this.seekBeat(beat);
+            }
+            const end = this._beatEnd;
+            if (!end || end.beat !== beat) return;
+            const probeGrid = { rows: end.spH, cols: end.cols };
+            let total = 0, boundary = null;
+            for (let i = rec.ops.length - 1; i >= 0; i--) {
+                const op = rec.ops[i];
+                if (op.op === 0x10) { boundary = op; continue; }
+                if (op.op !== 0x13) continue;
+                for (let j = op.pictures.length - 1; j >= 0; j--) {
+                    if (boundary) {
+                        const before = rec.ops.slice(0, i).reverse().find(r => r.op === 0x10);
+                        const old = before || decodeUndoEntries(this.arch.undoRaw, boundary.prevUndo)[0];
+                        probeGrid.rows = old.newH ?? old.oldH;
+                        probeGrid.cols = old.newW ?? old.oldW;
+                        boundary = null;
+                    }
+                    const pic = op.pictures[j];
+                    total += pic.isRun ? applySpatialXor.countRun(probeGrid, pic.payload) : 1;
+                }
+            }
+            const f = Math.max(0, Math.min(1 - 1e-12, frac || 0));
+            const k = Math.min(total, Math.floor(f * (total + 1)));
+            const unwindSteps = total - k;
+            if (end.unwound === unwindSteps) return;
+            this.spH = end.spH; this.spFl = end.spFl; this.termRows = end.termRows;
+            this.grid = { rows: end.spH, cols: end.cols, data: end.data.slice() };
+            this.logicalHead = end.logicalHead; this.tailBytes = end.tailBytes;
+            end.unwound = unwindSteps;
+            if (unwindSteps > 0) this.reversePictures(rec, unwindSteps);
+            else { this.compose(); this.all = true; }
+        }
+        reversePictures(rec, unwindSteps, geometry) {
+            const state = { remaining: unwindSteps };
             let boundary, changed = false, withdrawn = 0;
             outer: for (let i = rec.ops.length - 1; i >= 0; i--) {
                 const op = rec.ops[i];
                 if (op.op === 0x10) boundary = op;
                 if (op.op !== 0x13) continue;
                 for (let j = op.pictures.length - 1; j >= 0; j--) {
+                    if (state.remaining <= 0) break outer;
                     const picture = op.pictures[j];
-                    const prevTick = j > 0 ? (op.pictures[j - 1].subtick & 15) : 0;
-                    const ptick = picture.subtick & 15, isRun = (picture.subtick & 0x80) !== 0;
-                    if (ptick < s || (!isRun && ptick === s && !undo)) break outer;
-                    if (isRun && ptick === s && !undo) break outer;
                     if (boundary) {
                         const before = rec.ops.slice(0, i).reverse().find(r => r.op === 0x10);
                         const old = before || geometry || decodeUndoEntries(this.arch.undoRaw, boundary.prevUndo)[0];
@@ -514,15 +557,13 @@ const thPinotRecording = inflate => {
                         if (this.spH === 1 && !(this.spFl & 1)) withdrawn++;
                         boundary = null;
                     }
-                    if (isRun) {
-                        const st = { undo };
-                        const res = applySpatialXor.peelRun(this.grid, picture.payload, prevTick, ptick, s, st);
-                        undo = st.undo;
+                    if (picture.isRun) {
+                        const res = applySpatialXor.peelRun(this.grid, picture.payload, state);
                         if (res.changed) changed = true;
                         if (res.stopped) break outer;
                     } else {
-                        if (ptick === s) undo--;
                         applySpatialXor(this.grid, picture.payload);
+                        state.remaining--;
                         changed = true;
                     }
                 }
@@ -531,14 +572,16 @@ const thPinotRecording = inflate => {
                 this.logicalHead = Math.max(0, this.logicalHead - withdrawn);
                 this.tailBytes = enc.encode(this.getLine(this.logicalHead - 1)?.text || "").length;
             }
-            if (changed) { this.wholeBeat = null; this.compose(); this.all = true; }
+            if (changed) { this.compose(); this.all = true; }
         }
 
         show(seconds) {
-            const tick = Math.max(0, Math.floor(seconds * 256));
-            const beat = Math.floor(tick / 16);
+            const s = Math.max(0, seconds);
+            const pos = s * 16;
+            const beat = Math.floor(pos);
             if (this.playRate >= 8) this.seekBeat(beat);
-            else this.seekSubbeat(beat, tick % 16, seconds * 256 - tick);
+            else this.seekSubbeat(beat, pos - beat);
+            this.syncSpinners(s);
         }
         width() { return this.spH ? this.grid.cols : this.wPlay; }
     }

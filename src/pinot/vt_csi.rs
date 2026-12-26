@@ -353,6 +353,11 @@ impl Perform for Performer<'_> {
                 let top = param_at(params, 0, 1).saturating_sub(1).min(self.rows().saturating_sub(1));
                 let bot = param_at(params, 1, self.rows()).saturating_sub(1).min(self.rows().saturating_sub(1));
                 if top < bot {
+                    if self.vt.active == 0 && self.vt.prefix_dirty {
+                        if let Some((old_top, _)) = self.vt.band() {
+                            self.vt.publish_prefix(self.rec, old_top);
+                        }
+                    }
                     self.vt.synced = None;
                     self.vt.scroll_top = top;
                     self.vt.scroll_bot = bot;
@@ -371,10 +376,11 @@ impl Perform for Performer<'_> {
                             self.vt.band_rows = Some(h_sp);
                             self.vt.tail_line_id = None;
                             self.rec.resize_spatial(self.cols(), h_sp, rows, spatial_flags::PINNED_BOTTOM, false);
-                        } else {
+                        } else if self.vt.pinned_bottom {
                             self.vt.pinned_bottom = false;
-                            self.vt.band_rows = None;
-                            self.rec.resize_spatial(self.cols(), 0, rows, 0, false);
+                            self.vt.max_touched_row = rows.saturating_sub(1);
+                            let keep_h = self.vt.band_rows.unwrap_or(0).min(rows);
+                            self.rec.resize_spatial(self.cols(), keep_h, rows, 0, false);
                         }
                     }
                 }
@@ -406,11 +412,21 @@ impl Performer<'_> {
     pub(super) fn erase_row_range(&mut self, row: u16, c0: u16, c1: u16) {
         let cols = self.cols();
         self.rec.initial_order.clear();
-        if self.pure_console() && row==self.vt.cursor_row && self.vt.tail_line_id.is_some_and(|id|
-            self.vt.tail_byte_col<self.rec.logical.lines[id as usize].text.len() || c0<self.vt.cursor_col) {
+        if self.pure_console()
+            && row == self.vt.cursor_row
+            && self.vt.tail_line_id.is_some_and(|id| {
+                self.rec
+                    .logical
+                    .lines
+                    .get(id as usize)
+                    .is_some_and(|l| self.vt.tail_byte_col < l.text.len())
+                    || c0 < self.vt.cursor_col
+            })
+        {
             self.begin_overwrite();
         }
         let blank = self.vt.pen.blank();
+        self.rec.spinners.invalidate_row_range(self.vt.active, row, c0, c1);
         self.vt.edit(row,c0,usize::from(c1.saturating_sub(c0))).fill_row_range(row, c0, c1, blank);
         if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| row < top) {
             self.vt.prefix_dirty = true;

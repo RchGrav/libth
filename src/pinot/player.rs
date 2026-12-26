@@ -9,7 +9,7 @@ use super::glyphs::GlyphTable;
 use super::layers::{Screen, SpatialState};
 use super::logical::{LineRecord, LogicalArena};
 use super::undo::UndoEntry;
-use super::{bitmap_next_set, bitmap_prev_set, Speed, Tick, BLOCK_BEATS};
+use super::{bitmap_prev_set, Speed, Tick, BLOCK_BEATS};
 use crate::{Error, Result};
 use std::collections::HashMap;
 
@@ -43,6 +43,9 @@ pub struct PinotPlayer {
     pub spatial: SpatialState,
     pub glyphs: GlyphTable,
     pub pos: Tick,
+    /// Continuous playback time in nanoseconds (used for smooth sub-beats & Spinner Glyphs).
+    pub playback_ns: u64,
+    pub(super) subbeat_unwound: Option<(u64, usize, u64, u32)>,
     pub(super) at_beat: bool,
     pub speed: Speed,
     pub mouse_mode: u8,
@@ -89,6 +92,8 @@ impl PinotPlayer {
             spatial: SpatialState::new(rows, cols),
             glyphs: GlyphTable::new(),
             pos: Tick::from_beat(0),
+            playback_ns: 0,
+            subbeat_unwound: None,
             at_beat: false,
             speed: Speed::ONE,
             mouse_mode: 0,
@@ -190,6 +195,7 @@ impl PinotPlayer {
 
     /// Apply one beat record forward across both arenas.
     pub fn apply_forward(&mut self, rec: &BeatRecord) -> Result<()> {
+        self.subbeat_unwound = None;
         if let Some(k) = &rec.keyframe {
             if !self.archive.undo.is_empty()
                 && (!self.archive.logical.lines.is_empty() || !self.archive.alts.is_empty())
@@ -284,6 +290,10 @@ impl PinotPlayer {
             self.apply_op_forward(op)?;
         }
         if can_restore_direct { self.restore_spatial(rec)?; }
+        if let Some(d) = &rec.differential {
+            self.logical_head = d.logical_line_head;
+            self.logical_tail_bytes = d.logical_tail_bytes;
+        }
         Ok(())
     }
 
@@ -350,6 +360,8 @@ impl PinotPlayer {
 
     fn seek_before_first(&mut self, beat: u64) {
         self.pos = Tick::from_beat(beat);
+        self.playback_ns = beat.saturating_mul(super::BEAT_NS);
+        self.subbeat_unwound = None;
         self.logical_head = 0;
         self.logical_tail_bytes = 0;
         self.active_thalt = 0;
@@ -366,7 +378,9 @@ impl PinotPlayer {
     /// Reconstruct `target_beat` via `O(log blocks)` `PNIX` + bitmap jump (one full frame and at most one direct differential).
     pub fn seek_beat(&mut self, target_beat: u64) -> Result<()> {
         self.at_beat = false;
+        self.subbeat_unwound = None;
         self.seek_checkpoint(target_beat)?;
+        self.playback_ns = target_beat.saturating_mul(super::BEAT_NS);
         self.at_beat = true;
         Ok(())
     }
@@ -457,36 +471,6 @@ impl PinotPlayer {
         let w = self.spatial.term_cols.max(1);
         let h = self.spatial.term_rows.max(1);
         self.compose(w, h)
-    }
-
-    pub fn next_active_beat(&self, from_beat: u64) -> Option<u64> {
-        let start_blk = (from_beat / u64::from(BLOCK_BEATS)) as u32;
-        let start_in = (from_beat % u64::from(BLOCK_BEATS)) as u16;
-        let start = self.archive.blocks.partition_point(|b| b.block_index < start_blk);
-        for blk in &self.archive.blocks[start..] {
-            let query = if blk.block_index == start_blk { start_in } else { 0 };
-            if let Some(hit) = bitmap_next_set(&blk.active_bitmap, query) {
-                return Some(u64::from(blk.block_index) * u64::from(BLOCK_BEATS) + u64::from(hit));
-            }
-        }
-        None
-    }
-
-    pub fn prev_active_beat(&self, from_beat: u64) -> Option<u64> {
-        let start_blk = (from_beat / u64::from(BLOCK_BEATS)) as u32;
-        let start_in = (from_beat % u64::from(BLOCK_BEATS)) as u16;
-        let end = self.archive.blocks.partition_point(|b| b.block_index <= start_blk);
-        for blk in self.archive.blocks[..end].iter().rev() {
-            let query = if blk.block_index == start_blk {
-                start_in
-            } else {
-                BLOCK_BEATS - 1
-            };
-            if let Some(hit) = bitmap_prev_set(&blk.active_bitmap, query) {
-                return Some(u64::from(blk.block_index) * u64::from(BLOCK_BEATS) + u64::from(hit));
-            }
-        }
-        None
     }
 
     /// Expose spatial screen directly for tests inspecting `SPATIAL_ARENA`.

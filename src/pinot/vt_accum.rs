@@ -81,6 +81,27 @@ impl PinotVt {
                 for line in appends {
                     rec.logical_append(line);
                 }
+                self.cleared_lines = None;
+                let new_len = rec.logical.lines.len();
+                for slot_id in &mut self.row_lines {
+                    if let Some(id) = *slot_id {
+                        if id != super::vt_repaint::REPAINTED && id as usize >= new_len {
+                            *slot_id = Some(super::vt_repaint::REPAINTED);
+                        }
+                    }
+                }
+                if self.tail_line_id.is_some() {
+                    self.tail_line_id = new_len
+                        .checked_sub(1)
+                        .filter(|&i| {
+                            !rec.logical.lines[i].hard_newline && !rec.logical.lines[i].truncated
+                        })
+                        .map(|i| i as u64);
+                    self.tail_byte_col = self
+                        .tail_line_id
+                        .and_then(|id| rec.logical.lines.get(id as usize))
+                        .map_or(0, |l| self.tail_byte_col.min(l.text.len()));
+                }
                 rec.refresh_thalt_fingerprint(self.primary.rows, self.primary.cols);
             }
             ThaltRoute::NewBuffer => {
@@ -93,6 +114,21 @@ impl PinotVt {
                     for line in staged_owned {
                         rec.logical_append(line);
                     }
+                    let base = acc.anchor_head as u64;
+                    self.cleared_lines = None;
+                    for slot in &mut self.row_lines {
+                        if let Some(id) = *slot {
+                            if id != super::vt_repaint::REPAINTED {
+                                *slot = (id >= base).then(|| id - base);
+                            }
+                        }
+                    }
+                    self.tail_line_id =
+                        self.tail_line_id.filter(|&id| id >= base).map(|id| id - base);
+                    self.tail_byte_col = self
+                        .tail_line_id
+                        .and_then(|id| rec.logical.lines.get(id as usize))
+                        .map_or(0, |l| self.tail_byte_col.min(l.text.len()));
                     rec.refresh_thalt_fingerprint(self.primary.rows, self.primary.cols);
                 } else if at_eof {
                     self.ed3_accum = None;

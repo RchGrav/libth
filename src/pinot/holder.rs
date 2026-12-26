@@ -69,7 +69,7 @@ pub struct HolderCore<H: HolderHooks = ()> {
     pub beat_dirty: bool,
     pub start_time: Instant,
     has_committed: bool,
-    current_subtick: Option<u8>,
+    last_subbeat_ns: Option<u64>,
     pub sync_deadline: Option<Instant>,
     default_drag: MouseDragState,
 }
@@ -86,7 +86,7 @@ impl<H: HolderHooks> HolderCore<H> {
             beat_dirty: false,
             start_time: Instant::now(),
             has_committed: false,
-            current_subtick: None,
+            last_subbeat_ns: None,
             sync_deadline: None,
             default_drag: MouseDragState::default(),
         }
@@ -107,17 +107,22 @@ impl<H: HolderHooks> HolderCore<H> {
         bp
     }
 
-    /// Feed PTY bytes while sampling `256 Hz` (`3.90625 ms`) sub-beats, leaving
-    /// query replies buffered in `self.vt` for callers such as `th_capture_replies`.
+    /// Feed PTY bytes while coalescing intra-beat bursts inside monotonic
+    /// `SUBBEAT_NS` windows into unindexed ordered sub-beats.
     pub(crate) fn feed_subbeat_vt_at(&mut self, raw: &[u8], elapsed_ns: u64) {
-        let sub = ((elapsed_ns % super::BEAT_NS) / super::SUBBEAT_NS).min(super::SUB_TICK_MASK) as u8;
-        if let Some(prev) = self.current_subtick {
-            if prev != sub && self.beat_dirty && !self.vt.hold_active() && self.rec.spatial_curr.h_spatial > 0 {
+        if let Some(prev_ns) = self.last_subbeat_ns {
+            if elapsed_ns.saturating_sub(prev_ns) >= super::SUBBEAT_NS
+                && self.beat_dirty
+                && !self.vt.hold_active()
+                && self.rec.spatial_curr.h_spatial > 0
+            {
                 self.vt.flush_spatial_sync(&mut self.rec);
-                self.rec.capture_subbeat(prev);
+                self.rec.capture_burst_subbeat();
+                self.last_subbeat_ns = Some(elapsed_ns);
             }
+        } else {
+            self.last_subbeat_ns = Some(elapsed_ns);
         }
-        self.current_subtick = Some(sub);
         let filtered = self.hooks.filter_pty_output(raw);
         let bytes = filtered.as_deref().unwrap_or(raw);
         self.vt.feed(&mut self.rec, bytes);
@@ -292,7 +297,7 @@ impl<H: HolderHooks> HolderCore<H> {
 
     #[inline]
     pub fn needs_beat_timer(&self) -> bool {
-        self.beat_dirty && !self.vt.sync_held()
+        (self.beat_dirty || self.rec.spinners.has_active()) && !self.vt.sync_held()
     }
 
     pub fn try_commit_beat(&mut self) -> Option<super::block::BeatRecord> {
@@ -303,7 +308,7 @@ impl<H: HolderHooks> HolderCore<H> {
     /// Commit any dirty beat at wall-clock `elapsed_ns`, advancing monotonically
     /// (`>= prev + 1`) without emitting empty filler records across idle gaps.
     pub fn try_commit_beat_at(&mut self, elapsed_ns: u64) -> Option<super::block::BeatRecord> {
-        if !self.beat_dirty {
+        if !self.beat_dirty && !self.rec.spinners.has_active() {
             return None;
         }
         let wall_beat = elapsed_ns / super::BEAT_NS;
@@ -321,7 +326,7 @@ impl<H: HolderHooks> HolderCore<H> {
         let prev_epoch = self.rec.glyphs.epoch;
         let rec = self.rec.commit(beat, true);
         self.beat_dirty = false;
-        self.current_subtick = None;
+        self.last_subbeat_ns = None;
         if self.rec.glyphs.epoch != prev_epoch || rec.as_ref().is_some_and(super::block::BeatRecord::is_keyframe) {
             self.snapshot_gen = self.snapshot_gen.saturating_add(1);
         }

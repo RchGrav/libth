@@ -209,41 +209,33 @@ fn inline_keyframe_glyphs_and_newcomers_support_raw_seek_and_reverse_step() {
 }
 
 #[test]
-fn uneven_subticks_reverse_at_the_recorded_offsets() {
+fn unindexed_subbeats_smooth_evenly_across_beat() {
     use th::pinot::{block::BeatRecord, live_seek::seek_recorder_tick, Speed, Tick};
     let mut r = PinotRecorder::new(8, 32, Codec::Stored);
     let mut vt = PinotVt::new(8, 32);
     vt.feed(&mut r, b"\x1b[?1049hA");
     r.commit_beat(0).unwrap();
-    for (sub, b) in [(3, b'B'), (12, b'C')] {
+    for b in *b"BC" {
         vt.feed(&mut r, &[b'\r', b]);
-        r.capture_subbeat(sub).unwrap();
+        r.capture_subbeat().unwrap();
     }
     r.commit_beat(1).unwrap();
     let mut p =
         PinotPlayer::from_archive(PinotArchive::decode(&r.finish().encode().unwrap()).unwrap());
     p.speed = Speed::from_shift(-7).unwrap();
-    for (sub, want) in [
-        (15, "C"),
-        (12, "C"),
-        (11, "B"),
-        (3, "B"),
-        (2, "A"),
-        (13, "C"),
-    ] {
+    // 2 transitions -> 3 evenly spaced pictures (A, B, C) across the beat (`sub * 3 / 16`).
+    for (sub, want) in [(0, "A"), (5, "A"), (6, "B"), (10, "B"), (11, "C"), (15, "C")] {
         let t = Tick::new(1, sub);
         p.step_to(t).unwrap();
-        assert_eq!(
-            p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]),
-            want,
-            "subtick {sub}"
-        );
+        assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]), want, "sub {sub}");
         assert_eq!(p.pos, t);
-        let sf = seek_recorder_tick(&r, t).unwrap();
-        let (frame, _) = BeatRecord::decode(&sf.frame_bytes, 0).unwrap();
-        let mut live = PinotPlayer::from_archive(PinotArchive::new(8, 32, Codec::Stored));
-        live.apply_forward(&frame).unwrap();
-        assert_eq!(live.spatial.grid, p.spatial.grid);
+        if sub > 0 {
+            let sf = seek_recorder_tick(&r, t).unwrap();
+            let (frame, _) = BeatRecord::decode(&sf.frame_bytes, 0).unwrap();
+            let mut live = PinotPlayer::from_archive(PinotArchive::new(8, 32, Codec::Stored));
+            live.apply_forward(&frame).unwrap();
+            assert_eq!(live.spatial.grid, p.spatial.grid);
+        }
     }
 }
 
@@ -273,21 +265,23 @@ fn every_write_inside_one_tick_has_a_reversible_ordinal() {
     r.commit_beat(0).unwrap();
     for b in b"BCDE" {
         vt.feed(&mut r, &[b'\r', *b]);
-        r.capture_subbeat(12).unwrap();
+        r.capture_subbeat().unwrap();
     }
     r.commit_beat(1).unwrap();
     let mut p =
         PinotPlayer::from_archive(PinotArchive::decode(&r.finish().encode().unwrap()).unwrap());
     p.speed = Speed::from_shift(-7).unwrap();
-    let mut clock = PlaybackClock::new(Tick::new(1, 12), 0);
+    // 4 transitions -> 5 evenly spaced pictures (A,B,C,D,E) across BEAT_NS (62.5ms).
+    // At 1/128x, each picture lasts 128 * (62.5ms / 5) = 1.6s.
+    let mut clock = PlaybackClock::new(Tick::from_beat(1), 0);
     clock.set_rate(0, Some(p.speed), false);
     for (i, want) in ["A", "B", "C", "D", "E"].iter().enumerate() {
-        p.step_at(&clock, i as u64 * 125_000_000).unwrap();
+        p.step_at(&clock, i as u64 * 1_600_000_000).unwrap();
         assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]), *want);
     }
-    clock.set_rate(500_000_000, Some(p.speed), true);
+    clock.set_rate(6_400_000_000, Some(p.speed), true);
     for (i, want) in ["E", "D", "C", "B", "A"].iter().enumerate() {
-        p.step_at(&clock, 500_000_000 + i as u64 * 125_000_000)
+        p.step_at(&clock, 6_400_000_000 + i as u64 * 1_600_000_000)
             .unwrap();
         assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]), *want);
     }

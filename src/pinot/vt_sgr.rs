@@ -166,6 +166,11 @@ impl PinotVt {
                 self.synced=None;
                 if on && self.active == 0 {
                     self.resolve_before_barrier(rec);
+                    if !self.hold_active() {
+                        if let Some((top, _)) = self.band() {
+                            self.publish_prefix(rec, top);
+                        }
+                    }
                     if param == 1049 {
                         self.saved[0] = (self.cursor_row, self.cursor_col, self.pen);
                     }

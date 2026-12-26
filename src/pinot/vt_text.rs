@@ -74,8 +74,14 @@ impl Performer<'_> {
     }
     pub(super) fn graduate_overwrite(&mut self) {
         let row = self.vt.cursor_row;
+        for (col, text) in self.rec.spinners.take_row_active(self.vt.active, row) {
+            let gid = self.rec.glyphs.intern(&text);
+            let mut cell = self.vt.primary.get_cell(row, col);
+            cell[0] = gid;
+            self.vt.primary.set_cell(row, col, cell);
+        }
         self.rec.sync_spatial_from(&self.vt.primary, row, 1);
-        self.rec.capture_subbeat(super::subbeat::UNTIMED);
+        self.rec.capture_burst_subbeat();
         let line =
             super::compose::rows_to_line_record(&self.vt.primary, &self.rec.glyphs, row, row, true);
         self.vt.row_lines[row as usize] = Some(self.rec.logical_append(line));
@@ -90,6 +96,20 @@ impl Performer<'_> {
 }
 
 impl super::vt::PinotVt {
+    pub(super) fn apply_spinner_sync(&mut self, rec: &mut super::recorder::PinotRecorder) {
+        if rec.vt_cell_sync.is_empty() {
+            return;
+        }
+        for (active, row, col, gid) in rec.vt_cell_sync.drain(..) {
+            let scr = if active != 0 { &mut self.alt } else { &mut self.primary };
+            if row < scr.rows && col < scr.cols && scr.contains(row) {
+                let mut cell = scr.get_cell(row, col);
+                cell[0] = gid;
+                scr.set_cell(row, col, cell);
+            }
+        }
+    }
+
     pub(super) fn sync_edits(
         &mut self,
         rec: &mut super::recorder::PinotRecorder,

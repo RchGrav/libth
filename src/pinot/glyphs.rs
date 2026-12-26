@@ -10,6 +10,7 @@
 //! freed (`""`). Spare Keyframes (`m.1`, `m.2`, ...) never free any slots.
 
 use super::layers::{Screen, L_GLYPH};
+use super::spinner::SpinnerSpec;
 use super::{get_varint, put_varint};
 use std::collections::HashMap;
 
@@ -96,6 +97,7 @@ const ASCII_TABLE: [&str; 95] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlyphTable {
     entries: Vec<String>,
+    spinners: Vec<Option<SpinnerSpec>>,
     /// Slots present on the previous Full Keyframe (`(m-1).0`).
     prev_used: Vec<bool>,
     /// Slots seen anywhere during `((m-1).0 .. m.0]` or on `m.0`.
@@ -120,6 +122,7 @@ impl GlyphTable {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            spinners: Vec::new(),
             prev_used: Vec::new(),
             curr_used: Vec::new(),
             kf_base: 0,
@@ -165,6 +168,7 @@ impl GlyphTable {
 
     pub fn clear_for_keyframe(&mut self) {
         self.entries.clear();
+        self.spinners.clear();
         self.prev_used.clear();
         self.curr_used.clear();
         self.kf_base = 0;
@@ -176,6 +180,7 @@ impl GlyphTable {
     /// Define the next sequential keyframe glyph during `0xF5` keyframe load.
     pub fn push_keyframe_glyph(&mut self, text: String) -> u32 {
         let id = self.next_id();
+        self.spinners.push(SpinnerSpec::parse(&text));
         self.entries.push(text);
         self.prev_used.push(false);
         self.curr_used.push(true);
@@ -190,11 +195,24 @@ impl GlyphTable {
             return;
         }
         self.entries.truncate(self.kf_base);
+        self.spinners.truncate(self.kf_base);
         self.entries.extend_from_slice(newcomers);
+        self.spinners.extend(newcomers.iter().map(|s| SpinnerSpec::parse(s)));
         self.prev_used.resize(self.entries.len(), false);
         self.curr_used.resize(self.entries.len(), true);
         self.index.clear();
         self.index_pending = true;
+    }
+
+    /// Mark an already-interned glyph ID as used during the current keyframe span.
+    #[inline]
+    pub fn touch_id(&mut self, id: u32) {
+        if let Some(i) = id.checked_sub(GLYPH_FIRST_NON_ASCII) {
+            let slot = i as usize;
+            if slot < self.entries.len() {
+                self.mark_curr_used(slot);
+            }
+        }
     }
 
     #[inline]
@@ -251,10 +269,12 @@ impl GlyphTable {
         let slot = match reuse {
             Some(s) => {
                 self.entries[s].clone_from(&owned);
+                self.spinners[s] = SpinnerSpec::parse(&owned);
                 s
             }
             None => {
                 let s = self.entries.len();
+                self.spinners.push(SpinnerSpec::parse(&owned));
                 self.entries.push(owned.clone());
                 self.prev_used.push(false);
                 self.curr_used.push(false);
@@ -268,7 +288,8 @@ impl GlyphTable {
         id
     }
 
-    pub fn resolve(&self, id: u32) -> &str {
+    /// Raw stored wire entry string (including `\x1f...` Spinner Glyph definitions).
+    pub fn raw_entry(&self, id: u32) -> &str {
         if id == 0 {
             return "";
         }
@@ -278,6 +299,37 @@ impl GlyphTable {
         self.entries
             .get((id - GLYPH_FIRST_NON_ASCII) as usize)
             .map_or("", String::as_str)
+    }
+
+    /// Resolve display text without a clock (Spinner Glyphs return `frames[phase0]`).
+    pub fn resolve(&self, id: u32) -> &str {
+        if id == 0 {
+            return "";
+        }
+        if id <= 95 {
+            return ASCII_TABLE[(id - 1) as usize];
+        }
+        let slot = (id - GLYPH_FIRST_NON_ASCII) as usize;
+        if let Some(Some(sp)) = self.spinners.get(slot) {
+            return &sp.frames[usize::from(sp.phase0)];
+        }
+        self.entries.get(slot).map_or("", String::as_str)
+    }
+
+    /// Resolve display text at absolute playback time `elapsed_ns`.
+    #[inline]
+    pub fn resolve_at(&self, id: u32, elapsed_ns: u64) -> &str {
+        if id == 0 {
+            return "";
+        }
+        if id <= 95 {
+            return ASCII_TABLE[(id - 1) as usize];
+        }
+        let slot = (id - GLYPH_FIRST_NON_ASCII) as usize;
+        if let Some(Some(sp)) = self.spinners.get(slot) {
+            return sp.resolve_at(elapsed_ns);
+        }
+        self.entries.get(slot).map_or("", String::as_str)
     }
 
     pub fn take_additions(&mut self) -> Vec<(u32, String)> {
@@ -295,6 +347,7 @@ impl GlyphTable {
         self.epoch = snap.epoch;
         self.kf_major = snap.epoch;
         self.entries.clone_from(&snap.entries);
+        self.spinners = self.entries.iter().map(|s| SpinnerSpec::parse(s)).collect();
         self.prev_used = self.entries.iter().map(|s| !s.is_empty()).collect();
         self.curr_used = vec![false; self.entries.len()];
         self.kf_base = self.entries.len();
@@ -325,6 +378,7 @@ impl GlyphTable {
             };
             let idx = idx as usize;
             if idx == self.entries.len() {
+                self.spinners.push(SpinnerSpec::parse(text));
                 self.entries.push(text.clone());
                 self.prev_used.push(false);
                 self.curr_used.push(!text.is_empty());
@@ -333,6 +387,7 @@ impl GlyphTable {
                 }
             } else if idx < self.entries.len() {
                 self.ensure_index();
+                self.spinners[idx] = SpinnerSpec::parse(text);
                 let old = std::mem::replace(&mut self.entries[idx], text.clone());
                 if !old.is_empty() {
                     self.index.remove(&old);
@@ -344,9 +399,11 @@ impl GlyphTable {
             } else if idx < MAX_GLYPH_ENTRIES {
                 while self.entries.len() < idx {
                     self.entries.push(String::new());
+                    self.spinners.push(None);
                     self.prev_used.push(false);
                     self.curr_used.push(false);
                 }
+                self.spinners.push(SpinnerSpec::parse(text));
                 self.entries.push(text.clone());
                 self.prev_used.push(false);
                 self.curr_used.push(!text.is_empty());
@@ -379,12 +436,14 @@ impl GlyphTable {
                     || self.curr_used.get(s).copied().unwrap_or(false);
                 if !keep && !self.entries[s].is_empty() {
                     let old = std::mem::take(&mut self.entries[s]);
+                    self.spinners[s] = None;
                     self.index.remove(&old);
                 }
             }
         }
         while self.entries.last().is_some_and(String::is_empty) {
             self.entries.pop();
+            self.spinners.pop();
         }
         let new_len = self.entries.len();
         grid_used.resize(new_len, false);

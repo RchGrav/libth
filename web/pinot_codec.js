@@ -299,10 +299,11 @@
             const [cnt, n] = readVar(b, off); off = n;
             const pictures = [];
             for (let i = 0; i < Number(cnt); i++) {
-                const subtick = b[off++];
-                const [sl, m] = readVar(b, off); off = m + Number(sl);
+                const [tag, m] = readVar(b, off);
+                const isRun = (tag & 1n) !== 0n, sl = Number(tag >> 1n);
+                off = m + sl;
                 if (off > b.length) throw new Error('truncated subbeat');
-                pictures.push({ subtick, payload: b.subarray(m, off) });
+                pictures.push({ isRun, payload: b.subarray(m, off) });
             }
             return [{ op, pictures }, off];
         } else if (op === 0x14) {
@@ -500,7 +501,10 @@
             for (let b = 0; b < BLOCK_BEATS; b++) {
                 if (!bmGet(activeBm, b)) continue;
                 const [rec, next] = decodeBeatRecord(raw, pos, b); pos = next;
-                if (rec.kf && !(rec.flags & 0x40)) rec.kfOrd = nextKfOrd++;
+                if (rec.kf) {
+                    kfBm[b >> 3] |= 1 << (b & 7);
+                    if (!(rec.flags & 0x40)) rec.kfOrd = nextKfOrd++;
+                }
                 map.set(b, rec);
             }
             blocks.push({ index: bIdx, activeBm, kfBm, map });
