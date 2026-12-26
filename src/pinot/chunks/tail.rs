@@ -103,6 +103,27 @@ impl Tail {
                 if h.index != self.header.index + 1 || h.session != self.header.session {
                     return Err(Error::Corrupt);
                 }
+                if (h.flags & FLAG_CHUNK_ZSTD) != 0 {
+                    let chunk = Chunk::parse(PathBuf::from(h.name()), &buf)
+                        .map_err(|_| Error::Corrupt)?;
+                    if !chunk.prior_newcomers.is_empty() {
+                        if let Some(last_list) = p.archive.kf_newcomers.last_mut() {
+                            if last_list.len() < chunk.prior_newcomers.len() {
+                                *last_list = chunk.prior_newcomers.clone();
+                            }
+                        }
+                    }
+                    self.header = chunk.h;
+                    self.footer = chunk.footer;
+                    for f in chunk.frames {
+                        if f.beat < p.archive.total_beats {
+                            return Err(Error::Corrupt);
+                        }
+                        self.append(p, f).map_err(|_| Error::Corrupt)?;
+                    }
+                    self.next = end;
+                    continue;
+                }
                 let mut header_end = HEADER;
                 if (h.flags & FLAG_KF_NEWCOMERS) != 0 {
                     let Some((list, n)) = decode_string_list(&src[HEADER..]) else {

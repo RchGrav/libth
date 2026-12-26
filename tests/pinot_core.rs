@@ -17,9 +17,9 @@ use th::pinot::{Codec, ExecRegime, Speed, Tick};
 
 #[test]
 fn power_of_two_clock_and_speed_regimes() {
-    let t = Tick::new(42, 17);
+    let t = Tick::new(42, 13);
     assert_eq!(t.beat(), 42);
-    assert_eq!(t.sub(), 17);
+    assert_eq!(t.sub(), 13);
     assert_eq!(Speed::from_shift(-7).unwrap().regime(), ExecRegime::SlowSubBeat);
     assert_eq!(Speed::from_shift(0).unwrap().regime(), ExecRegime::SequentialBeat);
     assert_eq!(Speed::from_shift(3).unwrap().regime(), ExecRegime::CoalescedDelta);
@@ -248,21 +248,36 @@ fn keyframe_barrier_packs_inline_glyphs_and_evicts_dead_entries() {
         let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
         rec.spatial_curr.grid.set_cell(0, col as u16, [id, 0, 0, 0, 0, 0]);
     }
-    let kf = rec.commit_beat(1).unwrap();
-    assert!(kf.is_keyframe());
-    assert!(kf.glyphs.is_none() && kf.glyph_adds.is_empty());
-    assert_eq!(rec.glyphs.len(), 3);
-    assert!(rec.glyphs.next_id() < GLYPH_SENIOR_END);
-    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII), "─");
-    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 1), "│");
-    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 2), "●");
+    // Format v8 2-keyframe windowed fixed-slot glyph array:
+    // At KF 1 (beat 1), slots from [KF 0 .. KF 1] stay pinned without renumbering.
+    let kf1 = rec.commit_beat(1).unwrap();
+    assert!(kf1.is_keyframe());
+    assert!(kf1.glyphs.is_some());
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 180), "─");
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 181), "│");
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 182), "●");
+
+    // At KF 2 (beat 2), slots unused across BOTH [KF 0 .. KF 1] and [KF 1 .. KF 2] are freed to "".
+    rec.resize_spatial(200, 6, 6, spatial_flags::ALT_SCREEN, false);
+    for (col, ch) in ['─', '│', '●'].iter().enumerate() {
+        let mut buf = [0u8; 4];
+        let id = rec.glyphs.intern(ch.encode_utf8(&mut buf));
+        rec.spatial_curr.grid.set_cell(0, col as u16, [id, 0, 0, 0, 0, 0]);
+    }
+    let kf2 = rec.commit_beat(2).unwrap();
+    assert!(kf2.is_keyframe());
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII), "");
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 180), "─");
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 181), "│");
+    assert_eq!(rec.glyphs.resolve(GLYPH_FIRST_NON_ASCII + 182), "●");
 
     let arch = PinotArchive::decode(&rec.finish().encode().unwrap()).unwrap();
     let mut pl = PinotPlayer::from_archive(arch);
-    pl.seek_beat(1).unwrap();
+    pl.seek_beat(2).unwrap();
     assert_eq!(pl.glyphs.resolve(pl.spatial.grid.get_cell(0, 0)[L_GLYPH]), "─");
     assert_eq!(pl.glyphs.resolve(pl.spatial.grid.get_cell(0, 1)[L_GLYPH]), "│");
     assert_eq!(pl.glyphs.resolve(pl.spatial.grid.get_cell(0, 2)[L_GLYPH]), "●");
+    let _ = GLYPH_SENIOR_END;
 }
 
 #[test]
@@ -409,9 +424,9 @@ fn inline_top_zero_avoids_spatial_resize_and_emits_reversible_spatial_rotate() {
 #[test]
 fn pinot002_rejects_other_header_versions() {
     let mut bytes = PinotArchive::new(24, 80, Codec::Stored).encode().unwrap();
-    assert_eq!(bytes[8], 7);
-    assert_eq!(PinotArchive::decode(&bytes).unwrap().version, 7);
-    for version in [1, 2, 3, 4, 5, 6, 8] {
+    assert_eq!(bytes[8], 8);
+    assert_eq!(PinotArchive::decode(&bytes).unwrap().version, 8);
+    for version in [1, 2, 3, 4, 5, 6, 7, 9] {
         bytes[8] = version;
         assert!(matches!(PinotArchive::decode(&bytes), Err(th::Error::Unsupported)));
     }

@@ -298,7 +298,7 @@ fn zero_clone_live_seek_matches_player_and_applies_subticks() {
     vt.feed(&mut rec, b"\x1b[1;1HB");
     assert!(rec.capture_subbeat(16).is_some());
     vt.feed(&mut rec, b"\x1b[1;1HC");
-    assert!(rec.capture_subbeat(48).is_some());
+    assert!(rec.capture_subbeat(12).is_some());
     rec.commit_beat(1).unwrap();
 
     let cell_char = |sf: th::pinot::live_seek::LiveSeekFrame| -> String {
@@ -311,8 +311,8 @@ fn zero_clone_live_seek_matches_player_and_applies_subticks() {
 
     assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(0, 0)).unwrap()), "A");
     assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 0)).unwrap()), "C");
-    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 16)).unwrap()), "B");
-    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 48)).unwrap()), "C");
+    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 4)).unwrap()), "B");
+    assert_eq!(cell_char(seek_recorder_tick(&rec, Tick::new(1, 12)).unwrap()), "C");
 }
 
 #[test]
@@ -421,7 +421,7 @@ fn live_seek_leading_silence_and_multi_picture_sub63() {
         p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]).to_owned()
     };
     assert_eq!(ch(1), "A");
-    assert_eq!(ch(32), "B");
-    assert_eq!(ch(63), "C");
+    assert_eq!(ch(8), "B");
+    assert_eq!(ch(15), "C");
     assert_eq!(ch(0), "C");
 }

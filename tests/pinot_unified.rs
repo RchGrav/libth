@@ -178,7 +178,7 @@ fn inline_keyframe_glyphs_and_newcomers_support_raw_seek_and_reverse_step() {
     vt.feed(&mut r, "\x1b[?1049h┌──┐".as_bytes());
     let kf0 = r.commit_beat(0).unwrap();
     assert!(kf0.is_keyframe());
-    assert!(kf0.glyphs.is_none());
+    assert!(kf0.glyphs.is_some());
     // Beat 1 introduces newcomer "⠋", Beat 2 introduces "⠙" (emitted as a Direct Diff
     // Anchor since diff < stream), Beat 3 introduces newcomer "⠹" on a LIVE_STEP,
     // and Beat 10 emits a later Direct Diff Anchor so raw seek to 10 skips earlier steps.
@@ -215,7 +215,7 @@ fn uneven_subticks_reverse_at_the_recorded_offsets() {
     let mut vt = PinotVt::new(8, 32);
     vt.feed(&mut r, b"\x1b[?1049hA");
     r.commit_beat(0).unwrap();
-    for (sub, b) in [(7, b'B'), (50, b'C')] {
+    for (sub, b) in [(3, b'B'), (12, b'C')] {
         vt.feed(&mut r, &[b'\r', b]);
         r.capture_subbeat(sub).unwrap();
     }
@@ -224,12 +224,12 @@ fn uneven_subticks_reverse_at_the_recorded_offsets() {
         PinotPlayer::from_archive(PinotArchive::decode(&r.finish().encode().unwrap()).unwrap());
     p.speed = Speed::from_shift(-7).unwrap();
     for (sub, want) in [
-        (63, "C"),
-        (50, "C"),
-        (49, "B"),
-        (7, "B"),
-        (6, "A"),
-        (51, "C"),
+        (15, "C"),
+        (12, "C"),
+        (11, "B"),
+        (3, "B"),
+        (2, "A"),
+        (13, "C"),
     ] {
         let t = Tick::new(1, sub);
         p.step_to(t).unwrap();
@@ -282,12 +282,12 @@ fn every_write_inside_one_tick_has_a_reversible_ordinal() {
     let mut clock = PlaybackClock::new(Tick::new(1, 12), 0);
     clock.set_rate(0, Some(p.speed), false);
     for (i, want) in ["A", "B", "C", "D", "E"].iter().enumerate() {
-        p.step_at(&clock, i as u64 * 31_250_000).unwrap();
+        p.step_at(&clock, i as u64 * 125_000_000).unwrap();
         assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]), *want);
     }
-    clock.set_rate(125_000_000, Some(p.speed), true);
+    clock.set_rate(500_000_000, Some(p.speed), true);
     for (i, want) in ["E", "D", "C", "B", "A"].iter().enumerate() {
-        p.step_at(&clock, 125_000_000 + i as u64 * 31_250_000)
+        p.step_at(&clock, 500_000_000 + i as u64 * 125_000_000)
             .unwrap();
         assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]), *want);
     }
@@ -312,7 +312,7 @@ fn in_place_spinner_preserves_each_picture_and_graduates_once() {
         previous = Some(bytes.clone());
         let mut p = PinotPlayer::from_archive(PinotArchive::decode(&bytes).unwrap());
         let mut seen = vec![];
-        for t in 0..64 {
+        for t in 0..16 {
             p.speed = th::pinot::Speed::from_shift(-7).unwrap();
             p.step_to(Tick::new(1, t)).unwrap();
             let view = p.compose_native();
@@ -378,8 +378,8 @@ fn overstrikes_on_two_lines_keep_both_edit_sequences() {
         p.speed = Speed::from_shift(-7).unwrap();
         for reverse in [false, true] {
             let mut seen = vec![];
-            for i in 0..64 {
-                p.step_to(Tick::new(0, if reverse { 63 - i } else { i }))
+            for i in 0..16 {
+                p.step_to(Tick::new(0, if reverse { 15 - i } else { i }))
                     .unwrap();
                 let v = p.compose_native();
                 let text = dump_view_text(&v, &p.glyphs).trim_end().to_owned();
@@ -415,7 +415,7 @@ fn first_inline_writes_follow_the_terminal_order() {
         last = Some(data);
         p.speed = Speed::from_shift(-7).unwrap();
         let mut seen = vec![];
-        for t in 0..64 {
+        for t in 0..16 {
             p.step_to(Tick::new(0, t)).unwrap();
             let v = p.compose_native();
             let text = [(4, 0), (4, 1), (4, 2), (0, 0), (2, 0)]

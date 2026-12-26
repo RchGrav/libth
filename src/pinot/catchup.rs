@@ -52,17 +52,19 @@ pub fn build_catchup_wire_frames(
                 u64::from(blk.block_index) * u64::from(BLOCK_BEATS) + u64::from(rec.beat_in_block);
 
             let mut wire_rec = rec.clone();
-            if let Some(kf) = &wire_rec.keyframe {
-                if wire_rec.glyphs.is_none() {
-                    let inline_base = super::rle_decode::count_inline_glyphs(&kf.spatial_snapshot);
-                    if let Some(list) = arch.kf_newcomers.get(kf_ord) {
-                        for (i, text) in list.iter().enumerate() {
-                            let id = GLYPH_FIRST_NON_ASCII + (inline_base + i) as u32;
-                            wire_rec.glyph_adds.push((id, text.clone()));
+            if wire_rec.is_keyframe() && !wire_rec.is_spare_keyframe() {
+                if let Some(kf) = &wire_rec.keyframe {
+                    if wire_rec.glyphs.is_none() {
+                        let inline_base = super::rle_decode::count_inline_glyphs(&kf.spatial_snapshot);
+                        if let Some(list) = arch.kf_newcomers.get(kf_ord) {
+                            for (i, text) in list.iter().enumerate() {
+                                let id = GLYPH_FIRST_NON_ASCII + (inline_base + i) as u32;
+                                wire_rec.glyph_adds.push((id, text.clone()));
+                            }
                         }
                     }
+                    kf_ord += 1;
                 }
-                kf_ord += 1;
             }
 
             let mut new_ops = Vec::with_capacity(rec.ops.len() + 1);

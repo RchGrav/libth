@@ -3,6 +3,9 @@
 //! and `--binary` standalone executable with `PINBIN01` trailer.
 
 use super::archive::PinotArchive;
+#[cfg(all(feature = "player", not(target_arch = "wasm32")))]
+#[path = "export_clip.rs"]
+mod export_clip;
 use super::MAGIC_BIN_TRAILER;
 #[cfg(not(all(feature = "player", not(target_arch = "wasm32"))))]
 use crate::Error;
@@ -64,6 +67,8 @@ pub(crate) fn export_chapter(
     use crate::html::{json_string, safe_json_script, write_markup, write_options, write_scripts};
     use std::io::Write as _;
 
+    let (clipped, from_s, to_s) = export_clip::clip_archive(archive, range_s)?;
+    let archive = clipped.as_ref();
     let encoded = if archive.codec == super::Codec::Stored {
         let mut z = archive.clone();
         z.codec = super::Codec::Zstd;
@@ -73,12 +78,6 @@ pub(crate) fn export_chapter(
     };
     let b64 = super_b64(&encoded);
     let theme_b64 = super_b64(&theme.pack_bytes());
-    let dur_s = archive.total_beats as f64 / f64::from(super::BEAT_HZ);
-    let (from_s, to_s) = range_s.map_or((0.0, dur_s), |(a, b)| {
-        let a = a.clamp(0.0, dur_s);
-        let b = b.clamp(a, dur_s);
-        (a, b)
-    });
     let escaped = title
         .replace('&', "&amp;")
         .replace('<', "&lt;")

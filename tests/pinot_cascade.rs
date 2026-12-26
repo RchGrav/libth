@@ -13,6 +13,13 @@ use th::pinot::{
 };
 
 #[cfg(unix)]
+fn zstd_decode_for_test(src: &[u8]) -> Vec<u8> {
+    let clen = zstd_safe::get_frame_content_size(src).unwrap().unwrap() as usize;
+    let mut out = Vec::with_capacity(clen);
+    zstd_safe::DCtx::create().decompress(&mut out, src).unwrap();
+    out
+}
+
 #[test]
 fn a_growing_direct_literal_run_is_independently_addressable() {
     use std::{fs, path::PathBuf};
@@ -63,11 +70,20 @@ fn a_growing_direct_literal_run_is_independently_addressable() {
         .collect();
     files.sort();
     let raw = fs::read(&files[0]).unwrap();
-    let mut src = &raw[48..];
+    let decoded_body;
+    let mut src = if (raw[7] & (1 << 1)) != 0 {
+        let end = raw.len();
+        let bmlen = u16::from_le_bytes([raw[end - 6], raw[end - 5]]) as usize;
+        let foot = end - 7 - bmlen;
+        decoded_body = zstd_decode_for_test(&raw[48..foot]);
+        &decoded_body[..]
+    } else {
+        &raw[48..]
+    };
     let mut index = 0;
     let mut steps = 0usize;
     let mut anchors = 0usize;
-    while src[0] != 0 {
+    while !src.is_empty() && src[0] != 0 {
         let (n, size) = th::pinot::get_varint(src).unwrap();
         let mut frame = &src[size..size + n as usize];
         src = &src[size + n as usize..];

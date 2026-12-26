@@ -2,8 +2,6 @@
 //! intra-beat sub-beat / logical collection for `PinotRecorder`.
 use super::{
     block::{opcode, SubBeatEntry},
-    glyphs::{GlyphTable, GLYPH_FIRST_NON_ASCII},
-    layers::L_GLYPH,
     recorder::PinotRecorder,
     rle::{apply_spatial_xor, encode_cell_xor, encode_spatial_keyframe, read_full},
     undo::UndoEntry,
@@ -220,7 +218,7 @@ impl PinotRecorder {
     /// Snapshot the exact committed state for mid-beat `LiveResync` / `bootstrap_frames`
     /// so the very next committed beat's XOR delta aligns cell-for-cell.
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    pub(crate) fn committed_resync_state(&self) -> (super::layers::SpatialState, GlyphTable, u64, u32, u8) {
+    pub(crate) fn committed_resync_state(&self) -> (super::layers::SpatialState, super::glyphs::GlyphTable, u64, u32, u8) {
         if !self.committed_any {
             return (
                 self.spatial_curr.clone(),
@@ -247,45 +245,6 @@ impl PinotRecorder {
             self.committed_tail_bytes,
             self.last_mouse_mode,
         )
-    }
-
-    /// Re-encode a `SubBeatEntry` group ending at `end_grid` when `repack_from_grid`
-    /// renumbered substitutes on a promoted Full Keyframe.
-    pub(super) fn remap_subbeat_group(
-        &mut self,
-        mut end_grid: super::layers::Screen,
-        old_glyphs: &GlyphTable,
-        subbeats: &mut [SubBeatEntry],
-        transients: &mut Vec<String>,
-    ) {
-        if subbeats.is_empty() {
-            return;
-        }
-        let mut frames = Vec::with_capacity(subbeats.len() + 1);
-        frames.push(end_grid.clone());
-        for step in subbeats.iter().rev() {
-            let _ = apply_spatial_xor(&mut end_grid, &step.payload);
-            frames.push(end_grid.clone());
-        }
-        frames.reverse();
-        for frame in &mut frames {
-            for cell in &mut frame.data {
-                let id = cell[L_GLYPH];
-                if id >= GLYPH_FIRST_NON_ASCII {
-                    let text = old_glyphs.resolve(id);
-                    if !text.is_empty() {
-                        let before = self.glyphs.len();
-                        cell[L_GLYPH] = self.glyphs.intern_silent(text);
-                        if self.glyphs.len() > before {
-                            transients.push(text.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-        for (i, step) in subbeats.iter_mut().enumerate() {
-            step.payload = encode_cell_xor(&frames[i], &frames[i + 1], None);
-        }
     }
 
     pub fn pending_subbeat_count(&self) -> usize {
@@ -470,14 +429,13 @@ impl PinotRecorder {
 }
 
 impl super::block::BeatRecord {
-    pub(super) fn live_transition(&mut self, adds: Vec<(u32, String)>, repacked: bool) {
+    pub(super) fn live_transition(&mut self, adds: Vec<(u32, String)>) {
         use super::block::{flags, Differential};
         let k = self.keyframe.take().expect("promoted picture");
-        self.flags = flags::DIFFERENTIAL
-            | flags::LIVE_STEP
-            | if repacked { flags::REPACK_GLYPHS } else { 0 };
+        self.flags = flags::DIFFERENTIAL | flags::LIVE_STEP;
         self.mouse_mode = (k.mouse_mode != 0).then_some(k.mouse_mode);
         self.differential = Some(Differential {
+            base_kf_major: k.kf_major,
             spatial_w: k.term_cols,
             spatial_h: k.spatial_h,
             spatial_flags: k.spatial_flags,

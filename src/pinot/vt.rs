@@ -140,16 +140,7 @@ impl PinotVt {
         if self.active == 0 { &mut self.primary } else { &mut self.alt }
     }
 
-    pub(super) fn sync_active_glyphs(&mut self, glyphs: &mut super::glyphs::GlyphTable) {
-        let changed = if self.active == 0 {
-            glyphs.sync_vt_screen(&mut self.screen_epoch[0], &mut self.primary)
-        } else {
-            glyphs.sync_vt_screen(&mut self.screen_epoch[1], &mut self.alt)
-        };
-        if changed {
-            self.synced = None;
-        }
-    }
+    pub(super) fn sync_active_glyphs(&mut self, _glyphs: &mut super::glyphs::GlyphTable) {}
 
     pub fn feed(&mut self, rec: &mut PinotRecorder, bytes: &[u8]) {
         self.sync_active_glyphs(&mut rec.glyphs);
@@ -436,8 +427,8 @@ impl Performer<'_> {
             }
         }
         const VISIBLE_BLANK_ATTRS: u32 = attr::UNDERLINE | attr::REVERSE | attr::STRIKE;
-        let is_plain_blank = ch == ' ' && (pen.attrs & VISIBLE_BLANK_ATTRS) == 0 && pen.link == 0;
-        if self.vt.clear_held && (!is_plain_blank || pen.bg != 0) {
+        let is_plain_space = ch == ' ' && (pen.attrs & VISIBLE_BLANK_ATTRS) == 0 && pen.link == 0;
+        if self.vt.clear_held && (!is_plain_space || pen.bg != 0) {
             self.vt.clear_drawn = true;
         }
         if self.pure_console(){
@@ -450,14 +441,12 @@ impl Performer<'_> {
             }
         } else if self.vt.active != 0 {
             let old = self.vt.alt.get_cell(r, c);
-            let cell = if is_plain_blank { pen.blank() }
-                else { pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0) };
+            let cell = pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0);
             if old != cell { self.vt.edit(r,c,1).set_cell(r, c, cell); }
-        } else if is_plain_blank {
-            self.vt.edit(r,c,1).set_cell(r, c, pen.blank());
         } else {
-            let gid = self.rec.glyphs.intern(s);
-            self.vt.edit(r,c,1).set_cell(r, c, pen.with_glyph(gid, 0));
+            let old = self.vt.primary.get_cell(r, c);
+            let cell = pen.with_glyph(self.rec.glyphs.intern_at(s, old[0]), 0);
+            if old != cell { self.vt.edit(r,c,1).set_cell(r, c, cell); }
         }
         if self.vt.active == 0 && self.vt.band().is_some_and(|(top, _)| r < top) {
             self.vt.prefix_dirty = true;

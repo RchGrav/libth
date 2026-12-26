@@ -21,6 +21,7 @@ pub struct Native {
     pub(crate) origin: u64,
     selected_end: Option<u64>,
     pub(crate) size: u64,
+    generation: u64,
     pub(crate) at: u64,
     root: PathBuf,
     path: PathBuf,
@@ -58,12 +59,8 @@ fn glyph(c: [u32; 6], s: &str) -> Cell {
         underline_color: color(c[4]),
         hyperlink_id: c[5],
     };
-    if a & attr::WIDE_TRAIL != 0 {
-        return Cell::continuation(style);
-    }
-    if s.is_empty() {
-        return Cell { style, ..Cell::empty() };
-    }
+    if a & attr::WIDE_TRAIL != 0 { return Cell::continuation(style); }
+    if s.is_empty() { return Cell { style, ..Cell::empty() }; }
     Cell::glyph(s, if a & attr::WIDE_LEAD != 0 { 2 } else { 1 }, style)
 }
 impl Native {
@@ -74,9 +71,12 @@ impl Native {
             let list=chunks::linked::ChunkList::open(&path).map_err(|_|Error::Io)?;
             let (a,origin,t)=chunks::linked::receive(|at,b|list.read(at,b).map_err(|_|Error::Io),list.size,Some(&path))?;
             let mut n=Self::from_archive(a,list.data_bytes(),origin)?;
+            n.generation=list.generation;
             n.tail=Some(Box::new(t));n
         }else{
-            let (archive,size,origin)=chunks::open_timed(&path).map_err(|_|Error::Corrupt)?;
+            let (archive, size, origin) = chunks::open_timed(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::Unsupported { Error::Unsupported } else { Error::Corrupt }
+            })?;
             Self::from_archive(archive,size,origin)?
         };
         n.root = root;
@@ -96,6 +96,7 @@ impl Native {
             origin,
             selected_end: None,
             size,
+            generation: 0,
             at: 0,
             root: PathBuf::new(),
             path: PathBuf::new(),
@@ -128,10 +129,9 @@ impl Native {
     }
     pub(super) fn refresh(&mut self) -> Result<()> {
         let list=if self.link.is_none() && self.path.is_dir(){Some(chunks::linked::ChunkList::open(&self.path).map_err(|_|Error::Io)?)}else{None};
+        let generation = list.as_ref().map_or(0, |l| l.generation);
         let size=if let Some(calls)=self.link{
-            let mut n=0;
-            if unsafe{(calls.size)(calls.ctx,1,&mut n)}!=0{return Err(Error::Io)}
-            n
+            let mut n=0; if unsafe{(calls.size)(calls.ctx,1,&mut n)}!=0{return Err(Error::Io)} n
         }else if let Some(files)=&list{files.data_bytes()}else{self.path.metadata().map_err(|_|Error::Io)?.len()};
         if size>self.size {
             if let Some(t)=self.tail.as_mut(){
@@ -143,6 +143,7 @@ impl Native {
                     else{Err(Error::Corrupt)};
                 if result.is_ok() {
                     self.size = size;
+                    self.generation = generation;
                     let undo_grew = self.player.archive.undo.byte_len() != prev_undo;
                     self.mouse.extend_from_archive(&self.player.archive, first);
                     // Preserve cached picture/layout when pinned to a historical
@@ -160,7 +161,7 @@ impl Native {
                 self.tail=None;
             }
         }
-        if self.size != size {
+        if self.size != size || self.generation != generation {
             let mut next = if let Some(calls) = self.link {
                 Self::linked(calls, size)?
             } else {

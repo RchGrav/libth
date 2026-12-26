@@ -155,6 +155,9 @@ impl PinotVt {
                     self.clear_held = false;
                     self.clear_beats_held = 0;
                 }
+            } else if self.active != 0 && rec.spatial_curr.h_spatial > 0 && rec.changed_cells.is_some() {
+                self.flush_spatial_sync(rec);
+                rec.capture_subbeat(super::subbeat::UNTIMED);
             }
             self.modes.set(mode::SYNC_UPDATE, true);
         } else {

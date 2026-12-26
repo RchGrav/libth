@@ -24,7 +24,7 @@ pub(super) fn close(group: &mut Vec<SubBeatEntry>, last: Vec<u8>) {
     }
     if burst || !last.is_empty() {
         group.push(SubBeatEntry {
-            subtick: if burst { UNTIMED } else { 63 },
+            subtick: if burst { UNTIMED } else { 15 },
             payload: last,
         });
     }
@@ -89,7 +89,7 @@ pub(super) fn resolve_times_with_dims(ops: &mut [BeatOp], final_cols: u16, final
                     let k = entry_step_count(entry, cur_cols, cur_rows);
                     n += k;
                     if (entry.subtick & 0x7f) == UNTIMED {
-                        entry.subtick = ((n * 64).div_ceil(total + 1).min(63) as u8) | flag;
+                        entry.subtick = ((n * 16).div_ceil(total + 1).min(15) as u8) | flag;
                     }
                 }
             }
@@ -113,7 +113,7 @@ pub(super) fn reverse(
             .ops
             .iter()
             .map(|op| match op {
-                BeatOp::SubBeat(group) => group.iter().filter(|e| (e.subtick & 63) == t).count() as u64,
+                BeatOp::SubBeat(group) => group.iter().filter(|e| (e.subtick & 15) == t).count() as u64,
                 _ => 0,
             })
             .sum::<u64>();
@@ -127,8 +127,8 @@ pub(super) fn reverse(
             BeatOp::SpatialResize { prev_spatial_undo_off, .. } => barrier = Some(*prev_spatial_undo_off),
             BeatOp::SubBeat(group) => {
                 for (idx, entry) in group.iter().enumerate().rev() {
-                    let prev_tick = if idx == 0 { 0 } else { group[idx - 1].subtick & 63 };
-                    let tick = entry.subtick & 63;
+                    let prev_tick = if idx == 0 { 0 } else { group[idx - 1].subtick & 15 };
+                    let tick = entry.subtick & 15;
                     let is_run = (entry.subtick & SUBBEAT_RUN_FLAG) != 0;
                     if let Some(t) = sub {
                         if tick < t || (tick == t && back == 0) {

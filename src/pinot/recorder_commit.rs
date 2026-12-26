@@ -4,8 +4,7 @@
 use super::block::{flags, BeatOp, BeatRecord, Differential, KeyframeHeader};
 use super::recorder::PinotRecorder;
 use super::rle::{
-    detect_spatial_rotate, encode_cell_xor_counted, encode_combined_keyframe,
-    encode_spatial_keyframe,
+    detect_spatial_rotate, encode_cell_xor_counted, encode_spatial_keyframe,
 };
 use super::BLOCK_BEATS;
 
@@ -32,7 +31,7 @@ impl PinotRecorder {
             && self.pending_subbeats.is_empty()
             && self.pending_spatial_resize.is_none()
             && !force_kf;
-        let mut subbeats = if unchanged {
+        let subbeats = if unchanged {
             Vec::new()
         } else {
             self.close_steps(false)
@@ -153,71 +152,24 @@ impl PinotRecorder {
         let emit_direct_anchor = cascade.emit_direct_anchor;
         let direct = cascade.direct;
         let mut wire_additions = None;
-        let mut repacked_for_wire = false;
         let adds = self.glyphs.take_additions();
+        let mut kf_glyphs = None;
 
         if promote {
             rec_flags |= flags::KEYFRAME;
             if live && !force_kf && !geometry && !spatial_changed {
                 wire_additions = Some(adds);
             }
-            let has_pic_subs = picture_ops
-                .iter()
-                .any(|o| matches!(o, BeatOp::SubBeat(g) if !g.is_empty()));
-            let has_non_ascii_subs =
-                (!subbeats.is_empty() || has_pic_subs) && !self.glyphs.is_empty();
-            let pre_glyphs = has_non_ascii_subs.then(|| self.glyphs.clone());
-            let pre_curr_grid =
-                (!subbeats.is_empty() && has_non_ascii_subs).then(|| self.spatial_curr.grid.clone());
-            repacked_for_wire = self.glyphs.repack_from_grid(&mut self.spatial_curr.grid);
-            let mut sub_newcomers = Vec::new();
-            if let Some(old_gl) = pre_glyphs {
-                if repacked_for_wire {
-                    if has_pic_subs {
-                        let (mut cur_w, mut cur_h) = match &pending_resize {
-                            Some(super::undo::UndoEntry::SpatialResize {
-                                old_w,
-                                old_h_spatial,
-                                ..
-                            }) => (*old_w, *old_h_spatial),
-                            _ => (self.spatial_curr.term_cols, self.spatial_curr.h_spatial),
-                        };
-                        for op in &mut picture_ops {
-                            match op {
-                                BeatOp::SpatialResize {
-                                    new_w,
-                                    new_h_spatial,
-                                    ..
-                                } => {
-                                    cur_w = *new_w;
-                                    cur_h = *new_h_spatial;
-                                }
-                                BeatOp::SubBeat(group) => {
-                                    self.remap_subbeat_group(
-                                        super::layers::Screen::new(cur_h, cur_w),
-                                        &old_gl,
-                                        group,
-                                        &mut sub_newcomers,
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(end_grid) = pre_curr_grid {
-                        self.remap_subbeat_group(
-                            end_grid,
-                            &old_gl,
-                            &mut subbeats,
-                            &mut sub_newcomers,
-                        );
-                    }
-                }
+            let snap_glyphs = self.glyphs.advance_full_keyframe(&self.spatial_curr.grid);
+            if !snap_glyphs.entries.is_empty() {
+                kf_glyphs = Some(snap_glyphs);
             }
             let s = &self.spatial_curr;
-            let snap = encode_combined_keyframe(&s.grid, &self.glyphs);
+            let snap = encode_spatial_keyframe(&s.grid);
             self.base_bytes = 16 + snap.len();
             keyframe = Some(KeyframeHeader {
+                kf_major: self.glyphs.kf_major,
+                kf_minor: 0,
                 logical_line_head: cur_len,
                 logical_tail_bytes: tail_bytes,
                 undo_arena_offset: undo_watermark,
@@ -231,15 +183,7 @@ impl PinotRecorder {
             });
             self.spatial_kf.copy_from(s);
             self.kf_meta = (s.term_cols, s.h_spatial, s.flags);
-            if !sub_newcomers.is_empty() {
-                let base_id = super::glyphs::GLYPH_FIRST_NON_ASCII + self.glyphs.kf_base_len() as u32;
-                glyph_adds = sub_newcomers
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| (base_id + i as u32, t.clone()))
-                    .collect();
-            }
-            self.kf_newcomers.push(sub_newcomers);
+            self.kf_newcomers.push(Vec::new());
             self.stream_bytes = 0;
             self.steps_since_anchor = 0;
             self.last_direct_len = 0;
@@ -250,6 +194,7 @@ impl PinotRecorder {
             let s = &self.spatial_curr;
             rec_flags |= flags::DIFFERENTIAL | flags::LIVE_STEP;
             differential = Some(Differential {
+                base_kf_major: self.glyphs.kf_major,
                 logical_line_head: cur_len,
                 logical_tail_bytes: tail_bytes,
                 undo_arena_offset: undo_watermark,
@@ -302,9 +247,7 @@ impl PinotRecorder {
                 prev_spatial_undo_off: undo_off,
                 kf_planes: if is_kf { Vec::new() } else { spatial_delta },
             });
-        } else if !spatial_delta.is_empty()
-            && (!is_kf || wire_additions.is_some() || rotation.is_some())
-        {
+        } else if !spatial_delta.is_empty() {
             if let Some((top, bot, k, xor_payload)) = rotation {
                 ops.push(BeatOp::SpatialRotate {
                     top,
@@ -336,7 +279,7 @@ impl PinotRecorder {
             mouse_mode: (!is_kf && self.mouse_mode != 0).then_some(self.mouse_mode),
             keyframe,
             differential,
-            glyphs: None,
+            glyphs: kf_glyphs,
             glyph_adds,
             ops,
         };
@@ -344,9 +287,6 @@ impl PinotRecorder {
         let mut archived = rec.archived_copy();
         if emit_direct_anchor && !is_kf {
             archived.flags &= !flags::LIVE_STEP;
-            archived
-                .ops
-                .retain(|op| !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. }));
             if let Some(d) = archived.differential.as_mut() {
                 d.diff_from_kf = direct;
             }
@@ -368,7 +308,7 @@ impl PinotRecorder {
         }
         self.cur_block.push(archived);
         if let Some(adds) = wire_additions {
-            rec.live_transition(adds, repacked_for_wire);
+            rec.live_transition(adds);
         }
         self.committed_logical_len = cur_len;
         self.committed_tail_bytes = tail_bytes;

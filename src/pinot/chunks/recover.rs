@@ -1,12 +1,15 @@
-//! Reconstruct PNLG and PNUN from the same frames sent to live readers.
-//! A gap can be repaired only where the surviving information determines
-//! the picture. Never guess a missing differential base.
+//! Reconstruct PNLG and PNUN from the surviving `PNCH008` chunks.
+//! Zero sidecars (`.skey`, `.ekey`, `.sidecar`). Missing chunk gaps hold the
+//! last surviving beat as idle. If a chunk containing `KF k.0` is lost, recover
+//! in memory from a surviving Spare `key k.m` or consecutive `KF (k+1).0` via
+//! backward stepping (`KF_{k.0} = Screen(t) ^ D_t` when a direct Diff exists).
 use super::{invalid, Chunk, Frame};
 use crate::pinot::{
     archive::PinotArchive,
     block::{flags, BeatOp, KeyframeHeader, PinotBlock},
-    player::PinotPlayer,
-    rle::{encode_combined_keyframe, encode_spatial_xor},
+    glyphs::GlyphTable,
+    layers::{Screen, SpatialState},
+    rle::{apply_spatial_xor, encode_spatial_keyframe, encode_spatial_xor, read_full},
     Codec, BLOCK_BEATS,
 };
 use std::io;
@@ -165,10 +168,11 @@ pub(super) fn apply(
                     .ok_or_else(invalid)?;
                 let i = *prefix as usize;
                 let range = i..i + old_bytes.len();
-                if line.text.get(range.clone()) != Some(old_bytes) {
+                if line.text.get(range.clone()) == Some(old_bytes) {
+                    line.text.replace_range(range, new_bytes);
+                } else if !line.truncated {
                     return Err(invalid());
                 }
-                line.text.replace_range(range, new_bytes);
                 line.version = line.version.saturating_add(1);
                 line.prev_undo_off = *undo_off;
             }
@@ -179,13 +183,20 @@ pub(super) fn apply(
                     .checked_add(op.old_lines as usize)
                     .ok_or_else(invalid)?;
                 let old_slice = l.lines.get(start..end).ok_or_else(invalid)?;
-                let replaced = op.apply(old_slice, false).map_err(|_| invalid())?;
-                l.lines.splice(start..end, replaced);
+                match op.apply(old_slice, false) {
+                    Ok(replaced) => {
+                        l.lines.splice(start..end, replaced);
+                    }
+                    Err(_) if old_slice.iter().any(|ln| ln.truncated) => {
+                        let mut stub = crate::pinot::logical::LineRecord::plain("", true);
+                        stub.truncated = true;
+                        let stubs = vec![stub; op.new_lines as usize];
+                        l.lines.splice(start..end, stubs);
+                    }
+                    Err(_) => return Err(invalid()),
+                }
             }
             BeatOp::ThaltSwitch { delta } => {
-                // Keep slot 0 permanently in `a.logical` and slot `s >= 1`
-                // permanently in `a.alts[s - 1]` so `PinotPlayer` and PNTH
-                // read the exact same slot indices.
                 a.active_thalt ^= *delta;
                 let _ = active_arena(a);
             }
@@ -196,8 +207,6 @@ pub(super) fn apply(
         return Err(invalid());
     }
     if !available {
-        // Keep PNLG and PNUN offsets intact. The preceding picture stays
-        // selected across the missing base and its unreadable dependants.
         a.total_beats = f.beat + 1;
         return Ok(());
     }
@@ -205,10 +214,11 @@ pub(super) fn apply(
         .try_into()
         .map_err(|_| invalid())?;
     if a.blocks.last().is_none_or(|b| b.block_index != index) {
-        a.blocks.push(PinotBlock::new(index, w, h, head))
+        a.blocks.push(PinotBlock::new(index, w, h, head));
     }
-    if r.is_keyframe() {
-        a.kf_newcomers.push(r.glyph_adds.iter().map(|(_, t)| t.clone()).collect());
+    if r.is_keyframe() && !r.is_spare_keyframe() {
+        a.kf_newcomers
+            .push(r.glyph_adds.iter().map(|(_, t)| t.clone()).collect());
     } else if !r.glyph_adds.is_empty() {
         if let Some(list) = a.kf_newcomers.last_mut() {
             for (_, text) in &r.glyph_adds {
@@ -224,180 +234,175 @@ pub(super) fn apply(
     a.total_beats = f.beat + 1;
     Ok(())
 }
-fn promote(p: &mut PinotPlayer, f: &mut Frame) -> io::Result<()> {
-    if f.record.is_keyframe() {
-        return Ok(());
+
+/// Step backward in memory from a surviving Spare `key k.m` or consecutive Full
+/// `KF (k+1).0` to synthesize an in-memory keyframe for `chunks[start].frames[0]`
+/// when the chunk holding `KF k.0` is missing. If any surviving frame in the
+/// span carries a direct `diff_from_kf` against `KF k.0`, rebase diffs relative
+/// to the reconstructed base (`KF_{k.0} = Screen(t) ^ D_t`).
+fn recover_from_future_keyframe(chunks: &mut [Chunk], start: usize) -> bool {
+    let Some(first_diff) = chunks[start].frames[0].record.differential.clone() else {
+        return false;
+    };
+    let target_major = first_diff.base_kf_major;
+    let mut anchor: Option<(usize, usize)> = None;
+    for (ci, c) in chunks.iter().enumerate().skip(start) {
+        if ci > start && chunks[ci - 1].h.index + 1 != c.h.index {
+            break;
+        }
+        for (fi, f) in c.frames.iter().enumerate() {
+            if let Some(kf) = &f.record.keyframe {
+                if kf.kf_major == target_major || kf.kf_major == target_major.saturating_add(1) {
+                    anchor = Some((ci, fi));
+                }
+                break;
+            }
+        }
+        if anchor.is_some() {
+            break;
+        }
     }
-    p.seek_beat(f.beat).map_err(|_| invalid())?;
-    let mut grid = p.spatial.grid.clone();
-    let mut glyphs = p.glyphs.clone();
-    glyphs.repack_from_grid(&mut grid);
-    let s = &p.spatial;
-    let r = &mut f.record;
-    let d = r.differential.take().ok_or_else(invalid)?;
-    r.keyframe = Some(KeyframeHeader {
-        logical_line_head: d.logical_line_head,
-        logical_tail_bytes: d.logical_tail_bytes,
-        undo_arena_offset: d.undo_arena_offset,
-        active_thalt: p.active_thalt,
-        term_cols: s.term_cols,
-        term_rows: s.term_rows,
-        spatial_h: s.h_spatial,
-        spatial_flags: s.flags,
-        mouse_mode: p.mouse_mode,
-        spatial_snapshot: encode_combined_keyframe(&grid, &glyphs),
+    let Some((aci, afi)) = anchor else {
+        return false;
+    };
+    let kf_hdr = chunks[aci].frames[afi].record.keyframe.clone().unwrap();
+    let kf_glyphs = chunks[aci].frames[afi].record.glyphs.clone();
+    let mut cur = SpatialState::new(kf_hdr.term_rows, kf_hdr.term_cols);
+    cur.h_spatial = kf_hdr.spatial_h;
+    cur.flags = kf_hdr.spatial_flags;
+    cur.cursor = chunks[aci].frames[afi].record.cursor;
+    cur.grid = Screen::new(kf_hdr.spatial_h, kf_hdr.term_cols);
+    if read_full(&mut cur.grid, &kf_hdr.spatial_snapshot).is_err() {
+        return false;
+    }
+
+    // Collect frame positions in `(start, 0) ..= (aci, afi)`.
+    let mut coords = Vec::new();
+    for (ci, c) in chunks.iter().enumerate().take(aci + 1).skip(start) {
+        let end = if ci == aci { afi + 1 } else { c.frames.len() };
+        for fi in 0..end {
+            coords.push((ci, fi));
+        }
+    }
+
+    // Step backward across reversible step/sub-beat/rotate ops to reconstruct
+    // the exact screen at every surviving beat in the span.
+    let mut screens: Vec<(usize, usize, Screen)> = Vec::with_capacity(coords.len());
+    let mut g = cur.grid.clone();
+    let mut direct_kf: Option<Screen> = None;
+    for &(ci, fi) in coords.iter().rev() {
+        screens.push((ci, fi, g.clone()));
+        let rec = &chunks[ci].frames[fi].record;
+        if let Some(d) = &rec.differential {
+            if (rec.flags & flags::LIVE_STEP) == 0
+                && !d.diff_from_kf.is_empty()
+                && d.base_kf_major == target_major
+                && d.spatial_h == g.rows
+                && d.spatial_w == g.cols
+            {
+                let mut kf_cand = g.clone();
+                if apply_spatial_xor(&mut kf_cand, &d.diff_from_kf).is_ok() {
+                    direct_kf = Some(kf_cand);
+                }
+            }
+        }
+        if (ci, fi) == (start, 0) {
+            break;
+        }
+        for op in rec.ops.iter().rev() {
+            match op {
+                BeatOp::SpatialXor(payload) => {
+                    if apply_spatial_xor(&mut g, payload).is_err() {
+                        return false;
+                    }
+                }
+                BeatOp::SpatialRotate {
+                    top,
+                    bot,
+                    k,
+                    xor_payload,
+                } => {
+                    if apply_spatial_xor(&mut g, xor_payload).is_err() {
+                        return false;
+                    }
+                    g.rotate_rows(*top, *bot, -i32::from(*k));
+                }
+                BeatOp::SubBeat(steps) => {
+                    for step in steps.iter().rev() {
+                        if apply_spatial_xor(&mut g, &step.payload).is_err() {
+                            return false;
+                        }
+                    }
+                }
+                BeatOp::SpatialResize { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    screens.reverse();
+    let first_screen = screens[0].2.clone();
+    let base_screen = direct_kf.as_ref().unwrap_or(&first_screen).clone();
+
+    let mut snap_glyphs = kf_glyphs.unwrap_or_default();
+    snap_glyphs.epoch = target_major;
+    let first_rec = &mut chunks[start].frames[0].record;
+    first_rec.differential = None;
+    first_rec.keyframe = Some(KeyframeHeader {
+        kf_major: target_major,
+        kf_minor: 0,
+        logical_line_head: first_diff.logical_line_head,
+        logical_tail_bytes: first_diff.logical_tail_bytes,
+        undo_arena_offset: first_diff.undo_arena_offset,
+        active_thalt: kf_hdr.active_thalt,
+        term_rows: kf_hdr.term_rows,
+        term_cols: first_diff.spatial_w,
+        spatial_h: first_diff.spatial_h,
+        spatial_flags: first_diff.spatial_flags,
+        mouse_mode: kf_hdr.mouse_mode,
+        spatial_snapshot: encode_spatial_keyframe(&first_screen),
     });
-    r.glyph_adds.clear();
-    r.glyphs = None;
-    r.flags = flags::KEYFRAME;
-    r.mouse_mode = None;
-    Ok(())
-}
-// Sidecars contain one normal encoded full frame. The original chunk
-// fixes the timestamp and session. Only consult the companion for a gap.
-fn boundary(
-    p: &mut PinotPlayer,
-    path: &std::path::Path,
-    f: &mut Frame,
-    repair: bool,
-) -> io::Result<()> {
-    use std::{fs, io::Write};
-    if !repair {
-        if let Ok(data) = fs::read(path) {
-            if let Ok(r) = super::record(&data, f.beat) {
-                if r.is_keyframe() && r.cursor == f.record.cursor {
-                    f.record = r;
-                    return Ok(());
+    first_rec.glyphs = (!snap_glyphs.entries.is_empty()).then_some(snap_glyphs);
+    first_rec.glyph_adds.clear();
+    first_rec.flags = flags::KEYFRAME | flags::SPARE_KEYFRAME;
+    first_rec.mouse_mode = None;
+
+    // Rebase subsequent non-LIVE_STEP diffs in the recovered span onto the new base screen.
+    if base_screen != first_screen {
+        for (ci, fi, scr) in screens.into_iter().skip(1) {
+            let rec = &mut chunks[ci].frames[fi].record;
+            if let Some(d) = rec.differential.as_mut() {
+                if (rec.flags & flags::LIVE_STEP) == 0 && !d.diff_from_kf.is_empty() {
+                    d.diff_from_kf = encode_spatial_xor(&first_screen, &scr, None);
                 }
             }
         }
     }
-    promote(p, f)?;
-    if repair {
-        let mut data = Vec::new();
-        f.record.encode(&mut data);
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = super::unique(&tmp)?;
-        let result = file
-            .write_all(&data)
-            .and_then(|_| file.sync_all())
-            .and_then(|_| fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result?;
-    }
-    Ok(())
-}
-fn bridge(
-    p: &mut PinotPlayer,
-    prior: &mut Chunk,
-    rest: &mut [Chunk],
-    repair: bool,
-) -> io::Result<()> {
-    boundary(
-        p,
-        &prior.path.with_extension("ekey"),
-        prior.frames.last_mut().unwrap(),
-        repair,
-    )?;
-    let Some(start) = rest.first_mut() else {
-        return Ok(());
-    };
-    let first = &mut start.frames[0];
-    let full = first.record.is_keyframe();
-    boundary(p, &start.path.with_extension("skey"), first, repair)?;
-    if full || repair {
-        return Ok(());
-    }
-    // Rebase only the in-memory view after a gap. The next real keyframe
-    // ends this interval. Restoring a missing file bypasses both sidecars.
-    p.seek_beat(first.beat).map_err(|_| invalid())?;
-    let base = p.spatial.grid.clone();
-    for f in rest.iter_mut().flat_map(|c| &mut c.frames).skip(1) {
-        let Some(d) = &mut f.record.differential else {
-            break;
-        };
-        if (f.record.flags & flags::LIVE_STEP) == 0 {
-            p.seek_beat(f.beat).map_err(|_| invalid())?;
-            d.diff_from_kf = encode_spatial_xor(&base, &p.spatial.grid, None);
-        }
-    }
-    Ok(())
+    true
 }
 
-pub(super) fn assemble(chunks: &mut [Chunk], repair: bool) -> io::Result<PinotArchive> {
+pub(super) fn assemble(chunks: &mut [Chunk], _repair: bool) -> io::Result<PinotArchive> {
     let first = chunks
         .first()
         .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
     let mut a = PinotArchive::new(first.h.rows, first.h.cols, Codec::Stored);
     a.logical.inherited_rows = first.h.inherited;
-    let mut dict = crate::pinot::glyphs::GlyphTable::new();
-    let mut full = None::<(usize, usize)>;
-    let mut prior = None::<(usize, usize)>;
-    let mut gaps = Vec::new();
+    let mut dict = GlyphTable::new();
     let mut base = None;
     let mut skipped = vec![0usize; chunks.len()];
     for i in 0..chunks.len() {
-        let header = &chunks[i].h;
-        let missing = !chunks[i].frames[0].record.is_keyframe() && base != Some(header.base);
+        let header_base = chunks[i].h.base;
+        let header_index = chunks[i].h.index;
+        let missing = !chunks[i].frames[0].record.is_keyframe() && base != Some(header_base);
         if missing {
             // A present but inconsistent base means corruption, not a gap.
-            if header.base >= header.index
+            if header_base >= header_index
                 || chunks[..i]
-                    .binary_search_by_key(&header.base, |c| c.h.index)
+                    .binary_search_by_key(&header_base, |c| c.h.index)
                     .is_ok()
             {
                 return Err(invalid());
             }
-            let sidecar = chunks[i]
-                .path
-                .parent()
-                .and_then(|dir| super::sidecar::read_sidecar_for_chunk(dir, chunks[i].h.ns, chunks[i].h.index).ok().flatten());
-            if let Some(sc) = sidecar {
-                let first_rec = &mut chunks[i].frames[0].record;
-                if let Some(d) = first_rec.differential.take() {
-                    let mut restored = sc.glyph_array.clone();
-                    for (_, t) in &first_rec.glyph_adds {
-                        restored.push(t.clone());
-                    }
-                    first_rec.keyframe = Some(KeyframeHeader {
-                        logical_line_head: d.logical_line_head,
-                        logical_tail_bytes: d.logical_tail_bytes,
-                        undo_arena_offset: d.undo_arena_offset,
-                        active_thalt: sc.active_thalt,
-                        term_rows: sc.term_rows,
-                        term_cols: sc.term_cols,
-                        spatial_h: sc.spatial_h,
-                        spatial_flags: sc.spatial_flags,
-                        mouse_mode: sc.mouse_mode,
-                        spatial_snapshot: sc.spatial_grid_raw.clone(),
-                    });
-                    // Keep the exact non-resetting glyph IDs so subsequent diffs
-                    // in this chunk resolve every ID without rebasing.
-                    first_rec.glyphs = Some(crate::pinot::glyphs::GlyphSnapshot {
-                        epoch: 0,
-                        entries: restored,
-                    });
-                    first_rec.glyph_adds.clear();
-                    first_rec.flags = flags::KEYFRAME | flags::HAS_GLYPHS;
-                    first_rec.mouse_mode = None;
-                    for (slot, line_id, cut_len, tail, spans) in sc.concealed_tails {
-                        let target = if slot == 0 {
-                            Some(&mut a.logical)
-                        } else {
-                            a.alts.get_mut((slot - 1) as usize)
-                        };
-                        if let Some(arena) = target {
-                            if let Some(line) = arena.lines.get_mut(line_id as usize) {
-                                line.cut_len = cut_len;
-                                line.canonical_tail = tail;
-                                line.canonical_tail_spans = spans;
-                            }
-                        }
-                    }
-                }
-            } else {
+            if !recover_from_future_keyframe(chunks, i) {
                 skipped[i] = chunks[i]
                     .frames
                     .iter()
@@ -406,16 +411,10 @@ pub(super) fn assemble(chunks: &mut [Chunk], repair: bool) -> io::Result<PinotAr
             }
         }
         let chunk_gap = if i == 0 {
-            header.index > 0
+            header_index > 0
         } else {
-            chunks[i - 1].h.index + 1 != header.index
+            chunks[i - 1].h.index + 1 != header_index
         };
-        if i > 0
-            && chunk_gap
-            && skipped[i - 1] < chunks[i - 1].frames.len()
-        {
-            gaps.push(i);
-        }
         let c = &mut chunks[i];
         if !c.prior_newcomers.is_empty() && !c.frames[0].record.is_keyframe() {
             if let Some(list) = a.kf_newcomers.last_mut() {
@@ -430,57 +429,11 @@ pub(super) fn assemble(chunks: &mut [Chunk], repair: bool) -> io::Result<PinotAr
             }
             let available = j >= skipped[i];
             apply(&mut a, f, available, chunk_gap && j == 0)?;
-            if available && !f.record.holds_picture() {
-                let b = a.blocks.len() - 1;
-                prior = Some((b, a.blocks[b].records.len() - 1));
-                if f.record.is_keyframe() {
-                    full = prior;
-                }
-            }
         }
-        let _ = (full, prior, &mut dict);
+        let _ = &mut dict;
     }
     if a.blocks.is_empty() {
         return Err(invalid());
-    }
-    if !gaps.is_empty() {
-        let mut p = PinotPlayer::from_archive(a);
-        for i in gaps.into_iter().rev() {
-            let (left, right) = chunks.split_at_mut(i);
-            let last = skipped[i..]
-                .iter()
-                .position(|&n| n > 0)
-                .unwrap_or(right.len());
-            bridge(&mut p, left.last_mut().unwrap(), &mut right[..last], repair)?;
-        }
-        if !repair {
-            // The in-memory archive still uses its original direct base. Force
-            // the first forward step across the gap to restore the full state.
-            let mut archive = PinotArchive::new(
-                p.archive.initial_rows,
-                p.archive.initial_cols,
-                Codec::Stored,
-            );
-            archive.logical.inherited_rows = p.archive.logical.inherited_rows;
-            let mut prev_idx: Option<u32> = None;
-            for (c, skip) in chunks.iter().zip(skipped) {
-                let chunk_gap = prev_idx.map_or(c.h.index > 0, |p| p + 1 != c.h.index);
-                prev_idx = Some(c.h.index);
-                if !c.prior_newcomers.is_empty() && !c.frames[0].record.is_keyframe() {
-                    if let Some(list) = archive.kf_newcomers.last_mut() {
-                        if list.len() < c.prior_newcomers.len() {
-                            *list = c.prior_newcomers.clone();
-                        }
-                    }
-                }
-                for (j, f) in c.frames.iter().enumerate() {
-                    apply(&mut archive, f, j >= skip, chunk_gap && j == 0)?;
-                }
-            }
-            archive.undo = p.archive.undo;
-            return Ok(archive);
-        }
-        return Ok(p.archive);
     }
     Ok(a)
 }

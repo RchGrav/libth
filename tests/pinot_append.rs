@@ -12,8 +12,8 @@ use th::pinot::{Codec, Tick};
 fn elapsed_ticks_floor_once_even_when_multiplication_would_overflow() {
     for ns in [
         0,
-        976_562,
-        976_563,
+        3_906_249,
+        3_906_250,
         62_499_999,
         62_500_000,
         3_600_000_000_000,
@@ -23,7 +23,7 @@ fn elapsed_ticks_floor_once_even_when_multiplication_would_overflow() {
         let frac = ns % 1_000_000_000;
         assert_eq!(
             Tick::from_elapsed_ns(ns).raw(),
-            whole * 1024 + frac * 1024 / 1_000_000_000
+            whole * 256 + frac * 256 / 1_000_000_000
         );
     }
     assert_eq!(
@@ -187,11 +187,11 @@ fn scroll_200_lines_section_budget_and_timing() {
     assert_eq!(block.records.len(), 200);
     assert_eq!((advances.len(), cursors.len()), (398, 0));
     assert!(records.len()<=941);
-    assert_eq!(records.len(),687);
+    assert_eq!(records.len(), 689);
     assert_eq!(block.encode().len(), 20 + records.len() + 401 + 60);
     assert_eq!(a.logical.encode().len(), 6915);
     assert_eq!(a.undo.byte_len(), 0);
-    assert_eq!(bytes.len(), 22 + 9 + 1168 + 13 + 6915 + 13 + 56);
+    assert_eq!(bytes.len(), 22 + 9 + 1170 + 13 + 6915 + 13 + 56);
     let mut p = PinotPlayer::from_archive(a);
     for b in (0..200).rev() {
         p.seek_beat(b).unwrap();

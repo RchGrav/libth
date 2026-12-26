@@ -128,7 +128,6 @@ pub(super) fn bootstrap_unix_client<H: HolderHooks>(
     client: &mut UnixClient,
     cb: u8,
     spool: Option<&SpoolTracker>,
-    writer: Option<&super::chunks::ChunkWriter>,
 ) {
     if (cb & (caps::WANT_TIMED_FRAMES | caps::WANT_CATCHUP))
         == (caps::WANT_TIMED_FRAMES | caps::WANT_CATCHUP)
@@ -149,9 +148,6 @@ pub(super) fn bootstrap_unix_client<H: HolderHooks>(
         for hf in attach_history_frames(core) {
             client.queue_frame(&hf);
         }
-    }
-    if let Some(Ok(Some((hour, data)))) = writer.map(|w| w.active_sidecar()) {
-        client.queue_frame(&WireFrame::Sidecar { hour, data });
     }
     if let Some(sp) = spool {
         for sf in sp.pending_frames() {

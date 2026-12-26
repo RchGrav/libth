@@ -251,7 +251,7 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                         Ok(Some(cb)) => {
                             c.rx.drain(..9);
                             c.client_caps = Some(cb);
-                            bootstrap_unix_client(&core, c, cb, spool.as_ref(), writer.as_ref());
+                            bootstrap_unix_client(&core, c, cb, spool.as_ref());
                         }
                         Ok(None) => {}
                         Err(_) => c.closed = true,
@@ -299,9 +299,6 @@ pub fn run_holder<H: HolderHooks>(cfg: &HolderConfig, hooks: H) -> io::Result<(i
                             wc.queue_wire(&hf);
                         }
                         wc.queue_wire(&core.timed_resync_frame(TimedFrameKind::LiveResync));
-                    }
-                    if let Some(Ok(Some((hour, data)))) = writer.as_ref().map(|wr| wr.active_sidecar()) {
-                        wc.queue_wire(&WireFrame::Sidecar { hour, data });
                     }
                     wc.queue_wire(&WireFrame::Event(DnEvent::ResizeOwner(is_owner)));
                     wc.flush_tx();

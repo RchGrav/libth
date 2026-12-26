@@ -4,7 +4,7 @@
 
 The exported HTML is the product. Every included view and its built-in controls must work when someone downloads the file, disconnects the network and opens it in a browser. No host script is required for ordinary use. A host may direct the same player through its public interface.
 
-This document describes the shipped interface. **Acceptance** means a behavior to test. **Limit** identifies a boundary or an incomplete behavior. [SPEC.md](SPEC.md) governs the bytes on disk and on the wire. This document does not change that format.
+This document describes the shipped interface. **Acceptance** means a behavior to test. **Limit** identifies a boundary or an incomplete behavior. [pinotcord-spec.md](../../docs/pinotcord-spec.md) governs the bytes on disk and on the wire. This document does not change that format.
 
 ## 1. Units and ownership
 

@@ -236,6 +236,9 @@ impl PinotPlayer {
                 data.clone_from(&kf.spatial_snapshot);
                 self.base = Some((kf.term_cols, kf.spatial_h, data, grid));
             }
+            self.glyphs.kf_major = kf.kf_major;
+            self.glyphs.kf_minor = kf.kf_minor;
+            self.glyphs.epoch = kf.kf_major;
             if !explicit_snap {
                 if let Some(list) = kf_ord.and_then(|m| self.archive.kf_newcomers.get(m)) {
                     self.glyphs.append_newcomers(list);
@@ -274,14 +277,13 @@ impl PinotPlayer {
             }
             return Ok(());
         }
+        let can_restore_direct = (rec.flags & flags::LIVE_STEP) == 0 && self.base.is_some()
+            && rec.differential.as_ref().is_some_and(|d| d.base_kf_major == self.glyphs.kf_major && self.glyphs.kf_minor == 0);
         for op in &rec.ops {
+            if can_restore_direct && matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. }) { continue; }
             self.apply_op_forward(op)?;
         }
-        if rec.flags & flags::LIVE_STEP == 0 {
-            self.restore_spatial(rec)?;
-        } else if (rec.flags & flags::REPACK_GLYPHS) != 0 {
-            self.glyphs.repack_from_grid(&mut self.spatial.grid);
-        }
+        if can_restore_direct { self.restore_spatial(rec)?; }
         Ok(())
     }
 
@@ -324,9 +326,6 @@ impl PinotPlayer {
                     if (r.flags & flags::LIVE_STEP) == 0 && !r.is_keyframe() {
                         let mut anchor_copy = rec.archived_copy();
                         anchor_copy.flags = r.flags;
-                        anchor_copy.ops.retain(|op| {
-                            !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. })
-                        });
                         if let (Some(cd), Some(rd)) =
                             (anchor_copy.differential.as_mut(), r.differential.as_ref())
                         {

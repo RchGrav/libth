@@ -297,7 +297,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                         pinotRec.catchingUp = true;
                         liveDetached = true;
                         catchupIdx = 0;
-                        pinotRec.localSeek(pinotRec.received[0].at * 64);
+                        pinotRec.localSeek(pinotRec.received[0].at * 16);
                         updateLiveBadge();
                         hooks.onCatchupState?.(true);
                         needRender = true;
@@ -307,7 +307,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                         hooks.onLiveTimeline(pinotRec.endNs / 1e9);
                     }
                 } else if (ev.type === 'frame' && !liveDetached) {
-                    pinotRec.ingestTimedFrame({kind: 0, absTick: pinotRec.liveBeat * 64, snapshotGen: pinotRec.liveSnapshotGen, dictBytes: new Uint8Array(0), frameBytes: ev.bytes});
+                    pinotRec.ingestTimedFrame({kind: 0, absTick: pinotRec.liveBeat * 16, snapshotGen: pinotRec.liveSnapshotGen, dictBytes: new Uint8Array(0), frameBytes: ev.bytes});
                     needRender = true;
                 } else if (ev.type === 'event') {
                     if (ev.event === 'resize_owner') setResizeOwner(ev.owner);
@@ -377,7 +377,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
             seek(seconds, commit = false) {
                 if (!usePinot) return;
                 endCatchup(false);
-                const tick = Math.max(0, Math.floor(seconds * 1024));
+                const tick = Math.max(0, Math.floor(seconds * 256));
                 const endSec = pinotRec.endNs / 1e9;
                 if (commit && endSec > 0 && seconds >= endSec - 0.0625) {
                     snapLive(false);

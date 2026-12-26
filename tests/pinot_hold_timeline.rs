@@ -133,7 +133,7 @@ fn native_and_browser_replay_two_barriers_and_return_to_a() {
     ] {
         let pictures = p.beat_pictures(beat).unwrap();
         assert_eq!(pictures.len(), 3);
-        for ((picture, sub), (r, c, ch)) in pictures.iter().zip([0, 32, 63]).zip(frames) {
+        for ((picture, sub), (r, c, ch)) in pictures.iter().zip([0, 8, 15]).zip(frames) {
             p.step_to(Tick::new(beat, sub)).unwrap();
             for grid in [picture, p.spatial_grid()] {
                 assert_eq!(
@@ -154,8 +154,8 @@ fn native_and_browser_replay_two_barriers_and_return_to_a() {
             r#"
         const Reader = require('./web/pinot_reader.js')(require('./web/fzstd.js').decompress);
         const p = new Reader(require('fs').readFileSync(0));
-        for (const beat of [1,2]) for (const sub of [0,32,63]) {
-            p.show((beat * 64 + sub) / 1024);
+        for (const beat of [1,2]) for (const sub of [0,8,15]) {
+            p.show((beat * 16 + sub) / 256);
             console.log(p.grid.rows + 'x' + p.grid.cols, p.glyphs[p.f.s[0][0][0]]);
         }
     "#,

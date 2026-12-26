@@ -162,6 +162,8 @@ impl<'a> LiveCursor<'a> {
             flags: flags::KEYFRAME,
             mouse_mode: Some(self.mouse_mode),
             keyframe: Some(KeyframeHeader {
+                kf_major: self.glyphs.kf_major,
+                kf_minor: 0,
                 logical_line_head: self.logical_head,
                 logical_tail_bytes: self.logical_tail_bytes,
                 undo_arena_offset: 0,
@@ -313,9 +315,6 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
                         }
                         _ => {}
                     }
-                }
-                if (r.flags & flags::REPACK_GLYPHS) != 0 {
-                    cur_state.glyphs.repack_from_grid(&mut cur_state.spatial.grid);
                 }
             }
         }

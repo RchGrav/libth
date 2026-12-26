@@ -104,10 +104,8 @@ fn stored_differential_has_one_payload_and_reverses_to_the_prior_picture() {
             stored.differential.as_ref().unwrap().diff_from_kf.is_empty(),
             "single spatial payload invariant violated"
         );
-        assert_eq!(
-            is_live_step, has_spatial_step_op,
-            "LIVE_STEP must carry step op and direct anchor must strip it"
-        );
+        // Format v8 retains reversible step ops alongside direct anchors for bidirectional stepping.
+        assert!(has_spatial_step_op, "step op must be retained on every changed beat");
     }
     let a = PinotArchive::decode(&r.finish().encode().unwrap()).unwrap();
     let mut p = PinotPlayer::from_archive(a);

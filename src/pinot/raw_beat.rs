@@ -5,7 +5,7 @@
 //! beat boundary markers separating exact unmodified `read(2)` PTY chunks.
 //!
 //! Binary layout:
-//! - Header (16 B): `"PNRAW001"` | `rows: u16 LE` | `cols: u16 LE` | `beat_hz: u16 LE (16)` | `subbeats_per_beat: u16 LE (64)`
+//! - Header (16 B): `"PNRAW001"` | `rows: u16 LE` | `cols: u16 LE` | `beat_hz: u16 LE (16)` | `subbeats_per_beat: u16 LE (16)`
 //! - Sequential records:
 //!   - `0xB0` (`REC_BEAT`, 1 B): explicit 62.5 ms beat boundary marker
 //!   - `0x01` (`REC_VT_OUT`, 1+1+4+len B): `subbeat: u8`, `len: u32 LE`, raw bytes
@@ -94,7 +94,7 @@ impl RawBeatWriter {
             return;
         }
         self.buf.push(REC_VT_OUT);
-        self.buf.push(subbeat & 63);
+        self.buf.push(subbeat & 15);
         self.buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(bytes);
         self.stats.vt_chunks += 1;
@@ -104,7 +104,7 @@ impl RawBeatWriter {
 
     pub fn write_resize(&mut self, subbeat: u8, rows: u16, cols: u16) {
         self.buf.push(REC_RESIZE);
-        self.buf.push(subbeat & 63);
+        self.buf.push(subbeat & 15);
         self.buf.extend_from_slice(&rows.to_le_bytes());
         self.buf.extend_from_slice(&cols.to_le_bytes());
         self.stats.resizes += 1;
@@ -115,7 +115,7 @@ impl RawBeatWriter {
             return;
         }
         self.buf.push(REC_INPUT);
-        self.buf.push(subbeat & 63);
+        self.buf.push(subbeat & 15);
         self.buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(bytes);
         self.stats.input_chunks += 1;

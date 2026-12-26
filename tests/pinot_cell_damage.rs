@@ -71,12 +71,12 @@ fn elapsed_origin_survives_pauses_and_direction_changes() {
     clock.set_rate(0, slow, false);
     for ns in 1..128 { assert_eq!(clock.position(ns * 976562), Tick(0)); }
     clock.set_rate(62_500_000, None, false);
-    assert_eq!(clock.ordinal(999_000_000, 1536), 768);
+    assert_eq!(clock.ordinal(999_000_000, 1536), 192);
     clock.set_rate(1_000_000_000, slow, false);
-    assert_eq!(clock.position(1_062_500_000), Tick(1));
-    clock.set_rate(1_062_500_000, Some(Speed::ONE), true);
-    clock.set_rate(1_062_600_000, Some(Speed::from_shift(1).unwrap()), false);
-    assert_eq!(clock.position(1_062_650_000), Tick(1));
+    assert_eq!(clock.position(1_437_500_000), Tick(1));
+    clock.set_rate(1_437_500_000, Some(Speed::ONE), true);
+    clock.set_rate(1_437_600_000, Some(Speed::from_shift(1).unwrap()), false);
+    assert_eq!(clock.position(1_437_650_000), Tick(1));
 }
 
 #[test]

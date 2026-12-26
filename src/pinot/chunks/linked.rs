@@ -36,7 +36,8 @@ impl ChunkList {
         }
         files.sort_unstable_by_key(|f| f.0);
         let mut size = 0u64;
-        let generation = files.first().ok_or_else(invalid)?.3;
+        let first_ino = files.first().ok_or_else(invalid)?.3;
+        let last_ino = files.last().ok_or_else(invalid)?.3;
         for (at, _, len, _) in &mut files {
             *at = size;
             size = size
@@ -44,6 +45,10 @@ impl ChunkList {
                 .and_then(|v| v.checked_add(*len))
                 .ok_or_else(invalid)?;
         }
+        let mut generation = first_ino.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        generation ^= last_ino.rotate_left(17);
+        generation ^= (files.len() as u64).rotate_left(33);
+        generation ^= size.rotate_left(7);
         Ok(Self {
             files,
             size,
@@ -112,7 +117,13 @@ pub(crate) fn receive(
         let mut data = vec![0; n as usize];
         read(at, &mut data)?;
         at += n;
-        let h = Header::read(&data).map_err(|_| crate::Error::Corrupt)?;
+        let h = Header::read(&data).map_err(|e| {
+            if e.kind() == io::ErrorKind::Unsupported {
+                crate::Error::Unsupported
+            } else {
+                crate::Error::Corrupt
+            }
+        })?;
         let chunk = Chunk::parse(
             dir.map_or_else(|| h.name().into(), |p| p.join(h.name())),
             &data,

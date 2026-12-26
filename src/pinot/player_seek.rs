@@ -40,6 +40,7 @@ impl PinotPlayer {
             .copied()
             .filter(|&h| h >= (bp, bit))
             .unwrap_or((tp, tbit));
+        let full_is_spare = full.is_spare_keyframe();
         if (sp_tp, sp_tbit) != (bp, bit) {
             let mut anchor: Option<(usize, usize)> = None;
             let kf_idx = blocks[bp]
@@ -54,71 +55,175 @@ impl PinotPlayer {
                 .ok_or(Error::Corrupt)?;
             let mut start_pos = (bp, kf_idx + 1);
 
-            for b in (bp..=sp_tp).rev() {
-                let lo = if b == bp { kf_idx + 1 } else { 0 };
-                let hi = if b == sp_tp {
-                    t_idx + 1
-                } else {
-                    blocks[b].records.len()
-                };
-                if lo >= hi {
-                    continue;
-                }
-                if let Some(rel) = blocks[b].records[lo..hi]
-                    .iter()
-                    .rposition(|r| !r.is_keyframe() && (r.flags & flags::LIVE_STEP) == 0)
-                {
-                    anchor = Some((b, lo + rel));
-                    break;
-                }
-            }
-
-            if let Some((ap, ai)) = anchor {
-                let arec = &blocks[ap].records[ai];
-                if let Some(ad) = &arec.differential {
-                    if !ad.diff_from_kf.is_empty() && self.spatial.h_spatial > 0 {
-                        super::rotation::apply(&mut self.spatial.grid, &ad.diff_from_kf, false)?;
+            if !full_is_spare {
+                for b in (bp..=sp_tp).rev() {
+                    let lo = if b == bp { kf_idx + 1 } else { 0 };
+                    let hi = if b == sp_tp {
+                        t_idx + 1
+                    } else {
+                        blocks[b].records.len()
+                    };
+                    if lo >= hi {
+                        continue;
+                    }
+                    if let Some(rel) = blocks[b].records[lo..hi].iter().rposition(|r| {
+                        !r.is_keyframe()
+                            && (r.flags & flags::LIVE_STEP) == 0
+                            && r.differential.as_ref().is_some_and(|ad| {
+                                full.keyframe.as_ref().is_some_and(|k| k.kf_major == ad.base_kf_major)
+                            })
+                    }) {
+                        anchor = Some((b, lo + rel));
+                        break;
                     }
                 }
-                self.last_seek_ops += 1;
-                start_pos = (ap, ai + 1);
             }
 
-            for (b, blk) in blocks.iter().enumerate().take(sp_tp + 1).skip(start_pos.0) {
-                let lo = if b == start_pos.0 { start_pos.1 } else { 0 };
-                let hi = if b == sp_tp {
-                    t_idx + 1
-                } else {
-                    blk.records.len()
-                };
-                for r in blk.records.get(lo..hi).unwrap_or(&[]) {
-                    let mut applied = false;
-                    if let Some(snap) = &r.glyphs {
-                        self.glyphs.restore_snapshot(snap);
-                        applied = true;
-                    } else if !r.glyph_adds.is_empty() {
-                        for (id, text) in &r.glyph_adds {
-                            self.glyphs.apply_additions(*id, std::slice::from_ref(text));
+            let mut fwd_anchor: Option<(usize, usize)> = None;
+            let mut fwd_steps = 0usize;
+            if anchor.is_none() || (sp_tp, t_idx) != (bp, kf_idx) {
+                let mut steps = 0usize;
+                'scan_fwd: for (b, blk) in blocks.iter().enumerate().skip(sp_tp) {
+                    let lo = if b == sp_tp { t_idx + 1 } else { 0 };
+                    for (ri, r) in blk.records.iter().enumerate().skip(lo) {
+                        if r.is_barrier() {
+                            break 'scan_fwd;
                         }
-                        applied = true;
+                        let has_step = r.ops.iter().any(|op| {
+                            matches!(
+                                op,
+                                BeatOp::SpatialXor(_)
+                                    | BeatOp::SpatialRotate { .. }
+                                    | BeatOp::SpatialResize { .. }
+                            )
+                        });
+                        if !has_step {
+                            break 'scan_fwd;
+                        }
+                        steps += 1;
+                        if let Some(kf) = &r.keyframe {
+                            if (kf.kf_major == d.base_kf_major && kf.kf_minor > 0)
+                                || (kf.kf_major == d.base_kf_major.saturating_add(1)
+                                    && kf.kf_minor == 0)
+                            {
+                                fwd_anchor = Some((b, ri));
+                                fwd_steps = steps;
+                            }
+                            break 'scan_fwd;
+                        }
+                        if (r.flags & flags::LIVE_STEP) == 0
+                            && !full_is_spare
+                            && r.differential
+                                .as_ref()
+                                .is_some_and(|rd| rd.base_kf_major == d.base_kf_major)
+                        {
+                            fwd_anchor = Some((b, ri));
+                            fwd_steps = steps;
+                            break 'scan_fwd;
+                        }
+                        if steps > 64 {
+                            break 'scan_fwd;
+                        }
                     }
-                    for op in &r.ops {
-                        if matches!(
-                            op,
-                            BeatOp::SpatialXor(_)
-                                | BeatOp::SpatialRotate { .. }
-                                | BeatOp::SpatialResize { .. }
-                        ) {
-                            self.apply_op_forward(op)?;
+                }
+            }
+
+            let mut back_dist = 0usize;
+            let start_base = if let Some((ap, ai)) = anchor { (ap, ai) } else { (bp, kf_idx) };
+            for (b, blk) in blocks.iter().enumerate().take(sp_tp + 1).skip(start_base.0) {
+                let lo = if b == start_base.0 { start_base.1 + 1 } else { 0 };
+                let hi = if b == sp_tp { t_idx + 1 } else { blk.records.len() };
+                back_dist += hi.saturating_sub(lo);
+            }
+
+            if let Some((fb, fi)) = fwd_anchor.filter(|_| fwd_steps < back_dist) {
+                let frec = &blocks[fb].records[fi];
+                if frec.is_keyframe() {
+                    let fkf_ord = self.kf_ordinals.get(&(fb, frec.beat_in_block)).copied();
+                    self.apply_picture_with_ord(frec, fkf_ord)?;
+                    self.last_seek_ops += 1;
+                } else if let Some(fd) = &frec.differential {
+                    if !fd.diff_from_kf.is_empty() && self.spatial.h_spatial > 0 {
+                        super::rotation::apply(&mut self.spatial.grid, &fd.diff_from_kf, false)?;
+                    }
+                    self.last_seek_ops += 1;
+                }
+                for b in (sp_tp..=fb).rev() {
+                    let lo = if b == sp_tp { t_idx + 1 } else { 0 };
+                    let hi = if b == fb { fi + 1 } else { blocks[b].records.len() };
+                    for r in blocks[b].records[lo..hi].iter().rev() {
+                        for op in r.ops.iter().rev() {
+                            if matches!(
+                                op,
+                                BeatOp::SpatialXor(_)
+                                    | BeatOp::SpatialRotate { .. }
+                                    | BeatOp::SpatialResize { .. }
+                            ) {
+                                self.apply_op_backward(op)?;
+                            }
+                        }
+                        self.last_seek_ops += 1;
+                    }
+                }
+            } else {
+                if let Some((ap, ai)) = anchor {
+                    // Preserve exact fixed-slot newcomer IDs introduced between the
+                    // Full Keyframe and this direct anchor before decoding `diff_from_kf`.
+                    for (b, blk) in blocks.iter().enumerate().take(ap + 1).skip(bp) {
+                        let lo = if b == bp { kf_idx + 1 } else { 0 };
+                        let hi = if b == ap { ai + 1 } else { blk.records.len() };
+                        for r in blk.records.get(lo..hi).unwrap_or(&[]) {
+                            if let Some(snap) = &r.glyphs {
+                                self.glyphs.restore_snapshot(snap);
+                            } else if !r.glyph_adds.is_empty() {
+                                for (id, text) in &r.glyph_adds {
+                                    self.glyphs.apply_additions(*id, std::slice::from_ref(text));
+                                }
+                            }
+                        }
+                    }
+                    let arec = &blocks[ap].records[ai];
+                    if let Some(ad) = &arec.differential {
+                        if !ad.diff_from_kf.is_empty() && self.spatial.h_spatial > 0 {
+                            super::rotation::apply(&mut self.spatial.grid, &ad.diff_from_kf, false)?;
+                        }
+                    }
+                    self.last_seek_ops += 1;
+                    start_pos = (ap, ai + 1);
+                }
+
+                for (b, blk) in blocks.iter().enumerate().take(sp_tp + 1).skip(start_pos.0) {
+                    let lo = if b == start_pos.0 { start_pos.1 } else { 0 };
+                    let hi = if b == sp_tp {
+                        t_idx + 1
+                    } else {
+                        blk.records.len()
+                    };
+                    for r in blk.records.get(lo..hi).unwrap_or(&[]) {
+                        let mut applied = false;
+                        if let Some(snap) = &r.glyphs {
+                            self.glyphs.restore_snapshot(snap);
+                            applied = true;
+                        } else if !r.glyph_adds.is_empty() {
+                            for (id, text) in &r.glyph_adds {
+                                self.glyphs.apply_additions(*id, std::slice::from_ref(text));
+                            }
                             applied = true;
                         }
-                    }
-                    if (r.flags & flags::REPACK_GLYPHS) != 0 {
-                        self.glyphs.repack_from_grid(&mut self.spatial.grid);
-                        applied = true;
-                    }
-                    if applied {
-                        self.last_seek_ops += 1;
+                        for op in &r.ops {
+                            if matches!(
+                                op,
+                                BeatOp::SpatialXor(_)
+                                    | BeatOp::SpatialRotate { .. }
+                                    | BeatOp::SpatialResize { .. }
+                            ) {
+                                self.apply_op_forward(op)?;
+                                applied = true;
+                            }
+                        }
+                        if applied {
+                            self.last_seek_ops += 1;
+                        }
                     }
                 }
             }

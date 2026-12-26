@@ -53,20 +53,20 @@ fn logical_prefix_survives_final_newline_and_reverse_seek() {
         let records = [
             (
                 0,
-                "0D 00 01 03 01 00 04 00 14 00 00 00 00 00 00 01 03 01 01 00 01 05 03 03",
+                "0D 00 00 00 01 03 01 00 04 00 14 00 00 00 00 00 00 01 03 01 01 00 01 05 03 03",
             ),
             (
                 1,
                 if closed {
-                    "02 01 05 01 14 00 00 00 00 00 01 00 01 06 05"
+                    "02 00 01 05 01 14 00 00 00 00 00 01 00 01 06 05"
                 } else {
-                    "02 01 05 01 14 00 00 00 00 00 01 05 01 06 04"
+                    "02 00 01 05 01 14 00 00 00 00 00 01 05 01 06 04"
                 },
             ),
         ];
         let mut pl = roundtrip(
             fixture(0, &records, Some(LineRecord::plain("HELLO", closed))),
-            254,
+            257,
             "tail",
         );
         for (beat, expected) in [(0, "HEL"), (1, "HELLO"), (0, "HEL")] {
@@ -84,28 +84,28 @@ fn anchor_restores_explicit_and_inherited_state() {
         let records = [
             (
                 0,
-                "0D 00 00 00 01 00 04 00 14 00 04 00 01 00 00 81 00 00 01 01 00 00",
+                "0D 00 00 00 00 00 01 00 04 00 14 00 04 00 01 00 00 81 00 00 01 01 00 00",
             ),
             (
                 1,
                 if inherited {
-                    "0A 03 00 00 01 14 00 04 00 01 00 81 05 00 00"
+                    "0A 03 00 00 00 01 14 00 04 00 01 00 81 05 00 00"
                 } else {
-                    "02 00 00 01 14 00 04 00 01 00 81 05 00 00"
+                    "02 00 00 00 01 14 00 04 00 01 00 81 05 00 00"
                 },
             ),
             (
                 16,
                 if inherited {
-                    "0A 03 00 00 01 14 00 04 00 01 00 81 05 00 00"
+                    "0A 03 00 00 00 01 14 00 04 00 01 00 81 05 00 00"
                 } else {
-                    "02 00 00 01 14 00 04 00 01 00 81 09 00 00"
+                    "02 00 00 00 01 14 00 04 00 01 00 81 09 00 00"
                 },
             ),
         ];
         let mut direct = roundtrip(
             fixture(4, &records, None),
-            if inherited { 259 } else { 257 },
+            if inherited { 263 } else { 261 },
             if inherited { "inherit" } else { "anchor" },
         );
         let mut seq = PinotPlayer::from_archive(direct.archive.clone());
@@ -128,14 +128,14 @@ fn empty_and_multibyte_prefixes_survive_reflow() {
     let records = [
         (
             0,
-            "0D 00 01 00 01 00 04 00 14 00 00 00 00 00 00 01 00 01 01 00 01 05 03 00",
+            "0D 00 00 00 01 00 01 00 04 00 14 00 00 00 00 00 00 01 00 01 01 00 01 05 03 00",
         ),
-        (1, "02 01 03 01 14 00 00 00 00 00 01 03 01 06 06"),
-        (2, "02 01 05 01 14 00 00 00 00 00 01 00 01 06 05"),
+        (1, "02 00 01 03 01 14 00 00 00 00 00 01 03 01 06 06"),
+        (2, "02 00 01 05 01 14 00 00 00 00 00 01 00 01 06 05"),
     ];
     let mut pl = roundtrip(
         fixture(0, &records, Some(LineRecord::plain("界AB", true))),
-        271,
+        275,
         "unicode",
     );
     for (beat, expected) in [(0, ""), (1, "界"), (2, "界AB"), (0, "")] {

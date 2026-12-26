@@ -1,5 +1,5 @@
 // Shared binary codec, cell XOR engine, and wide-grapheme wrapper for
-// Pinot v2.0 (PINOT002 / PNK2 / PNLG / PNUN / PNIX / PNSTRM01).
+// Pinot v8 (PINOT002 / PNK2 / PNLG / PNUN / PNIX / PNSTRM02).
 (function (root) {
     'use strict';
 
@@ -334,6 +334,8 @@
         }
         if (f & 8) rec.mouseMode = src[off++];
         if (f & 1) {
+            const [kfMajor, nm1] = readVar(src, off); off = nm1;
+            const [kfMinor, nm2] = readVar(src, off); off = nm2;
             const [lh, n1] = readVar(src, off); off = n1;
             const [tb, n2] = readVar(src, off); off = n2;
             const [uo, n3] = readVar(src, off); off = n3;
@@ -341,15 +343,16 @@
             const termRows = u16(src, off), termCols = u16(src, off + 2), spH = u16(src, off + 4), spFl = src[off + 6], mm = src[off + 7]; off += 8;
             const [sl, n4] = readVar(src, off); off = n4;
             const snap = src.subarray(off, off + Number(sl)); off += Number(sl);
-            rec.kf = { lh: Number(lh), tb: Number(tb), uo: Number(uo), at: Number(at), termRows, termCols, spH, spFl, mm, snap };
+            rec.kf = { kfMajor: Number(kfMajor), kfMinor: Number(kfMinor), lh: Number(lh), tb: Number(tb), uo: Number(uo), at: Number(at), termRows, termCols, spH, spFl, mm, snap };
         } else if (f & 2) {
+            const [baseKfMajor, nb] = readVar(src, off); off = nb;
             const [lh, n1] = readVar(src, off); off = n1;
             const [tb, n2] = readVar(src, off); off = n2;
             const [uo, n3] = readVar(src, off); off = n3;
             const spW = u16(src, off), spH = u16(src, off + 2), spFl = src[off + 4]; off += 5;
             const [dl, n4] = readVar(src, off); off = n4;
             const diffKf = src.subarray(off, off + Number(dl)); off += Number(dl);
-            rec.differential = { lh: Number(lh), tb: Number(tb), uo: Number(uo), spW, spH, spFl, diffKf };
+            rec.differential = { baseKfMajor: Number(baseKfMajor), lh: Number(lh), tb: Number(tb), uo: Number(uo), spW, spH, spFl, diffKf };
         }
         const tag = src[off++], flags = tag & 127;
         if (tag & 128) {
@@ -421,7 +424,7 @@
 
     function parseArchive(bytes, inflate) {
         if (dec.decode(bytes.subarray(0, 8)) !== 'PINOT002') throw new Error('not PINOT002');
-        if (bytes[8] !== 7) throw new Error('unsupported PINOT002 version');
+        if (bytes[8] !== 8) throw new Error('unsupported PINOT002 version');
         const decomp = (raw, codec) => (codec === 0 ? raw : inflate(raw));
         const rows = u16(bytes, 10), cols = u16(bytes, 12), totalBeats = u64(bytes, 14);
         const lgOff = u64(bytes, bytes.length - 28), unOff = u64(bytes, bytes.length - 20), idxOff = u64(bytes, bytes.length - 12);
@@ -497,7 +500,7 @@
             for (let b = 0; b < BLOCK_BEATS; b++) {
                 if (!bmGet(activeBm, b)) continue;
                 const [rec, next] = decodeBeatRecord(raw, pos, b); pos = next;
-                if (rec.kf) rec.kfOrd = nextKfOrd++;
+                if (rec.kf && !(rec.flags & 0x40)) rec.kfOrd = nextKfOrd++;
                 map.set(b, rec);
             }
             blocks.push({ index: bIdx, activeBm, kfBm, map });

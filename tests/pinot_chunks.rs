@@ -36,13 +36,16 @@ impl Drop for Temp {
 }
 
 #[test]
-fn early_shards_keep_their_original_window_and_the_last_half_minute_has_grace() {
+fn early_shards_keep_their_original_window_and_the_last_half_minute_rides_to_boundary() {
     for base in [0, 3840, 38400] {
         assert!(!split_after(base + 3359, 256 * 1024 - 1));
         assert!(split_after(base + 3359, 256 * 1024));
+        // Example: split at 3:00 (beat 2880) @ 256 KiB; next chunk runs remainder to 4:00 (beat 3840).
+        assert!(split_after(base + 2880, 256 * 1024));
+        // Past 3.5 min (beat % 3840 >= 3360): let it ride regardless of size (no 288 KiB cap).
         assert!(!split_after(base + 3360, 256 * 1024));
         assert!(!split_after(base + 3838, 288 * 1024));
-        assert!(split_after(base + 3838, 288 * 1024 + 1));
+        assert!(!split_after(base + 3838, 1024 * 1024));
         // Below 64 KiB, multiple 4-minute windows coalesce into one file;
         // at or above 64 KiB, crossing a 4-minute mark rotates cleanly.
         assert!(!rotate_before(base + 10, base + 3840, MIN_ROTATE_BYTES - 1));
@@ -87,7 +90,7 @@ fn a_live_tail_can_be_read_without_sealing_and_repaired_without_changing_time() 
 }
 
 #[test]
-fn missing_chunk_writes_sidecars_without_changing_either_neighbor() {
+fn missing_chunk_recovers_without_sidecars_and_leaves_neighbors_untouched() {
     let dir = Temp::new();
     let mut writer = ChunkWriter::new(&dir.0, 456).unwrap();
     let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
@@ -120,22 +123,20 @@ fn missing_chunk_writes_sidecars_without_changing_either_neighbor() {
         format!("2_{:x}", 7680u64 * 62_500_000)
     );
     let missing = fs::read(&files[1]).unwrap();
-    let before=files.iter().map(|p|fs::read(p).unwrap()).collect::<Vec<_>>();
+    let before = files.iter().map(|p| fs::read(p).unwrap()).collect::<Vec<_>>();
     fs::remove_file(&files[1]).unwrap();
     repair_chunks(&dir.0).unwrap();
-    for i in [0,2,3] {assert_eq!(fs::read(&files[i]).unwrap(),before[i]);}
-    for (i,ext) in [(0,"ekey"),(2,"skey")] {assert!(files[i].with_extension(ext).is_file());}
+    for i in [0, 2, 3] {
+        assert_eq!(fs::read(&files[i]).unwrap(), before[i]);
+    }
+    for i in [0, 2] {
+        assert!(!files[i].with_extension("ekey").exists());
+        assert!(!files[i].with_extension("skey").exists());
+    }
     let a = read_chunks(&dir.0).unwrap();
-    assert_eq!(
-        a.blocks
-            .iter()
-            .flat_map(|b| &b.records)
-            .filter(|f| f.is_keyframe())
-            .count(),
-        3
-    );
+    assert!(a.blocks.iter().flat_map(|b| &b.records).any(|f| f.is_spare_keyframe()));
     let mut p = PinotPlayer::from_archive(a);
-    for (beat, n) in [(7000, 2), (7680, 4), (7681, 5), (11520, 6)] {
+    for (beat, n) in [(7680, 4), (7681, 5), (11520, 6)] {
         p.seek_beat(beat).unwrap();
         for col in 0..6 {
             let g = p.glyphs.resolve(p.spatial.grid.get_cell(19, col)[0]);
@@ -326,17 +327,11 @@ fn lost_base_holds_last_picture_until_the_next_independent_frame() {
             assert_eq!(p.glyphs.resolve(p.spatial.grid.get_cell(0, 0)[0]), want);
         }
     };
-    // With the 1-hour Zstd sidecar present, chunk 2 recovers "G" across deleted chunk 1.
+    // With zero sidecars, chunk 2 carries its own keyframe and recovers "G" across deleted chunk 1.
     check("G");
-    // Without the sidecar too, the lost base holds "A" until the next keyframe.
-    let sc_path = dir.0.join("sidecar_0.zst");
-    let saved_sc = fs::read(&sc_path).unwrap();
-    fs::remove_file(&sc_path).unwrap();
-    check("A");
     repair_chunks(&dir.0).unwrap();
-    check("A");
+    check("G");
     assert_eq!(fs::read(&files[2]).unwrap(), orphan);
-    fs::write(&sc_path, saved_sc).unwrap();
     fs::write(&files[1], saved).unwrap();
     check("G");
 }
@@ -454,5 +449,5 @@ fn a_storage_promotion_never_bursts_the_live_stream() {
     let min_pkt = *packets.iter().min().unwrap();
     let max_pkt = *packets.iter().max().unwrap();
     assert!(max_pkt - min_pkt <= 1, "min={min_pkt} max={max_pkt}");
-    assert_eq!(max_pkt, 28);
+    assert_eq!(max_pkt, 29);
 }

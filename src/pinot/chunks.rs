@@ -22,27 +22,33 @@ pub(crate) mod linked;
 mod selection;
 pub use selection::at_time;
 mod recover;
-pub(crate) mod sidecar;
 pub(crate) mod tail;
 pub(crate) mod relay;
 use recover::assemble;
 
 const WINDOW: u64 = 3840;
+const GRACE_BEAT: u64 = 3360;
 const HEADER: usize = 48;
 const FLAG_KF_NEWCOMERS: u8 = 1;
+const FLAG_CHUNK_ZSTD: u8 = 1 << 1;
 pub const MIN_ROTATE_BYTES: usize = 64 * 1024;
+pub const SPLIT_BYTES: usize = 256 * 1024;
 
+/// Split before the 4-minute (`3,840`-beat) boundary once the active chunk has
+/// hit `256 KiB` while still under `3.5` minutes (`beat % 3840 < 3360`) on the
+/// absolute session grid. Past `3.5` minutes, let the file ride to the `4:00`
+/// multiple regardless of size.
+///
+/// Example: if Chunk 0 hits `256 KiB` at `3:00` (`beat 2880`), it splits at
+/// `3:00`, and Chunk 1 runs for the remaining `1` minute to close on `4:00`.
 pub fn split_after(beat: u64, bytes: usize) -> bool {
-    if beat % WINDOW < 3360 {
-        bytes >= 256 * 1024
-    } else {
-        bytes > 288 * 1024
-    }
+    beat % WINDOW < GRACE_BEAT && bytes >= SPLIT_BYTES
 }
 
-/// Rotate at a 4-minute (`3,840`-beat) boundary only once the active file has
-/// accumulated at least `64 KiB`, allowing multiple quiet 4-minute windows to
-/// share one file while keeping rotations aligned to the 4-minute grid.
+/// Rotate at an absolute 4-minute (`3,840`-beat) boundary only once the active
+/// chunk has accumulated at least `64 KiB`. Under `64 KiB`, keep appending
+/// across `4:00` boundaries with no spare keyframe until `>= 64 KiB` at a `4:00`
+/// multiple.
 pub fn rotate_before(prev_beat: u64, beat: u64, bytes: usize) -> bool {
     beat / WINDOW != prev_beat / WINDOW && bytes >= MIN_ROTATE_BYTES
 }
@@ -86,7 +92,7 @@ struct Header {
 }
 impl Header {
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
-        out.write_all(b"PNCH007")?;
+        out.write_all(b"PNCH008")?;
         out.write_all(&[self.flags])?;
         for n in [self.rows, self.cols, self.inherited, self.active_thalt] {
             out.write_all(&n.to_le_bytes())?;
@@ -100,7 +106,10 @@ impl Header {
         Ok(())
     }
     fn read(v: &[u8]) -> io::Result<Self> {
-        if v.len() < HEADER || &v[..7] != b"PNCH007" {
+        if v.len() >= 7 && &v[..4] == b"PNCH" && &v[..7] != b"PNCH008" {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        if v.len() < HEADER || &v[..7] != b"PNCH008" {
             return Err(invalid());
         }
         let small = |at: usize| u16::from_le_bytes(v[at..at + 2].try_into().unwrap());
@@ -235,13 +244,39 @@ impl Chunk {
             src = &src[n..];
             prior_newcomers = list;
         }
+        let decoded_body;
+        let mut expected_footer: Option<Vec<u8>> = None;
+        let is_zstd = (h.flags & FLAG_CHUNK_ZSTD) != 0;
+        if is_zstd {
+            // Trailing uncompressed footer: [0x00][bitmap][bitmap_len: u16 LE][b"PNBM"]
+            if src.len() < 7 || &src[src.len() - 4..] != b"PNBM" {
+                return Err(invalid());
+            }
+            let bmlen = u16::from_le_bytes([src[src.len() - 6], src[src.len() - 5]]) as usize;
+            let foot_start = src.len().checked_sub(7 + bmlen).ok_or_else(invalid)?;
+            if src[foot_start] != 0 {
+                return Err(invalid());
+            }
+            expected_footer = Some(src[foot_start..].to_vec());
+            decoded_body = crate::zstd_native::decompress_concatenated(&src[..foot_start], 64 << 20)
+                .map_err(|_| invalid())?;
+            src = &decoded_body;
+        }
         let mut frames = Vec::<Frame>::new();
         let mut footer = Footer::default();
-        let mut dirty = true;
-        let mut complete = data.len() - src.len();
+        let mut dirty = !is_zstd;
+        let mut complete = if is_zstd { data.len() } else { data.len() - src.len() };
         while !src.is_empty() {
-            let Ok(payload) = counted(&mut src) else { break };
+            let Ok(payload) = counted(&mut src) else {
+                if is_zstd {
+                    return Err(invalid());
+                }
+                break;
+            };
             if payload.is_empty() {
+                if is_zstd {
+                    return Err(invalid());
+                }
                 let mut expected = Vec::new();
                 footer.write(&mut expected)?;
                 if src != &expected[1..] && !expected[1..].starts_with(src) {
@@ -250,11 +285,20 @@ impl Chunk {
                 dirty = src != &expected[1..];
                 break;
             }
-            frames.push(Frame::parse(payload,&h,frames.last().map(|f|f.beat),&mut footer)?);
-            complete=data.len()-src.len();
+            frames.push(Frame::parse(payload, &h, frames.last().map(|f| f.beat), &mut footer)?);
+            if !is_zstd {
+                complete = data.len() - src.len();
+            }
         }
         if frames.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(exp) = expected_footer {
+            let mut got = Vec::new();
+            footer.write(&mut got)?;
+            if exp != got {
+                return Err(invalid());
+            }
         }
         Ok(Self {
             path,
@@ -267,25 +311,36 @@ impl Chunk {
         })
     }
     fn save(&self) -> io::Result<()> {
+        let mut raw_body = Vec::new();
+        let mut footer = Footer::default();
+        for f in &self.frames {
+            let mut payload = f.prefix.clone();
+            f.record.encode(&mut payload);
+            put_varint(&mut raw_body, payload.len() as u64);
+            raw_body.extend_from_slice(&payload);
+            footer.mark_frame(f.record.is_keyframe());
+        }
+        let mut h = self.h.clone();
+        let body = match crate::zstd_native::compress(&raw_body, 3).map_err(|_| invalid())? {
+            Some(comp) => {
+                h.flags |= FLAG_CHUNK_ZSTD;
+                comp
+            }
+            None => {
+                h.flags &= !FLAG_CHUNK_ZSTD;
+                raw_body
+            }
+        };
         let temp = self.path.with_extension(format!("{}.tmp", std::process::id()));
         let mut file = unique(&temp)?;
         let result = (|| {
-            self.h.write(&mut file)?;
-            if (self.h.flags & FLAG_KF_NEWCOMERS) != 0 {
+            h.write(&mut file)?;
+            if (h.flags & FLAG_KF_NEWCOMERS) != 0 {
                 let mut pfx = Vec::new();
                 encode_string_list(&self.prior_newcomers, &mut pfx);
                 file.write_all(&pfx)?;
             }
-            let mut footer = Footer::default();
-            for f in &self.frames {
-                let mut payload = f.prefix.clone();
-                f.record.encode(&mut payload);
-                let mut length = Vec::new();
-                put_varint(&mut length, payload.len() as u64);
-                file.write_all(&length)?;
-                file.write_all(&payload)?;
-                footer.mark_frame(f.record.is_keyframe());
-            }
+            file.write_all(&body)?;
             footer.write(&mut file)?;
             file.sync_all()?;
             fs::rename(&temp, &self.path)
@@ -399,11 +454,14 @@ pub(crate) fn open_timed(path: &Path) -> io::Result<(PinotArchive, u64, u64)> {
         Ok((archive, size, origin))
     } else {
         let bytes = fs::read(path)?;
-        Ok((
-            PinotArchive::decode(&bytes).map_err(|_| invalid())?,
-            bytes.len() as u64,
-            0,
-        ))
+        if bytes.len() >= 8 && (&bytes[..8] == b"PINOT001" || &bytes[..8] == b"TH000006") {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let archive = PinotArchive::decode(&bytes).map_err(|e| match e {
+            crate::Error::Unsupported => io::Error::from(io::ErrorKind::Unsupported),
+            _ => invalid(),
+        })?;
+        Ok((archive, bytes.len() as u64, 0))
     }
 }
 

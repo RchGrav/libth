@@ -82,16 +82,21 @@ fn space_overwrite_and_el_erase_produce_zero_xor_delta() {
     vt.feed(&mut rec, b"\x1b[?1049h\x1b[1;1H\x1b[31;1mHELLO\x1b[0m");
     rec.commit_beat(0);
 
-    // Erase with EL (\x1b[K).
+    // Erase with EL (\x1b[K) -> unwritten null (0).
     vt.feed(&mut rec, b"\x1b[1;1H\x1b[K");
     rec.commit_beat(1);
 
-    // Overwrite same region with plain spaces carrying fg/bold (non-visible attrs).
+    // Format v8: printed spaces carry wire glyph 32 (L_GLYPH = 1), distinct from null (0).
     vt.feed(&mut rec, b"\x1b[1;1H\x1b[32;1m     \x1b[0m");
-    let delta = rec.commit_beat(2);
+    let first_space = rec.commit_beat(2).unwrap();
+    assert!(first_space.ops.iter().any(|o| matches!(o, BeatOp::SpatialXor(_))));
+
+    // Re-printing identical spaces with identical style is false damage (0 SpatialXor bytes).
+    vt.feed(&mut rec, b"\x1b[1;1H\x1b[32;1m     \x1b[0m");
+    let repeat = rec.commit_beat(3);
     assert!(
-        delta.is_none_or(|d| !d.ops.iter().any(|o| matches!(o, BeatOp::SpatialXor(_)))),
-        "plain spaces overwriting EL-erased cells must emit 0 SpatialXor bytes"
+        repeat.is_none_or(|d| !d.ops.iter().any(|o| matches!(o, BeatOp::SpatialXor(_)))),
+        "identical spaces overwriting identical spaces must emit 0 SpatialXor bytes"
     );
 }
 
@@ -247,10 +252,10 @@ fn continuous_3000_clear_redraw_pictures_and_multi_cycle_single_feed_survive() {
     p.speed = Speed::from_shift(-7).unwrap();
     p.step_to(Tick::new(1, 0)).unwrap();
     assert!(screen_text(p.spatial_grid(), &p).contains("FRAME #0030"), "SlowSubBeat(1, 0) must show first picture");
-    p.step_to(Tick::new(1, 32)).unwrap();
-    assert!(screen_text(p.spatial_grid(), &p).contains("FRAME #0045"), "SlowSubBeat(1, 32) must show intermediate picture");
-    p.step_to(Tick::new(1, 63)).unwrap();
-    assert!(screen_text(p.spatial_grid(), &p).contains("FRAME #0059"), "SlowSubBeat(1, 63) must show final picture");
+    p.step_to(Tick::new(1, 8)).unwrap();
+    assert!(screen_text(p.spatial_grid(), &p).contains("FRAME #0045"), "SlowSubBeat(1, 8) must show intermediate picture");
+    p.step_to(Tick::new(1, 15)).unwrap();
+    assert!(screen_text(p.spatial_grid(), &p).contains("FRAME #0059"), "SlowSubBeat(1, 15) must show final picture");
 
     // Verify A -> B -> A within a single beat retains intermediate B and steps chronologically.
     let mut rec_aba = PinotRecorder::new(4, 16, Codec::Stored);
@@ -266,7 +271,7 @@ fn continuous_3000_clear_redraw_pictures_and_multi_cycle_single_feed_survive() {
     assert!(screen_text(&pics[0], &p_aba).contains("STATE_B"));
     assert!(screen_text(&pics[1], &p_aba).contains("STATE_A"));
     p_aba.speed = Speed::from_shift(-7).unwrap();
-    for (sub, want) in [(0, "STATE_B"), (1, "STATE_B"), (32, "STATE_A"), (63, "STATE_A")] {
+    for (sub, want) in [(0, "STATE_B"), (1, "STATE_B"), (8, "STATE_A"), (15, "STATE_A")] {
         p_aba.step_to(Tick::new(1, sub)).unwrap();
         let txt = screen_text(p_aba.spatial_grid(), &p_aba);
         assert!(txt.contains(want), "SlowSubBeat(1, {sub}) expected {want}, got {txt:?}");
@@ -370,7 +375,7 @@ fn clear_hold_resolves_before_resize_and_alt_screen_barriers() {
                 pl.speed = Speed::from_shift(-7).unwrap();
                 pl.step_to(Tick::new(1, 0)).unwrap();
                 assert!(screen_text(pl.spatial_grid(), &pl).contains('A'));
-                pl.step_to(Tick::new(1, 32)).unwrap();
+                pl.step_to(Tick::new(1, 8)).unwrap();
                 assert!(screen_text(pl.spatial_grid(), &pl).contains('B'));
             }
             let last_pic = pics.last().unwrap();

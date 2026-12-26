@@ -159,7 +159,8 @@ fn reverse_resize_restores_previous_glyph_dictionary_and_input_state() {
     let mut reverse = PinotPlayer::from_archive(archive);
     reverse.seek_beat(1).unwrap();
     assert_eq!(fresh.glyphs.snapshot().entries[0], "▄");
-    assert_eq!(reverse.glyphs.snapshot().entries, ["·"]);
+    // Format v8 2-KF fixed-slot table keeps "▄" across one KF barrier; "·" stays at slot 1.
+    assert_eq!(reverse.glyphs.snapshot().entries, ["▄", "·"]);
     assert_ne!(fresh.mouse_mode, reverse.mouse_mode);
     reverse.apply_backward(&resize).unwrap();
     assert_eq!(dump_screen_text(&reverse.spatial.grid, &reverse.glyphs).trim(), "▄");

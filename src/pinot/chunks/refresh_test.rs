@@ -83,5 +83,5 @@ fn rejects_legacy_pnch005_chunk_header() {
     header[8..10].copy_from_slice(&24u16.to_le_bytes());
     header[10..12].copy_from_slice(&80u16.to_le_bytes());
     let err = super::Header::read(&header).err().expect("PNCH005 must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
 }

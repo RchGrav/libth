@@ -7,41 +7,41 @@ const fs = require('fs');
 const fzstd = require('./fzstd.js');
 const thPinotRecording = require('./pinot_reader.js');
 
-// §13.3 240-byte Stored archive check: bold span on "HELLO" + hidden Logical cursor on "TAIL".
+// §13.3 242-byte Stored archive check: bold span on "HELLO" + hidden Logical cursor on "TAIL".
 function checkSpec133() {
-    const out = new Uint8Array(240);
+    const out = new Uint8Array(242);
     const dv = new DataView(out.buffer);
     const putStr = (off, s) => { for (let i = 0; i < s.length; i++) out[off + i] = s.charCodeAt(i); };
     // Header (22 B)
     putStr(0, 'PINOT002');
-    out[8] = 7; out[9] = 0;
+    out[8] = 8; out[9] = 0;
     dv.setUint16(10, 4, true); dv.setUint16(12, 20, true);
     dv.setBigUint64(14, 1n, true);
-    // Block 0 wrapper (9 B @ 22) + PNK2 (100 B @ 31)
-    out[22] = 0; dv.setUint32(23, 100, true); dv.setUint32(27, 100, true);
+    // Block 0 wrapper (9 B @ 22) + PNK2 (102 B @ 31)
+    out[22] = 0; dv.setUint32(23, 102, true); dv.setUint32(27, 102, true);
     putStr(31, 'PNK2');
     dv.setUint32(35, 0, true); dv.setBigUint64(39, 0n, true);
     dv.setUint16(47, 20, true); dv.setUint16(49, 0, true);
-    const recBytes = [0x01, 0x02, 0x04, 0x01, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00];
+    const recBytes = [0x01, 0x00, 0x00, 0x02, 0x04, 0x01, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00];
     out.set(recBytes, 51);
-    out.set([0x00, 0x14, 0x00], 68); // narrow dir: offset 20
-    out[71] = 0x01; // active bitmap bit 0
-    out[101] = 0x01; // keyframe bitmap bit 0
-    // PNLG (40 B @ 131)
+    out.set([0x00, 0x14, 0x00], 70); // narrow dir: offset 20
+    out[73] = 0x01; // active bitmap bit 0
+    out[103] = 0x01; // keyframe bitmap bit 0
+    // PNLG (40 B @ 133)
     const pnlg = [0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2b, 0x48, 0x45, 0x4c, 0x4c, 0x4f, 0x01, 0x00, 0x05, 0x10, 0x01, 0x20, 0x54, 0x41, 0x49, 0x4c];
-    putStr(131, 'PNLG');
-    out[135] = 0; dv.setUint32(136, pnlg.length, true); dv.setUint32(140, pnlg.length, true);
-    out.set(pnlg, 144);
-    // PNUN (13 B @ 171)
-    putStr(171, 'PNUN');
-    out[175] = 0; dv.setUint32(176, 0, true); dv.setUint32(180, 0, true);
-    // PNIX (28 B @ 184)
-    putStr(184, 'PNIX');
-    dv.setUint32(188, 1, true);
-    dv.setUint32(192, 0, true); dv.setBigUint64(196, 22n, true); dv.setBigUint64(204, 22n, true);
-    // Trailer (28 B @ 212)
-    dv.setBigUint64(212, 131n, true); dv.setBigUint64(220, 171n, true); dv.setBigUint64(228, 184n, true);
-    putStr(236, 'PNIX');
+    putStr(133, 'PNLG');
+    out[137] = 0; dv.setUint32(138, pnlg.length, true); dv.setUint32(142, pnlg.length, true);
+    out.set(pnlg, 146);
+    // PNUN (13 B @ 173)
+    putStr(173, 'PNUN');
+    out[177] = 0; dv.setUint32(178, 0, true); dv.setUint32(182, 0, true);
+    // PNIX (28 B @ 186)
+    putStr(186, 'PNIX');
+    dv.setUint32(190, 1, true);
+    dv.setUint32(194, 0, true); dv.setBigUint64(198, 22n, true); dv.setBigUint64(206, 22n, true);
+    // Trailer (28 B @ 214)
+    dv.setBigUint64(214, 133n, true); dv.setBigUint64(222, 173n, true); dv.setBigUint64(230, 186n, true);
+    putStr(238, 'PNIX');
 
     const r = new (thPinotRecording(fzstd.decompress))(out);
     r.seekBeat(0);
@@ -60,8 +60,8 @@ function checkSpec133() {
 
     // Verify clipped-prefix wrapped-tail logical cursor: visible rows are "I" and "L" from "TAIL".
     const out2 = out.slice();
-    out2[65] = 1; // visible cursor
-    out2[66] = 2; // byte_offset = 2 ('I' in "TAIL")
+    out2[67] = 1; // visible cursor
+    out2[68] = 2; // byte_offset = 2 ('I' in "TAIL")
     const r2 = new (thPinotRecording(fzstd.decompress))(out2);
     r2.seekBeat(0);
     r2.resizeViewport(1, 2);
@@ -260,6 +260,7 @@ function checkWireGlyphIsolationAndLiveResync() {
     const t = Buffer.from('★', 'utf8');
     const recBytes = Uint8Array.from([
         0x86, // DIFFERENTIAL | HAS_GLYPHS | LIVE_STEP
+        0, // base_kf_major=0
         1, 0, 1, 20, 0, 1, 0, 0, 0, // diff hdr: lh=1 tb=0 uo=1 spW=20 spH=1 spFl=0 diffLen=0
         0, 0, // cursor logical off=0
         0, 1, 96, t.length, ...t, // glyphAdds: id=96 -> ★
@@ -272,11 +273,11 @@ function checkWireGlyphIsolationAndLiveResync() {
     // LIVE_RESYNC arriving after > 2 idle beats must preserve received history for catch-up!
     const beforeLen = r.received.length;
     assert(beforeLen >= 1);
-    r.ingestTimedFrame({ kind: 2, absTick: 10 * 64, snapshotGen: 2, dictBytes: new Uint8Array(0), frameBytes: recBytes });
+    r.ingestTimedFrame({ kind: 2, absTick: 10 * 16, snapshotGen: 2, dictBytes: new Uint8Array(0), frameBytes: recBytes });
     assert(r.received.length > beforeLen, 'LIVE_RESYNC wiped catch-up received history across idle gap');
     // LIVE_RESYNC arriving at the SAME beat replaces tail instead of duplicating.
     const lenAt10 = r.received.length;
-    r.ingestTimedFrame({ kind: 2, absTick: 10 * 64, snapshotGen: 3, dictBytes: new Uint8Array(0), frameBytes: recBytes });
+    r.ingestTimedFrame({ kind: 2, absTick: 10 * 16, snapshotGen: 3, dictBytes: new Uint8Array(0), frameBytes: recBytes });
     assert.strictEqual(r.received.length, lenAt10, 'same-beat LIVE_RESYNC duplicated tail entry');
     // thJog.liveStep advances across idle gap and reports atLiveEdge.
     const thJog = require('./jog.js');
@@ -402,8 +403,8 @@ function checkReflowReverseAndLiveThalt() {
     for (let i = 0; i < 6; i++) live.lineOv.set(i, { text: `SLOT0_${i}`, spans: [], hardNl: true, truncated: false });
     live.logicalHead = 6; live.tailBytes = 7; live.minLoadedLine = 0; live.spH = 0; live.spFl = 0;
     const kfBytes = [];
-    // BeatRecord flags=KEYFRAME (0x01)
-    kfBytes.push(0x01);
+    // BeatRecord flags=KEYFRAME (0x01), kf_major=0, kf_minor=0
+    kfBytes.push(0x01, 0x00, 0x00);
     // KeyframeHeader: lh=2, tb=5, uo=0, at=0, termRows=4, termCols=20, spH=0, spFl=0, mm=0, snapLen=0
     putVar(kfBytes, 2); putVar(kfBytes, 5); putVar(kfBytes, 0); putVar(kfBytes, 0);
     kfBytes.push(4, 0, 20, 0, 0, 0, 0, 0);
@@ -417,7 +418,7 @@ function checkReflowReverseAndLiveThalt() {
     for (const s of ['ALT_A', 'ALT_B']) {
         kfBytes.push((s.length << 3) | 1, ...enc.encode(s));
     }
-    live.ingestTimedFrame({ kind: 0, absTick: 64, snapshotGen: 1, dictBytes: new Uint8Array(0), frameBytes: Uint8Array.from(kfBytes) });
+    live.ingestTimedFrame({ kind: 0, absTick: 16, snapshotGen: 1, dictBytes: new Uint8Array(0), frameBytes: Uint8Array.from(kfBytes) });
     assert.strictEqual(live.activeThalt, 1);
     assert.strictEqual(live.thaltHeads.get(0)[0], 6, 'slot 0 head was clobbered before ThaltSwitch');
     assert.strictEqual(live.minLoadedLine, 0);
@@ -439,8 +440,8 @@ if (!path) {
     process.exit(0);
 }
 const bytes = fs.readFileSync(path);
-assert.strictEqual(bytes[8], 7);
-for (const version of [1,2,3,4,5,6,8]) {
+assert.strictEqual(bytes[8], 8);
+for (const version of [1,2,3,4,5,6,7,9]) {
     const invalid = Buffer.from(bytes);
     invalid[8] = version;
     assert.throws(() => new (thPinotRecording(fzstd.decompress))(invalid), /unsupported PINOT002 version/);

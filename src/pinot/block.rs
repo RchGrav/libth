@@ -20,14 +20,16 @@ pub mod flags {
     pub const HAS_MOUSE_MODE: u8 = 1 << 3;
     pub const IS_RESIZE_BARRIER: u8 = 1 << 4;
     pub const IS_ALT_BARRIER: u8 = 1 << 5;
-    /// Paired only with `LIVE_STEP` (`0x80`): signals that storage promoted a
-    /// Full Keyframe and repacked substitutes `0..K-1` in row-major order.
-    pub const REPACK_GLYPHS: u8 = 1 << 6;
+    /// Marks a Spare Keyframe (`key M.m`, `m > 0`) emitted at the end of a
+    /// closing chunk that contained no other keyframe, without freeing glyphs.
+    pub const SPARE_KEYFRAME: u8 = 1 << 6;
 }
 
-/// Full frame checkpoint header (post-op state snapshot of both arenas).
+/// Full or Spare Keyframe checkpoint header (`key kf_major.kf_minor`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyframeHeader {
+    pub kf_major: u32,
+    pub kf_minor: u16,
     pub logical_line_head: u64,
     pub logical_tail_bytes: u32,
     pub undo_arena_offset: u64,
@@ -43,6 +45,7 @@ pub struct KeyframeHeader {
 /// Direct differential metadata for one changed beat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Differential {
+    pub base_kf_major: u32,
     pub logical_line_head: u64,
     pub logical_tail_bytes: u32,
     pub undo_arena_offset: u64,
@@ -50,7 +53,6 @@ pub struct Differential {
     pub spatial_h: u16,
     pub spatial_flags: u8,
     pub diff_from_kf: Vec<u8>,
-
 }
 
 /// One direct differential or full frame record inside `PNK2`.
@@ -79,6 +81,11 @@ impl BeatRecord {
     }
 
     #[inline]
+    pub fn is_spare_keyframe(&self) -> bool {
+        self.is_keyframe() && (self.flags & flags::SPARE_KEYFRAME) != 0
+    }
+
+    #[inline]
     pub fn is_differential(&self) -> bool {
         (self.flags & flags::DIFFERENTIAL) != 0
     }
@@ -102,7 +109,6 @@ impl BeatRecord {
         self.flags & flags::LIVE_STEP != 0
             && self.glyphs.is_none()
             && self.glyph_adds.is_empty()
-            && (self.flags & flags::REPACK_GLYPHS) == 0
             && self
                 .differential
                 .as_ref()
@@ -118,8 +124,8 @@ impl BeatRecord {
     }
 
     fn write_record(&self, out: &mut Vec<u8>, live: bool, ops: &[BeatOp]) {
-        let mut f = self.flags & (flags::KEYFRAME | flags::DIFFERENTIAL | flags::IS_RESIZE_BARRIER | flags::IS_ALT_BARRIER);
-        if live && self.differential.is_some() { f |= flags::LIVE_STEP | (self.flags & flags::REPACK_GLYPHS); }
+        let mut f = self.flags & (flags::KEYFRAME | flags::DIFFERENTIAL | flags::IS_RESIZE_BARRIER | flags::IS_ALT_BARRIER | flags::SPARE_KEYFRAME);
+        if live && self.differential.is_some() { f |= flags::LIVE_STEP; }
         if self.glyphs.is_some() || !self.glyph_adds.is_empty() { f |= flags::HAS_GLYPHS; }
         if self.mouse_mode.is_some() { f |= flags::HAS_MOUSE_MODE; }
         // One closed PNLG line with the cursor at the start of the next.
@@ -128,7 +134,7 @@ impl BeatRecord {
         if f == flags::DIFFERENTIAL && self.cursor==Default::default()
             && matches!(ops,[BeatOp::LogicalAdvance{count:1,open_tail_bytes:None}]) {
             if let Some(d)=&self.differential {
-                if d.spatial_h==0 && d.spatial_flags==0 && d.undo_arena_offset==1 && d.diff_from_kf.is_empty() {
+                if d.spatial_h==0 && d.spatial_flags==0 && d.undo_arena_offset==1 && d.diff_from_kf.is_empty() && d.base_kf_major <= 1 {
                     out.push(flags::CLOSED_LINE);
                     put_varint(out,d.logical_line_head);
                     put_varint(out,u64::from(d.logical_tail_bytes));
@@ -141,6 +147,8 @@ impl BeatRecord {
             out.push(m);
         }
         if let Some(kf) = &self.keyframe {
+            put_varint(out, u64::from(kf.kf_major));
+            put_varint(out, u64::from(kf.kf_minor));
             put_varint(out, kf.logical_line_head);
             put_varint(out, u64::from(kf.logical_tail_bytes));
             put_varint(out, kf.undo_arena_offset);
@@ -153,6 +161,7 @@ impl BeatRecord {
             put_varint(out, kf.spatial_snapshot.len() as u64);
             out.extend_from_slice(&kf.spatial_snapshot);
         } else if let Some(an) = &self.differential {
+            put_varint(out, u64::from(an.base_kf_major));
             put_varint(out, an.logical_line_head);
             put_varint(out, u64::from(an.logical_tail_bytes));
             put_varint(out, an.undo_arena_offset);
@@ -178,24 +187,21 @@ impl BeatRecord {
                 }
             }
         }
-        let retain = |op: &&BeatOp| live || !matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. });
-        put_varint(out, ops.iter().filter(retain).count() as u64);
-        for op in ops.iter().filter(retain) {
+        put_varint(out, ops.len() as u64);
+        for op in ops {
             op.encode(out);
         }
     }
 
-    /// Retain reversible transport ops (`LIVE_STEP` `SpatialXor`/`SpatialRotate`)
-    /// in stored blocks; only collapse `LogicalAppend`/`LogicalExtend` into `PNLG`
-    /// references. Direct differential anchors (`!LIVE_STEP`) and keyframes store
-    /// `diff_from_kf` / `spatial_snapshot` directly without duplicating step ops.
+    /// Retain reversible transport ops (`SpatialXor`/`SpatialRotate`/`SubBeat`)
+    /// across Diff and Keyframe beats so bidirectional seek/stepping works from
+    /// either `KF_k.0 ^ Diff` or `KF_(k+1).0` / `key k.m`. Only collapse
+    /// `LogicalAppend`/`LogicalExtend` into `PNLG` references.
     pub fn archived_copy(&self) -> Self {
         let has_spatial_step = self.ops.iter().any(|o| {
             matches!(o, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. } | BeatOp::SpatialResize { .. })
         }) || self.holds_picture();
-        let keep_step = (self.flags & flags::LIVE_STEP) != 0 && self.keyframe.is_none() && has_spatial_step;
-        // A keyframe already names its post-beat head and tail. Keep the
-        // advances at resize barriers, where reverse execution needs them.
+        let keep_live_flag = (self.flags & flags::LIVE_STEP) != 0 && self.keyframe.is_none() && has_spatial_step;
         let checkpoint = self.keyframe.is_some()
             && !self.ops.iter().any(|op| {
                 matches!(op, BeatOp::SpatialResize { .. } | BeatOp::ThaltSwitch { .. })
@@ -203,7 +209,6 @@ impl BeatRecord {
         let mut ops = Vec::with_capacity(self.ops.len());
         for op in &self.ops {
             match op {
-                BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. } if !keep_step => continue,
                 BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. } if checkpoint => continue,
                 BeatOp::LogicalAppend(lines) => {
                     let count = lines.len() as u64;
@@ -226,7 +231,7 @@ impl BeatRecord {
         Self {
             beat_in_block: self.beat_in_block,
             cursor: self.cursor,
-            flags: if keep_step || self.holds_picture() { self.flags & !flags::REPACK_GLYPHS } else { self.flags & !(flags::LIVE_STEP | flags::REPACK_GLYPHS) },
+            flags: if keep_live_flag || self.holds_picture() { self.flags } else { self.flags & !flags::LIVE_STEP },
             mouse_mode: self.mouse_mode.filter(|m| self.keyframe.as_ref().is_none_or(|k| k.mouse_mode != *m)),
             keyframe: self.keyframe.clone(),
             differential: self.differential.clone(),
@@ -237,9 +242,7 @@ impl BeatRecord {
     }
 
     pub fn encode_archived(&self, out: &mut Vec<u8>) {
-        if self.ops.iter().any(|o| matches!(o, BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. }))
-            || (self.keyframe.is_none() && (self.flags & flags::LIVE_STEP) == 0 && self.ops.iter().any(|o| matches!(o, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. })))
-        {
+        if self.ops.iter().any(|o| matches!(o, BeatOp::LogicalAppend(_) | BeatOp::LogicalExtend { .. })) {
             self.archived_copy().encode(out);
         } else {
             self.encode(out);
@@ -267,6 +270,10 @@ impl BeatRecord {
         let mut keyframe = None;
         let mut differential = None;
         if (f & flags::KEYFRAME) != 0 {
+            let (km, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+            let (kmin, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+            let kf_major = u32::try_from(km).map_err(|_| Error::Corrupt)?;
+            let kf_minor = u16::try_from(kmin).map_err(|_| Error::Corrupt)?;
             let (lh, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
             let (tb, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
             let (uo, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
@@ -285,6 +292,8 @@ impl BeatRecord {
             let spatial_snapshot = src[off..off + slen].to_vec();
             off += slen;
             keyframe = Some(KeyframeHeader {
+                kf_major,
+                kf_minor,
                 logical_line_head: lh,
                 logical_tail_bytes: tb as u32,
                 undo_arena_offset: uo,
@@ -297,6 +306,8 @@ impl BeatRecord {
                 spatial_snapshot,
             });
         } else if (f & flags::DIFFERENTIAL) != 0 {
+            let (bm, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
+            let base_kf_major = u32::try_from(bm).map_err(|_| Error::Corrupt)?;
             let (lh, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
             let (tb, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
             let (uo, n) = get_varint(&src[off..]).ok_or(Error::Corrupt)?; off += n;
@@ -311,6 +322,7 @@ impl BeatRecord {
             let diff_from_kf = src[off..off + dlen].to_vec();
             off += dlen;
             differential = Some(Differential {
+                base_kf_major,
                 logical_line_head: lh,
                 logical_tail_bytes: tb as u32,
                 undo_arena_offset: uo,

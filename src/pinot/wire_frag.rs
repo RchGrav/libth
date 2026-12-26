@@ -30,7 +30,6 @@ pub const fn is_chunkable_tag(orig_tag: u8) -> bool {
             | tag::DN_HISTORY
             | tag::DN_SPOOL_CHUNK
             | tag::DN_TIMED_FRAME
-            | tag::DN_SIDECAR
             | tag::UP_PASTE
     )
 }

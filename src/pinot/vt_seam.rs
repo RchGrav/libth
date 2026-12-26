@@ -24,7 +24,7 @@ fn match_line_with_wrap(
     old: &str,
     hash: u64,
 ) -> Option<bool> {
-    if *j == lines.len() {
+    while *j >= lines.len() {
         lines.push(next_line()?);
     }
     let mut text = std::borrow::Cow::Borrowed(lines[*j].1.text.as_str());
@@ -32,9 +32,12 @@ fn match_line_with_wrap(
     if text.len() < old.len() && old.ends_with(text.as_ref()) {
         let mut joined = text.into_owned();
         while joined.len() < old.len() && old.ends_with(&joined) {
-            if *j == lines.len() {
+            while *j >= lines.len() {
                 let Some(item) = next_line() else { break };
                 lines.push(item);
+            }
+            if *j >= lines.len() {
+                break;
             }
             let prev = &lines[*j].1.text;
             if unicode_width::UnicodeWidthStr::width(prev.as_str()) != cols {

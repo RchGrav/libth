@@ -1,4 +1,4 @@
-// Browser & Node PNSTRM01 wire framing, DN_FRAG (0x07) reassembly (1 MiB packet /
+// Browser & Node PNSTRM02 wire framing, DN_FRAG (0x07) reassembly (1 MiB packet /
 // 32 MiB reassembled cap), DN_TIMED_FRAME (0x08) codec, and WS client helper.
 (function (root) {
     'use strict';
@@ -22,7 +22,6 @@
         DN_SPOOL_CHUNK: 0x06,
         DN_FRAG: 0x07,
         DN_TIMED_FRAME: 0x08,
-        DN_SIDECAR: 0x09,
         UP_TEXT: 0x20,
         UP_KEY: 0x21,
         UP_PASTE: 0x22,
@@ -47,7 +46,7 @@
     for (let i = 1; i <= 12; i++) KEY_CODE['F' + i] = 0x0200 + i;
 
     const CHUNKABLE = new Set([
-        TAG.DN_FRAME, TAG.DN_DICT, TAG.DN_HISTORY, TAG.DN_SPOOL_CHUNK, TAG.DN_TIMED_FRAME, TAG.DN_SIDECAR, TAG.UP_PASTE,
+        TAG.DN_FRAME, TAG.DN_DICT, TAG.DN_HISTORY, TAG.DN_SPOOL_CHUNK, TAG.DN_TIMED_FRAME, TAG.UP_PASTE,
     ]);
 
     function packEnv(tag, payload) {
@@ -216,9 +215,6 @@
                 activeThalt: u32(p, 20),
             };
         }
-        if (t === TAG.DN_SIDECAR && p.length >= 8) {
-            return { type: 'sidecar', hour: u64(p, 0), bytes: p.subarray(8) };
-        }
         if (t === TAG.DN_FRAME) return { type: 'frame', bytes: p };
         if (t === TAG.DN_DICT) return { type: 'dict', bytes: p };
         if (t === TAG.DN_HISTORY) return { type: 'history', bytes: p };
@@ -256,7 +252,7 @@
                 data: p.subarray(13),
             };
         }
-        throw new Error('unsupported PNSTRM01 tag ' + t);
+        throw new Error('unsupported PNSTRM02 tag ' + t);
     }
 
     function createDecoder() {
@@ -325,11 +321,11 @@
                 try {
                     [lenBig, start] = readVar(rx, 1);
                 } catch {
-                    if (rx.length > 12) throw new Error('bad PNSTRM01 varint');
+                    if (rx.length > 12) throw new Error('bad PNSTRM02 varint');
                     break;
                 }
                 const len = Number(lenBig);
-                if (len > MAX_WIRE_PAYLOAD) throw new Error('PNSTRM01 payload exceeds 1 MiB');
+                if (len > MAX_WIRE_PAYLOAD) throw new Error('PNSTRM02 payload exceeds 1 MiB');
                 const end = start + len;
                 if (end > rx.length) break;
                 const payload = rx.subarray(start, end);

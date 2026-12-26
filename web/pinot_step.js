@@ -105,21 +105,6 @@
         p.glyphs = p.wireGlyphs.slice();
         p.glyphIdx = new Map(p.glyphs.map((g, i) => [g, i]));
     }
-    function repackFromGrid(p) {
-        const old = p.wireGlyphs || p.glyphs, next = ['', ...ASCII], idx = new Map(next.map((g, i) => [g, i]));
-        const d = p.grid.data;
-        p.grid.flat = null;
-        for (let i = 0; i < d.length; i += 6) {
-            const id = d[i];
-            if (id < 96) continue;
-            const s = old[id];
-            if (!s) continue;
-            let nid = idx.get(s);
-            if (nid === undefined) { nid = next.length; next.push(s); idx.set(s, nid); }
-            d[i] = nid;
-        }
-        syncGlyphs(p, next);
-    }
 
     // Capture inverse metadata on arrival. Immutable lines and old grids at
     // geometry changes can be retained by reference. Ordinary steps use XOR.
@@ -130,7 +115,7 @@
         if (last && at<last.at) log.length=0;
         const lines=new Map();
         function save(id) { if (!lines.has(id)) lines.set(id,p.getLine(id)); }
-        let replace = !!r.kf || !(r.flags & 128) || ((r.flags & 0xc0) === 0xc0);
+        let replace = !!r.kf || !(r.flags & 128);
         for (const o of r.ops) {
             if (o.op===2 && p.logicalHead) save(p.logicalHead-1);
             if (o.op===3 || o.op===7) save(o.lineId);
@@ -139,7 +124,7 @@
         }
         const entry={r,at,lines,replace:replace?cloneGrid(p.grid):null,oldBase:r.kf?(p.baseGrid?cloneGrid(p.baseGrid):null):undefined,oldH:p.spH,oldW:p.grid.cols,
             oldFl:p.spFl,oldTermRows:p.termRows||p.arch.rows,cursor:p.cursor,mouse:p.mouseMode,head:p.logicalHead,tail:p.tailBytes,
-            dict:r.glyphs || r.kf || ((r.flags & 0xc0) === 0xc0) || kind===2 ? wg.slice() : null,
+            dict:r.glyphs || r.kf || kind===2 ? wg.slice() : null,
             adds:r.glyphAdds.map(([id])=>[id,wg[id]]),len:wg.length};
         if (kind===2 && last && at===last.at) {
             if (last.replace) entry.replace=last.replace;
@@ -184,7 +169,7 @@
         v.logicalHead=e.head; v.tailBytes=e.tail;
     }
     function rewind(p,tick) {
-        const log=p.received, beat=Math.floor(tick/64);
+        const log=p.received, beat=Math.floor(tick/16);
         if (!log?.length || beat<log[0].at || beat>p.liveBeat) return false;
         let lo=0,hi=log.length;
         while (lo<hi) {
@@ -505,13 +490,18 @@
         p.applyRec(full, base, true);
         if (!d) return;
         let anchor = null, startPos = [k, kb + 1];
-        for (let bi = tPos; bi >= k; bi--) {
-            const blk = blocks[bi], lo = bi === k ? kb + 1 : 0, hi = bi === tPos ? bit : BLOCK_BEATS - 1;
-            for (let j = hi; j >= lo; j--) {
-                const rr = blk.map.get(j);
-                if (rr && !rr.kf && !(rr.flags & 128)) { anchor = [bi, j, blk.index * BLOCK_BEATS + j, rr]; break; }
+        const fullIsSpare = (full.flags & 0x40) !== 0;
+        if (!fullIsSpare) {
+            for (let bi = tPos; bi >= k; bi--) {
+                const blk = blocks[bi], lo = bi === k ? kb + 1 : 0, hi = bi === tPos ? bit : BLOCK_BEATS - 1;
+                for (let j = hi; j >= lo; j--) {
+                    const rr = blk.map.get(j);
+                    if (rr && !rr.kf && !(rr.flags & 128) && (rr.differential?.baseKfMajor ?? 0) === (full.kf?.kfMajor ?? 0)) {
+                        anchor = [bi, j, blk.index * BLOCK_BEATS + j, rr]; break;
+                    }
+                }
+                if (anchor) break;
             }
-            if (anchor) break;
         }
         if (anchor) {
             const [, , , arec] = anchor;
@@ -534,7 +524,6 @@
                     else if (o.op === 0xf4) { rotateRows(p.grid, o.top, o.bot, o.k); applySpatialXor(p.grid, o.payload); }
                     else if (o.op === 0x10) { p.spH = o.newH; p.spFl = o.flags; p.termRows = o.newRows || p.termRows; p.grid = { rows: o.newH, cols: o.newW, data: new Uint32Array(o.newH * o.newW * 6) }; applySpatialXor(p.grid, o.kf); }
                 }
-                if ((rr.flags & 0xc0) === 0xc0) repackFromGrid(p);
             }
         }
         p.cursor = r.cursor; p.mouseMode = r.mouseMode ?? 0;
@@ -617,6 +606,6 @@
         p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: p.mouseMode, termRows: p.termRows || p.arch.rows, spH: p.spH, spFl: p.spFl, spSrcTop: spSrcTop, topRow: startIdx, scrollUp: p.scrollUp};
         return p.f;
     }
-    root.thPinotStep = {step, direct, wrapped, syncGlyphs, repackFromGrid, pointerTimeline, remember, rewind, decodeReflow, applyReflow, switchThalt, canonicalText, replaySeek, composeViewport};
+    root.thPinotStep = {step, direct, wrapped, syncGlyphs, pointerTimeline, remember, rewind, decodeReflow, applyReflow, switchThalt, canonicalText, replaySeek, composeViewport};
     if (typeof module !== 'undefined') module.exports = root.thPinotStep;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

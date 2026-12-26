@@ -133,7 +133,7 @@ impl PinotVt {
                 let idx = (id - GLYPH_FIRST_NON_ASCII) as usize;
                 if let Some(text) = saved.get(idx) {
                     if cache[idx] == u32::MAX {
-                        cache[idx] = glyphs.intern_silent(text);
+                        cache[idx] = glyphs.intern(text);
                     }
                     cell[L_GLYPH] = cache[idx];
                 }

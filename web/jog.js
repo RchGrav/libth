@@ -198,7 +198,7 @@ thJog.catchupStep = function(pinotRec, curIdx, dtSec) {
     const nextIdx = Math.min(log.length - 1, curIdx + stepBeats);
     const slot = Math.min(log.length - 1, Math.floor(nextIdx));
     const beat = log[slot].at;
-    pinotRec.localSeek(beat * 64);
+    pinotRec.localSeek(beat * 16);
     return { idx: nextIdx, sec: beat / 16, done: slot >= log.length - 1 };
 };
 

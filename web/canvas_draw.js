@@ -16,7 +16,7 @@ function thDrawCanvas(o) {
             agentView, mouse, rowOffset } = o;
     const f = source && source.f;
     if (!f) return null;
-    // Pinot v7 preserves xterm palette index 255 at 256 and encodes TrueColor
+    // Pinot v8 preserves xterm palette index 255 at 256 and encodes TrueColor
     // starting at 257; wide-cell and decoration flags stay in terminal layout.
     const color = paletteColor;
     const reverseBit = f.pinot ? 32 : 16;

@@ -68,6 +68,8 @@ pub mod attach;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod holder;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
+mod holder_frames;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 mod holder_io;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod holder_loop;
@@ -107,9 +109,11 @@ pub const MAGIC_BIN_TRAILER: &[u8; 8] = b"PINBIN01";
 pub const BEAT_HZ: u32 = 16;
 /// Fixed duration of one beat (62.5 ms = 2^-4 s).
 pub const BEAT_NS: u64 = 62_500_000;
-/// Sub-beat tick count per beat (64 = 2^6 ticks/beat, 1,024 Hz = 2^-10 s).
-pub const SUB_TICKS: u64 = 64;
-/// Sub-beat mask (`0..=63`).
+/// Sub-beat tick count per beat (16 ticks/beat, 256 Hz = 3.90625 ms exact).
+pub const SUB_TICKS: u64 = 16;
+/// Fixed duration of one sub-beat (3.90625 ms = 3,906,250 ns exact integer).
+pub const SUBBEAT_NS: u64 = BEAT_NS / SUB_TICKS;
+/// Sub-beat mask (`0..=15`).
 pub const SUB_TICK_MASK: u64 = SUB_TICKS - 1;
 /// Beats per sparse block container (15 s * 16 Hz = 240 beats).
 pub const BLOCK_BEATS: u16 = 240;
@@ -126,29 +130,29 @@ pub const fn valid_terminal_size(rows: u16, cols: u16) -> bool {
         && cols <= 1024
         && (rows as usize) * (cols as usize) <= 262_144
 }
-/// Fixed-point playback position: `(beat_index << 6) | sub_beat_tick`.
+/// Fixed-point playback position: `(beat_index << 4) | sub_beat_tick`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tick(pub u64);
 
 impl Tick {
     /// Quantize absolute elapsed time once, including silence between writes.
     pub const fn from_elapsed_ns(ns: u64) -> Self {
-        Self(((ns as u128 * 1024) / 1_000_000_000) as u64)
+        Self(((ns as u128 * 256) / 1_000_000_000) as u64)
     }
 
     #[inline]
     pub const fn new(beat: u64, sub: u8) -> Self {
-        Self((beat << 6) | ((sub as u64) & SUB_TICK_MASK))
+        Self((beat << 4) | ((sub as u64) & SUB_TICK_MASK))
     }
 
     #[inline]
     pub const fn from_beat(beat: u64) -> Self {
-        Self(beat << 6)
+        Self(beat << 4)
     }
 
     #[inline]
     pub const fn beat(self) -> u64 {
-        self.0 >> 6
+        self.0 >> 4
     }
 
     #[inline]
@@ -176,7 +180,7 @@ impl Tick {
     /// Number of nanoseconds represented by this fixed-point tick count.
     #[inline]
     pub const fn to_ns(self) -> u128 {
-        (self.0 as u128 * 1_000_000_000u128) / 1024u128
+        (self.0 as u128) * (SUBBEAT_NS as u128)
     }
 }
 

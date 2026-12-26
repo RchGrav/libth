@@ -24,7 +24,7 @@ impl PlaybackClock {
     fn at(&self, now_ns: u64) -> u128 {
         let Some((speed, reverse)) = self.rate else { return self.units };
         let elapsed = u128::from(now_ns.saturating_sub(self.origin_ns));
-        let delta = (elapsed * 1024) << (speed.shift() + 7);
+        let delta = (elapsed * 256) << (speed.shift() + 7);
         if reverse { self.units.saturating_sub(delta) }
         else { (self.units + delta).min(u128::from(u64::MAX) * SCALE) }
     }

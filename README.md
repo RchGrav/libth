@@ -5,8 +5,8 @@ replay terminals, stream their screens, and send keyboard, mouse and
 resize events back to a running program. One sequence of terminal moves
 drives forward playback, rewind, search and scrollback.
 
-[SPEC.md](SPEC.md) defines the format, state and interfaces. See
-[PLAYER.md](PLAYER.md) for the HTML player and [STREAMING.md](STREAMING.md)
+[pinotcord-spec.md](../../docs/pinotcord-spec.md) defines the format, state and interfaces. See
+[PLAYER.md](PLAYER.md) for the HTML player.
 for live control.
 
 ## Build
@@ -57,7 +57,7 @@ cargo run --release --example threc -- -o demo.html -- htop # one command
 ```
 
 The recording ends when the command ends. `threc` uses recording
-format 6. See [SPEC.md](SPEC.md) for the chunk format and mouse layer.
+format 6. See [pinotcord-spec.md](../../docs/pinotcord-spec.md) for the chunk format and mouse layer.
 
 ## Export an offline HTML player
 

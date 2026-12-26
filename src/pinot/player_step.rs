@@ -62,12 +62,22 @@ impl PinotPlayer {
                 for i in 0..stop - begin {
                     let rec = &blk.records[if reverse { stop - 1 - i } else { begin + i }];
                     if reverse {
-                        if rec.is_keyframe()
-                            || rec.is_barrier()
-                            || (rec.flags & super::block::flags::LIVE_STEP) == 0
-                            || (rec.flags & super::block::flags::REPACK_GLYPHS) != 0
-                        {
+                        let has_step_ops = rec.ops.iter().any(|op| {
+                            matches!(
+                                op,
+                                BeatOp::SpatialXor(_)
+                                    | BeatOp::SpatialRotate { .. }
+                                    | BeatOp::SpatialResize { .. }
+                            )
+                        });
+                        if rec.is_barrier() || (rec.is_keyframe() && !has_step_ops) {
                             return Ok(false);
+                        }
+                        if (rec.flags & super::block::flags::LIVE_STEP) == 0 && !has_step_ops {
+                            return Ok(false);
+                        }
+                        if rec.is_keyframe() {
+                            p.base = None;
                         }
                         for op in rec.ops.iter().rev() {
                             p.apply_op_backward(op)?;

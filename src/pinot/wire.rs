@@ -29,7 +29,6 @@ pub mod tag {
     pub const DN_SPOOL_CHUNK: u8 = 0x06;
     pub const DN_FRAG: u8 = 0x07;
     pub const DN_TIMED_FRAME: u8 = 0x08;
-    pub const DN_SIDECAR: u8 = 0x09;
 
     pub const UP_TEXT: u8 = 0x20;
     pub const UP_KEY: u8 = 0x21;
@@ -217,10 +216,6 @@ pub enum WireFrame {
         dict_bytes: Vec<u8>,
         frame_bytes: Vec<u8>,
     },
-    Sidecar {
-        hour: u64,
-        data: Vec<u8>,
-    },
     UpText(Vec<u8>),
     UpKey { code: u16, mods: u8, kind: KeyKind },
     UpPaste(Vec<u8>),
@@ -270,12 +265,6 @@ impl WireFrame {
                 p.extend_from_slice(dict_bytes);
                 p.extend_from_slice(frame_bytes);
                 (tag::DN_TIMED_FRAME, p)
-            }
-            Self::Sidecar { hour, data } => {
-                let mut p = Vec::with_capacity(8 + data.len());
-                p.extend_from_slice(&hour.to_le_bytes());
-                p.extend_from_slice(data);
-                (tag::DN_SIDECAR, p)
             }
             Self::UpText(b) => (tag::UP_TEXT, b.clone()),
             Self::UpKey { code, mods, kind } => {
@@ -394,10 +383,6 @@ impl WireFrame {
                     frame_bytes: p[dend..].to_vec(),
                 }
             }
-            tag::DN_SIDECAR if p.len() >= 8 => Self::Sidecar {
-                hour: u64::from_le_bytes(p[0..8].try_into().unwrap()),
-                data: p[8..].to_vec(),
-            },
             tag::UP_TEXT => Self::UpText(p.to_vec()),
             tag::UP_KEY if p.len() == 4 => Self::UpKey {
                 code: u16::from_le_bytes([p[0], p[1]]),

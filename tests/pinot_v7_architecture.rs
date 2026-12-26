@@ -19,7 +19,6 @@ use th::pinot::{
 };
 use th::Error;
 
-const SIDECAR_HOUR_BEATS: u64 = 57_600;
 const SUBBEAT_RUN_FLAG: u8 = 0x80;
 
 struct TempDir(PathBuf);
@@ -100,11 +99,11 @@ fn decision1_and_7_orthogonal_f2_non_monotonic_subbeat_and_round_robin_palette()
     rec.commit_beat(0).unwrap();
 
     vt.feed(&mut rec, b"\x1b[0m\x1b[6;1HFIVE");
-    rec.capture_subbeat(10).unwrap();
+    rec.capture_subbeat(3).unwrap();
     vt.feed(&mut rec, b"\x1b[2;1HONE");
-    rec.capture_subbeat(20).unwrap();
+    rec.capture_subbeat(7).unwrap();
     vt.feed(&mut rec, b"\x1b[4;1HTHREE");
-    rec.capture_subbeat(30).unwrap();
+    rec.capture_subbeat(11).unwrap();
     let b1 = rec.commit_beat(1).unwrap();
     assert!(b1.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(v) if v.len() == 3)));
 
@@ -258,7 +257,7 @@ fn spinner_subbeat_braille_survives_promoted_keyframe_chunk_roundtrip() {
     let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦"];
     for (i, g) in frames.iter().enumerate() {
         vt.feed(&mut rec, format!("\x1b[1;1H{g}").as_bytes());
-        rec.capture_subbeat(((i + 1) * 8) as u8).unwrap();
+        rec.capture_subbeat(((i + 1) * 2) as u8).unwrap();
     }
     for r in 2..=6 {
         vt.feed(&mut rec, format!("\x1b[{r};1H\x1b[38;2;{};{};200m{}", r * 30, 255 - r * 20, "Z".repeat(30)).as_bytes());
@@ -282,14 +281,14 @@ fn spinner_subbeat_braille_survives_promoted_keyframe_chunk_roundtrip() {
     let mut work = p.spatial.grid.clone();
     for entry in subs.iter().rev() {
         let tick = entry.subtick & !SUBBEAT_RUN_FLAG;
-        assert!(tick < 64);
+        assert!(tick < 16);
         apply_spatial_xor(&mut work, &entry.payload).unwrap();
     }
 }
 
 #[test]
-fn decision6_sidecar_zst_recovers_missing_base_chunk_rotates_hourly_and_encodes_wire() {
-    let dir = TempDir::new("sidecar");
+fn decision6_v8_spare_keyframe_zstd_seal_and_zero_sidecar_recovery() {
+    let dir = TempDir::new("v8-spare");
     let mut w = ChunkWriter::create(&dir.0).unwrap();
     let mut vt = PinotVt::new(24, 80);
     let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
@@ -309,32 +308,37 @@ fn decision6_sidecar_zst_recovers_missing_base_chunk_rotates_hourly_and_encodes_
     let b1 = rec.commit_beat(1).unwrap();
     w.append(&rec, &b1).unwrap();
 
-    // Rotate chunk 1 (<50%) inside hour 0 -> creates sidecar_0.zst.
+    // Rotate chunk 1 (<50%) at 4-minute (3,840-beat) boundary -> writes Spare Keyframe key 1.1 on close, zero sidecars.
     rec.logical_append(th::pinot::logical::LineRecord::plain(&pad, true));
     vt.feed(&mut rec, b"\x1b[18;6H2");
     let b2 = rec.commit_beat(3_840).unwrap();
     w.append(&rec, &b2).unwrap();
 
-    // Rotate chunk 2 (<50%) past 1 hour monotonic (57,600 beats) -> creates sidecar_1.zst.
+    // Rotate chunk 2 past 7,680 beats -> writes Spare Keyframe key 1.2 if no full KF in chunk 2.
     vt.feed(&mut rec, b"\x1b[18;6H3");
-    let b3 = rec.commit_beat(SIDECAR_HOUR_BEATS + 3_840).unwrap();
+    let b3 = rec.commit_beat(7_680).unwrap();
     w.append(&rec, &b3).unwrap();
     w.seal().unwrap();
 
-    let s0 = dir.0.join("sidecar_0.zst");
-    let s1 = dir.0.join("sidecar_1.zst");
-    assert!(s0.is_file(), "expected sidecar_0.zst for <50% chunk rotation");
-    assert!(s1.is_file(), "expected sidecar_1.zst after 1-hour monotonic rotation");
-    let sidecar_bytes = fs::read(&s0).unwrap();
-    let wire_bytes = WireFrame::Sidecar { hour: 0, data: sidecar_bytes.clone() }.encode();
-    let (decoded, _) = WireFrame::decode(&wire_bytes).unwrap().unwrap();
-    assert_eq!(decoded, WireFrame::Sidecar { hour: 0, data: sidecar_bytes });
+    // Zero sidecar, .skey, or .ekey files on disk; sealed chunks carry PNCH008 + FLAG_CHUNK_ZSTD.
+    let entries: Vec<_> = fs::read_dir(&dir.0).unwrap().filter_map(Result::ok).collect();
+    for e in &entries {
+        let name = e.file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".zst") && !name.ends_with(".skey") && !name.ends_with(".ekey"),
+            "unexpected sidecar file {name}");
+        let raw = fs::read(e.path()).unwrap();
+        assert_eq!(&raw[..7], b"PNCH008");
+        if raw.len() >= 1024 {
+            assert_ne!(raw[7] & (1 << 1), 0, "expected FLAG_CHUNK_ZSTD on sealed chunk {name}");
+        }
+    }
 
-    // Remove base chunk 0: sidecar recovers chunk 1's screen; verify exact row text.
-    let c0 = fs::read_dir(&dir.0).unwrap().filter_map(Result::ok)
-        .find(|e| e.file_name().to_string_lossy().starts_with("0_")).unwrap().path();
+    // Remove base chunk 0: chunk 1's Spare key 1.1 recovers beat 3,840 cleanly with zero sidecars.
+    let c0 = entries.iter().find(|e| e.file_name().to_string_lossy().starts_with("0_")).unwrap().path();
     fs::remove_file(c0).unwrap();
-    let mut p = PinotPlayer::from_archive(read_chunks(&dir.0).unwrap());
+    let arch = read_chunks(&dir.0).unwrap();
+    assert!(arch.blocks.iter().flat_map(|b| &b.records).any(|r| r.is_spare_keyframe()));
+    let mut p = PinotPlayer::from_archive(arch);
     p.seek_beat(3_840).unwrap();
     assert_eq!(grid_row_text(&p, 17), "base=2");
 }

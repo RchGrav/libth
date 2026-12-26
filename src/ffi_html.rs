@@ -79,6 +79,9 @@ unsafe fn export_opts(
             };
             Some((a, b))
         };
+        if let Some(report) = progress {
+            report(10);
+        }
         let page = crate::pinot::export::export_chapter(
             &p.0.player.archive,
             title,
@@ -88,7 +91,14 @@ unsafe fn export_opts(
             range_s,
             chapter,
         )?;
-        out.write_all(page.as_bytes()).map_err(|_| Error::Io)
+        if let Some(report) = progress {
+            report(75);
+        }
+        out.write_all(page.as_bytes()).map_err(|_| Error::Io)?;
+        if let Some(report) = progress {
+            report(99);
+        }
+        Ok(())
     }
 }
 
@@ -211,7 +221,7 @@ pub unsafe extern "C" fn th_play_export_html(
     })())
 }
 
-/// Export a portable Pinot archive (`PINOT002` v7).
+/// Export a portable Pinot archive (`PINOT002` v8, Zstd-compressed).
 #[no_mangle]
 pub unsafe extern "C" fn th_play_archive_fd(p: *mut th_play, _reader: *const th_reader, fd: c_int) -> c_int {
     use std::{io::Write, os::fd::FromRawFd};
@@ -220,7 +230,10 @@ pub unsafe extern "C" fn th_play_archive_fd(p: *mut th_play, _reader: *const th_
             return Err(Error::InvalidArg);
         }
         let mut out = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
-        out.write_all(&unique(p)?.0.player.archive.encode()?)
-            .map_err(|_| Error::Io)
+        let mut arch = unique(p)?.0.player.archive.clone();
+        if arch.codec == crate::pinot::Codec::Stored {
+            arch.codec = crate::pinot::Codec::Zstd;
+        }
+        out.write_all(&arch.encode()?).map_err(|_| Error::Io)
     })())
 }

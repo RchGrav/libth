@@ -258,7 +258,7 @@ const { encodeTimedFrame, encodeUpPaste, encodeCtrlLive, encodeCtrlSeek, encodeC
 // 2) DN_TIMED_FRAME Live, SeekPreview isolation, LiveResync atomic restore, silent gap abs_tick, lineCreatedBeat.
 function makeKfBytes(lineText, lh = 1) {
     const t = new TextEncoder().encode(lineText);
-    const hdr = [0x01, lh, t.length, 0x00, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    const hdr = [0x01, 0x00, 0x00, lh, t.length, 0x00, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
     const ops = [0x00, t.length, 0x01, 0x01, 0x01, (t.length << 3) | 0x01, ...t];
     return Uint8Array.from([...hdr, ...ops]);
 }
@@ -303,8 +303,8 @@ function makeAppendBeatBytes(lineText) {
     assert.strictEqual(ps.pinot.getLine(0).text, 'INIT');
     assert.strictEqual(ps.pinot.lineCreatedBeat.get(0), 0);
 
-    // Live beat after 10s silent gap (beat 160 -> tick 10240).
-    ps.feed(encodeTimedFrame(TIMED_KIND.LIVE, 160 * 64, 1, new Uint8Array(0), makeAppendBeatBytes('AFTER_GAP')));
+    // Live beat after 10s silent gap (beat 160 -> tick 2560).
+    ps.feed(encodeTimedFrame(TIMED_KIND.LIVE, 160 * 16, 1, new Uint8Array(0), makeAppendBeatBytes('AFTER_GAP')));
     assert.strictEqual(ps.pinot.getLine(1).text, 'AFTER_GAP');
     assert.strictEqual(ps.pinot.lineCreatedBeat.get(1), 160);
     assert(ps.pinot.endNs >= 161 * codecMod.BEAT_NS);
@@ -327,7 +327,7 @@ function makeAppendBeatBytes(lineText) {
     assert.strictEqual(ps.pinot.endNs, endBefore);
 
     // Live beat while detached still advances live baseline + timeline!
-    ps.feed(encodeTimedFrame(TIMED_KIND.LIVE, 200 * 64, 1, new Uint8Array(0), makeAppendBeatBytes('WHILE_DETACHED')));
+    ps.feed(encodeTimedFrame(TIMED_KIND.LIVE, 200 * 16, 1, new Uint8Array(0), makeAppendBeatBytes('WHILE_DETACHED')));
     assert.strictEqual(ps.pinot.getLine(2).text, 'WHILE_DETACHED');
     assert.strictEqual(ps.pinot.lineCreatedBeat.get(2), 200);
     assert(timelineEnds[timelineEnds.length - 1] >= (201 * codecMod.BEAT_NS) / 1e9);
@@ -394,7 +394,7 @@ function makeAppendBeatBytes(lineText) {
     rs.sendResize(30, 100);
     assert.strictEqual(rSent.length, 1, 'duplicate resize must be suppressed');
     rs.seek(1.0);
-    assert.deepStrictEqual(rSent[1], Array.from(encodeCtrlSeek(1024)));
+    assert.deepStrictEqual(rSent[1], Array.from(encodeCtrlSeek(256)));
     rs.sendResize(40, 120);
     assert.strictEqual(rSent.length, 2, 'detached client must not emit CTRL_RESIZE');
     rs.detach();

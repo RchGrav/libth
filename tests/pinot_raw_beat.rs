@@ -25,15 +25,15 @@ fn pnraw001_preserves_every_raw_byte_redraw_and_beat_marker() {
     let raw = w.into_bytes();
     assert_eq!(&raw[..8], b"PNRAW001");
     let decoded = RawBeatStream::decode(&raw).expect("decode pnraw");
-    assert_eq!((decoded.rows, decoded.cols, decoded.beat_hz, decoded.subbeats_per_beat), (23, 80, 16, 64));
+    assert_eq!((decoded.rows, decoded.cols, decoded.beat_hz, decoded.subbeats_per_beat), (23, 80, 16, 16));
     assert_eq!(decoded.records.len(), 9);
     assert_eq!(decoded.records[0], RawBeatRecord::VtOut { subbeat: 0, bytes: redraw1.to_vec() });
-    assert_eq!(decoded.records[1], RawBeatRecord::VtOut { subbeat: 17, bytes: blink.to_vec() });
+    assert_eq!(decoded.records[1], RawBeatRecord::VtOut { subbeat: 1, bytes: blink.to_vec() });
     assert_eq!(decoded.records[2], RawBeatRecord::Beat);
     assert_eq!(decoded.records[3], RawBeatRecord::Beat);
     assert_eq!(decoded.records[4], RawBeatRecord::Input { subbeat: 5, bytes: b"\x1b[1;1R".to_vec() });
-    assert_eq!(decoded.records[5], RawBeatRecord::Resize { subbeat: 30, rows: 24, cols: 90 });
-    assert_eq!(decoded.records[6], RawBeatRecord::VtOut { subbeat: 31, bytes: redraw2.to_vec() });
+    assert_eq!(decoded.records[5], RawBeatRecord::Resize { subbeat: 14, rows: 24, cols: 90 });
+    assert_eq!(decoded.records[6], RawBeatRecord::VtOut { subbeat: 15, bytes: redraw2.to_vec() });
     assert_eq!(decoded.records[7], RawBeatRecord::Beat);
     assert_eq!(decoded.records[8], RawBeatRecord::End { exit_code: 0 });
 

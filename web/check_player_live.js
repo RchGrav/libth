@@ -17,7 +17,7 @@ const { TAG, TIMED_KIND, encodeTimedFrame, encodeCtrlResize } = wireMod;
 
 function makeKfBytes(lineText, headCount) {
     const t = new TextEncoder().encode(lineText);
-    const out = [0x09, 0x00, headCount & 0x7f, t.length, 0x00, 0x00, 4, 0, 20, 0, 0, 0, 0x00, 0x00, 0x00];
+    const out = [0x09, 0x00, 0x00, 0x00, headCount & 0x7f, t.length, 0x00, 0x00, 4, 0, 20, 0, 0, 0, 0x00, 0x00, 0x00];
     out.push(0x00, t.length, 0x01, 0x01, 0x01, (t.length << 3) | 0x01, ...t);
     return Uint8Array.from(out);
 }
@@ -187,7 +187,7 @@ function bootPlayer(resizeOwner) {
     assert.strictEqual(p.drawn[p.drawn.length - 1], 'OLD_PREVIEW', 'player.js overwrote SeekPreview with liveSource');
     p.size.dispatch('change', {});
     assert.strictEqual(p.drawn[p.drawn.length - 1], 'OLD_PREVIEW', 'redraw while detached lost SeekPreview');
-    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 160 * 64, 1, new Uint8Array(0), makeAppendBeatBytes('NEW_LIVE')));
+    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 160 * 16, 1, new Uint8Array(0), makeAppendBeatBytes('NEW_LIVE')));
     p.size.dispatch('change', {});
     assert.strictEqual(p.drawn[p.drawn.length - 1], 'OLD_PREVIEW', 'live beat while detached replaced SeekPreview draw');
 
@@ -195,19 +195,19 @@ function bootPlayer(resizeOwner) {
     const liveBtn = p.root.children.find((c) => c.dataset && c.dataset.pinotLive === '1');
     assert(liveBtn, 'missing Go LIVE button');
     liveBtn.click();
-    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE_RESYNC, 160 * 64, 1, new Uint8Array(0), makeKfBytes('NEW_LIVE', 1)));
+    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE_RESYNC, 160 * 16, 1, new Uint8Array(0), makeKfBytes('NEW_LIVE', 1)));
     assert.strictEqual(p.drawn[p.drawn.length - 1], 'NEW_LIVE', 'Go LIVE did not draw live baseline');
     // Cursor visibility when live idle with blink flag (flags=3) at odd half-second (10.75s)
     // and shape masking when OPEN_AT_START (0x20) | wrap_next (0x40) are set.
     const makeCursorBeat = (flags) => Uint8Array.from([0x80, flags & 0x7f, 0x00, 0x00]);
-    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 171 * 64, 1, new Uint8Array(0), makeCursorBeat(1)));
+    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 171 * 16, 1, new Uint8Array(0), makeCursorBeat(1)));
     assert.strictEqual(p.cursor.hidden, false, 'live cursor must not stay hidden');
     assert.strictEqual(p.cursor.hasAttribute('data-blink'), false);
     const blockW = p.cursor.style.width, blockH = p.cursor.style.height;
-    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 172 * 64, 1, new Uint8Array(0), makeCursorBeat(3)));
+    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 172 * 16, 1, new Uint8Array(0), makeCursorBeat(3)));
     assert.strictEqual(p.cursor.hidden, false, 'blinking cursor must stay visible with CSS blink when live idle at .75s');
     assert.strictEqual(p.cursor.hasAttribute('data-blink'), true, 'live blinking cursor must set data-blink');
-    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 173 * 64, 1, new Uint8Array(0), makeCursorBeat(1 | 0x20 | 0x40)));
+    p.deliver(encodeTimedFrame(TIMED_KIND.LIVE, 173 * 16, 1, new Uint8Array(0), makeCursorBeat(1 | 0x20 | 0x40)));
     assert.strictEqual(p.cursor.hidden, false);
     assert.strictEqual(p.cursor.style.height, blockH, 'OPEN_AT_START|wrap_next must mask shape to block (full row height)');
     assert.strictEqual(p.cursor.style.width, blockW, 'OPEN_AT_START|wrap_next must mask shape to block (full col width)');
@@ -243,19 +243,19 @@ function bootPlayer(resizeOwner) {
     step.remember(L, { kf: null, flags: 0x82, cursor: { domain: 1, row: 0, col: 0, flags: 1 }, glyphAdds: [], ops: [{ op: 0x11, payload: Uint8Array.of(0x01, 0xff) }] }, 2, 0);
     L.grid = { rows: 2, cols: 10, data: g3.data.slice() };
     L.liveBeat = 2; L.endNs = 3 * codecMod.BEAT_NS;
-    assert.strictEqual(L.localSeek(2 * 64), true);
+    assert.strictEqual(L.localSeek(2 * 16), true);
     assert.strictEqual(L.displaySource().grid.data[0], 36);
-    assert.strictEqual(L.localSeek(1 * 64), true);
+    assert.strictEqual(L.localSeek(1 * 16), true);
     assert.strictEqual(L.displaySource().grid.data[0], 35);
     assert.strictEqual(L.localSeek(0), true);
     assert.strictEqual(L.displaySource().grid.data[0], 34);
-    assert.strictEqual(L.localSeek(1 * 64), true);
+    assert.strictEqual(L.localSeek(1 * 16), true);
 
     // LIVE_RESYNC (kind=2) arriving at the same beat as the last LIVE XOR delta
     // must NOT clobber that beat's XOR inverse when rewinding back past it.
     L.exitPreview();
     step.remember(L, { kf: { lh: 0, tb: 0, spH: 2, spFl: 1, termCols: 10, mm: 0, snap: [] }, flags: 0x01, cursor: { domain: 1, row: 0, col: 0, flags: 1 }, glyphAdds: [], ops: [] }, 2, 2);
-    assert.strictEqual(L.localSeek(1 * 64), true);
+    assert.strictEqual(L.localSeek(1 * 16), true);
     assert.strictEqual(L.displaySource().grid.data[0], 35, 'LIVE_RESYNC at same beat must preserve prior XOR inverse');
     assert.strictEqual(L.localSeek(0), true);
     assert.strictEqual(L.displaySource().grid.data[0], 34);

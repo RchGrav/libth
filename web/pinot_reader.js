@@ -262,6 +262,8 @@ const thPinotRecording = inflate => {
                     playback.syncGlyphs(this, wg);
                 }
                 this.baseGrid = { rows: this.grid.rows, cols: this.grid.cols, data: this.grid.data.slice() };
+                this.baseKfMajor = rec.kf.kfMajor ?? 0;
+                this.baseKfMinor = rec.kf.kfMinor ?? 0;
                 if (!this.isLive) {
                     for (const op of rec.ops) if (op.op === 0x12) this.cursor = op;
                     return;
@@ -280,8 +282,11 @@ const thPinotRecording = inflate => {
                     }
                 }
             }
+            const canDirect = !rec.kf && !(rec.flags & 128) && !!this.baseGrid && !!rec.differential
+                && (rec.differential.baseKfMajor ?? 0) === (this.baseKfMajor ?? 0) && (this.baseKfMinor ?? 0) === 0;
             for (const op of rec.ops) {
                 if (rec.kf && op.op >= 0x10 && op.op !== 0x12) continue;
+                if (canDirect && (op.op === 0x11 || op.op === 0xf4)) continue;
                 if (op.op === 0x01) {
                     for (const l of op.lines) {
                         const id = this.logicalHead++;
@@ -326,14 +331,13 @@ const thPinotRecording = inflate => {
                 else if (op.op === 0x12) this.cursor = op;
             }
             if (rec.kf) { this.logicalHead = rec.kf.lh; this.tailBytes = rec.kf.tb; }
-            else if (!(rec.flags & 128)) playback.direct(this, rec);
-            else if ((rec.flags & 0xc0) === 0xc0) playback.repackFromGrid(this);
+            else if (canDirect) playback.direct(this, rec);
         }
 
         // Apply a DN_TIMED_FRAME (0x08). SeekPreview updates an isolated preview
         // snapshot and NEVER mutates the live baseline or timeline duration.
         ingestTimedFrame(tf, deferCompose) {
-            const absBeat = Math.floor((tf.absTick || 0) / 64);
+            const absBeat = Math.floor((tf.absTick || 0) / 16);
             if (tf.kind === 1) {
                 const pv = PinotRecording.createLive(this.hPlay, this.wPlay);
                 pv.arch.logical.osc8 = this.arch.logical.osc8.slice();
@@ -467,7 +471,7 @@ const thPinotRecording = inflate => {
         }
 
         seekSubbeat(beat, sub, fraction) {
-            const s = sub & 63;
+            const s = sub & 15;
             const block = this.byBlock.get(Math.floor(beat / BLOCK_BEATS));
             const rec = block?.map.get(beat % BLOCK_BEATS);
             this.seekBeat(beat);
@@ -478,7 +482,7 @@ const thPinotRecording = inflate => {
             if (fraction != null) {
                 let count = 0;
                 for (const op of rec.ops) if (op.pictures)
-                    for (const pic of op.pictures) if ((pic.subtick & 63) === s) count++;
+                    for (const pic of op.pictures) if ((pic.subtick & 15) === s) count++;
                 if (count > 1) undo = count - Math.floor(count * fraction + .5);
             }
             let boundary, changed = false, withdrawn = 0;
@@ -488,8 +492,8 @@ const thPinotRecording = inflate => {
                 if (op.op !== 0x13) continue;
                 for (let j = op.pictures.length - 1; j >= 0; j--) {
                     const picture = op.pictures[j];
-                    const prevTick = j > 0 ? (op.pictures[j - 1].subtick & 63) : 0;
-                    const ptick = picture.subtick & 63, isRun = (picture.subtick & 0x80) !== 0;
+                    const prevTick = j > 0 ? (op.pictures[j - 1].subtick & 15) : 0;
+                    const ptick = picture.subtick & 15, isRun = (picture.subtick & 0x80) !== 0;
                     if (ptick < s || (!isRun && ptick === s && !undo)) break outer;
                     if (isRun && ptick === s && !undo) break outer;
                     if (boundary) {
@@ -522,10 +526,10 @@ const thPinotRecording = inflate => {
         }
 
         show(seconds) {
-            const tick = Math.max(0, Math.floor(seconds * 1024));
-            const beat = Math.floor(tick / 64);
+            const tick = Math.max(0, Math.floor(seconds * 256));
+            const beat = Math.floor(tick / 16);
             if (this.playRate >= 8) this.seekBeat(beat);
-            else this.seekSubbeat(beat, tick % 64, seconds * 1024 - tick);
+            else this.seekSubbeat(beat, tick % 16, seconds * 256 - tick);
         }
         width() { return this.spH ? this.grid.cols : this.wPlay; }
     }

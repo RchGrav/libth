@@ -1,11 +1,13 @@
-//! Keyframe-scoped substitute glyph table.
+//! Two-keyframe windowed fixed-slot substitute glyph table.
 //!
-//! Full Keyframes define their active non-ASCII glyphs inline on first sight
-//! (`0xF5`), populating `slot = 0, 1, 2, ...` (`L_GLYPH = 96 + slot`) and
-//! naturally evicting dead glyphs at the keyframe barrier. Any new glyph
-//! printed between two Full Keyframes appends sequentially (`#K, #(K+1), ...`)
-//! without moving existing substitutes, keeping the XOR chain stable until the
-//! next Full Keyframe barrier.
+//! Active non-ASCII slots (`slot = 0, 1, 2, ...`, `L_GLYPH = 96 + slot`) are
+//! never renumbered while alive. An empty string `""` denotes a freed (`0`)
+//! slot available for reuse after the next Full Keyframe barrier.
+//!
+//! At Full Keyframe `m.0` (`advance_full_keyframe`), keep every slot used in
+//! `(m-1).0`, seen anywhere in `((m-1).0 .. m.0)`, or present on `m.0`. Only
+//! slots unused across the entire two-keyframe span `[(m-1).0 .. m.0]` are
+//! freed (`""`). Spare Keyframes (`m.1`, `m.2`, ...) never free any slots.
 
 use super::layers::{Screen, L_GLYPH};
 use super::{get_varint, put_varint};
@@ -16,7 +18,7 @@ pub const GLYPH_SENIOR_END: u32 = GLYPH_FIRST_NON_ASCII + 128;
 pub const MAX_GRAPHEME_BYTES: usize = 4096;
 pub const MAX_GLYPH_ENTRIES: usize = 262_144;
 
-/// Immutable glyph table snapshot used on live resync / `DN_DICT` wire frames.
+/// Immutable fixed-slot glyph table snapshot (`""` entries mark free slots).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlyphSnapshot {
     pub epoch: u32,
@@ -94,14 +96,18 @@ const ASCII_TABLE: [&str; 95] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlyphTable {
     entries: Vec<String>,
-    /// Number of entries defined inline by the active Full Keyframe (`0..kf_base`).
-    /// Entries `kf_base..entries.len()` are newcomers minted since that keyframe.
+    /// Slots present on the previous Full Keyframe (`(m-1).0`).
+    prev_used: Vec<bool>,
+    /// Slots seen anywhere during `((m-1).0 .. m.0]` or on `m.0`.
+    curr_used: Vec<bool>,
+    /// Number of entries frozen at the latest Full Keyframe.
     kf_base: usize,
     index: HashMap<String, u32>,
     index_pending: bool,
     pub epoch: u32,
+    pub kf_major: u32,
+    pub kf_minor: u16,
     pending_additions: Vec<(u32, String)>,
-    last_repack: Option<(u32, Vec<String>, Vec<u32>)>,
 }
 
 impl Default for GlyphTable {
@@ -114,12 +120,15 @@ impl GlyphTable {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            prev_used: Vec::new(),
+            curr_used: Vec::new(),
             kf_base: 0,
             index: HashMap::new(),
             index_pending: false,
             epoch: 0,
+            kf_major: 0,
+            kf_minor: 0,
             pending_additions: Vec::new(),
-            last_repack: None,
         }
     }
 
@@ -156,17 +165,20 @@ impl GlyphTable {
 
     pub fn clear_for_keyframe(&mut self) {
         self.entries.clear();
+        self.prev_used.clear();
+        self.curr_used.clear();
         self.kf_base = 0;
         self.index.clear();
         self.index_pending = false;
         self.pending_additions.clear();
-        self.last_repack = None;
     }
 
     /// Define the next sequential keyframe glyph during `0xF5` keyframe load.
     pub fn push_keyframe_glyph(&mut self, text: String) -> u32 {
         let id = self.next_id();
         self.entries.push(text);
+        self.prev_used.push(false);
+        self.curr_used.push(true);
         self.kf_base = self.entries.len();
         self.index_pending = true;
         id
@@ -179,6 +191,8 @@ impl GlyphTable {
         }
         self.entries.truncate(self.kf_base);
         self.entries.extend_from_slice(newcomers);
+        self.prev_used.resize(self.entries.len(), false);
+        self.curr_used.resize(self.entries.len(), true);
         self.index.clear();
         self.index_pending = true;
     }
@@ -186,14 +200,26 @@ impl GlyphTable {
     #[inline]
     pub(super) fn intern_at(&mut self, text: &str, old: u32) -> u32 {
         if let Some(i) = old.checked_sub(GLYPH_FIRST_NON_ASCII) {
-            if self.entries.get(i as usize).is_some_and(|s| s == text) {
+            let slot = i as usize;
+            if self.entries.get(slot).is_some_and(|s| s == text) {
+                self.mark_curr_used(slot);
                 return old;
             }
         }
         self.intern(text)
     }
 
-    /// Intern a grapheme cluster returning its unified `L_GLYPH` substitute ID.
+    #[inline]
+    fn mark_curr_used(&mut self, slot: usize) {
+        if slot >= self.curr_used.len() {
+            self.curr_used.resize(slot + 1, false);
+        }
+        self.curr_used[slot] = true;
+    }
+
+    /// Intern a grapheme cluster returning its fixed-slot `L_GLYPH` ID.
+    /// Free (`""`) slots are reused only when unused in both `prev_used` and
+    /// `curr_used`, preserving constant slot IDs across the entire `[m.0 .. (m+1).0]` span.
     pub fn intern(&mut self, text: &str) -> u32 {
         if text.is_empty() {
             return 0;
@@ -202,29 +228,43 @@ impl GlyphTable {
         if bytes.len() == 1 && (0x20..=0x7e).contains(&bytes[0]) {
             return u32::from(bytes[0] - 0x1f);
         }
-        let clamped = if self.entries.len() >= MAX_GLYPH_ENTRIES {
+        let clamped = if self.entries.len() >= MAX_GLYPH_ENTRIES
+            && !self.entries.iter().any(String::is_empty)
+        {
             "\u{FFFD}"
         } else {
             clamp_utf8(text, MAX_GRAPHEME_BYTES)
         };
         self.ensure_index();
         if let Some(&id) = self.index.get(clamped) {
+            if let Some(i) = id.checked_sub(GLYPH_FIRST_NON_ASCII) {
+                self.mark_curr_used(i as usize);
+            }
             return id;
         }
-        let id = self.next_id();
         let owned = clamped.to_owned();
-        self.entries.push(owned.clone());
+        let reuse = self.entries.iter().enumerate().position(|(s, entry)| {
+            entry.is_empty()
+                && !self.prev_used.get(s).copied().unwrap_or(false)
+                && !self.curr_used.get(s).copied().unwrap_or(false)
+        });
+        let slot = match reuse {
+            Some(s) => {
+                self.entries[s].clone_from(&owned);
+                s
+            }
+            None => {
+                let s = self.entries.len();
+                self.entries.push(owned.clone());
+                self.prev_used.push(false);
+                self.curr_used.push(false);
+                s
+            }
+        };
+        let id = GLYPH_FIRST_NON_ASCII + slot as u32;
+        self.mark_curr_used(slot);
         self.index.insert(owned.clone(), id);
         self.pending_additions.push((id, owned));
-        id
-    }
-
-    /// Intern without recording a wire `pending_additions` entry (used when
-    /// remapping an internal VT surface right before a Full Keyframe barrier).
-    pub(super) fn intern_silent(&mut self, text: &str) -> u32 {
-        let before = self.pending_additions.len();
-        let id = self.intern(text);
-        self.pending_additions.truncate(before);
         id
     }
 
@@ -246,19 +286,21 @@ impl GlyphTable {
 
     pub fn snapshot(&self) -> GlyphSnapshot {
         GlyphSnapshot {
-            epoch: self.epoch,
+            epoch: self.kf_major,
             entries: self.entries.clone(),
         }
     }
 
     pub fn restore_snapshot(&mut self, snap: &GlyphSnapshot) {
         self.epoch = snap.epoch;
+        self.kf_major = snap.epoch;
         self.entries.clone_from(&snap.entries);
+        self.prev_used = self.entries.iter().map(|s| !s.is_empty()).collect();
+        self.curr_used = vec![false; self.entries.len()];
         self.kf_base = self.entries.len();
         self.index.clear();
         self.index_pending = true;
         self.pending_additions.clear();
-        self.last_repack = None;
     }
 
     fn ensure_index(&mut self) {
@@ -266,8 +308,10 @@ impl GlyphTable {
             self.index.clear();
             self.index.reserve(self.entries.len());
             for (i, text) in self.entries.iter().enumerate() {
-                self.index
-                    .insert(text.clone(), GLYPH_FIRST_NON_ASCII + i as u32);
+                if !text.is_empty() {
+                    self.index
+                        .insert(text.clone(), GLYPH_FIRST_NON_ASCII + i as u32);
+                }
             }
             self.index_pending = false;
         }
@@ -282,115 +326,76 @@ impl GlyphTable {
             let idx = idx as usize;
             if idx == self.entries.len() {
                 self.entries.push(text.clone());
-                if !self.index_pending {
+                self.prev_used.push(false);
+                self.curr_used.push(!text.is_empty());
+                if !self.index_pending && !text.is_empty() {
                     self.index.insert(text.clone(), id);
                 }
             } else if idx < self.entries.len() {
                 self.ensure_index();
                 let old = std::mem::replace(&mut self.entries[idx], text.clone());
-                self.index.remove(&old);
-                self.index.insert(text.clone(), id);
+                if !old.is_empty() {
+                    self.index.remove(&old);
+                }
+                if !text.is_empty() {
+                    self.index.insert(text.clone(), id);
+                    self.mark_curr_used(idx);
+                }
             } else if idx < MAX_GLYPH_ENTRIES {
                 while self.entries.len() < idx {
                     self.entries.push(String::new());
+                    self.prev_used.push(false);
+                    self.curr_used.push(false);
                 }
                 self.entries.push(text.clone());
+                self.prev_used.push(false);
+                self.curr_used.push(!text.is_empty());
                 self.index.clear();
                 self.index_pending = true;
             }
         }
     }
 
-    /// Deterministically re-pack substitutes `0..K-1` in row-major first-sight
-    /// order across `grid`, evicting dead glyphs at a Full Keyframe barrier.
-    /// Returns `true` if the table order or length changed.
-    pub fn repack_from_grid(&mut self, grid: &mut Screen) -> bool {
-        let mut new_entries: Vec<String> = Vec::new();
-        let mut map = vec![u32::MAX; self.entries.len()];
-        let mut changed = false;
-        for cell in &mut grid.data {
+    /// Advance the two-keyframe window at Full Keyframe `m.0`.
+    /// Never renumbers alive slots. Frees only slots unused in `(m-1).0`,
+    /// `((m-1).0 .. m.0)`, and `m.0`. Returns `self.snapshot()` for storage.
+    pub fn advance_full_keyframe(&mut self, grid: &Screen) -> GlyphSnapshot {
+        let len = self.entries.len();
+        let mut grid_used = vec![false; len];
+        for cell in &grid.data {
             let id = cell[L_GLYPH];
-            if id < GLYPH_FIRST_NON_ASCII {
-                continue;
-            }
-            let old_slot = (id - GLYPH_FIRST_NON_ASCII) as usize;
-            let Some(text) = self.entries.get(old_slot) else {
-                continue;
-            };
-            if text.is_empty() {
-                continue;
-            }
-            let new_id = if map[old_slot] != u32::MAX {
-                map[old_slot]
-            } else {
-                let nid = GLYPH_FIRST_NON_ASCII + new_entries.len() as u32;
-                new_entries.push(text.clone());
-                map[old_slot] = nid;
-                nid
-            };
-            if new_id != id {
-                cell[L_GLYPH] = new_id;
-                changed = true;
+            if id >= GLYPH_FIRST_NON_ASCII {
+                let slot = (id - GLYPH_FIRST_NON_ASCII) as usize;
+                if slot < len {
+                    grid_used[slot] = true;
+                    self.mark_curr_used(slot);
+                }
             }
         }
-        if !changed && new_entries.len() == self.entries.len() {
-            self.kf_base = self.entries.len();
-            self.pending_additions.clear();
-            return false;
+        if self.kf_major > 0 {
+            self.ensure_index();
+            for s in 0..len {
+                let keep = self.prev_used.get(s).copied().unwrap_or(false)
+                    || self.curr_used.get(s).copied().unwrap_or(false);
+                if !keep && !self.entries[s].is_empty() {
+                    let old = std::mem::take(&mut self.entries[s]);
+                    self.index.remove(&old);
+                }
+            }
         }
-        // Only change table state if all non-ASCII cells were mapped (no synthetic raw IDs).
-        if new_entries.is_empty()
-            && grid.data.iter().any(|c| c[L_GLYPH] >= GLYPH_FIRST_NON_ASCII)
-        {
-            return false;
+        while self.entries.last().is_some_and(String::is_empty) {
+            self.entries.pop();
         }
-        let prev_epoch = self.epoch;
-        let old_entries = std::mem::replace(&mut self.entries, new_entries);
-        self.kf_base = self.entries.len();
-        self.epoch = self.epoch.wrapping_add(1);
-        self.index.clear();
-        self.index_pending = true;
+        let new_len = self.entries.len();
+        grid_used.resize(new_len, false);
+        self.prev_used = grid_used;
+        self.curr_used = vec![false; new_len];
+        self.kf_base = new_len;
+        self.kf_major = self.kf_major.saturating_add(1);
+        self.kf_minor = 0;
+        self.epoch = self.kf_major;
         self.pending_additions.clear();
-        self.last_repack = Some((prev_epoch, old_entries, map));
-        true
-    }
-
-    /// Remap a live `PinotVt` screen across the most recent keyframe repack.
-    pub(super) fn sync_vt_screen(&mut self, screen_epoch: &mut u32, screen: &mut Screen) -> bool {
-        if *screen_epoch == self.epoch {
-            return false;
-        }
-        let from = *screen_epoch;
-        *screen_epoch = self.epoch;
-        let Some((prev_ep, old_entries, map)) = self
-            .last_repack
-            .as_ref()
-            .filter(|(ep, _, _)| *ep == from)
-            .cloned()
-        else {
-            return false;
-        };
-        let _ = prev_ep;
-        let mut changed = false;
-        for cell in &mut screen.data {
-            let id = cell[L_GLYPH];
-            if id < GLYPH_FIRST_NON_ASCII {
-                continue;
-            }
-            let slot = (id - GLYPH_FIRST_NON_ASCII) as usize;
-            let mapped = if slot < map.len() && map[slot] != u32::MAX {
-                map[slot]
-            } else if let Some(text) = old_entries.get(slot) {
-                self.intern(text)
-            } else {
-                0
-            };
-            if mapped != id {
-                cell[L_GLYPH] = mapped;
-                changed = true;
-            }
-        }
-        changed
+        self.snapshot()
     }
 }
 

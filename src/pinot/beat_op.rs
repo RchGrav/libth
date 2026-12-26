@@ -24,7 +24,7 @@ pub mod opcode {
     pub const SPATIAL_ROTATE: u8 = 0xf4;
 }
 
-/// Optional intra-beat sub-tick spatial XOR delta (`2^-10 s` resolution).
+/// Optional intra-beat sub-tick spatial XOR delta (`3.90625 ms` = `256 Hz` resolution).
 /// Bit 7 (`SUBBEAT_RUN_FLAG`) marks a single contiguous progressive cell run.
 pub const SUBBEAT_RUN_FLAG: u8 = 0x80;
 
@@ -176,7 +176,7 @@ impl BeatOp {
                 out.push(opcode::SUBBEAT);
                 put_varint(out, entries.len() as u64);
                 for sb in entries {
-                    out.push((sb.subtick & 63) | (sb.subtick & SUBBEAT_RUN_FLAG));
+                    out.push((sb.subtick & 15) | (sb.subtick & SUBBEAT_RUN_FLAG));
                     put_varint(out, sb.payload.len() as u64);
                     out.extend_from_slice(&sb.payload);
                 }

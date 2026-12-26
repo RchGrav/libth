@@ -49,19 +49,6 @@ pub(crate) fn compress_with_seed(page: &[u8], level: i32, seed: &[u8]) -> Result
     })
 }
 
-/// Always emit a valid RFC 8878 Zstd frame (even if incompressible), used for
-/// appended multi-frame sidecar streams (`sidecar_<hour>.zst`).
-pub(crate) fn compress_frame(page: &[u8], level: i32) -> Result<Vec<u8>> {
-    TLS_CCTX.with(|cell| {
-        let ctx = &mut *cell.borrow_mut();
-        let io = |_| Error::Io;
-        configure(ctx, level, page.len())?;
-        let mut out = Vec::with_capacity(zstd_safe::compress_bound(page.len()));
-        ctx.compress2(&mut out, page).map_err(io)?;
-        Ok(out)
-    })
-}
-
 /// Decompress one or more concatenated RFC 8878 Zstd frames bounded by `max_out`.
 pub(crate) fn decompress_concatenated(mut src: &[u8], max_out: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
