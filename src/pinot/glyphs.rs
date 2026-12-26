@@ -311,7 +311,7 @@ impl GlyphTable {
         }
         let slot = (id - GLYPH_FIRST_NON_ASCII) as usize;
         if let Some(Some(sp)) = self.spinners.get(slot) {
-            return &sp.frames[usize::from(sp.phase0)];
+            return sp.resolve_at(0);
         }
         self.entries.get(slot).map_or("", String::as_str)
     }

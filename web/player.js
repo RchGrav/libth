@@ -187,6 +187,9 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
             const liveMouse = (isRewound || controls?.isAgentView?.()) && livePinot && !root.hasAttribute('data-search')
                 ? pointer?.read(source, isRewound ? elapsed : livePinot.endNs / 1e9) : null;
             currentMouse = liveMouse;
+            if (livePinot && source?.syncSpinners) {
+                source.syncSpinners(isRewound ? elapsed : source.liveSpinnerSec(performance.now()));
+            }
             const original = source;
             source = search.paint(source);
             drawCursor(dtSec || 0, draw());
@@ -310,7 +313,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
     });
 
     function shouldLoop() {
-        return playing || Boolean(liveSession?.isCatchingUp?.()) || crtCtl.hasActiveTween() || (orchestrator && orchestrator.isActive()) || (crt && crt.needsContinuousRender());
+        return playing || Boolean(liveSession?.isCatchingUp?.()) || Boolean(livePinot && !playing && livePinot.displaySource?.()?.hasActiveSpinners?.()) || crtCtl.hasActiveTween() || (orchestrator && orchestrator.isActive()) || (crt && crt.needsContinuousRender());
     }
     function ensureLoop() {
         if (!rafId && shouldLoop()) { lastFrameTime = performance.now(); rafId = requestAnimationFrame(tick); }
@@ -382,6 +385,9 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
                         }
                     }
                 }
+            } else if (livePinot && !playing && livePinot.displaySource?.()?.hasActiveSpinners?.()) {
+                const ls = livePinot.displaySource();
+                if (ls.syncSpinners(ls.liveSpinnerSec(now))) drawCursor(dt, draw());
             } else if ((tweened || (crt && crt.on)) && lastCursorBox) {
                 crt.draw(lastCursorBox, lastCursorShown, dt);
             }

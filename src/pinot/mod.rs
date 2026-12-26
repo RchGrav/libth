@@ -50,6 +50,8 @@ pub mod rle;
 mod rle_decode;
 pub mod search_pinot;
 pub mod spinner;
+mod spinner_cross;
+mod spinner_spec;
 pub mod undo;
 pub mod vt;
 mod vt_csi;

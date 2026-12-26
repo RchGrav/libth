@@ -1,7 +1,7 @@
 // Walk active records for continuous playback. Jumps use a full frame and direct diff.
 (function(root) {
     'use strict';
-    const {BLOCK_BEATS, ASCII, dec, enc, applySpatialXor, decodeBeatOp, rotateRows, readVar, decodeLineCompact, bmPrev, bmNext} = root.thPinotCodec || require('./pinot_codec.js');
+    const {BLOCK_BEATS, BEAT_NS, ASCII, dec, enc, applySpatialXor, decodeBeatOp, rotateRows, readVar, decodeLineCompact, bmPrev, bmNext} = root.thPinotCodec || require('./pinot_codec.js');
     // Search the sparse block directory once per jump across a silent gap.
     function active(p, at, back) {
         const blocks = p.arch.blocks, idx = Math.floor(at / BLOCK_BEATS);
@@ -114,13 +114,24 @@
         if (c1 < 1) return null;
         const c2 = body.indexOf(':', c1 + 1);
         if (c2 <= c1 + 1) return null;
-        const stepsPerBeat = Number(body.slice(0, c1));
-        const phase0 = Number(body.slice(c1 + 1, c2));
+        const rateS = body.slice(0, c1);
+        const slash = rateS.indexOf('/');
+        const stepsNum = Number(slash < 0 ? rateS : rateS.slice(0, slash));
+        const beatDen = slash < 0 ? 1 : Number(rateS.slice(slash + 1));
+        const phaseQ10 = Number(body.slice(c1 + 1, c2));
         const frames = body.slice(c2 + 1).split('\x1f');
-        if (!Number.isInteger(stepsPerBeat) || stepsPerBeat < 1 || !Number.isInteger(phase0) ||
-            frames.length < 2 || frames.length > 16 || phase0 < 0 || phase0 >= frames.length ||
-            frames.some(f => !f)) return null;
-        return { stepsPerBeat, phase0, frames };
+        if (!Number.isInteger(stepsNum) || stepsNum < 1 || !Number.isInteger(beatDen) || beatDen < 1 ||
+            !Number.isInteger(phaseQ10) || frames.length < 2 || frames.length > 32 ||
+            phaseQ10 < 0 || phaseQ10 >= frames.length * 1024 ||
+            frames.some(f => !f) || frames.every(f => f === frames[0])) return null;
+        return { stepsNum, beatDen, phaseQ10, frames };
+    }
+    function evalSpinner(sp, tNsBig) {
+        const k = BigInt(sp.frames.length), pQ10 = k * 1024n;
+        const denNs = BigInt(sp.beatDen) * BigInt(BEAT_NS);
+        const tMod = (tNsBig >= 0n ? tNsBig : 0n) % (k * denNs);
+        const advQ10 = (tMod * BigInt(sp.stepsNum) * 1024n) / denNs;
+        return sp.frames[Number(((BigInt(sp.phaseQ10) + advQ10) % pQ10) >> 10n)];
     }
     function syncGlyphs(p, wire) {
         if (wire) p.wireGlyphs = wire;
@@ -128,7 +139,7 @@
         p.spinners = new Map();
         for (let i = 96; i < p.wireGlyphs.length; i++) {
             const sp = parseSpinner(p.wireGlyphs[i]);
-            if (sp) { p.spinners.set(i, sp); p.glyphs[i] = sp.frames[sp.phase0]; }
+            if (sp) { p.spinners.set(i, sp); p.glyphs[i] = evalSpinner(sp, 0n); }
         }
         p.glyphIdx = new Map(p.glyphs.map((g, i) => [g, i]));
     }
@@ -669,6 +680,6 @@
         p.paintScroll = p.scrollUp; p.f = {pinot: true, rows: h, cols: w, active: 0, row: cr, col: cc, flags, cursor: [cr, cc, flags], s: [scr, scr], ySpatial: ySp, visibleSpatial: visSp, rWrapped, mouseMode: p.mouseMode, termRows: p.termRows || p.arch.rows, spH: p.spH, spFl: p.spFl, spSrcTop: spSrcTop, topRow: startIdx, scrollUp: p.scrollUp};
         return p.f;
     }
-    root.thPinotStep = {step, direct, wrapped, syncGlyphs, pointerTimeline, remember, rewind, decodeReflow, applyReflow, switchThalt, canonicalText, replaySeek, composeViewport};
+    root.thPinotStep = {step, direct, wrapped, syncGlyphs, evalSpinner, pointerTimeline, remember, rewind, decodeReflow, applyReflow, switchThalt, canonicalText, replaySeek, composeViewport};
     if (typeof module !== 'undefined') module.exports = root.thPinotStep;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

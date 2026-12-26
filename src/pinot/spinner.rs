@@ -1,106 +1,23 @@
-//! `0 B`-steady-state Spinner Glyphs stored in fixed slots of the 2-keyframe
-//! `GlyphTable` (`id >= 96`).
+//! `0 B`-steady-state temporal Spinner Glyphs stored in fixed slots of the
+//! 2-keyframe `GlyphTable` (`id >= 96`).
 //!
-//! Definition string wire format:
-//! `"\x1f{steps_per_beat}:{phase0}:{frame_0}\x1f{frame_1}\x1f...\x1f{frame_{K-1}}"`
-//! (`2 <= K <= 16`, `steps_per_beat >= 1`, `phase0 < K`).
-//!
-//! During playback, the active frame is evaluated purely from absolute
-//! playback time `elapsed_ns`, identically to cursor blinking:
-//! `idx = (phase0 + (beat % K) * (steps_per_beat % K) + floor(rem * steps_per_beat / BEAT_NS)) % K`.
+//! Tracks both:
+//! 1. **Intra-beat high-speed spinners** (e.g. FreeBSD `twiddle()` at `5,400+ FPS`)
+//!    with `steps_num >= 1, beat_den == 1`.
+//! 2. **Cross-beat periodic cells & Larson scanners** (`2 <= K <= 32`) via
+//!    `spinner_cross.rs`, preserving `1024`-interval sub-beat onset (`phase_q10`).
 
 use super::glyphs::GlyphTable;
 use super::layers::{Cell, L_GLYPH};
+use super::spinner_cross::CrossCandidate;
 use super::BEAT_NS;
 
-pub const SPINNER_PREFIX: char = '\x1f';
-const MAX_PERIOD: usize = 16;
-const MAX_TRACKED_CELLS: usize = 8;
-const MAX_UNLOCKED_SEQ: usize = 8192;
-
-/// Decoded Spinner Glyph definition living inside a `GlyphTable` slot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpinnerSpec {
-    pub steps_per_beat: u32,
-    pub phase0: u8,
-    pub frames: Vec<String>,
-}
-
-impl SpinnerSpec {
-    /// Parse a raw `GlyphTable` entry into a `SpinnerSpec`, if valid.
-    pub fn parse(raw: &str) -> Option<Self> {
-        let body = raw.strip_prefix(SPINNER_PREFIX)?;
-        let (steps_s, rest) = body.split_once(':')?;
-        let (phase_s, frames_s) = rest.split_once(':')?;
-        let steps_per_beat: u32 = steps_s.parse().ok()?;
-        if steps_per_beat == 0 {
-            return None;
-        }
-        let phase0: u8 = phase_s.parse().ok()?;
-        let frames: Vec<String> = frames_s.split(SPINNER_PREFIX).map(str::to_owned).collect();
-        if !(2..=MAX_PERIOD).contains(&frames.len())
-            || usize::from(phase0) >= frames.len()
-            || frames.iter().any(String::is_empty)
-        {
-            return None;
-        }
-        Some(Self {
-            steps_per_beat,
-            phase0,
-            frames,
-        })
-    }
-
-    /// Encode this `SpinnerSpec` into its canonical `GlyphTable` wire string.
-    pub fn encode(&self) -> String {
-        let mut out = format!("{SPINNER_PREFIX}{}:{}:", self.steps_per_beat, self.phase0);
-        for (i, f) in self.frames.iter().enumerate() {
-            if i > 0 {
-                out.push(SPINNER_PREFIX);
-            }
-            out.push_str(f);
-        }
-        out
-    }
-
-    /// Compute `phase0` so `resolve_at((beat + 1) * BEAT_NS)` equals `frames[end_phase]`.
-    pub fn phase0_for_end(beat: u64, steps_per_beat: u32, frames_len: usize, end_phase: usize) -> u8 {
-        let k = frames_len as u64;
-        let adv = ((beat.saturating_add(1)) % k) * (u64::from(steps_per_beat) % k) % k;
-        (((end_phase as u64) % k + k - adv) % k) as u8
-    }
-
-    /// Return a re-encoded definition shifted forward by `b0` beats for clipped exports.
-    pub fn shift_clip_origin(&self, b0: u64) -> String {
-        let k = self.frames.len() as u64;
-        let shifted = (u64::from(self.phase0) + (b0 % k) * (u64::from(self.steps_per_beat) % k)) % k;
-        let next = Self {
-            steps_per_beat: self.steps_per_beat,
-            phase0: shifted as u8,
-            frames: self.frames.clone(),
-        };
-        next.encode()
-    }
-
-    /// Resolve the displayed grapheme at absolute playback time `elapsed_ns`.
-    #[inline]
-    pub fn resolve_at(&self, elapsed_ns: u64) -> &str {
-        let k = self.frames.len() as u64;
-        let beat = elapsed_ns / BEAT_NS;
-        let rem = elapsed_ns % BEAT_NS;
-        let sub = ((u128::from(rem) * u128::from(self.steps_per_beat)) / u128::from(BEAT_NS)) as u64;
-        let idx = ((u64::from(self.phase0) + (beat % k) * (u64::from(self.steps_per_beat) % k) + sub) % k) as usize;
-        &self.frames[idx]
-    }
-}
-
-/// If `raw` is a valid Spinner Glyph definition, shift its `phase0` by `b0` beats.
+pub use super::spinner_spec::{SpinnerSpec, MAX_PERIOD, PHASE_Q10, SPINNER_PREFIX};
 #[cfg(all(feature = "player", not(target_arch = "wasm32")))]
-pub(crate) fn shift_clip_entry(raw: &str, b0: u64) -> Option<String> {
-    (b0 > 0 && raw.starts_with(SPINNER_PREFIX))
-        .then(|| SpinnerSpec::parse(raw).map(|sp| sp.shift_clip_origin(b0)))
-        .flatten()
-}
+pub(crate) use super::spinner_spec::shift_clip_entry;
+
+const MAX_TRACKED_CELLS: usize = 64;
+const MAX_UNLOCKED_SEQ: usize = 8192;
 
 /// Result of feeding one width-1 cell overwrite to `SpinnerTracker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,8 +33,9 @@ pub(super) enum SpinnerWrite {
 #[derive(Clone, Debug)]
 struct ActiveSpinner {
     id: u32,
-    frames: Vec<String>,
+    spec: SpinnerSpec,
     last_idx: usize,
+    last_beat: u64,
     style: [u32; 5],
     beat_steps: u32,
 }
@@ -134,7 +52,7 @@ struct Candidate {
     multi_cell: bool,
 }
 
-/// Detect the smallest repeating cycle `K` in `2..=16` covering all of `seq`.
+/// Detect the smallest repeating cycle `K` in `2..=MAX_PERIOD` covering all of `seq`.
 fn detect_cycle(seq: &[String]) -> Option<usize> {
     let min_len = 6usize;
     if seq.len() < min_len {
@@ -160,14 +78,13 @@ pub(super) enum BeatSpinnerAction {
     KeepAlive(u32),
     /// Retire stalled active spinner at `(active, row, col)` to static `text`.
     Retire { active: u8, row: u16, col: u16, text: String },
-    /// Promote candidate at `(active, row, col)` into a Spinner Glyph.
+    /// Promote intra-beat candidate at `(active, row, col)` into a Spinner Glyph.
     Promote {
         active: u8,
         row: u16,
         col: u16,
         style: [u32; 5],
         spec: SpinnerSpec,
-        frames: Vec<String>,
         end_phase: usize,
         subbeat_mark: usize,
         collapse_subbeats: bool,
@@ -179,6 +96,7 @@ pub(super) enum BeatSpinnerAction {
 pub(super) struct SpinnerTracker {
     active: Vec<((u8, u16, u16), ActiveSpinner)>,
     candidates: Vec<((u8, u16, u16), Candidate)>,
+    pub(super) cross: Vec<((u8, u16, u16), CrossCandidate)>,
 }
 
 impl SpinnerTracker {
@@ -187,13 +105,25 @@ impl SpinnerTracker {
         !self.active.is_empty()
     }
 
+    #[inline]
+    pub(super) fn is_active(&self, key: (u8, u16, u16)) -> bool {
+        self.active.iter().any(|(k, _)| *k == key)
+    }
+
     /// True if `(active, row, col)` is an active spinner or a period-locked
     /// candidate whose next expected frame matches `(s, style)`.
-    pub(super) fn matches_expected_next(&self, active: u8, row: u16, col: u16, s: &str, style: [u32; 5]) -> bool {
+    pub(super) fn matches_expected_next(
+        &self,
+        active: u8,
+        row: u16,
+        col: u16,
+        s: &str,
+        style: [u32; 5],
+    ) -> bool {
         let key = (active, row, col);
         if let Some((_, sp)) = self.active.iter().find(|(k, _)| *k == key) {
-            let next_idx = (sp.last_idx + 1) % sp.frames.len();
-            return style == sp.style && s == sp.frames[next_idx];
+            let next_idx = (sp.last_idx + 1) % sp.spec.frames.len();
+            return style == sp.style && s == sp.spec.frames[next_idx];
         }
         if let Some((_, cand)) = self.candidates.iter().find(|(k, _)| *k == key) {
             if let Some(period) = cand.locked_period {
@@ -209,6 +139,30 @@ impl SpinnerTracker {
             if *ck != key {
                 c.multi_cell = true;
             }
+        }
+    }
+
+    fn record_cross_write(
+        &mut self,
+        key: (u8, u16, u16),
+        old_s: &str,
+        s: &str,
+        style: [u32; 5],
+        subbeat_mark: usize,
+    ) {
+        if let Some(pos) = self.cross.iter().position(|(k, _)| *k == key) {
+            if self.cross[pos].1.style != style {
+                self.cross.remove(pos);
+                return;
+            }
+            self.cross[pos].1.note_write(subbeat_mark);
+            return;
+        }
+        if old_s.is_empty() || old_s == s || old_s.contains(SPINNER_PREFIX) {
+            return;
+        }
+        if self.cross.len() < MAX_TRACKED_CELLS {
+            self.cross.push((key, CrossCandidate::new(old_s, style, subbeat_mark)));
         }
     }
 
@@ -229,32 +183,49 @@ impl SpinnerTracker {
         if s.is_empty() || s.contains(SPINNER_PREFIX) {
             self.active.retain(|(k, _)| *k != key);
             self.candidates.retain(|(k, _)| *k != key);
+            self.cross.retain(|(k, _)| *k != key);
             return SpinnerWrite::Normal;
         }
         if let Some(pos) = self.active.iter().position(|(k, _)| *k == key) {
             let sp = &mut self.active[pos].1;
-            let next_idx = (sp.last_idx + 1) % sp.frames.len();
-            if style == sp.style && s == sp.frames[next_idx] {
+            let next_idx = (sp.last_idx + 1) % sp.spec.frames.len();
+            if style == sp.style && s == sp.spec.frames[next_idx] {
                 sp.last_idx = next_idx;
                 sp.beat_steps = sp.beat_steps.saturating_add(1);
                 return SpinnerWrite::Keep(sp.id);
             }
             self.active.remove(pos);
             self.candidates.retain(|(k, _)| *k != key);
+            self.cross.retain(|(k, _)| *k != key);
             return SpinnerWrite::Disrupted;
         }
 
-        // Candidate tracking only for in-place overwrites with identical style.
         let old_style: [u32; 5] = [old_cell[1], old_cell[2], old_cell[3], old_cell[4], old_cell[5]];
+        let old_s = if old_cell[L_GLYPH] != 0 {
+            glyphs.resolve(old_cell[L_GLYPH])
+        } else {
+            ""
+        };
+        if old_cell[L_GLYPH] != 0
+            && old_style == style
+            && !old_s.is_empty()
+            && !old_s.contains(SPINNER_PREFIX)
+        {
+            if old_s != s || self.cross.iter().any(|(k, _)| *k == key) {
+                self.record_cross_write(key, old_s, s, style, subbeat_mark);
+            }
+        } else {
+            self.cross.retain(|(k, _)| *k != key);
+        }
+
         let Some(pos) = self.candidates.iter().position(|(k, _)| *k == key) else {
-            if old_cell[L_GLYPH] == 0 || old_style != style {
-                return SpinnerWrite::Normal;
-            }
-            let old_s = glyphs.resolve(old_cell[L_GLYPH]);
-            if old_s.is_empty() || old_s == s || old_s.contains(SPINNER_PREFIX) {
-                return SpinnerWrite::Normal;
-            }
-            if self.candidates.len() >= MAX_TRACKED_CELLS {
+            if old_cell[L_GLYPH] == 0
+                || old_style != style
+                || old_s.is_empty()
+                || old_s == s
+                || old_s.contains(SPINNER_PREFIX)
+                || self.candidates.len() >= MAX_TRACKED_CELLS
+            {
                 return SpinnerWrite::Normal;
             }
             self.candidates.push((
@@ -308,52 +279,53 @@ impl SpinnerTracker {
         SpinnerWrite::Normal
     }
 
-    /// Clear or invalidate tracked cells inside `[c0..c1)` on `(active, row)`.
     pub(super) fn invalidate_row_range(&mut self, active: u8, row: u16, c0: u16, c1: u16) {
-        self.active
-            .retain(|((a, r, c), _)| !(*a == active && *r == row && *c >= c0 && *c < c1));
-        self.candidates
-            .retain(|((a, r, c), _)| !(*a == active && *r == row && *c >= c0 && *c < c1));
+        let keep = |(a, r, c): (u8, u16, u16)| !(a == active && r == row && c >= c0 && c < c1);
+        self.active.retain(|e| keep(e.0));
+        self.candidates.retain(|e| keep(e.0));
+        self.cross.retain(|e| keep(e.0));
     }
 
-    /// Return any active spinners on `(active, row)` so callers can materialize
-    /// their resting static glyphs before copying into `PNLG` or clearing.
+    /// Return active spinners on `(active, row)` so callers can materialize
+    /// resting static glyphs before copying into `PNLG` or clearing.
     pub(super) fn take_row_active(&mut self, active: u8, row: u16) -> Vec<(u16, String)> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.active.len() {
             if self.active[i].0 .0 == active && self.active[i].0 .1 == row {
                 let ((_, _, col), sp) = self.active.remove(i);
-                out.push((col, sp.frames[sp.last_idx].clone()));
+                out.push((col, sp.spec.frames[sp.last_idx].clone()));
             } else {
                 i += 1;
             }
         }
-        self.candidates
-            .retain(|((a, r, _), _)| !(*a == active && *r == row));
+        self.candidates.retain(|((a, r, _), _)| !(*a == active && *r == row));
+        self.cross.retain(|((a, r, _), _)| !(*a == active && *r == row));
         out
     }
 
-    /// Shift tracked primary-screen rows up by `k` (scroll up) or down on clear.
     pub(super) fn clear_all(&mut self) {
         self.active.clear();
         self.candidates.clear();
+        self.cross.clear();
     }
 
     pub(super) fn clear_candidates(&mut self) {
         self.candidates.clear();
+        self.cross.clear();
     }
 
-    /// Register a newly promoted active spinner cell after interning its ID.
     pub(super) fn register_active(
         &mut self,
         key: (u8, u16, u16),
         id: u32,
-        frames: Vec<String>,
+        spec: SpinnerSpec,
         end_phase: usize,
+        beat: u64,
         style: [u32; 5],
     ) {
         self.active.retain(|(k, _)| *k != key);
+        self.cross.retain(|(k, _)| *k != key);
         if self.active.len() >= MAX_TRACKED_CELLS {
             return;
         }
@@ -361,22 +333,36 @@ impl SpinnerTracker {
             key,
             ActiveSpinner {
                 id,
-                frames,
+                spec,
                 last_idx: end_phase,
+                last_beat: beat,
                 style,
                 beat_steps: 0,
             },
         ));
     }
 
-    /// Collect end-of-beat keep-alive, retire, and promote actions.
+    /// Collect end-of-beat keep-alive, retire, and intra-beat promote actions.
     pub(super) fn drain_beat_actions(&mut self, beat: u64) -> Vec<BeatSpinnerAction> {
         let mut actions = Vec::new();
         let mut i = 0;
         while i < self.active.len() {
-            if self.active[i].1.beat_steps > 0 {
-                self.active[i].1.beat_steps = 0;
-                actions.push(BeatSpinnerAction::KeepAlive(self.active[i].1.id));
+            let sp = &mut self.active[i].1;
+            let beat_end_ns = |b: u64| b.saturating_mul(BEAT_NS).saturating_add(BEAT_NS - 1);
+            let exp_idx = sp.spec.index_at(beat_end_ns(beat));
+            let silent_hold = sp.beat_steps == 0
+                && sp.spec.steps_num <= sp.spec.beat_den
+                && beat > sp.last_beat
+                && ((sp.last_beat + 1)..=beat).all(|b| {
+                    sp.spec.frames[sp.spec.index_at(beat_end_ns(b))] == sp.spec.frames[sp.last_idx]
+                });
+            if sp.beat_steps > 0 || silent_hold {
+                if silent_hold {
+                    sp.last_idx = exp_idx;
+                }
+                sp.beat_steps = 0;
+                sp.last_beat = beat;
+                actions.push(BeatSpinnerAction::KeepAlive(sp.id));
                 i += 1;
             } else {
                 let ((active, row, col), sp) = self.active.remove(i);
@@ -384,23 +370,23 @@ impl SpinnerTracker {
                     active,
                     row,
                     col,
-                    text: sp.frames[sp.last_idx].clone(),
+                    text: sp.spec.frames[sp.last_idx].clone(),
                 });
             }
         }
         for ((active, row, col), cand) in self.candidates.drain(..) {
-            let Some(period) = cand.locked_period else {
-                continue;
-            };
+            let Some(period) = cand.locked_period else { continue; };
             if cand.steps == 0 || self.active.iter().any(|(k, _)| *k == (active, row, col)) {
                 continue;
             }
             let end_phase = cand.steps as usize % period;
-            let phase0 = SpinnerSpec::phase0_for_end(beat, cand.steps, period, end_phase);
+            let phase_q10 =
+                SpinnerSpec::phase_q10_for_end(beat, cand.steps, 1, period, end_phase, 0);
             let spec = SpinnerSpec {
-                steps_per_beat: cand.steps,
-                phase0,
-                frames: cand.seq.clone(),
+                steps_num: cand.steps,
+                beat_den: 1,
+                phase_q10,
+                frames: cand.seq,
             };
             actions.push(BeatSpinnerAction::Promote {
                 active,
@@ -408,7 +394,6 @@ impl SpinnerTracker {
                 col,
                 style: cand.style,
                 spec,
-                frames: cand.seq,
                 end_phase,
                 subbeat_mark: cand.subbeat_mark,
                 collapse_subbeats: !cand.multi_cell,
@@ -425,6 +410,7 @@ impl super::recorder::PinotRecorder {
             self.spinners.clear_candidates();
             return;
         }
+        let total_subbeats = self.pending_subbeats.len();
         let actions = self.spinners.drain_beat_actions(beat);
         let (cols, rows) = (self.spatial_curr.grid.cols, self.spatial_curr.grid.rows);
         for action in actions {
@@ -440,7 +426,7 @@ impl super::recorder::PinotRecorder {
                     self.vt_cell_sync.push((active, row, col, gid));
                 }
                 BeatSpinnerAction::Promote {
-                    active, row, col, style, spec, frames, end_phase, subbeat_mark, collapse_subbeats,
+                    active, row, col, style, spec, end_phase, subbeat_mark, collapse_subbeats,
                 } => {
                     let Some(sr) = (if active != 0 { Some(row) } else { row.checked_sub(self.last_band_top) }) else { continue; };
                     if sr >= rows || col >= cols { continue; }
@@ -461,10 +447,11 @@ impl super::recorder::PinotRecorder {
                     }
                     self.spatial_curr.grid.data[idx][L_GLYPH] = spinner_id;
                     self.mark_cells(idx, idx + 1);
-                    self.spinners.register_active((active, row, col), spinner_id, frames, end_phase, style);
+                    self.spinners.register_active((active, row, col), spinner_id, spec, end_phase, beat, style);
                     self.vt_cell_sync.push((active, row, col, spinner_id));
                 }
             }
         }
+        self.apply_cross_spinner_actions(beat, total_subbeats);
     }
 }

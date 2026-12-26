@@ -374,7 +374,11 @@ const thPinotRecording = inflate => {
                 this.applyRec(rec, absBeat);
             } else if (tf.dictBytes?.length) this.applyDictBytes(tf.dictBytes);
             this.liveBeat = Math.max(this.liveBeat, absBeat);
-            this.endNs = Math.max(this.endNs, (absBeat + 1) * BEAT_NS);
+            const nextEndNs = Math.max(this.endNs, (absBeat + 1) * BEAT_NS);
+            if (nextEndNs > this.endNs) {
+                this.endNs = nextEndNs;
+                this._liveFramePerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+            }
             if (tf.snapshotGen) this.liveSnapshotGen = tf.snapshotGen;
             this.sessionGen++;
             this.recordSpatialSearch(absBeat);
@@ -482,19 +486,27 @@ const thPinotRecording = inflate => {
 
         syncSpinners(seconds) {
             if (!this.spinners?.size) return false;
-            const tNs = Math.max(0, Math.round(seconds * 1e9));
-            const beat = Math.floor(tNs / BEAT_NS);
-            const rem = tNs - beat * BEAT_NS;
+            const tNsBig = BigInt(Math.max(0, Math.round(seconds * 1e9)));
             let changed = false;
             for (const [id, sp] of this.spinners) {
-                const k = sp.frames.length;
-                const sub = Math.floor((rem * sp.stepsPerBeat) / BEAT_NS);
-                const idx = (sp.phase0 + (beat % k) * (sp.stepsPerBeat % k) + sub) % k;
-                const next = sp.frames[idx];
+                const next = playback.evalSpinner(sp, tNsBig);
                 if (this.glyphs[id] !== next) { this.glyphs[id] = next; changed = true; }
             }
             if (changed) this.all = true;
             return changed;
+        }
+        hasActiveSpinners() {
+            if (!this.spinners?.size || !this.spH || !this.grid?.data) return false;
+            const d = this.grid.data;
+            for (let i = 0; i < d.length; i += 6) {
+                if (this.spinners.has(d[i])) return true;
+            }
+            return false;
+        }
+        liveSpinnerSec(nowMs) {
+            const base = (this.endNs || 0) / 1e9;
+            if (!this._liveFramePerfMs) return base;
+            return base + Math.max(0, (nowMs - this._liveFramePerfMs) / 1000);
         }
 
         seekSubbeat(beat, frac) {

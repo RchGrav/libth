@@ -50,7 +50,8 @@ fn freebsd_twiddle_5400fps_promotes_spinner_and_emits_zero_bytes_steady_state() 
     let raw = rec.glyphs.raw_entry(sp_id);
     let spec = SpinnerSpec::parse(raw).expect("valid SpinnerSpec");
     assert_eq!(spec.frames, vec!["|", "/", "-", "\\"]);
-    assert!(spec.steps_per_beat >= 335, "expected ~336 steps/beat, got {}", spec.steps_per_beat);
+    assert_eq!(spec.beat_den, 1);
+    assert!(spec.steps_num >= 335, "expected ~336 steps/beat, got {}", spec.steps_num);
     assert!(
         !b0.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(v) if v.len() > 2)),
         "spinner sub-beats must collapse into Spinner Glyph on beat 0"
@@ -83,7 +84,7 @@ fn freebsd_twiddle_5400fps_promotes_spinner_and_emits_zero_bytes_steady_state() 
     let mut p = PinotPlayer::from_archive(arch.clone());
     p.seek_ns(BEAT_NS, true).unwrap();
     let mut seen_fwd = Vec::new();
-    let step_ns = BEAT_NS / u64::from(spec.steps_per_beat);
+    let step_ns = BEAT_NS / u64::from(spec.steps_num);
     for i in 0..8u64 {
         let t = BEAT_NS + i * step_ns + step_ns / 2;
         p.seek_ns(t, true).unwrap();
@@ -140,7 +141,7 @@ fn freebsd_twiddle_5400fps_promotes_spinner_and_emits_zero_bytes_steady_state() 
         r.show(9 / 16);
         if (r.grid.data[0] >= 96) throw new Error('expected retired static glyph at beat 9');
         "#,
-        spb = spec.steps_per_beat
+        spb = spec.steps_num
     );
     let status = Command::new("node").args(["-e", &js]).status().expect("node");
     assert!(status.success(), "JS Spinner Glyph check failed");
