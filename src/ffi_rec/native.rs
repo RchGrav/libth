@@ -188,7 +188,7 @@ impl Native {
             self.player.next_active_beat(beat + 1).map(time),
         )
     }
-    pub(crate) fn seek(&mut self, time: u64, spread: bool) -> Result<()> {
+    pub fn seek(&mut self, time: u64, spread: bool) -> Result<()> {
         let t = time.saturating_sub(self.origin);
         if self.position == Some((time, spread)) {
             return Ok(());

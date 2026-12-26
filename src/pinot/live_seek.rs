@@ -353,7 +353,11 @@ fn seek_whole_beat<'a>(rec: &'a PinotRecorder, target_beat: u64) -> Result<(Live
 pub fn seek_recorder_tick(rec: &PinotRecorder, tick: Tick) -> Result<LiveSeekFrame> {
     let (mut st, target) = seek_whole_beat(rec, tick.beat())?;
     if let Some(frame) = target.filter(|_| tick.sub() != 0) {
-        let sub_ns = (u64::from(tick.sub()) * super::BEAT_NS) / 16;
+        let sub_ns = if tick.sub() == 15 {
+            super::BEAT_NS
+        } else {
+            (u64::from(tick.sub()) * super::BEAT_NS) / 16
+        };
         let n = super::subbeat::reverse(&mut st.spatial, frame, &rec.undo, Some(sub_ns), None)?;
         if n>0 {
             st.logical_head=st.logical_head.saturating_sub(n);

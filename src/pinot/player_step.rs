@@ -135,7 +135,11 @@ impl PinotPlayer {
                 .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
                 .is_some_and(|r| r.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(_))));
         if has_sub {
-            let sub_ns = (u64::from(target.sub()) * BEAT_NS) / 16;
+            let sub_ns = if target.sub() == 15 {
+                BEAT_NS
+            } else {
+                (u64::from(target.sub()) * BEAT_NS) / 16
+            };
             self.ensure_beat_end(beat)?;
             let frame = self
                 .archive
