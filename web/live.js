@@ -1,6 +1,6 @@
-// Unified live streaming adapter supporting both native PNSTRM01 (with
-// DN_TIMED_FRAME 0x08, DN_FRAG 0x07, IME, ?2004h paste, Q4 mouse, detached-to-LIVE
-// single-forward, resizeOwner gating, local scrollback/OSC 8) and legacy THSTRM06.
+// Unified live streaming adapter for native PNSTRM02 (DN_TIMED_FRAME 0x08,
+// DN_FRAG 0x07, IME, ?2004h paste, Q4 mouse, detached-to-LIVE single-forward,
+// resizeOwner gating, and local scrollback/OSC 8).
 function thLive({root, frame, hooks, crt}, options, clear) {
     function cellFromPointer(event) {
         const f = hooks.currentFrame();
@@ -34,20 +34,21 @@ function thLive({root, frame, hooks, crt}, options, clear) {
 
     function attachStream(optsIn) {
         const opts = optsIn || {};
-        const usePinot = opts.protocol === 'pinot' && !opts.useLegacyStream &&
-            typeof globalThis.thPinotWire !== 'undefined' && typeof thPinotRecording === 'function';
-        if (!usePinot && typeof thStream === 'undefined') throw new Error('thStream module unavailable');
+        const wire = globalThis.thPinotWire;
+        if (typeof wire === 'undefined' || typeof thPinotRecording !== 'function') {
+            throw new Error('Pinot live modules unavailable');
+        }
+        const usePinot = true;
 
         let streamSession;
-        const wire = usePinot ? globalThis.thPinotWire : null;
-        const pinotRec = usePinot ? thPinotRecording(fzstd.decompress).createLive(opts.rows || 24, opts.cols || 80) : null;
-        const decoder = usePinot ? wire.createDecoder() : null;
-        const client = usePinot ? null : thStream.createClient(fzstd.decompress);
-        const link = usePinot ? null : thStream.createMouseLink();
+        const pinotRec = thPinotRecording(fzstd.decompress).createLive(opts.rows || 24, opts.cols || 80);
+        const decoder = wire.createDecoder();
+        const client = null;
+        const link = null;
         const emit = (pkt, meta) => (pkt && typeof opts.onInput === 'function') ? opts.onInput(pkt, meta) !== false : false;
 
-        let queued = 0, lastMove, last, liveDetached = false, historyInFlight = false;
-        let catchupMode = usePinot && opts.catchup ? 'arming' : 'off';
+        let lastMove, last, liveDetached = false, historyInFlight = false;
+        let catchupMode = opts.catchup ? 'arming' : 'off';
         let catchupIdx = 0, catchupTransferDone = catchupMode === 'off';
         let canResize = Boolean(opts.resizeOwner), pendingResize = null;
         let lastSentRows = 0, lastSentCols = 0;
@@ -57,32 +58,19 @@ function thLive({root, frame, hooks, crt}, options, clear) {
             disposers.push(() => el.removeEventListener(ev, fn, cfg));
         };
 
-        const currentSource = () => (usePinot ? pinotRec.displaySource() : client.source);
+        const currentSource = () => pinotRec.displaySource();
         const encMouse = (kind, col, row, button, mods, q4) =>
-            usePinot ? wire.encodeUpMouse(kind, col, row, button, mods, q4)
-                : encodePinotUpMouseFallback(kind, col, row, button, mods, q4);
-        const encText = (txt) => (usePinot ? wire.encodeUpText(txt) : thStream.encodeRawInput(txt));
-        const encKey = (key, mods) => (usePinot ? wire.encodeKeyOrText(key, mods) : thStream.encodeKeyInput(key, mods));
-        const encPaste = (txt) => (usePinot ? wire.encodeUpPastePackets(txt) : thStream.encodePasteInput(txt));
+            wire.encodeUpMouse(kind, col, row, button, mods, q4);
+        const encText = (txt) => wire.encodeUpText(txt);
+        const encKey = (key, mods) => wire.encodeKeyOrText(key, mods);
+        const encPaste = (txt) => wire.encodeUpPastePackets(txt);
 
-        function flush() {
-            if (!link) return;
-            cancelAnimationFrame(queued);
-            queued = 0;
-            while (link.hasPending()) emit(link.flushPacket(), lastMove);
-        }
+        function flush() {}
 
         function sendMouse(kind, col, row, button, mods, subcellQ4) {
             const q4 = (subcellQ4 | 0) & 0xff;
-            if (opts.protocol === 'pinot') {
-                lastMove = {type: 'mouse', kind, col, row, subcellQ4: q4};
-                emit(encMouse(kind, col, row, button, mods, q4), lastMove);
-                return;
-            }
-            if (!link.push(kind, col, row, button, mods)) return;
             lastMove = {type: 'mouse', kind, col, row, subcellQ4: q4};
-            if (kind === 'move' || kind === 'drag') queued ||= requestAnimationFrame(flush);
-            else flush();
+            emit(encMouse(kind, col, row, button, mods, q4), lastMove);
         }
 
         function isMouseReporting() {
@@ -179,15 +167,6 @@ function thLive({root, frame, hooks, crt}, options, clear) {
         }
 
         hooks.setLiveSource(currentSource());
-        if (!usePinot && opts.sendHello !== false) {
-            const f = client.source.f;
-            emit(thStream.encodeClientHello({
-                wantBootstrap: opts.wantBootstrap !== false,
-                readonly: Boolean(opts.readonly),
-                rows: f.rows,
-                cols: f.cols,
-            }), {type: 'hello'});
-        }
 
         if (!opts.readonly && opts.captureKeyboard !== false) {
             listen(root, 'keydown', (e) => {
@@ -351,17 +330,13 @@ function thLive({root, frame, hooks, crt}, options, clear) {
         }
 
         function sendResize(rows, cols, xpx = 0, ypx = 0) {
-            if (usePinot) {
-                pendingResize = {rows, cols, xpx, ypx};
-                if (opts.readonly || !canResize || liveDetached) return;
-                if (rows === lastSentRows && cols === lastSentCols) return;
-                if (emit(wire.encodeCtrlResize(rows, cols, xpx, ypx), {type: 'resize', rows, cols})) {
-                    lastSentRows = rows;
-                    lastSentCols = cols;
-                }
-                return;
+            pendingResize = {rows, cols, xpx, ypx};
+            if (opts.readonly || !canResize || liveDetached) return;
+            if (rows === lastSentRows && cols === lastSentCols) return;
+            if (emit(wire.encodeCtrlResize(rows, cols, xpx, ypx), {type: 'resize', rows, cols})) {
+                lastSentRows = rows;
+                lastSentCols = cols;
             }
-            emit(thStream.encodeResizeInput(rows, cols), {type: 'resize', rows, cols});
         }
         function flushPendingResize() {
             if (pendingResize) sendResize(pendingResize.rows, pendingResize.cols, pendingResize.xpx, pendingResize.ypx);
@@ -420,10 +395,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 if (usePinot) emit(wire.encodeCtrlHistory(pinotRec.activeThalt || 0, beforeLine, count), {type: 'history', beforeLine, count});
             },
             feed(bytes) {
-                if (usePinot) return feedPinot(bytes);
-                const evs = client.feed(bytes);
-                if (!liveDetached) hooks.renderLive(client.source);
-                return evs;
+                return feedPinot(bytes);
             },
             sendKey: (key, mods) => forwardInput(encKey(key, mods), {type: 'key', key}),
             sendMouse,

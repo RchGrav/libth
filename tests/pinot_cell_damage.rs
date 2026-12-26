@@ -14,7 +14,7 @@ fn spatial_write_advances_even_if_the_cell_is_identical() {
     assert!(matches!(rec.spatial_curr.cursor, CursorState::Spatial { row: 58, col: 173, .. }));
     let cursor = rec.commit_beat(2).unwrap();
     assert!(cursor.ops.is_empty());
-    assert_eq!(cursor.cursor, CursorState::Spatial {row:58,col:173,flags:1});
+    assert_eq!(cursor.cursor, CursorState::Spatial {row:58,col:173,flags:3});
     vt.feed(&mut rec, b"B");
     assert_eq!(rec.changed_cells, Some((10613, 10614)));
     let delta = rec.commit_beat(3).unwrap();

@@ -1,7 +1,9 @@
 //! An incremental search owns its archive reader and signals each new page.
 //! The caller can wait on the socket with other event sources. Dropping the
 //! search closes the command channel and stops the worker at a checkpoint.
-pub use crate::rec::regions::search::{Hit, Scope};
+pub(crate) mod scan;
+mod pinot;
+pub use scan::{Hit, Scope};
 use crate::{Error, Result};
 use std::{
     ffi::CString,
@@ -34,7 +36,6 @@ pub trait Source: Send {
         Ok(None)
     }
     fn archive(&self) -> Result<File> { Err(Error::NotFound) }
-    fn screens(&self) -> Result<crate::rec::file::Recording>;
 
     /// Apply host redaction before a row enters the candidate cache or
     /// contributes to search counts and similarity profiles.
@@ -50,9 +51,6 @@ impl Source for PathBuf {
     }
     fn archive(&self) -> Result<File> {
         File::open(self).map_err(|_| Error::Io)
-    }
-    fn screens(&self) -> Result<crate::rec::file::Recording> {
-        crate::rec::file::Recording::open(&self.with_extension("th6"))
     }
 }
 

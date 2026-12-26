@@ -1,22 +1,21 @@
-//! Live Format 6 stream & backchannel probe client (`stream_probe`).
-//!
-//! Connects to a `StreamHost` Unix domain socket (such as `backmux shell --stream-compositor`),
-//! receives `ServerHello`, `Bootstrap`, and live `TailDelta` packets, optionally sends
-//! keyboard, mouse, and resize events over the backchannel, waits for a substring on the
-//! remote screen, and prints the reconstructed live screen.
+//! Live Pinot v7 (`PNSTRM02`) stream & backchannel probe client (`stream_probe`).
 
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use th::rec::stream::{
-    parse_terminal_input, read_packet, write_packet, ClientHello, InputEvent, KeyModifiers,
-    MouseButton, MouseEvent, MouseKind, StreamClient, StreamPacket,
-};
+use th::pinot::archive::PinotArchive;
+use th::pinot::block::{BeatOp, BeatRecord};
+use th::pinot::glyphs::GlyphSnapshot;
+use th::pinot::mouse::{MouseButton, MouseEvent, MouseKind};
+use th::pinot::player::PinotPlayer;
+use th::pinot::search_pinot::dump_view_text;
+use th::pinot::wire::{caps, encode_handshake, DnEvent, WireFrame};
+use th::pinot::wire_frag::WireReassembler;
+use th::pinot::Codec;
 
-const USAGE: &str = "usage: stream_probe <SOCKET> [--send TEXT] [--click COL,ROW] [--wheel-up COL,ROW]
-                    [--resize COLS,ROWS] [--wait SUBSTR] [--timeout-ms MS] [--save FILE.th6]";
+const USAGE: &str = "usage: stream_probe <SOCKET> [--send TEXT] [--enter] [--click COL,ROW]
+                    [--wheel-up COL,ROW] [--resize COLS,ROWS] [--wait SUBSTR] [--timeout-ms MS]";
 
 fn main() {
     if let Err(e) = run() {
@@ -26,40 +25,29 @@ fn main() {
 }
 
 fn parse_pair(s: &str) -> Result<(u16, u16), String> {
-    let mut it = s.split(',');
-    let a: u16 = it.next().ok_or(USAGE)?.parse().map_err(|_| USAGE)?;
-    let b: u16 = it.next().ok_or(USAGE)?.parse().map_err(|_| USAGE)?;
-    Ok((a, b))
+    let (a, b) = s.split_once(',').ok_or(USAGE)?;
+    Ok((a.parse().map_err(|_| USAGE)?, b.parse().map_err(|_| USAGE)?))
 }
 
-fn screen_text(client: &StreamClient) -> String {
-    let f = client.frame();
-    let g = client.glyphs();
-    let s = usize::from(f.active);
-    let mut out = String::new();
-    for r in 0..f.rows {
-        let mut line = String::new();
-        let mut skip = false;
-        for c in 0..f.cols {
-            if skip {
-                skip = false;
-                continue;
-            }
-            let cell = f.screens[s].cell(f.index(r, c));
-            let txt = g.text(cell[0]).unwrap_or(&[]);
-            if txt.is_empty() {
-                line.push(' ');
-            } else if let Ok(st) = std::str::from_utf8(txt) {
-                line.push_str(st);
-            }
-            if ((cell[3] >> 12) & 3) == 2 && cell[0] != 0 {
-                skip = true;
+fn screen_text(player: &mut PinotPlayer) -> String {
+    dump_view_text(&player.compose_native(), &player.glyphs)
+}
+
+fn apply_frame(player: &mut PinotPlayer, bytes: &[u8]) {
+    if let Ok((rec, _)) = BeatRecord::decode(bytes, 0) {
+        let kf_lines = rec.ops.iter().find_map(|op| match op {
+            BeatOp::LogicalAppend(ls) if rec.is_keyframe() => Some(ls.clone()),
+            _ => None,
+        });
+        if player.apply_forward(&rec).is_ok() {
+            if let (Some(kf), Some(ls)) = (&rec.keyframe, kf_lines) {
+                let start = (kf.logical_line_head as usize).saturating_sub(ls.len());
+                for (i, l) in ls.into_iter().enumerate() {
+                    player.line_overlay.insert(start + i, l);
+                }
             }
         }
-        out.push_str(line.trim_end());
-        out.push('\n');
     }
-    out
 }
 
 fn run() -> Result<(), String> {
@@ -69,128 +57,132 @@ fn run() -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     }
-
-    let mut actions: Vec<InputEvent> = Vec::new();
+    let mut actions: Vec<WireFrame> = Vec::new();
     let mut wait_substr: Option<String> = None;
     let mut timeout_ms = 5000u64;
-    let mut save_path: Option<PathBuf> = None;
 
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--send" => {
-                let text = args.next().ok_or(USAGE)?;
-                actions.extend(parse_terminal_input(text.as_bytes()));
-            }
-            "--enter" => {
-                actions.extend(parse_terminal_input(b"\r"));
-            }
+            "--send" => actions.push(WireFrame::UpText(args.next().ok_or(USAGE)?.into_bytes())),
+            "--enter" => actions.push(WireFrame::UpText(b"\r".to_vec())),
             "--click" => {
                 let (col, row) = parse_pair(&args.next().ok_or(USAGE)?)?;
-                actions.push(InputEvent::Mouse(MouseEvent {
-                    kind: MouseKind::Press(MouseButton::Left),
-                    col,
-                    row,
-                    mods: KeyModifiers::default(),
+                actions.push(WireFrame::UpMouse(MouseEvent {
+                    kind: MouseKind::Press, button: MouseButton::Left, mods: 0, subcell_q4: 0, col, row,
                 }));
-                actions.push(InputEvent::Mouse(MouseEvent {
-                    kind: MouseKind::Release(MouseButton::Left),
-                    col,
-                    row,
-                    mods: KeyModifiers::default(),
+                actions.push(WireFrame::UpMouse(MouseEvent {
+                    kind: MouseKind::Release, button: MouseButton::Left, mods: 0, subcell_q4: 0, col, row,
                 }));
             }
             "--wheel-up" => {
                 let (col, row) = parse_pair(&args.next().ok_or(USAGE)?)?;
-                actions.push(InputEvent::Mouse(MouseEvent {
-                    kind: MouseKind::WheelUp,
-                    col,
-                    row,
-                    mods: KeyModifiers::default(),
+                actions.push(WireFrame::UpMouse(MouseEvent {
+                    kind: MouseKind::WheelUp, button: MouseButton::None, mods: 0, subcell_q4: 0, col, row,
                 }));
             }
             "--resize" => {
                 let (cols, rows) = parse_pair(&args.next().ok_or(USAGE)?)?;
-                actions.push(InputEvent::Resize { rows, cols });
+                actions.push(WireFrame::CtrlResize { rows, cols, xpx: 0, ypx: 0 });
             }
             "--wait" => wait_substr = Some(args.next().ok_or(USAGE)?),
             "--timeout-ms" => timeout_ms = args.next().ok_or(USAGE)?.parse().map_err(|_| USAGE)?,
-            "--save" => save_path = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--save" => { let _ = args.next(); }
             _ => return Err(format!("unknown flag `{a}`\n{USAGE}")),
         }
     }
 
-    let mut stream = UnixStream::connect(&sock_path)
-        .map_err(|e| format!("connect {sock_path}: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1))))
-        .map_err(|e| e.to_string())?;
+    let mut stream = UnixStream::connect(&sock_path).map_err(|e| format!("connect {sock_path}: {e}"))?;
+    let cb = if actions.is_empty() {
+        caps::WANT_SUBBEAT | caps::WANT_TIMED_FRAMES
+    } else {
+        caps::ROLE_CONTROL | caps::WANT_SUBBEAT | caps::WANT_MOUSE_OVERLAY | caps::WANT_TIMED_FRAMES
+    };
+    stream.write_all(&encode_handshake(cb)).map_err(|e| e.to_string())?;
 
-    stream.write_all(th::rec::stream::STREAM_MAGIC).map_err(|e| e.to_string())?;
-    write_packet(
-        &mut stream,
-        &StreamPacket::ClientHello(ClientHello {
-            want_bootstrap: true,
-            readonly: actions.is_empty(),
-            rows: 24,
-            cols: 80,
-        }),
-        None,
-    )
-    .map_err(|e| format!("send ClientHello: {e:?}"))?;
-
-    let mut client = StreamClient::new(24, 80);
-    // Receive ServerHello + initial Bootstrap
-    for _ in 0..2 {
-        let pkt = read_packet(&mut stream).map_err(|e| format!("handshake read: {e:?}"))?;
-        if let (Some(ref p), StreamPacket::ServerHello(ref h)) = (&save_path, &pkt) {
-            client
-                .enable_archive(p, h.origin_ns, 3)
-                .map_err(|e| format!("enable archive: {e:?}"))?;
-        }
-        client.apply(pkt).map_err(|e| format!("apply handshake: {e:?}"))?;
-    }
-
-    for ev in actions {
-        write_packet(&mut stream, &StreamPacket::Input(ev), None)
-            .map_err(|e| format!("send input: {e:?}"))?;
-    }
-
+    let mut player = PinotPlayer::from_archive(PinotArchive::new(24, 80, Codec::Stored));
+    let mut rx = Vec::new();
+    let mut reasm = WireReassembler::new();
+    let mut tmp = [0u8; 8192];
+    let mut got_bootstrap = false;
+    let mut sent_actions = false;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
     loop {
-        if let Some(ref want) = wait_substr {
-            if screen_text(&client).contains(want) {
-                break;
+        if got_bootstrap && !sent_actions {
+            for wf in actions.drain(..) {
+                stream.write_all(&wf.encode()).map_err(|e| e.to_string())?;
             }
+            sent_actions = true;
         }
-        if Instant::now() >= deadline {
+        if got_bootstrap && sent_actions {
             if let Some(ref want) = wait_substr {
-                return Err(format!("timed out waiting for `{want}`;\n{}", screen_text(&client)));
-            }
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
-            .map_err(|e| e.to_string())?;
-        match read_packet(&mut stream) {
-            Ok(pkt) => {
-                client.apply(pkt).map_err(|e| format!("apply: {e:?}"))?;
-                if client.ended().is_some() {
+                if screen_text(&mut player).contains(want) {
                     break;
                 }
             }
-            Err(th::Error::Io | th::Error::Eof) => break,
-            Err(e) => return Err(format!("read packet: {e:?}")),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(ref want) = wait_substr {
+                return Err(format!("timed out waiting for `{want}`;\n{}", screen_text(&mut player)));
+            }
+            break;
+        }
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(now).max(Duration::from_millis(1))))
+            .map_err(|e| e.to_string())?;
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => rx.extend_from_slice(&tmp[..n]),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(format!("read: {e}")),
+        }
+        while let Ok(Some(raw)) = WireFrame::decode(&rx) {
+            let (wf, used) = raw;
+            rx.drain(..used);
+            let Ok(Some(wf)) = reasm.feed_frame(wf) else { continue };
+            match wf {
+                WireFrame::Welcome(w) => {
+                    player = PinotPlayer::from_archive(PinotArchive::new(w.rows, w.cols, Codec::Stored));
+                    player.spatial.term_rows = w.rows;
+                    player.spatial.term_cols = w.cols;
+                    player.spatial.h_spatial = w.h_spatial;
+                }
+                WireFrame::Dict(b) => {
+                    if let Some((snap, _)) = GlyphSnapshot::decode(&b) {
+                        player.glyphs.restore_snapshot(&snap);
+                    }
+                }
+                WireFrame::Frame(b) => {
+                    apply_frame(&mut player, &b);
+                    got_bootstrap = true;
+                }
+                WireFrame::TimedFrame { dict_bytes, frame_bytes, .. } => {
+                    if !dict_bytes.is_empty() {
+                        if let Some((snap, _)) = GlyphSnapshot::decode(&dict_bytes) {
+                            player.glyphs.restore_snapshot(&snap);
+                        }
+                    }
+                    apply_frame(&mut player, &frame_bytes);
+                    got_bootstrap = true;
+                }
+                WireFrame::Event(DnEvent::ChildExit(_)) => {
+                    let cols = player.spatial.term_cols;
+                    let rows = player.spatial.term_rows;
+                    println!("# {cols}x{rows} caps=0x{cb:x}");
+                    print!("{}", screen_text(&mut player));
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
     }
 
-    if let Some(want) = wait_substr {
-        if !screen_text(&client).contains(&want) {
-            return Err(format!("stream ended or timed out waiting for `{want}`\n{}", screen_text(&client)));
+    if let Some(ref want) = wait_substr {
+        if !screen_text(&mut player).contains(want) {
+            return Err(format!("stream ended waiting for `{want}`;\n{}", screen_text(&mut player)));
         }
     }
-    let f = client.frame();
-    let caps = client.hello().map_or(0, |h| h.capabilities);
-    println!("# {}x{} caps=0x{:x}", f.cols, f.rows, caps);
-    print!("{}", screen_text(&client));
+    println!("# {}x{} caps=0x{cb:x}", player.spatial.term_cols, player.spatial.term_rows);
+    print!("{}", screen_text(&mut player));
     Ok(())
 }

@@ -155,39 +155,7 @@ function thSearchWorker() {
         rec.to(b % 3840, 0, e.move);
     }
     function* region() {
-        rec.show(scope.place, scope.smooth);
-        const history = thHistory(rec);
-        history.select(scope.mouse);
-        const r = history.hit(scope.region.y, scope.region.x);
-        if (!r) return;
-        bounds = [r.top,r.left,r.bottom,r.right];
-        const count=r.rows.length+rec.f.rows;
-        let start=0, text='', spans=[], base=0;
-        for (let i=0;i<count;i++) {
-            const entry=r.rows[i];
-            let wrap, part;
-            if (entry) {
-                move(entry.e);
-                part=physicalSpans(entry.n,entry.end);
-                wrap=entry.wrap;
-            } else {
-                if (i===r.rows.length) rec.show(scope.place,scope.smooth);
-                const y=i-r.rows.length;
-                part=physicalSpans(y);
-                wrap=thWraps(rec.f,y);
-            }
-            for (const sp of part.spans) spans.push({...sp, offset: sp.offset + base});
-            text+=part.text;
-            base+=utf8LenSum(part.text);
-            if (wrap && i+1<count) continue;
-            const e=r.rows[start]?.e;
-            const cut=e ? {at:Math.max(scope.start,e.at),op:e.move,index:e.index,offset:e.offset}
-                        : {at:scope.center,op:Number.MAX_SAFE_INTEGER,live:true};
-            const trimmed=text.replace(/ +$/, '');
-            yield {...cut,line:start+1,text:trimmed,spans:clipSpans(spans,base-(text.length-trimmed.length))};
-            text=''; spans=[]; base=0;
-            start=i+1;
-        }
+        return;
     }
     function peekNextBeat(r) {
         const rd = r.rd, top = r.marks.at(-1);
@@ -434,7 +402,7 @@ function thSearchWorker() {
             requestedLine=undefined;
         }
         if (d.source) {
-            const {chunks, pinot: pinotB64, liveSnapshot} = d.source;
+            const {pinot: pinotB64, liveSnapshot} = d.source;
             if (liveSnapshot) {
                 liveSnap = liveSnapshot;
                 pinot = null;
@@ -443,11 +411,6 @@ function thSearchWorker() {
                 pinot = new (thPinotRecording(fzstd.decompress))(decode(pinotB64));
                 liveSnap = null;
                 rec = null;
-            } else if (chunks && chunks.length) {
-                const map=new Map(chunks);
-                rec=new (thRecording(fzstd.decompress))([...map.keys()].sort((a,b)=>a-b),k=>decode(map.get(k)));
-                liveSnap = null;
-                pinot = null;
             }
         }
         if (d.scope) {

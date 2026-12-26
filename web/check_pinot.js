@@ -114,7 +114,7 @@ function checkTailAndSearch() {
 
     // Verify search_worker reads g.data (no g.layers crash), computes logical-line timestamps, and keeps spans.
     const vm = require('vm');
-    const swSrc = ['mouse', 'chunk', 'reader', 'pinot_cells', 'pinot_codec', 'pinot_step', 'search_dedup', 'pinot_reader', 'history', 'search_worker']
+    const swSrc = ['mouse', 'pinot_cells', 'pinot_codec', 'pinot_step', 'search_dedup', 'pinot_reader', 'history', 'search_worker']
         .map(n => fs.readFileSync(__dirname + '/' + n + '.js', 'utf8')).join('\n');
     const swSelf = {}, posted = [];
     let swChan;

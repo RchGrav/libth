@@ -40,7 +40,7 @@ pub unsafe extern "C" fn th_play_open_chunks(io: *const th_play_io, size: u64, o
             read_at: io.read_at.ok_or(Error::InvalidArg)?,
         };
         let p = native::Native::linked(calls, size)?;
-        *unique(out)? = Box::into_raw(Box::new(th_play::Pinot(Box::new(p))));
+        *unique(out)? = Box::into_raw(Box::new(th_play(Box::new(p))));
         Ok(())
     })())
 }

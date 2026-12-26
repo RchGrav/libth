@@ -1,5 +1,5 @@
 use super::*;
-use crate::rec::regions::search::scan_source as scan;
+use crate::search::scan::scan_source as scan;
 use crate::BEAT_NS as B;
 use std::fs;
 #[test]
@@ -63,9 +63,6 @@ fn scan_archive(
     impl Source for MemSource {
         fn pinot(&self, _at: u64) -> Result<Option<(u64, crate::pinot::archive::PinotArchive)>> {
             Ok(Some((B, self.0.clone())))
-        }
-        fn screens(&self) -> Result<crate::rec::file::Recording> {
-            Err(Error::NotFound)
         }
     }
     let mut rows = SearchRows::default();

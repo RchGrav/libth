@@ -104,7 +104,7 @@ pub unsafe extern "C" fn th_runs_open(out: *mut *mut th_writer, io: *const th_io
 
 #[no_mangle]
 pub extern "C" fn th_rec_palette(r: u8, g: u8, b: u8) -> u32 {
-    crate::rec::color_rgb(r, g, b)
+    crate::color_rgb(r, g, b)
 }
 
 #[no_mangle]

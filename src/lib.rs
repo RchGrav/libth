@@ -17,10 +17,12 @@ pub mod ffi_html;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod ffi_rec;
 pub mod gop;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod html;
 pub mod io;
 pub mod pinot;
+pub mod plane;
 pub mod reader;
-pub mod rec;
 pub mod run;
 pub mod lifetimes;
 pub mod state;
@@ -87,6 +89,26 @@ pub fn decompress_zstd(frame: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     }
 }
 
+/// Zero denotes the default colour. Values 1..=256 select palette entries.
+pub fn color_indexed(i: u8) -> u32 {
+    1 + u32::from(i)
+}
+
+/// Map an RGB triple to the closest xterm 256-colour palette entry.
+pub fn color_rgb(r: u8, g: u8, b: u8) -> u32 {
+    const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
+    let rgb = [r, g, b].map(i32::from);
+    let cube = rgb.map(|v| if v < 48 { 0 } else { ((v - 35) / 40).clamp(1, 5) as usize });
+    let gray = ((rgb.iter().sum::<i32>() - 9) / 30).clamp(0, 23);
+    let error = |palette: [i32; 3]| rgb.iter().zip(palette).map(|(a, b)| (a - b).pow(2)).sum::<i32>();
+    let index = if error([8 + 10 * gray; 3]) < error(cube.map(|idx| LEVELS[idx])) {
+        232 + gray as u8
+    } else {
+        16 + (36 * cube[0] + 6 * cube[1] + cube[2]) as u8
+    };
+    color_indexed(index)
+}
+
 #[cfg(test)]
 mod lib_feature_tests {
     #[cfg(not(target_arch = "wasm32"))]
@@ -104,10 +126,10 @@ mod lib_feature_tests {
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "player")))]
     #[test]
     fn player_disabled_returns_unsupported() {
-        let opts = crate::rec::html::HtmlOptions::default();
+        let opts = crate::html::HtmlOptions::default();
         let mut buf = Vec::new();
         assert_eq!(
-            crate::rec::player_write_scripts(&mut buf, &opts).unwrap_err(),
+            crate::html::write_scripts(&mut buf, &opts).unwrap_err(),
             crate::Error::Unsupported
         );
     }

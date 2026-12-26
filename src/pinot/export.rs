@@ -41,15 +41,27 @@ pub fn export_html(_archive: &PinotArchive, _title: &str) -> Result<String> {
 
 #[cfg(all(feature = "player", not(target_arch = "wasm32")))]
 pub fn export_html(archive: &PinotArchive, title: &str) -> Result<String> {
-    use crate::rec::html::{HtmlOptions, Theme};
+    use crate::html::{HtmlOptions, Theme};
     export_options(archive,title,&Theme::default(),false,&HtmlOptions::default())
 }
 
 #[cfg(all(feature = "player", not(target_arch = "wasm32")))]
-pub(crate) fn export_options(archive: &PinotArchive, title: &str, theme: &crate::rec::html::Theme,
-    crt: bool, opts: &crate::rec::html::HtmlOptions) -> Result<String> {
-    use crate::rec::html::{write_markup,write_options};
-    use crate::rec::player_write_scripts as write_scripts;
+pub(crate) fn export_options(archive: &PinotArchive, title: &str, theme: &crate::html::Theme,
+    crt: bool, opts: &crate::html::HtmlOptions) -> Result<String> {
+    export_chapter(archive, title, theme, crt, opts, None, (0, 1, ""))
+}
+
+#[cfg(all(feature = "player", not(target_arch = "wasm32")))]
+pub(crate) fn export_chapter(
+    archive: &PinotArchive,
+    title: &str,
+    theme: &crate::html::Theme,
+    crt: bool,
+    opts: &crate::html::HtmlOptions,
+    range_s: Option<(f64, f64)>,
+    chapter: (usize, usize, &str),
+) -> Result<String> {
+    use crate::html::{json_string, safe_json_script, write_markup, write_options, write_scripts};
     use std::io::Write as _;
 
     let encoded = if archive.codec == super::Codec::Stored {
@@ -62,30 +74,58 @@ pub(crate) fn export_options(archive: &PinotArchive, title: &str, theme: &crate:
     let b64 = super_b64(&encoded);
     let theme_b64 = super_b64(&theme.pack_bytes());
     let dur_s = archive.total_beats as f64 / f64::from(super::BEAT_HZ);
+    let (from_s, to_s) = range_s.map_or((0.0, dur_s), |(a, b)| {
+        let a = a.clamp(0.0, dur_s);
+        let b = b.clamp(a, dur_s);
+        (a, b)
+    });
     let escaped = title
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;");
-    let mut options = Vec::new();
-    write_options(&mut options,crt,opts)?;
-    let options = String::from_utf8(options).map_err(|_| crate::Error::Io)?;
+    let (index, count, ch_name) = chapter;
+    let name_json = if ch_name.is_empty() {
+        String::new()
+    } else {
+        format!(",\"name\":{}", json_string(ch_name))
+    };
+    let options = if index == 0 {
+        let mut buf = Vec::new();
+        write_options(&mut buf, crt, opts)?;
+        String::from_utf8(buf).map_err(|_| crate::Error::Io)?
+    } else {
+        String::new()
+    };
     let head_json = format!(
-        "{{\"theme\":\"{theme_b64}\",\"from\":0,\"to\":{dur_s:.4},\"widths\":[[0,{}]],\"format\":\"pinot002\"{options}}}",
+        "{{\"theme\":\"{theme_b64}\",\"from\":{from_s:.4},\"to\":{to_s:.4},\"widths\":[[0,{}]],\"format\":\"pinot002\"{name_json}{options}}}",
         archive.initial_cols
     );
 
     let mut out = Vec::new();
-    let _ = writeln!(out, "<!doctype html><html><head><meta charset=\"utf-8\"><title>{escaped}</title></head><body data-th-standalone>");
-    write_markup(&mut out, crt, opts)?;
+    if index == 0 {
+        let _ = writeln!(out, "<!doctype html><html><head><meta charset=\"utf-8\"><title>{escaped}</title></head><body data-th-standalone>");
+        write_markup(&mut out, crt, opts)?;
+    }
+    let _ = writeln!(out, "<script type=\"application/json\" data-th-head>{head_json}</script>");
+    if index == 0 {
+        if let Some(ref pres) = opts.presentation_json {
+            let _ = writeln!(
+                out,
+                "<script type=\"application/json\" data-th-presentation>{}</script>",
+                safe_json_script(pres)
+            );
+        }
+    }
     let _ = writeln!(
         out,
-        "<script type=\"application/json\" data-th-head>{head_json}</script>\n\
-<script type=\"text/plain\" data-pinot-archive=\"{}\" data-pinot-rows=\"{}\" data-pinot-cols=\"{}\" data-pinot-beats=\"{}\">{b64}</script>",
-        escaped, archive.initial_rows, archive.initial_cols, archive.total_beats
+        "<script type=\"text/plain\" data-pinot-archive=\"{escaped}\" data-th-seg=\"{index}\" data-pinot-rows=\"{}\" data-pinot-cols=\"{}\" data-pinot-beats=\"{}\">{b64}</script>",
+        archive.initial_rows, archive.initial_cols, archive.total_beats
     );
-    write_scripts(&mut out, opts)?;
-    let _ = writeln!(out, "</body></html>");
+    if index + 1 >= count.max(1) {
+        write_scripts(&mut out, opts)?;
+        let _ = writeln!(out, "</body></html>");
+    }
     String::from_utf8(out).map_err(|_| crate::Error::Io)
 }
 

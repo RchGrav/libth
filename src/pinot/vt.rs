@@ -83,7 +83,7 @@ impl PinotVt {
             active: 0,
             cursor_row: 0,
             cursor_col: 0,
-            cursor_flags: 1,
+            cursor_flags: 3, // visible + blinking block (DECSCUSR default)
             pen: Pen::default(),
             scroll_top: 0,
             scroll_bot: rows.saturating_sub(1),

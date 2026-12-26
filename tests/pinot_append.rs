@@ -120,7 +120,7 @@ fn tail_then_batch_replays_without_future_suffix_or_extra_undo() {
             }
         ]
     ));
-    assert_eq!(batch.cursor, th::pinot::layers::CursorState::Logical{byte_offset:0, flags:1});
+    assert_eq!(batch.cursor, th::pinot::layers::CursorState::Logical{byte_offset:0, flags:3});
     let mut p = PinotPlayer::from_archive(a);
     p.seek_beat(1).unwrap();
     assert_eq!(

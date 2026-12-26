@@ -1,9 +1,7 @@
-/* libth, recording format 6: terminal moves between keyframes.
- * SPEC.md describes the format.
- *
+/* libth Pinot v7 recording playback and live capture API.
  * Every pointer is null or valid. A null pointer where one is needed
  * gives TH_ERR_INVALID_ARG. Times are nanoseconds on one clock and never
- * go back. A th_rec or a th_play is used from one thread at a time. */
+ * go back. A th_play is used from one thread at a time. */
 #ifndef TH_REC_H
 #define TH_REC_H
 
@@ -37,128 +35,27 @@ typedef struct {
     uint32_t fg, bg, attr, underline_color, link;
 } th_rec_cell;
 
-typedef struct th_rec th_rec;
 typedef struct th_play th_play;
 
-/* Recording. Report each change as it happens, in order; then th_rec_flush.
- * A write that changes nothing is not recorded. While nothing changes,
- * nothing is written.
- *
- * `level`: the Zstandard level for a closed chunk. A chunk closes once in
- * four minutes and is compressed on its own thread. */
-th_status th_rec_create(const char *file, uint16_t rows, uint16_t cols, uint64_t origin_ns,
-                        int level, th_rec **out);
-/* Goes on in a recording that ended, cleanly or not, or starts one if
- * there is no file. The screen starts empty. The new part starts at
- * now_ns, or where the old part ends if that is later. */
-th_status th_rec_append(const char *file, uint16_t rows, uint16_t cols, uint64_t now_ns,
-                        int level, th_rec **out);
-/* Record further changes on this clock. A recovered recording can
- * advance the origin beyond the requested append time. */
-th_status th_rec_run_start(const th_rec *r, uint64_t *start);
-th_status th_rec_write(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col,
-                       const th_rec_cell *cells, size_t count);
-th_status th_rec_cursor(th_rec *r, uint64_t now_ns, uint16_t row, uint16_t col);
-th_status th_rec_cursor_flags(th_rec *r, uint64_t now_ns, uint8_t flags);
-/* Rows top..=bottom move up by rows_up, or down when it is negative. The
- * rows that open are empty. */
-th_status th_rec_scroll_rows(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up, uint64_t wraps);
-th_status th_rec_scroll(th_rec *r, uint64_t now_ns, uint16_t top, uint16_t bottom, int32_t rows_up);
-th_status th_rec_resize(th_rec *r, uint64_t now_ns, uint16_t rows, uint16_t cols);
-th_status th_rec_screen(th_rec *r, uint64_t now_ns, int alternate);
-/* State that is not cells, such as a title: the host's own bytes. */
-th_status th_rec_extra(th_rec *r, uint64_t now_ns, const uint8_t *data, size_t len);
-th_status th_rec_bell(th_rec *r, uint64_t now_ns);
-/* Terminal cell-coordinate mouse report (Format 6 mouse layer):
- * bits 0-1 button (0 left, 1 middle, 2 right, 3 none) or wheel (0 up, 1 down, 2 left, 3 right);
- * bit 2 release, bit 3 motion, bit 4 wheel, bit 5 Shift, bit 6 Alt, bit 7 Ctrl. */
-th_status th_rec_mouse(th_rec *r, uint64_t now_ns, uint8_t ctrl, uint16_t col, uint16_t row);
-/* Next pending mouse beat end on the now_ns clock, or UINT64_MAX if idle.
- * Flush at that deadline and check again for a deferred action or move. */
-uint64_t th_rec_mouse_deadline_ns(th_rec *r);
-/* Use the returned end time for the recording and its companion streams.
- * A deferred action may require a beat after the requested stop. */
-uint64_t th_rec_mouse_end_ns(th_rec *r, uint64_t now_ns);
-th_status th_rec_flush_mouse(th_rec *r, uint64_t now_ns);
-/* The changes reported between th_rec_change_begin and th_rec_change_end
- * are one change: a player shows them at once, where it shows the other
- * changes of a beat one after another across the beat. Report a change a
- * host gathers, such as the screen after a synchronized update, as one. A
- * change still going on as its beat ends goes on as one change of the
- * next beat. */
-th_status th_rec_change_begin(th_rec *r);
-/* Compare rows across ordinary writes and preserve each changed cell in
- * arrival order. End with th_rec_change_end before a synchronized update. */
-th_status th_rec_ordered_begin(th_rec *r);
-th_status th_rec_change_end(th_rec *r);
-/* The last moment of the beat before the one now_ns falls in, or now_ns
- * when that beat is the recording's first or the recording has reached it
- * already. A change recorded at that moment is in place as the beat
- * starts: a player spreads only the beat's own changes across it. */
-th_status th_rec_before_beat(th_rec *r, uint64_t now_ns, uint64_t *out_ns);
-/* Hands what was recorded to the file system. It does not force the disk. */
-th_status th_rec_flush(th_rec *r);
-th_status th_rec_sync(th_rec *r);
-/* Ends the recording and frees `r`, whatever the status. */
-th_status th_rec_finish(th_rec *r, uint64_t now_ns);
-/* Frees `r` and leaves the files as a crash would. */
-void th_rec_abort(th_rec *r);
-/* After a crash: puts the chunks left beside the file into it. */
-th_status th_rec_recover(const char *file, int level, int *recovered_out);
-
-/* Spool mode, for a host that sends a recording to another machine. As
- * th_rec_create, but nothing is compressed and nothing is written to
- * `file` after its header: the open chunk is `file`.tail, as always, and
- * each closed chunk is `file`.chunk-<elapsed_ns:016x>-<index>. Elapsed
- * nanoseconds from origin_ns use 16 lowercase hex digits. The decimal
- * index starts at zero per recording. The host deletes the complete file
- * once the other machine has it. th_rec_finish adds the last chunk and
- * `file`.end, the end time (8 bytes, little endian). */
-th_status th_rec_create_spool(const char *file, uint16_t rows, uint16_t cols, uint64_t origin_ns, th_rec **out);
-
-/* Receiving a spool on this machine. `file` starts as a copy of the
- * spool's `file` (the header); the host keeps `file`.tail a copy of the
- * spool's tail, so the recording plays while it is made. th_rec_rx_chunk
- * takes the bytes of one chunk file, compresses them at `level` into
- * `file`, and removes `file`.tail when it held that chunk; a chunk already
- * in the file changes nothing. A chunk received but not yet in the file
- * when the host stopped is put in by the next th_rec_rx_open (or by
- * th_rec_recover). th_rec_rx_finish ends the file at the spool's end time
- * and frees `rx`; th_rec_rx_close frees it and leaves the file to go on. */
-typedef struct th_rec_rx th_rec_rx;
-th_status th_rec_rx_open(const char *file, int level, th_rec_rx **out);
-th_status th_rec_rx_chunk(th_rec_rx *rx, const uint8_t *record, size_t len);
-th_status th_rec_rx_finish(th_rec_rx *rx, uint64_t end_ns);
-void th_rec_rx_close(th_rec_rx *rx);
-
-/* Playing. A file may be open for recording while it is played. */
+/* Playing Pinot v7 archives and chunk directories. */
 typedef struct {
     uint16_t rows, cols, cursor_row, cursor_col;
     uint8_t cursor_flags, alternate;
 } th_play_screen;
 
 th_status th_play_open(const char *file, th_play **out);
-/* A recording read through calls in place of its files: one on another
- * machine, for one. File 0 is `file`, 1 `file`.closing, and 2 `file`.tail.
- * size: 0 with the file's size, or -1 when the file is not there. read_at:
- * 0 with all len bytes at offset, or -1. The calls are made while
- * th_play_open_io, th_play_refresh, and each seek run; ctx stays the
- * caller's. */
+/* Callbacks for reading a linked Pinot chunk directory over another channel.
+ * File 1 is the chunk list; io->ctx stays owned by the caller until th_play_close. */
 typedef struct {
     void *ctx;
     int (*size)(void *ctx, int file, uint64_t *size_out);
     int (*read_at)(void *ctx, int file, uint64_t offset, void *data, size_t len);
 } th_play_io;
-/* Linked Pinot reads. A list owns its descriptors until close. Each
- * file is exposed with a u64 LE length prefix. No disk copy is generated.
- * Reads borrow the caller's output buffer for the duration of the call.
- * th_play_open_chunks uses file 4 and borrows io->ctx until th_play_close. */
 typedef struct th_chunk_list th_chunk_list;
 th_chunk_list *th_chunks_open(const char *dir, uint64_t *size, uint64_t *generation);
 bool th_chunks_read(const th_chunk_list *list, uint64_t at, void *buf, size_t len);
 void th_chunks_close(th_chunk_list *list);
 th_status th_play_open_chunks(const th_play_io *io, uint64_t size, th_play **out);
-th_status th_play_open_io(const th_play_io *io, th_play **out);
 /* The bytes of `file` before this offset never change: a reader that reads
  * them from far away may keep them. Past it, a file may be cut back and
  * written again (a new run, or a recovery). */

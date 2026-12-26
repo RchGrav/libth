@@ -1,6 +1,6 @@
 //! One worker per local recording investigation.
 use super::*;
-use crate::rec::regions::search::{scan_source, Sink};
+use super::scan::{scan_source, Sink};
 use candidates::Candidates;
 use std::{
     collections::BTreeSet,
@@ -274,7 +274,6 @@ impl Worker {
                 source,
                 scope,
                 &mut Filtered {
-                    resuming: scope.start > self.scope.start,
                     source,
                     worker: self,
                 },
@@ -305,14 +304,10 @@ impl Worker {
 }
 
 struct Filtered<'a> {
-    resuming: bool,
     source: &'a dyn Source,
     worker: &'a mut Worker,
 }
 impl Sink for Filtered<'_> {
-    fn resuming(&self) -> bool {
-        self.resuming
-    }
     fn bounds(&mut self, b: [u16; 4]) {
         self.worker.bounds(b)
     }
@@ -369,10 +364,6 @@ impl Sink for Worker {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "tests.rs"]
-mod tests;
 
 #[cfg(test)]
 #[path = "pinot_tests.rs"]

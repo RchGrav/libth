@@ -109,3 +109,18 @@ impl Storage for FileStorage {
         self.file.sync_data().map_err(|_| Error::Io)
     }
 }
+
+/// Callbacks for reading a recording stored on another machine (`th_play_open_chunks`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub struct Calls {
+    pub ctx: *mut std::ffi::c_void,
+    pub size: unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *mut u64) -> std::ffi::c_int,
+    pub read_at: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        std::ffi::c_int,
+        u64,
+        *mut std::ffi::c_void,
+        usize,
+    ) -> std::ffi::c_int,
+}

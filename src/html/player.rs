@@ -1,7 +1,6 @@
 // The browser's recording decoder also reads the compressed player modules.
 // Never splice recording data, presentation JSON or user strings into code.
-use super::html::base64;
-use super::html::HtmlOptions;
+use super::{base64, HtmlOptions};
 use crate::{Error, Result};
 use std::io::Write;
 
@@ -109,10 +108,10 @@ pub fn write_scripts(out: &mut dyn Write, opts: &HtmlOptions) -> Result<()> {
     if opts.embed_filter {
         frames.push(asset!("filter"));
     }
-    if opts.controls & super::html::HTML_STREAM != 0 {
+    if opts.controls & super::HTML_STREAM != 0 {
         frames.push(asset!("live"));
     }
-    if opts.controls & super::html::HTML_NO_POINTER == 0 {
+    if opts.controls & super::HTML_NO_POINTER == 0 {
         frames.push(asset!("pointer"));
     }
     frames.push(asset!("core"));

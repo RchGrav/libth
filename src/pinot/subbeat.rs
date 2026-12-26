@@ -194,6 +194,60 @@ pub(super) fn reverse(
     Ok(withdrawn)
 }
 
+pub(super) fn reverse_count(
+    state: &mut SpatialState,
+    frame: &BeatRecord,
+    undo: &UndoArena,
+    mut unwind_ops: usize,
+) -> Result<u64> {
+    if unwind_ops == 0 {
+        return Ok(0);
+    }
+    let mut withdrawn = 0;
+    let mut barrier = None;
+    for (i, op) in frame.ops.iter().enumerate().rev() {
+        match op {
+            BeatOp::SpatialResize { prev_spatial_undo_off, .. } => barrier = Some(*prev_spatial_undo_off),
+            BeatOp::SubBeat(group) => {
+                for entry in group.iter().rev() {
+                    if let Some(off) = barrier.take() {
+                        if let Some(BeatOp::SpatialResize {
+                            new_w, new_h_spatial, new_term_rows, flags, ..
+                        }) = frame.ops[..i].iter().rev().find(|op| matches!(op, BeatOp::SpatialResize { .. }))
+                        {
+                            state.resize_spatial(*new_w, *new_h_spatial, *new_term_rows, *flags);
+                        } else if let UndoEntry::SpatialResize {
+                            old_w, old_h_spatial, old_term_rows, old_flags, ..
+                        } = undo.get(off)?
+                        {
+                            state.resize_spatial(old_w, old_h_spatial, old_term_rows, old_flags);
+                        } else {
+                            return Err(Error::Corrupt);
+                        }
+                        if state.h_spatial == 1 && !state.alt_screen() {
+                            withdrawn += 1;
+                        }
+                    }
+                    if (entry.subtick & SUBBEAT_RUN_FLAG) != 0 {
+                        let (ops, _) = split_run_glyphs(state.grid.cols, state.grid.rows, &entry.payload)?;
+                        for &(cell_idx, delta) in ops.iter().rev() {
+                            xor_one_cell(&mut state.grid, cell_idx, delta)?;
+                        }
+                    } else {
+                        apply_spatial_xor(&mut state.grid, &entry.payload)?;
+                    }
+                    unwind_ops -= 1;
+                    if unwind_ops == 0 {
+                        return Ok(withdrawn);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(withdrawn)
+}
+
 fn count_glyphs(grid: &Screen, lo: usize, hi: usize) -> usize {
     let mut n = 0usize;
     let mut i = lo;

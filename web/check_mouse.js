@@ -1,21 +1,26 @@
-// Standalone & cross-runtime conformance checks for Format 6 mouse layer (`web/mouse.js`,
-// `web/chunk.js`, `web/reader.js`, `web/stream.js`).
-//   1. `node web/check_mouse.js` runs codec reference vectors, bounds, live link & spline checks.
-//   2. `node web/check_mouse.js PAGE.html WANT_JSON` checks `recording.mouseAt(sec)` against Rust.
+// Standalone conformance checks for the mouse codec (`web/mouse.js`, `web/mouse_link.js`).
 'use strict';
 
 const assert = require('assert');
-const fs = require('fs');
 const path = require('path');
 const thMouse = require(path.join(__dirname, 'mouse.js'));
-const thChunk = require(path.join(__dirname, 'chunk.js'));
-const thRecording = require(path.join(__dirname, 'reader.js'));
-const thStream = require(path.join(__dirname, 'stream.js'));
-const fzstd = require(path.join(__dirname, 'fzstd.js'));
 
 const hex = bytes => Buffer.from(bytes).toString('hex').toUpperCase().replace(/(..)/g, '$1 ').trim();
 const unhex = s => new Uint8Array(s.trim().split(/\s+/).map(b => parseInt(b, 16)));
-const {Rd} = thChunk(fzstd.decompress, 6, 1 << 22);
+class Rd {
+    constructor(buf, i, end) { this.b = buf; this.i = i; this.end = end; }
+    byte() { if (this.i >= this.end) throw new Error('eof'); return this.b[this.i++]; }
+    var() {
+        let v = 0, shift = 0;
+        while (true) {
+            const x = this.byte();
+            v |= (x & 0x7f) << shift;
+            if ((x & 0x80) === 0) return v >>> 0;
+            shift += 7;
+        }
+    }
+    take(n) { if (this.i + n > this.end) throw new Error('eof'); const out = this.b.subarray(this.i, this.i + n); this.i += n; return out; }
+}
 
 function runSelfChecks() {
     // 1. All 6 exact reference vectors from the protocol specification
@@ -120,10 +125,10 @@ function runSelfChecks() {
     assert.strictEqual(acq.getState().held, 4);
 
     // 6. Live fragmented stream reassembly & reconnect reset
-    const tx = thStream.createMouseLink(), rx = thMouse.createLink();
+    const tx = thMouse.createLink(), rx = thMouse.createLink();
     tx.push('press', 10, 18, 'left');
     tx.push('drag', 11, 18, 'left');
-    const b1 = tx.flushBatch();
+    const b1 = tx.encodePacket ? tx.flushPacket() : tx.flushBatch();
     tx.push('move', 12, 19, 'left');
     const b2 = tx.flushBatch();
     const combined = new Uint8Array(b1.length + b2.length);
@@ -174,51 +179,5 @@ function runSelfChecks() {
     assert.strictEqual(midIdle.y, 8.5);
 }
 
-function runParityAgainstHtml(htmlPath, wantPath) {
-    const page = fs.readFileSync(htmlPath, 'utf8');
-    const blocks = new Map();
-    for (const [, index, data] of page.matchAll(/data-th-chunk="(\d+)">([^<]*)</g)) {
-        blocks.set(Number(index), new Uint8Array(Buffer.from(data, 'base64')));
-    }
-    const Recording = thRecording(fzstd.decompress);
-    const rec = new Recording([...blocks.keys()].sort((a, b) => a - b), start => blocks.get(start));
-    const want = JSON.parse(fs.readFileSync(wantPath, 'utf8'));
-    rec.show(want[0].sec,true);
-    const action = rec.mouseSlice.at(0);
-    assert.strictEqual(action.lastCtrl,16);
-    assert.strictEqual(action.sinceDiscreteSec,0);
-    const seam = rec.mouseSlice.at(.5/16);
-    assert(Math.abs(seam.x - 127/6) < 1e-10);
-    assert(Math.abs(seam.y - 307/24) < 1e-10);
-    assert.strictEqual(seam.held,1);
-
-    const orders = [
-        ['forward', want],
-        ['reverse', [...want].reverse()],
-        ['scattered', [...want].sort((a, b) => Math.sin(a.sec * 997) - Math.sin(b.sec * 997))],
-    ];
-    for (const [label, list] of orders) {
-        for (const w of list) {
-            rec.show(w.sec, true);
-            const got = rec.mouseAt(w.sec);
-            assert.strictEqual(got.valid, w.valid, `${label} valid @ ${w.sec}`);
-            assert.strictEqual(got.held, w.held, `${label} held @ ${w.sec}`);
-            assert.strictEqual(got.mods, w.mods, `${label} mods @ ${w.sec}`);
-            assert.strictEqual(got.lastCtrl, w.last_ctrl, `${label} ctrl @ ${w.sec}`);
-            if (w.valid) {
-                assert(Math.abs(got.x - w.x) < 1e-9, `${label} x @ ${w.sec}: ${got.x} vs ${w.x}`);
-                assert(Math.abs(got.y - w.y) < 1e-9, `${label} y @ ${w.sec}: ${got.y} vs ${w.y}`);
-                assert.strictEqual(got.col, w.col, `${label} col @ ${w.sec}`);
-                assert.strictEqual(got.row, w.row, `${label} row @ ${w.sec}`);
-            }
-        }
-    }
-}
-
 runSelfChecks();
-if (process.argv.length >= 4) {
-    runParityAgainstHtml(process.argv[2], process.argv[3]);
-    console.log('check_mouse: self-checks + Rust/JS parity OK');
-} else {
-    console.log('check_mouse: self-checks OK');
-}
+console.log('check_mouse: self-checks OK');

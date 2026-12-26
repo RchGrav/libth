@@ -46,20 +46,8 @@ name = "pinotcord"
 path = "src/bin/pinotcord.rs"
 
 [[example]]
-name = "threc"
-path = "examples/threc/main.rs"
-
-[[example]]
-name = "v6_stress"
-path = "examples/v6_stress/main.rs"
-
-[[example]]
 name = "stream_probe"
 path = "examples/stream_probe.rs"
-
-[[example]]
-name = "th"
-path = "examples/th/main.rs"
 
 [build-dependencies]
 # Pack the player with the same codec used by recordings.

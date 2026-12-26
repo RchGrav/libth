@@ -35,26 +35,19 @@ function thTimeline(root,head,go) {
 }
 
 function thSegments(root,bytes) {
-    const pinotEl=root.querySelector('[data-pinot-archive]');
-    if (pinotEl && typeof thPinotRecording==='function') {
-        const rec=new (thPinotRecording(fzstd.decompress))(bytes(pinotEl.textContent));
-        return ()=>({rec});
+    const pinotEls=Array.from(root.querySelectorAll('[data-pinot-archive]'));
+    if (pinotEls.length && typeof thPinotRecording==='function') {
+        const Reader=thPinotRecording(fzstd.decompress), cache=new Map();
+        return (idx=0)=>{
+            if (!cache.has(idx)) {
+                const el=pinotEls[idx]||pinotEls[0];
+                cache.set(idx,{rec:new Reader(bytes(el.textContent))});
+                if (cache.size>2) cache.delete(cache.keys().next().value);
+            }
+            return cache.get(idx);
+        };
     }
-    const Recording=thRecording(fzstd.decompress), cache=new Map();
-    return idx=>{
-        if (!cache.has(idx)) {
-            const blocks = new Map();
-            const sel = idx === 0 && !root.querySelector('[data-th-seg]')
-                ? '[data-th-chunk]' : `[data-th-chunk][data-th-seg="${idx}"]`;
-            for (const b of root.querySelectorAll(sel)) blocks.set(Number(b.dataset.thChunk), b);
-            const rec = blocks.size
-                ? new Recording([...blocks.keys()].sort((a, b) => a - b), (s) => bytes(blocks.get(s).textContent))
-                : null;
-            cache.set(idx,{rec});
-            if (cache.size>2) cache.delete(cache.keys().next().value);
-        }
-        return cache.get(idx);
-    };
+    return ()=>({rec:null});
 }
 
     const thFonts = '"BackmuxMono", "Iosevka Term", "DejaVu Sans Mono", "Cascadia Mono", Consolas, Menlo, ' +

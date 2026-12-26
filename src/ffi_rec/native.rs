@@ -126,17 +126,11 @@ impl Native {
         self.selected_end = Some(window.end_ns);
         Ok(())
     }
-    // A relaunch can start before the last beat of the old run rounds up.
-    // The run index then gives an exact, earlier bound for whole-run export.
-    #[cfg(feature = "player")]
-    pub(crate) fn whole_run(&self, from: u64, to: u64) -> bool {
-        from <= self.origin && (to == 0 || to >= self.end() || self.selected_end == Some(to))
-    }
     pub(super) fn refresh(&mut self) -> Result<()> {
         let list=if self.link.is_none() && self.path.is_dir(){Some(chunks::linked::ChunkList::open(&self.path).map_err(|_|Error::Io)?)}else{None};
         let size=if let Some(calls)=self.link{
             let mut n=0;
-            if unsafe{(calls.size)(calls.ctx,4,&mut n)}!=0{return Err(Error::Io)}
+            if unsafe{(calls.size)(calls.ctx,1,&mut n)}!=0{return Err(Error::Io)}
             n
         }else if let Some(files)=&list{files.data_bytes()}else{self.path.metadata().map_err(|_|Error::Io)?.len()};
         if size>self.size {
@@ -227,6 +221,15 @@ impl Native {
         }
         Ok(())
     }
+    pub(super) fn reset_for_unwind(&mut self) {
+        self.position = None;
+        self.offsets.clear();
+        self.player.scroll_up = 0;
+        self.limit = 0;
+    }
+    pub(super) fn set_native_picture(&mut self) {
+        self.picture = Some(self.player.compose_native());
+    }
     pub(super) fn info(&self) -> Result<th_play_screen> {
         let f = self.picture.as_ref().ok_or(Error::NotFound)?;
         Ok(th_play_screen {
@@ -246,7 +249,7 @@ impl Native {
         let [id, fg, bg, a, ul, link] = f.screen.get_cell(row, col);
         let text = self.player.glyphs.resolve(id);
         let legacy = |v: u32| match decode_color(v) {
-            DecodedColor::Rgb(r, g, b) => crate::rec::color_rgb(r, g, b),
+            DecodedColor::Rgb(r, g, b) => crate::color_rgb(r, g, b),
             _ => v,
         };
         let attr = flags(a)
@@ -275,7 +278,8 @@ impl Native {
         if s.alt_screen() {
             return Ok((s.term_rows, s.term_cols));
         }
-        Ok((rows as u16, if s.h_spatial > 0 { s.term_cols } else { cols as u16 }))
+        let use_req = self.player.scroll_up == 0 && !s.pinned_bottom();
+        Ok((rows as u16, if s.h_spatial > 0 && !use_req { s.term_cols } else { cols as u16 }))
     }
     fn trailing_row(&self) -> usize {
         let p = &self.player;
@@ -396,7 +400,9 @@ impl Native {
             let mut sy = sp_src_top;
             while y < h && sy < p.spatial.h_spatial {
                 for x in 0..w {
-                    proj.screen.set_cell(y, x, p.spatial.grid.get_cell(sy, x));
+                    if x < p.spatial.grid.cols {
+                        proj.screen.set_cell(y, x, p.spatial.grid.get_cell(sy, x));
+                    }
                 }
                 y += 1;
                 sy += 1;
@@ -408,7 +414,11 @@ impl Native {
             if native.screen.rows == h && native.screen.cols == w {
                 native
             } else {
-                proj = self.player.compose(w, h);
+                proj = if d.is_some() && !self.player.spatial.alt_screen() && !self.player.spatial.pinned_bottom() && self.player.spatial.h_spatial > 0 && w < self.player.spatial.grid.cols {
+                    super::native_wrap::compose_wrapped(&mut self.player, w, h, &mut wrapped)
+                } else {
+                    self.player.compose(w, h)
+                };
                 &proj
             }
         };

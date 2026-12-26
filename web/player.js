@@ -1,4 +1,4 @@
-const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
+const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
 (() => {
     'use strict';
     const root = document.currentScript.parentElement;
@@ -192,9 +192,7 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator, thStream} = globalThis;
         if (sizeLabel) sizeLabel.toggleAttribute('data-spatial', true);
         thTerminalModes(root, recording.f.extra, originalAgent, originalMouse, recording.f);
         controls?.geometry(source.f.cols * cellRatio / source.f.rows);
-        recording.history ??= recording.starts
-            ? thHistory(recording)
-            : thPinotHistory(recording);
+        recording.history ??= thPinotHistory(recording);
         recording.history.select(root.dataset.mouseReporting === 'on');
         const [width, height] = stageViewport();
         const rows = Math.floor(height * source.f.cols * cellRatio / Math.max(1, width));

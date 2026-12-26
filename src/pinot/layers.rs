@@ -26,7 +26,7 @@ impl Default for CursorState {
     fn default() -> Self {
         Self::Logical {
             byte_offset: 0,
-            flags: 1,
+            flags: 3, // visible + blinking block (DECSCUSR default)
         }
     }
 }

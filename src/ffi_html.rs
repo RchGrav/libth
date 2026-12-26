@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_int, CStr};
 use crate::ffi::{code, shared, unique};
 use crate::ffi_reader::th_reader;
 use crate::ffi_rec::{path, th_play};
-use crate::rec::html::{Export, HtmlOptions, Theme};
+use crate::html::{HtmlOptions, Theme};
 use crate::{Error, Result};
 
 /// A progress report: `ctx` as given, and how much is done, 0 to 99
@@ -55,28 +55,41 @@ unsafe fn export_opts(
         let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
         colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
     }
-    let p = match p {
-        th_play::Stored(v)=>v,
-        #[cfg(not(feature="player"))]
-        th_play::Pinot(_)=>return Err(Error::Unsupported),
-        #[cfg(feature="player")]
-        th_play::Pinot(n)=>{
-            if chapter.1 != 1 || !n.whole_run(from_ns, to_ns) {return Err(Error::InvalidArg)}
-            let page = crate::pinot::export::export_options(&n.player.archive,title,&colors,crt,opts)?;
-            return out.write_all(page.as_bytes()).map_err(|_|Error::Io);
+    let _ = (archive, level, progress);
+    #[cfg(not(feature = "player"))]
+    {
+        let _ = (out, title, theme, from_ns, to_ns, crt, cols, opts, chapter);
+        Err(Error::Unsupported)
+    }
+    #[cfg(feature = "player")]
+    {
+        let _ = cols;
+        if chapter.1 == 0 || chapter.0 >= chapter.1 {
+            return Err(Error::InvalidArg);
         }
-    };
-    let what = Export {
-        title,
-        theme: &colors,
-        range_ns: (from_ns != 0 || to_ns != 0).then_some((from_ns, to_ns)),
-        level: (level >= 0).then_some(level),
-        page: true,
-        crt,
-        cols: (cols > 0).then_some(cols),
-        progress,
-    };
-    p.recording.export_chapter(&what, opts, archive.as_mut().map(|a| a.r.committed_through_ns()), chapter, out)
+        let range_s = if from_ns == 0 && to_ns == 0 {
+            None
+        } else {
+            let dur_s = p.0.player.archive.total_beats as f64 / f64::from(crate::pinot::BEAT_HZ);
+            let a = (from_ns.saturating_sub(p.0.origin) as f64 / 1e9).clamp(0.0, dur_s);
+            let b = if to_ns == 0 {
+                dur_s
+            } else {
+                (to_ns.saturating_sub(p.0.origin) as f64 / 1e9).clamp(a, dur_s)
+            };
+            Some((a, b))
+        };
+        let page = crate::pinot::export::export_chapter(
+            &p.0.player.archive,
+            title,
+            &colors,
+            crt,
+            opts,
+            range_s,
+            chapter,
+        )?;
+        out.write_all(page.as_bytes()).map_err(|_| Error::Io)
+    }
 }
 
 /// As `th_play_export_html`, to an open file. The file stays open.
@@ -123,7 +136,7 @@ pub unsafe extern "C" fn th_play_export_html_opts_fd(
 /// Return a view mask or zero for an invalid list.
 #[no_mangle]
 pub unsafe extern "C" fn th_html_views(list: *const c_char) -> u32 {
-    opt_cstr(list).ok().flatten().as_deref().and_then(crate::rec::html::parse_views).unwrap_or(0)
+    opt_cstr(list).ok().flatten().as_deref().and_then(crate::html::parse_views).unwrap_or(0)
 }
 
 /// As th_play_export_html_opts_fd, with a selection of display views.
@@ -198,52 +211,16 @@ pub unsafe extern "C" fn th_play_export_html(
     })())
 }
 
-/// Export a portable THBIN006 bundle. Stream chunks to bound memory use.
+/// Export a portable Pinot archive (`PINOT002` v7).
 #[no_mangle]
-pub unsafe extern "C" fn th_play_archive_fd(p: *mut th_play, reader: *const th_reader, fd: c_int) -> c_int {
-    use crate::io::Storage;
-    use crate::rec::{bundle, chunk, file};
+pub unsafe extern "C" fn th_play_archive_fd(p: *mut th_play, _reader: *const th_reader, fd: c_int) -> c_int {
     use std::{io::Write, os::fd::FromRawFd};
     code((|| {
-        if fd < 0 { return Err(Error::InvalidArg); }
+        if fd < 0 {
+            return Err(Error::InvalidArg);
+        }
         let mut out = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
-        let rec = match unique(p)? {
-            th_play::Stored(v)=>&mut v.recording,
-            th_play::Pinot(n)=>return out.write_all(&n.player.archive.encode()?).map_err(|_|Error::Io),
-        };
-        let r = &shared(reader)?.r;
-        let mut crc = 0;
-        let mut emit = |b: &[u8]| -> Result<()> {
-            out.write_all(b).map_err(|_| Error::Io)?;
-            crc = crate::crc::extend(crc, b);
-            Ok(())
-        };
-        emit(file::FILE_MAGIC)?;
-        emit(&rec.origin_ns().to_le_bytes())?;
-        let mut entries = Vec::new();
-        let mut offset = file::HEADER;
-        for start_ns in rec.starts() {
-            let data = rec.record(start_ns)?;
-            let map = chunk::LeadIn::parse(&data)?.map;
-            entries.push(file::Entry { start_ns, offset, map });
-            emit(&data)?;
-            offset += data.len() as u64;
-        }
-        let index = file::index_bytes(&entries, rec.end_ns()?);
-        emit(&index)?;
-        let mut at = 0;
-        let mut buf = [0; 65536];
-        while at < r.end {
-            let n = (r.end - at).min(buf.len() as u64) as usize;
-            r.io.read_at(at, &mut buf[..n])?;
-            emit(&buf[..n])?;
-            at += n as u64;
-        }
-        let opts = bundle::BundleOptions::default().encode();
-        emit(&opts)?;
-        emit(&(offset + index.len() as u64).to_le_bytes())?;
-        emit(&r.end.to_le_bytes())?;
-        emit(&(opts.len() as u32).to_le_bytes())?;
-        out.write_all(&crc.to_le_bytes()).and_then(|_| out.write_all(bundle::BUNDLE_MAGIC)).map_err(|_| Error::Io)
+        out.write_all(&unique(p)?.0.player.archive.encode()?)
+            .map_err(|_| Error::Io)
     })())
 }

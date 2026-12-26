@@ -1,7 +1,7 @@
 //! A projected viewport for native playback. Only distinct visible cells
 //! own text. The two grids index them through lazily allocated byte planes.
 use crate::cell::{blank_normal_form, Cell, Cursor, RowMeta, ROW_SPATIAL};
-use crate::rec::plane::Layer;
+use crate::plane::Layer;
 use crate::{Error, Result};
 use std::{collections::HashMap, sync::Arc};
 

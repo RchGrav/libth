@@ -1,7 +1,7 @@
 //! A linked process exposes an ordered list of immutable byte ranges. The
 //! per-file u64 length is transport framing only. No archive is written.
 use super::*;
-use crate::rec::file::Calls;
+use crate::io::Calls;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 pub struct ChunkList {
@@ -83,7 +83,7 @@ impl ChunkList {
 }
 pub(crate) fn reader(calls: Calls) -> impl Fn(u64, &mut [u8]) -> crate::Result<()> {
     move |at: u64, buf: &mut [u8]| {
-        if unsafe { (calls.read_at)(calls.ctx, 4, at, buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        if unsafe { (calls.read_at)(calls.ctx, 1, at, buf.as_mut_ptr().cast(), buf.len()) } != 0 {
             return Err(crate::Error::Io);
         }
         Ok(())

@@ -55,6 +55,7 @@ impl Perform for Performer<'_> {
                 let (rows, cols) = (self.rows(), self.cols());
                 self.vt.cursor_row = 0;
                 self.vt.cursor_col = 0;
+                self.vt.cursor_flags = 3;
                 self.vt.wrap_next = false;
                 self.vt.tab_stops = default_tab_stops(cols);
                 self.vt.last_printed = None;

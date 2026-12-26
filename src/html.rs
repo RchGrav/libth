@@ -1,23 +1,17 @@
-//! A recording as one HTML file that plays in a browser, with no server
-//! and no other file.
-//!
-//! The page holds the player (`web/`), and each chunk as its own block of
-//! base64. The player reads a block when its chunk is played, so a long
-//! recording opens as fast as a short one. Every viewer uses these same
-//! beats for both screen playback and scrollback.
-
-mod clip;
+//! HTML player bundle, options, and markup shared by Pinot exports and live views.
 
 use std::io::Write;
 
-use super::chunk::{pack, Chunk, LeadIn};
-use super::file::Recording;
 use crate::{Error, Result};
 
-const MARKUP: &str = include_str!("../../web/player.html");
-pub use super::player::{parse_views, ALL as VIEWS_ALL, CLASSIC as VIEW_CLASSIC, STUDIO as VIEW_STUDIO,
-                        TERMINAL as VIEW_TERMINAL, WIDE as VIEW_WIDE, LCD as VIEW_LCD};
-use super::player::{views, write_scripts};
+const MARKUP: &str = include_str!("../web/player.html");
+pub mod player;
+pub use player::{
+    parse_views, write_scripts, ALL as VIEWS_ALL, CLASSIC as VIEW_CLASSIC,
+    LCD as VIEW_LCD, STUDIO as VIEW_STUDIO, TERMINAL as VIEW_TERMINAL, WIDE as VIEW_WIDE,
+};
+pub(crate) use player::write_live_scripts;
+use player::views;
 
 /// Bitmask constants for visible HTML player controls.
 pub const HTML_CTRL_PLAYBACK: u32 = 1 << 0;
@@ -78,8 +72,6 @@ impl Default for HtmlOptions {
         }
     }
 }
-
-const EXPORT_LEVEL: i32 = 12;
 
 /// The colors a page draws with.
 #[derive(Clone)]
@@ -147,10 +139,6 @@ pub(crate) fn base64(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
     out.write_all(&line)
 }
 
-pub(crate) fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
 pub(crate) fn safe_json_script(json: &str) -> String {
     json.replace("</", "<\\/")
 }
@@ -172,20 +160,6 @@ pub(crate) fn json_string(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-pub(crate) fn write_page_open(out: &mut dyn Write, page: bool, title: &str) -> Result<()> {
-    if page {
-        write!(
-            out,
-            "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n\
-             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-             <title>{}</title>\n<body data-th-standalone>\n",
-            escape(title),
-        )
-        .map_err(|_| Error::Io)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -> Result<()> {
@@ -254,181 +228,16 @@ pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -
     Ok(())
 }
 
-pub(crate) struct ExtractedSegment {
-    pub origin: u64,
-    pub from: u64,
-    pub to: u64,
-    pub clipped: bool,
-    pub records: Vec<(u64, Vec<u8>)>,
-    pub widths: Vec<(u64, u16)>,
-}
-
-pub(crate) fn extract_segment(
-    rec: &mut Recording,
-    range_ns: Option<(u64, u64)>,
-    level: Option<i32>,
-    cols: Option<u16>,
-    extra_end_ns: Option<u64>,
-) -> Result<ExtractedSegment> {
-    let origin = rec.origin_ns();
-    let mut end = rec.end_ns()?;
-    if let Some(e) = extra_end_ns {
-        end = end.max(e);
-    }
-    let (from, to) = match range_ns {
-        Some((a, b)) => (a.clamp(origin, end), b.clamp(origin, end)),
-        None => (origin, end),
-    };
-    if from > to {
-        return Err(Error::InvalidArg);
-    }
-    let starts = rec.starts();
-    let before = starts.iter().copied().rfind(|&s| s <= from);
-    let keep: Vec<u64> = starts
-        .iter()
-        .copied()
-        .filter(|&s| Some(s) == before || (s > from && (s < to || (s == to && to == end))))
-        .collect();
-    let mut raw_records = Vec::new();
-    for start in keep {
-        let record = rec.record(start)?;
-        let chunk = Chunk::parse(&record)?.0;
-        let (start, record, widths) = if from > origin || to < end {
-            let (start, bytes) = clip::trim(rec, &chunk, from, to, end)?;
-            let widths = Chunk::parse(&bytes)?.0.widths()?;
-            (start, bytes, widths)
-        } else {
-            let widths = chunk.widths()?;
-            let record = if level.is_some() { chunk.record()? } else { record };
-            (start, record, widths)
-        };
-        let packed = if LeadIn::parse(&record)?.is_compressed() {
-            record
-        } else {
-            pack(&record, level.unwrap_or(EXPORT_LEVEL))?
-        };
-        raw_records.push((start, widths, packed));
-    }
-
-    let mut initial = None;
-    let mut changes = Vec::new();
-    let mut first_chunk_cols = None;
-    for (_, ws, _) in &raw_records {
-        for &(t, w) in ws {
-            if w == 0 {
-                continue;
-            }
-            if first_chunk_cols.is_none() {
-                first_chunk_cols = Some(w);
-            }
-            if t <= from {
-                initial = Some(w);
-            } else if t <= to {
-                changes.push((t, w));
-            }
-        }
-    }
-    let mut widths: Vec<(u64, u16)> = Vec::new();
-    let start_cols = initial.or_else(|| cols.filter(|&c| c > 0)).or(first_chunk_cols);
-    if let Some(w) = start_cols {
-        widths.push((from, w));
-    }
-    for (t, w) in changes {
-        if widths.last().is_some_and(|&(pt, _)| pt == t) {
-            widths.pop();
-        }
-        if widths.last().is_none_or(|&(_, prev)| prev != w) {
-            widths.push((t, w));
-        }
-    }
-    let records = raw_records.into_iter().map(|(s, _, p)| (s, p)).collect();
-    Ok(ExtractedSegment { origin, from, to, clipped: to < end, records, widths })
-}
-
-impl Recording {
-    /// Writes the recording's screens as HTML.
-    pub fn export_html(&mut self, what: &Export, out: &mut dyn Write) -> Result<()> {
-        self.export_html_with_options(what, &HtmlOptions::default(), out)
-    }
-
-    /// Writes the recording's screens as HTML with extended player options.
-    pub fn export_html_with_options(&mut self, what: &Export, opts: &HtmlOptions, out: &mut dyn Write) -> Result<()> {
-        self.export_chapter(what, opts, None, (0, 1, ""), out)
-    }
-
-    /// Write chapters sequentially to one output. The run index supplies
-    /// only a stop time when a process stayed idle after the final move.
-    pub fn export_chapter(&mut self, what: &Export, opts: &HtmlOptions,
-        extra_end: Option<u64>, chapter: (usize, usize, &str), out: &mut dyn Write) -> Result<()> {
-        if !cfg!(feature = "player") {
-            return Err(Error::Unsupported);
-        }
-        let (index,count,name) = chapter;
-        if index >= count { return Err(Error::InvalidArg); }
-        let tag = if count > 1 { format!(" data-th-seg=\"{index}\"") } else { String::new() };
-        let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
-        let seg = extract_segment(self, what.range_ns, what.level, what.cols, extra_end)?;
-        let seconds = |ns: u64| (ns - seg.origin) as f64 / 1e9;
-        let theme = what.theme.pack_bytes();
-
-        if index == 0 {
-            write_page_open(out, what.page, what.title)?;
-            write_markup(out, what.crt, opts)?;
-        }
-
-        io(write!(out, "<script type=\"application/json\" data-th-head{tag}>{{\"originMs\":{},\"from\":{},\"to\":{}", seg.origin / 1_000_000, seconds(seg.from), seconds(seg.to)))?;
-        if index == 0 {
-            io(out.write_all(b",\"theme\":\""))?;
-            io(base64(out, &theme))?;
-            io(out.write_all(b"\""))?;
-        }
-        if count > 1 || !name.is_empty() {
-            io(write!(out, ",\"agent\":{},\"reporting\":{},\"name\":{}", opts.agent_harness, opts.mouse_reporting, json_string(name)))?;
-        }
-        if seg.clipped {
-            io(out.write_all(b",\"clipped\":true"))?;
-        }
-        if !seg.widths.is_empty() {
-            io(out.write_all(b",\"widths\":["))?;
-            for (idx, &(t, w)) in seg.widths.iter().enumerate() {
-                io(write!(out, "{}[{},{}]", if idx == 0 { "" } else { "," }, seconds(t), w))?;
-            }
-            io(out.write_all(b"]"))?;
-        }
-        if index == 0 {
-            write_options(out, what.crt, opts)?;
-        }
-        io(out.write_all(b"}</script>\n"))?;
-        if let Some(pres_json) = opts.presentation_json.as_ref().filter(|_| index == 0) {
-            io(writeln!(out, "<script type=\"application/json\" data-th-presentation>{}</script>", safe_json_script(pres_json)))?;
-        }
-        let mut reported = 0;
-        for (i, (start, record)) in seg.records.iter().enumerate() {
-            if let Some(progress) = what.progress {
-                let percent = ((i + 1) * 99 / seg.records.len()) as u32;
-                if percent > reported {
-                    progress(percent);
-                    reported = percent;
-                }
-            }
-            io(write!(out, "<script type=\"application/octet-stream\"{tag} data-th-chunk=\"{}\">", start - seg.origin))?;
-            io(base64(out, record))?;
-            io(out.write_all(b"</script>\n"))?;
-        }
-        if index + 1 == count { write_scripts(out, opts)?; }
-        Ok(())
-    }
-}
-
-
 pub(crate) fn write_options(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -> Result<()> {
     let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
     if crt && views(opts)? & VIEW_LCD != 0 { io(out.write_all(b",\"startLcd\":true"))?; }
     let c = opts.controls & HTML_CTRL_ALL;
     let speed = opts.initial_speed;
-    let speed = if speed==0. || (-7..=10).any(|shift| 2f64.powi(shift)==speed.abs()) {
+    let speed = if speed.is_finite() && speed != 0.0 && (-100.0..=100.0).contains(&speed) {
         speed
-    } else { 1.0 };
+    } else {
+        1.0
+    };
     io(write!(out, ",\"speed\":{speed},\"controls\":{c}"))?;
     if let Some(font) = opts.initial_font {
         if font == 0 {

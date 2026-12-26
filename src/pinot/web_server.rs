@@ -348,12 +348,11 @@ pub fn write_live_player_section(
     is_resize_owner: bool,
     include_crt_views: bool,
 ) -> crate::Result<()> {
-    use crate::rec::html::{
-        json_string, write_markup, HtmlOptions, Theme, HTML_CTRL_ALL, HTML_CTRL_CRT,
-        HTML_NO_POINTER, HTML_STREAM, VIEW_CLASSIC, VIEW_LCD, VIEW_STUDIO, VIEW_TERMINAL,
-        VIEW_WIDE,
+    use crate::html::{
+        json_string, write_live_scripts as player_write_live_scripts, write_markup, HtmlOptions,
+        Theme, HTML_CTRL_ALL, HTML_CTRL_CRT, HTML_NO_POINTER, HTML_STREAM, VIEW_CLASSIC, VIEW_LCD,
+        VIEW_STUDIO, VIEW_TERMINAL, VIEW_WIDE,
     };
-    use crate::rec::player_write_live_scripts;
     use crate::Error;
 
     let use_crt = include_crt_views && cfg!(feature = "player");

@@ -352,6 +352,72 @@ impl PinotPlayer {
         Ok(())
     }
 
+    /// Return reverse `SubBeatEntry` unwind counts in chronological order before the beat's final state.
+    pub fn beat_subbeat_unwind_counts(&self, beat: u64) -> Vec<usize> {
+        let Some(frame) = self
+            .archive
+            .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
+            .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
+        else {
+            return Vec::new();
+        };
+        let mut total = 0usize;
+        let mut first_is_run = false;
+        let mut seen_first = false;
+        for op in &frame.ops {
+            if let super::block::BeatOp::SubBeat(group) = op {
+                for entry in group {
+                    if !seen_first {
+                        first_is_run = (entry.subtick & super::beat_op::SUBBEAT_RUN_FLAG) != 0;
+                        seen_first = true;
+                    }
+                    total += 1;
+                }
+            }
+        }
+        if total == 0 {
+            return Vec::new();
+        }
+        let max_k = if first_is_run { total.saturating_sub(1) } else { total };
+        (1..=max_k).rev().collect()
+    }
+
+    /// Position the player at `beat` using chronological step `op` (`0` = final beat state,
+    /// `1..=max_k` = earlier sub-beat states oldest-first, `max_k + 1` = final beat state).
+    pub fn seek_beat_step(&mut self, beat: u64, op: u64) -> Result<()> {
+        if op == 0 {
+            return self.seek_beat(beat);
+        }
+        let max_k = self.beat_subbeat_unwind_counts(beat).len();
+        let unwind = (max_k + 1).saturating_sub(op as usize);
+        self.seek_beat_unwind(beat, unwind)
+    }
+
+    /// Position the player at `beat` unwound by exactly `unwind_ops` `SubBeatEntry` items from the end.
+    pub fn seek_beat_unwind(&mut self, beat: u64, unwind_ops: usize) -> Result<()> {
+        self.seek_beat(beat)?;
+        if unwind_ops == 0 {
+            return Ok(());
+        }
+        if let Some(frame) = self
+            .archive
+            .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
+            .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
+        {
+            let withdrawn = super::subbeat::reverse_count(&mut self.spatial, frame, &self.archive.undo, unwind_ops)?;
+            if withdrawn > 0 {
+                self.logical_head = self.logical_head.saturating_sub(withdrawn);
+                self.logical_tail_bytes = self
+                    .logical_head
+                    .checked_sub(1)
+                    .and_then(|id| self.get_line(id as usize))
+                    .map_or(0, |l| l.text.len() as u32);
+            }
+        }
+        self.at_beat = false;
+        Ok(())
+    }
+
     /// Enumerate pictures in transmission order, preserving same-tick writes.
     pub fn beat_pictures(&mut self, beat: u64) -> Result<Vec<Screen>> {
         self.seek_beat(beat)?;

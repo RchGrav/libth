@@ -371,7 +371,7 @@ fn csi_ech_erases_cells_with_bce_without_moving_cursor() {
         assert_eq!(grid.get_cell(0, c)[L_BG], blue, "col {c} should carry BCE bg");
     }
     assert_eq!(grid.get_cell(0, 6)[L_GLYPH], (b'G' - 0x1f) as u32);
-    assert_eq!(rec.spatial_curr.cursor, CursorState::Spatial { row: 0, col: 2, flags: 1 });
+    assert_eq!(rec.spatial_curr.cursor, CursorState::Spatial { row: 0, col: 2, flags: 3 });
 }
 
 #[test]

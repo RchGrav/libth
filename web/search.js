@@ -415,19 +415,7 @@ function thSearch(root, stage, frame, state, redraw, jump, fail) {
 
     function show(rec,at,smooth) {
         if (!exact) {rec.show(at,smooth);return rec;}
-        if (exact.index!==undefined && typeof rec?.enter==='function') {
-            const b=exact.offset/62500000;
-            rec.enter(exact.index,Math.floor(b/3840));
-            rec.to(b%3840,0,exact.op);
-            const scroll=rec.chunk(exact.index).scrolls.find(e=>e.offset===exact.offset &&
-                e.move===exact.op && !e.screen && !e.top && e.k>0);
-            if(scroll) {
-                const up=Math.min(Math.floor(rec.f.rows/2),rec.f.rows-scroll.k);
-                const context=thHistory(rec);
-                context.select(false);
-                if(up>0 && context.wheel(0,0,up)) return context.view();
-            }
-        } else if (exact.live) rec.show(at,smooth);
+        if (exact.live) rec.show(at,smooth);
         else rec.show(exact.time/1e9,false);
         if (rec?.f?.pinot && typeof thPinotFocusHit==='function') thPinotFocusHit(rec,exact);
         return rec;
