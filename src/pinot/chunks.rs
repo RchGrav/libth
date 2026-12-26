@@ -321,7 +321,7 @@ impl Chunk {
             footer.mark_frame(f.record.is_keyframe());
         }
         let mut h = self.h.clone();
-        let body = match crate::zstd_native::compress(&raw_body, 3).map_err(|_| invalid())? {
+        let body = match crate::zstd_native::compress(&raw_body, crate::pinot::archive::PINOT_ZSTD_LEVEL).map_err(|_| invalid())? {
             Some(comp) => {
                 h.flags |= FLAG_CHUNK_ZSTD;
                 comp

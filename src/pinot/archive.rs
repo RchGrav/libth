@@ -100,15 +100,7 @@ impl PinotArchive {
                 active_keyframe_block_offset: last_kf_offset,
             });
             let raw = blk.encode();
-            // Spend the deeper match search on large, snapshot-heavy blocks.
-            let block_level = if level.is_none() && raw.len() >= 256 * 1024
-                && keyframes * 2 >= blk.records.len()
-            {
-                18
-            } else {
-                zstd_level
-            };
-            let (stored_codec, payload) = compress_section(&raw, self.codec, dict, block_level)?;
+            let (stored_codec, payload) = compress_section(&raw, self.codec, dict, zstd_level)?;
             out.push(stored_codec as u8);
             out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
             out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -372,7 +364,7 @@ fn decode_tagged_section(slice: &[u8], magic: &[u8; 4], dict: &[u8]) -> Result<V
     decompress_section(&slice[13..13 + comp_len], raw_len, codec, dict)
 }
 
-const PINOT_ZSTD_LEVEL: i32 = 12;
+pub(crate) const PINOT_ZSTD_LEVEL: i32 = 12;
 
 fn compress_section(raw: &[u8], codec: Codec, dict: &[u8], zstd_level: i32) -> Result<(Codec, Vec<u8>)> {
     match codec {

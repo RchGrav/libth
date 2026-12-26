@@ -369,7 +369,7 @@ impl ChunkWriter {
             }
         }
         let mut h = a.header.clone();
-        let body = match crate::zstd_native::compress(&a.raw_body, 3).map_err(|_| invalid())? {
+        let body = match crate::zstd_native::compress(&a.raw_body, crate::pinot::archive::PINOT_ZSTD_LEVEL).map_err(|_| invalid())? {
             Some(comp) => {
                 h.flags |= FLAG_CHUNK_ZSTD;
                 comp
