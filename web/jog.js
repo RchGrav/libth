@@ -212,7 +212,7 @@ thJog.liveStep = function(pinotRec, atSec, targetSec, idleSlider) {
         return { elapsed: targetSec, atLiveEdge: targetSec > atSec && targetSec >= endSec - 0.0625 };
     }
     const back = targetSec < atSec;
-    let pos = atSec, left = Math.abs(targetSec - atSec);
+    let pos = atSec, left = Math.abs(targetSec - atSec), jumped = false;
     const upper = (t) => {
         let lo = 0, hi = log.length;
         while (lo < hi) { const m = (lo + hi) >>> 1; if (log[m].at / 16 <= t) lo = m + 1; else hi = m; }
@@ -225,16 +225,16 @@ thJog.liveStep = function(pinotRec, atSec, targetSec, idleSlider) {
         const kept = b - a > limit ? Math.min(b, a + 0.0625) : b;
         const before = pos;
         if (back) {
-            pos = Math.min(pos, kept);
+            if (pos > kept) { pos = kept; jumped = true; }
             const n = Math.min(left, pos - a);
             pos -= n; left -= n;
         } else {
             const n = Math.min(left, Math.max(0, kept - pos));
             pos += n; left -= n;
-            if (pos >= kept) pos = b;
+            if (pos >= kept && b > kept) { pos = b; jumped = true; }
         }
         if (pos === before) break;
     }
-    const next = Math.max(0, Math.min(endSec, pos));
+    const next = jumped ? Math.max(0, Math.min(endSec, pos)) : Math.max(0, Math.min(endSec, targetSec));
     return { elapsed: next, atLiveEdge: !back && next >= endSec - 0.0625 };
 };

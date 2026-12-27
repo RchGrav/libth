@@ -365,3 +365,42 @@ fn rebuild_kf_newcomers_uses_v8_glyph_snapshot_base_and_is_idempotent() {
     arch.rebuild_kf_newcomers();
     assert_eq!(arch.kf_newcomers, vec![vec!["⚡".to_string(), "☀".to_string()]]);
 }
+
+#[test]
+fn alt_screen_shrink_before_redraw_clamps_committed_cursor_and_exports_html() {
+    let dir = std::env::temp_dir().join(format!("libth-resize-cursor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut writer = th::pinot::chunks::ChunkWriter::create(&dir).unwrap();
+
+    let mut vt = PinotVt::new(68, 125);
+    let mut rec = PinotRecorder::new(68, 125, Codec::Stored);
+    vt.feed(&mut rec, b"\x1b[?1049h\x1b[65;108HX");
+    let r0 = rec.commit_beat(0).unwrap();
+    assert_eq!(
+        r0.cursor,
+        th::pinot::layers::CursorState::Spatial {
+            row: 64,
+            col: 108,
+            flags: 3,
+        }
+    );
+    writer.append(&rec, &r0).unwrap();
+
+    // Shrink height while the alt-screen app has not yet processed SIGWINCH.
+    vt.on_resize(&mut rec, 33, 125);
+    let r1 = rec.commit_beat(1).unwrap();
+    assert_eq!(
+        r1.cursor,
+        th::pinot::layers::CursorState::Spatial {
+            row: 32,
+            col: 108,
+            flags: 3,
+        }
+    );
+    writer.append(&rec, &r1).unwrap();
+    writer.seal().unwrap();
+
+    let (arch, _) = th::pinot::chunks::open(&dir).expect("shrunk alt-screen chunk must open cleanly");
+    assert_eq!(arch.blocks[0].records[1].cursor, r1.cursor);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -258,5 +258,19 @@ impl SpatialState {
         self.h_spatial = h;
         self.flags = new_flags;
         self.grid = Screen::new(h, new_w);
+        if let CursorState::Spatial { row, col, flags } = self.cursor {
+            self.cursor = if h == 0 || new_w == 0 {
+                CursorState::Logical {
+                    byte_offset: 0,
+                    flags: flags & 0x3f,
+                }
+            } else {
+                CursorState::Spatial {
+                    row: row.min(h - 1),
+                    col: col.min(new_w - 1),
+                    flags,
+                }
+            };
+        }
     }
 }

@@ -262,6 +262,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
         function feedPinot(bytes) {
             const evs = decoder.feed(bytes);
             let needRender = false;
+            let syncPreviewSec = false;
             for (const ev of evs) {
                 if (ev.type === 'welcome') {
                     pinotRec.applyWelcome(ev);
@@ -278,6 +279,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                     if (ev.kind === wire.TIMED_KIND.SEEK_PREVIEW) {
                         endCatchup(false);
                         liveDetached = true;
+                        syncPreviewSec = true;
                         updateLiveBadge();
                         needRender = true;
                     } else if (ev.kind === wire.TIMED_KIND.LIVE_RESYNC) {
@@ -317,7 +319,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
             if (needRender) {
                 const disp = pinotRec.displaySource();
                 disp.compose();
-                hooks.renderLive(disp);
+                hooks.renderLive(disp, syncPreviewSec && disp.liveBeat !== undefined ? disp.liveBeat / 16 : undefined);
             }
             if (typeof hooks.onLiveTimeline === 'function') hooks.onLiveTimeline(pinotRec.endNs / 1e9);
             if (pinotRec.minLoadedLine > 0 && !historyInFlight) {
@@ -365,7 +367,7 @@ function thLive({root, frame, hooks, crt}, options, clear) {
                 const step = thJog.catchupStep(pinotRec, catchupIdx, dtSec);
                 if (!step) { snapLive(false); return; }
                 catchupIdx = step.idx;
-                hooks.renderLive(pinotRec.displaySource());
+                hooks.renderLive(pinotRec.displaySource(), step.sec);
                 if (step.done && catchupTransferDone) snapLive(false);
             },
             detachLive() {

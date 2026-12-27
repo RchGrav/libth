@@ -192,6 +192,11 @@ impl PinotVt {
         }
         if self.active != 0 {
             rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, false);
+            rec.spatial_curr.cursor = CursorState::Spatial {
+                row: self.cursor_row,
+                col: self.cursor_col,
+                flags: self.cursor_flags,
+            };
         } else if let Some((_, h)) = self.band() {
             let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
             rec.resize_spatial(cols, h, rows, fl, false);

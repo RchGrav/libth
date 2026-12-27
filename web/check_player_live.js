@@ -261,4 +261,40 @@ function bootPlayer(resizeOwner) {
     assert.strictEqual(L.displaySource().grid.data[0], 34);
 }
 
+// Assertion 4: 120 Hz base-2 playback advances cleanly at 1/128x..8x without snapping back to liveBeat/16.
+{
+    const thJog = require('./jog.js');
+    for (const idleIdx of ['9', '0']) {
+        const idleSlider = { value: idleIdx };
+        for (const rate of [1 / 128, 1 / 4, 1, 2, 4, 8]) {
+            const L = pinotMod(b => b).createLive(4, 10);
+            const step = require('./pinot_step.js');
+            const mk = (c) => { const d = new Uint32Array(2 * 10 * 6); d[0] = c; return { rows: 2, cols: 10, data: d }; };
+            L.spH = 2; L.spFl = 1;
+            L.grid = mk(34); L.baseGrid = mk(34);
+            step.remember(L, { kf: { lh: 0, tb: 0, spH: 2, spFl: 1, termCols: 10, mm: 0, snap: [] }, flags: 0x01, cursor: { domain: 1, row: 0, col: 0, flags: 1 }, glyphAdds: [], ops: [] }, 0, 2);
+            for (let b = 1; b <= 160; b++) {
+                step.remember(L, { kf: null, flags: 0x82, cursor: { domain: 1, row: 0, col: 0, flags: 1 }, glyphAdds: [], ops: [{ op: 0x11, payload: Uint8Array.of(0x01, 0xff) }] }, b, 0);
+            }
+            L.liveBeat = 160; L.endNs = 161 * codecMod.BEAT_NS;
+            let elapsed = 0, now = 1000;
+            const clock = thJog.clock();
+            const renderLive = (src, sec) => {
+                if (typeof sec === 'number' && Number.isFinite(sec)) elapsed = sec;
+            };
+            const endSec = L.endNs / 1e9;
+            for (let frame = 0; frame < 120; frame++) {
+                const prev = now; now += 1000 / 120;
+                const target = clock(elapsed, endSec, rate, prev, now);
+                const res = thJog.liveStep(L, elapsed, target, idleSlider);
+                elapsed = res.elapsed;
+                assert.strictEqual(L.localSeek(Math.floor(elapsed * 256)), true);
+                renderLive(L.displaySource());
+            }
+            assert.strictEqual(elapsed, rate, `idle=${idleIdx} rate=${rate} expected exact ${rate}s after 1s at 120Hz, got ${elapsed}`);
+            assert.strictEqual(L.displaySource().liveBeat, Math.floor(rate * 16), `preview liveBeat mismatch for rate=${rate}`);
+        }
+    }
+}
+
 console.log('check_player_live: PASS');

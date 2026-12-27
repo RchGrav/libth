@@ -283,11 +283,11 @@ const {thCrtProfiles, thMonitorSvg, thOrchestrator} = globalThis;
                     update(0); ensureLoop();
                 } else if (recording) update(0);
             },
-            renderLive: (src) => {
+            renderLive: (src, sec) => {
                 source = src;
                 shown = null;
-                if (src && livePinot && src !== livePinot && src.liveBeat !== undefined) {
-                    elapsed = src.liveBeat / 16;
+                if (typeof sec === 'number' && Number.isFinite(sec)) {
+                    elapsed = sec;
                 }
                 update(0); ensureLoop();
             },
