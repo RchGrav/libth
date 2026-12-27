@@ -142,7 +142,7 @@ pub unsafe extern "C" fn th_capture_output(
     rows: u16,
     cols: u16,
 ) {
-    if (n == 0 && c.core.beat_dirty) || c.due.is_some_and(|t| t <= Instant::now()) {
+    if c.due.is_some_and(|t| t <= Instant::now()) {
         let _ = c.publish(false);
     }
     if n != 0 {
