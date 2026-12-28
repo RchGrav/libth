@@ -3,6 +3,7 @@
 use super::*;
 use crate::io::Calls;
 use std::os::unix::fs::{FileExt, MetadataExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct ChunkList {
     files: Vec<(u64, PathBuf, u64, u64)>,
@@ -99,10 +100,22 @@ pub(crate) fn receive(
     size: u64,
     dir: Option<&Path>,
 ) -> crate::Result<(PinotArchive, u64, tail::Tail)> {
+    receive_with_cancel(read, size, dir, &AtomicBool::new(false))
+}
+
+pub(crate) fn receive_with_cancel(
+    read: impl Fn(u64, &mut [u8]) -> crate::Result<()>,
+    size: u64,
+    dir: Option<&Path>,
+    cancel: &AtomicBool,
+) -> crate::Result<(PinotArchive, u64, tail::Tail)> {
     let mut last = 0;
     let mut at = 0;
     let mut files = vec![];
     while at < size {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::Error::Cancelled);
+        }
         last = at;
         let mut buf = [0; 8];
         if size - at < 8 {
@@ -117,6 +130,9 @@ pub(crate) fn receive(
         let mut data = vec![0; n as usize];
         read(at, &mut data)?;
         at += n;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::Error::Cancelled);
+        }
         let h = Header::read(&data).map_err(|e| {
             if e.kind() == io::ErrorKind::Unsupported {
                 crate::Error::Unsupported
@@ -124,16 +140,29 @@ pub(crate) fn receive(
                 crate::Error::Corrupt
             }
         })?;
-        let chunk = Chunk::parse(
+        let chunk = Chunk::parse_with_cancel(
             dir.map_or_else(|| h.name().into(), |p| p.join(h.name())),
             &data,
+            cancel,
         )
-        .map_err(|_| crate::Error::Corrupt)?;
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::Interrupted {
+                crate::Error::Cancelled
+            } else {
+                crate::Error::Corrupt
+            }
+        })?;
         files.push(chunk);
     }
     validate(&files).map_err(|_| crate::Error::Corrupt)?;
     let origin = files.first().ok_or(crate::Error::NotFound)?.h.session;
-    let archive = assemble(&mut files, false).map_err(|_| crate::Error::Corrupt)?;
+    let archive = assemble_with_cancel(&mut files, false, cancel).map_err(|e| {
+        if e.kind() == io::ErrorKind::Interrupted {
+            crate::Error::Cancelled
+        } else {
+            crate::Error::Corrupt
+        }
+    })?;
     let tail = tail::Tail::new(files.pop().unwrap(), last, size, &archive);
     Ok((archive, origin, tail))
 }

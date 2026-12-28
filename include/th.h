@@ -24,7 +24,8 @@ typedef enum {
     TH_ERR_BUDGET_EXCEEDED = -5,
     TH_ERR_SPOOL_FULL      = -6,
     TH_ERR_NOT_FOUND       = -7,
-    TH_ERR_EOF             = -8
+    TH_ERR_EOF             = -8,
+    TH_ERR_CANCELLED       = -9
 } th_status;
 
 typedef enum { TH_TRANSPORT_PIPE = 0, TH_TRANSPORT_PTY = 1 } th_transport;

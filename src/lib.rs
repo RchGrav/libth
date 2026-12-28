@@ -50,6 +50,7 @@ pub enum Error {
     SpoolFull,
     NotFound,
     Eof,
+    Cancelled,
 }
 
 impl Error {
@@ -63,6 +64,7 @@ impl Error {
             Error::SpoolFull => -6,
             Error::NotFound => -7,
             Error::Eof => -8,
+            Error::Cancelled => -9,
         }
     }
 }

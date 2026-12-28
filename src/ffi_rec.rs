@@ -37,6 +37,8 @@ mod idle;
 pub use idle::*;
 mod linked;
 pub use linked::*;
+mod async_loader;
+pub use async_loader::*;
 
 pub(crate) unsafe fn path<'a>(p: *const c_char) -> Result<&'a Path> {
     if p.is_null() {

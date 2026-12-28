@@ -167,6 +167,21 @@ th_status th_play_fill_state(th_play *p, th_state *out);
 th_status th_play_fill_view(th_play *p, th_state *out, uint32_t rows, uint32_t cols);
 /* Reopens the file when it has grown, or calls io again. */
 th_status th_play_refresh(th_play *p);
+/* Fast incremental tail refresh only. Sets *needs_reload to true without
+ * blocking on a full reload when chunk rotation or truncation requires reopen. */
+th_status th_play_refresh_incremental(th_play *p, bool *needs_reload);
+
+/* Single-slot cancellable async loader for local Pinot archives/chunk dirs.
+ * Exposes a non-blocking wake pipe fd for poll(POLLIN). Submitting a new load
+ * or calling cancel/free aborts any in-flight decompression within one chunk. */
+typedef struct th_play_loader th_play_loader;
+th_play_loader *th_play_loader_new(void);
+int th_play_loader_fd(const th_play_loader *l);
+void th_play_loader_cancel(th_play_loader *l);
+uint64_t th_play_loader_open(th_play_loader *l, const char *path, uint64_t run_start_ns);
+bool th_play_loader_busy(const th_play_loader *l);
+int th_play_loader_take(th_play_loader *l, th_play **out, th_status *status_out, uint64_t *gen_out);
+void th_play_loader_free(th_play_loader *l);
 /* Positive rows show older terminal output. Fixed screens ignore wheel input. */
 th_status th_play_wheel(th_play *p, uint16_t row, uint16_t col, int32_t rows_up, bool *changed);
 /* Terminal history rows and distance from the selected frame. Both

@@ -3,7 +3,7 @@
 //! last surviving beat as idle. If a chunk containing `KF k.0` is lost, recover
 //! in memory from a surviving Spare `key k.m` or consecutive `KF (k+1).0` via
 //! backward stepping (`KF_{k.0} = Screen(t) ^ D_t` when a direct Diff exists).
-use super::{invalid, Chunk, Frame};
+use super::{cancelled, invalid, Chunk, Frame};
 use crate::pinot::{
     archive::PinotArchive,
     block::{flags, BeatOp, KeyframeHeader, PinotBlock},
@@ -13,6 +13,7 @@ use crate::pinot::{
     Codec, BLOCK_BEATS,
 };
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn pad_missing_undo(undo: &mut crate::pinot::undo::UndoArena, mut rem: usize) -> io::Result<()> {
     if matches!(rem, 1 | 2) {
@@ -380,7 +381,15 @@ fn recover_from_future_keyframe(chunks: &mut [Chunk], start: usize) -> bool {
     true
 }
 
-pub(super) fn assemble(chunks: &mut [Chunk], _repair: bool) -> io::Result<PinotArchive> {
+pub(super) fn assemble(chunks: &mut [Chunk], repair: bool) -> io::Result<PinotArchive> {
+    assemble_with_cancel(chunks, repair, &AtomicBool::new(false))
+}
+
+pub(super) fn assemble_with_cancel(
+    chunks: &mut [Chunk],
+    _repair: bool,
+    cancel: &AtomicBool,
+) -> io::Result<PinotArchive> {
     let first = chunks
         .first()
         .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
@@ -390,6 +399,9 @@ pub(super) fn assemble(chunks: &mut [Chunk], _repair: bool) -> io::Result<PinotA
     let mut base = None;
     let mut skipped = vec![0usize; chunks.len()];
     for i in 0..chunks.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         let header_base = chunks[i].h.base;
         let header_index = chunks[i].h.index;
         let missing = !chunks[i].frames[0].record.is_keyframe() && base != Some(header_base);
@@ -424,6 +436,9 @@ pub(super) fn assemble(chunks: &mut [Chunk], _repair: bool) -> io::Result<PinotA
             }
         }
         for (j, f) in c.frames.iter_mut().enumerate() {
+            if (j & 63) == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
             if f.record.is_keyframe() {
                 base = Some(c.h.index);
             }

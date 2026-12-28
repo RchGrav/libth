@@ -15,6 +15,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 pub(crate) mod linked;
@@ -24,7 +25,7 @@ pub use selection::at_time;
 mod recover;
 pub(crate) mod tail;
 pub(crate) mod relay;
-use recover::assemble;
+use recover::{assemble, assemble_with_cancel};
 
 const WINDOW: u64 = 3840;
 const GRACE_BEAT: u64 = 3360;
@@ -54,6 +55,9 @@ pub fn rotate_before(prev_beat: u64, beat: u64, bytes: usize) -> bool {
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Pinot recording chunk")
+}
+pub(super) fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
 }
 fn unique(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
@@ -219,8 +223,11 @@ impl Frame {
  }
 }
 impl Chunk {
-    fn load(path: PathBuf) -> io::Result<Self> {
+    fn load_with_cancel(path: PathBuf, cancel: &AtomicBool) -> io::Result<Self> {
         use std::io::Read;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -230,9 +237,13 @@ impl Chunk {
         }
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
-        Self::parse(path, &data)
+        Self::parse_with_cancel(path, &data, cancel)
     }
     fn parse(path: PathBuf, data: &[u8]) -> io::Result<Self> {
+        Self::parse_with_cancel(path, data, &AtomicBool::new(false))
+    }
+    fn parse_with_cancel(path: PathBuf, data: &[u8], cancel: &AtomicBool) -> io::Result<Self> {
+        if cancel.load(Ordering::Relaxed) { return Err(cancelled()); }
         let h = Header::read(data)?;
         if path.file_name().and_then(|s| s.to_str()) != Some(&h.name()) {
             return Err(invalid());
@@ -285,6 +296,7 @@ impl Chunk {
                 dirty = src != &expected[1..];
                 break;
             }
+            if (frames.len() & 63) == 0 && cancel.load(Ordering::Relaxed) { return Err(cancelled()); }
             frames.push(Frame::parse(payload, &h, frames.last().map(|f| f.beat), &mut footer)?);
             if !is_zstd {
                 complete = data.len() - src.len();
@@ -351,19 +363,19 @@ impl Chunk {
         result
     }
 }
-fn load(dir: &Path) -> io::Result<Vec<Chunk>> {
+fn load(dir: &Path) -> io::Result<Vec<Chunk>> { load_with_cancel(dir, &AtomicBool::new(false)) }
+fn load_with_cancel(dir: &Path, cancel: &AtomicBool) -> io::Result<Vec<Chunk>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
+        if cancel.load(Ordering::Relaxed) { return Err(cancelled()); }
         let e = entry?;
-        if !e.file_type()?.is_file() {
-            continue;
-        }
+        if !e.file_type()?.is_file() { continue; }
         if e.file_name()
             .to_str()
             .and_then(|n| n.split_once('_'))
             .is_some_and(|(i, t)| i.parse::<u32>().is_ok() && u64::from_str_radix(t, 16).is_ok())
         {
-            files.push(Chunk::load(e.path())?);
+            files.push(Chunk::load_with_cancel(e.path(), cancel)?);
         }
     }
     files.sort_by_key(|c| c.h.index);
@@ -439,21 +451,24 @@ pub fn open(path: &Path) -> io::Result<(PinotArchive, u64)> {
     open_timed(path).map(|(a, size, _)| (a, size))
 }
 pub(crate) fn open_timed(path: &Path) -> io::Result<(PinotArchive, u64, u64)> {
+    open_timed_with_cancel(path, &AtomicBool::new(false))
+}
+pub(crate) fn open_timed_with_cancel(path: &Path, cancel: &AtomicBool) -> io::Result<(PinotArchive, u64, u64)> {
+    if cancel.load(Ordering::Relaxed) { return Err(cancelled()); }
     if path.is_dir() {
         let path = session(path, None)?;
-        let mut files = load(&path)?;
+        let mut files = load_with_cancel(&path, cancel)?;
         let origin = files.first().ok_or_else(invalid)?.h.session;
-        let archive = assemble(&mut files, false)?;
+        let archive = assemble_with_cancel(&mut files, false, cancel)?;
         let mut size = 0;
         for e in fs::read_dir(path)? {
             let e = e?;
-            if e.file_type()?.is_file() {
-                size += e.metadata()?.len();
-            }
+            if e.file_type()?.is_file() { size += e.metadata()?.len(); }
         }
         Ok((archive, size, origin))
     } else {
         let bytes = fs::read(path)?;
+        if cancel.load(Ordering::Relaxed) { return Err(cancelled()); }
         if bytes.len() >= 8 && (&bytes[..8] == b"PINOT001" || &bytes[..8] == b"TH000006") {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         }
@@ -467,3 +482,5 @@ pub(crate) fn open_timed(path: &Path) -> io::Result<(PinotArchive, u64, u64)> {
 
 #[cfg(test)]
 mod refresh_test;
+#[cfg(test)]
+mod cancel_test;

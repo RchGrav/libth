@@ -1,0 +1,162 @@
+#![cfg(unix)]
+use super::{
+    linked::{receive_with_cancel, ChunkList},
+    load_with_cancel,
+    recover::assemble_with_cancel,
+    ChunkWriter,
+};
+use crate::{
+    ffi_rec::{
+        th_play_close, th_play_loader_cancel, th_play_loader_fd, th_play_loader_free,
+        th_play_loader_new, th_play_loader_open, th_play_loader_take,
+    },
+    pinot::{recorder::PinotRecorder, vt::PinotVt, Codec},
+    Error,
+};
+use std::{
+    ffi::CString,
+    fs, io,
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("pinot-cancel-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_multi_chunk_session(dir: &std::path::Path, session: u64, chunks: usize) {
+    let mut writer = ChunkWriter::new(dir, session).unwrap();
+    let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
+    let mut vt = PinotVt::new(24, 80);
+    let line = format!("{}\r\n", "x".repeat(72));
+    for c in 0..chunks {
+        let base_beat = (c as u64) * 3840;
+        for b in 0..80u64 {
+            for _ in 0..20 {
+                vt.feed(&mut rec, line.as_bytes());
+            }
+            if let Some(f) = rec.commit_beat(base_beat + b) {
+                writer.append(&rec, &f).unwrap();
+            }
+        }
+    }
+    writer.seal().unwrap();
+}
+
+#[test]
+fn mid_stream_receive_cancels_within_one_chunk() {
+    let tmp = TempDir::new("receive");
+    write_multi_chunk_session(&tmp.0, 42, 4);
+    let list = ChunkList::open(&tmp.0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let err = match receive_with_cancel(
+        |at, buf| {
+            let n = reads.fetch_add(1, Ordering::Relaxed);
+            if n == 2 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            list.read(at, buf).map_err(|_| Error::Io)
+        },
+        list.size,
+        Some(&tmp.0),
+        &cancel,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("receive_with_cancel must abort when cancelled mid-stream"),
+    };
+    assert_eq!(err, Error::Cancelled);
+    assert!(
+        reads.load(Ordering::Relaxed) <= 4,
+        "expected abort within one chunk, saw {} reads",
+        reads.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn load_and_assemble_abort_cleanly_when_cancelled() {
+    let tmp = TempDir::new("load-assemble");
+    write_multi_chunk_session(&tmp.0, 99, 3);
+
+    let cancel_now = AtomicBool::new(true);
+    let err = match load_with_cancel(&tmp.0, &cancel_now) {
+        Err(e) => e,
+        Ok(_) => panic!("load_with_cancel must abort when cancelled"),
+    };
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+    let ok = AtomicBool::new(false);
+    let mut loaded = load_with_cancel(&tmp.0, &ok).unwrap();
+    assert!(!loaded.is_empty());
+
+    let err = assemble_with_cancel(&mut loaded, false, &cancel_now)
+        .expect_err("assemble_with_cancel must abort when cancelled");
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+    let archive = assemble_with_cancel(&mut loaded, false, &ok).unwrap();
+    assert!(!archive.blocks.is_empty());
+}
+
+#[test]
+fn async_loader_wakes_pollfd_and_coalesces_rapid_switches() {
+    let tmp = TempDir::new("async-loader");
+    let run1 = tmp.0.join(format!("{:016x}", 1000u64));
+    let run2 = tmp.0.join(format!("{:016x}", 2000u64));
+    fs::create_dir_all(&run1).unwrap();
+    fs::create_dir_all(&run2).unwrap();
+    write_multi_chunk_session(&run1, 1000, 2);
+    write_multi_chunk_session(&run2, 2000, 2);
+
+    let cpath = CString::new(tmp.0.as_os_str().as_bytes()).unwrap();
+    unsafe {
+        let loader = th_play_loader_new();
+        assert!(!loader.is_null());
+        let fd = th_play_loader_fd(loader);
+        assert!(fd >= 0);
+
+        // Rapidly switch between runs; only the latest generation should be delivered.
+        let _g1 = th_play_loader_open(loader, cpath.as_ptr(), 1000);
+        let _g2 = th_play_loader_open(loader, cpath.as_ptr(), 2000);
+        let g3 = th_play_loader_open(loader, cpath.as_ptr(), 1000);
+        assert!(g3 > 0);
+
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut play = std::ptr::null_mut();
+        let mut status = -1;
+        let mut got_gen = 0u64;
+        loop {
+            let rc = libc::poll(&mut pfd, 1, 5000);
+            assert!(rc > 0, "wake pipe timed out");
+            if th_play_loader_take(loader, &mut play, &mut status, &mut got_gen) == 1 {
+                break;
+            }
+        }
+        assert_eq!(got_gen, g3);
+        assert_eq!(status, 0);
+        assert!(!play.is_null());
+        th_play_close(play);
+
+        // Cancelling and freeing joins cleanly without hanging.
+        let _ = th_play_loader_open(loader, cpath.as_ptr(), 2000);
+        th_play_loader_cancel(loader);
+        th_play_loader_free(loader);
+    }
+}
