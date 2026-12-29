@@ -142,6 +142,8 @@ pub struct Page {
     pub scans: u64,
     pub info: Info,
     pub rows: Vec<(Hit, CString)>,
+    pub all_hits: Vec<Hit>,
+    pub frame_times: Vec<u64>,
     pub position: Position,
     pub examples: Vec<Example>,
     pub issue: Option<EditIssue>,

@@ -124,6 +124,7 @@ function thControls(root, monitor, crt, ctl,lcd,refresh,lens,head) {
         const mode = display?'lcd':on ? auto?'auto':monitor.view : 'terminal';
         view.value = mode;
         agentBox.checked = aiView;
+        root.dataset.aiView = aiView ? 'on' : '';
         root.dataset.viewMode = (mode === 'terminal' && !aiView) ? 'terminal' : 'monitor';
         angle.hidden = !visible || (!display && !ctl.hasMonitorBody());
         group.hidden = !visible || !on;
@@ -271,6 +272,10 @@ function thNoSearch() {
         action() {},
         exact: () => null,
         resume() {},
+        isFiltering: () => false,
+        snapScrub: (s) => s,
+        stepFrame: () => null,
+        paintTrack() {},
     };
 }
 

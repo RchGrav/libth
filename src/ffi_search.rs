@@ -78,4 +78,40 @@ pub unsafe extern "C" fn th_search_row(p: &Search, i: usize, hit: &mut Hit) -> *
     *hit = *h;
     s.as_ptr()
 }
+#[no_mangle]
+pub unsafe extern "C" fn th_search_frames(p: *const Search, out_times: *mut *const u64) -> usize {
+    let Some(s) = p.as_ref() else {
+        if !out_times.is_null() {
+            *out_times = std::ptr::null();
+        }
+        return 0;
+    };
+    let frames = &s.current().frame_times;
+    if !out_times.is_null() {
+        *out_times = if frames.is_empty() {
+            std::ptr::null()
+        } else {
+            frames.as_ptr()
+        };
+    }
+    frames.len()
+}
+#[no_mangle]
+pub unsafe extern "C" fn th_search_hits(p: *const Search, out_hits: *mut *const Hit) -> usize {
+    let Some(s) = p.as_ref() else {
+        if !out_hits.is_null() {
+            *out_hits = std::ptr::null();
+        }
+        return 0;
+    };
+    let hits = &s.current().all_hits;
+    if !out_hits.is_null() {
+        *out_hits = if hits.is_empty() {
+            std::ptr::null()
+        } else {
+            hits.as_ptr()
+        };
+    }
+    hits.len()
+}
 mod landing;

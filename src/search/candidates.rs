@@ -4,6 +4,8 @@ use super::Hit;
 
 pub(super) struct Record {
     pub hit: Hit,
+    pub end_at: u64,
+    pub alt: bool,
     pub text: String,
 }
 
@@ -83,7 +85,12 @@ impl Candidates {
         self.scanned = self.retained();
     }
 
+    #[cfg(test)]
     pub fn add(&mut self, hit: Hit, text: String) -> Option<usize> {
+        self.add_span(hit, hit.at, false, text)
+    }
+
+    pub fn add_span(&mut self, hit: Hit, end_at: u64, alt: bool, text: String) -> Option<usize> {
         self.scanned += 1;
         let n = depth(&text, &self.query, 0);
         if n < self.floor {
@@ -91,7 +98,12 @@ impl Candidates {
         }
         let bucket = &mut self.buckets[n];
         let index = bucket.len();
-        bucket.push(Record { hit, text });
+        bucket.push(Record {
+            hit,
+            end_at: end_at.max(hit.at),
+            alt,
+            text,
+        });
         (n == self.query.len()).then_some(index)
     }
 

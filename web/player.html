@@ -11,7 +11,7 @@ body[data-th-standalone]>[data-th-recording]{height:100vh;height:100dvh}
     <noscript>Enable JavaScript to play this recording.</noscript>
 </figure>
 <nav aria-label="Recording controls">
-    <input type="range" data-scrub aria-label="Seek timeline" min="0" value="0" step="any" disabled>
+    <div data-scrub-wrap><canvas data-search-track hidden aria-hidden="true"></canvas><input type="range" data-scrub aria-label="Seek timeline" min="0" value="0" step="any" disabled></div>
     <div data-controls-row>
         <button type="button" data-playback disabled>Play</button>
         <output data-time>0:00 / 0:00</output>

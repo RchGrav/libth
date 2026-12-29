@@ -25,6 +25,11 @@ pub struct Scope {
 pub trait Sink {
     fn bounds(&mut self, rect: [u16; 4]);
     fn add(&mut self, hit: Hit, text: String);
+    fn add_span(&mut self, hit: Hit, end_at: u64, alt: bool, text: String) {
+        let _ = (end_at, alt);
+        self.add(hit, text);
+    }
+    fn active_beat(&mut self, _at: u64, _alt: bool) {}
     fn checkpoint(&mut self) -> Result<()>;
 }
 

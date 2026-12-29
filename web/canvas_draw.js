@@ -53,7 +53,7 @@ function thDrawCanvas(o) {
     const { ctx, canvas, frame, source, bounds, cols, rows, cellRatio, maxCellH,
             crtOn, aspect, baseRatio, scale, background, foreground, color: paletteColor,
             fonts, drawShape, colorEmoji, everything, shown, lastLayoutKey,
-            agentView, mouse, rowOffset, selection, highlight } = o;
+            agentView, agentTarget, mouse, rowOffset, selection, highlight } = o;
     const f = source && source.f;
     if (!f) return null;
     // Pinot v8 preserves xterm palette index 255 at 256 and encodes TrueColor
@@ -64,8 +64,9 @@ function thDrawCanvas(o) {
     const fixedScreen = Boolean(bounds.lcd || (crtOn && aspect !== 'fit-browser'));
     const useAgent = Boolean(agentView && typeof thAgentView === 'object' && thAgentView);
     const mPos = useAgent ? thAgentView.resolveMouse(mouse, f, rowOffset) : null;
+    const tPos = useAgent && typeof thAgentView.resolveTarget === 'function' ? thAgentView.resolveTarget(agentTarget, f) : null;
     const box = useAgent
-        ? thAgentView.layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, Boolean(mPos), fixedScreen)
+        ? thAgentView.layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, Boolean(mPos), fixedScreen, Boolean(tPos))
         : thBox(bounds, cols, rows, cellRatio, maxCellH, crtOn, aspect, ratio);
     if (!box) return null;
     const { boxW, boxH, pw: pixelsWide, ph: pixelsHigh, padX, padY, contentW, contentH } = box;
@@ -73,7 +74,7 @@ function thDrawCanvas(o) {
     frame.style.height = boxH + 'px';
     const padBounds = [padX / pixelsWide, padY / pixelsHigh, contentW / pixelsWide, contentH / pixelsHigh];
     const agentKey = useAgent
-        ? `A:${f.col},${f.row}:${mPos ? `${mPos.col},${mPos.row}` : '-'}`
+        ? `A:${f.col},${f.row}:${mPos ? `${mPos.col},${mPos.row}` : '-'}:${tPos ? `${tPos.col},${tPos.row},${tPos.pinned ? 1 : 0}` : '-'}`
         : '';
     const selKey = selection ? `${selection.r0},${selection.c0}:${selection.r1},${selection.c1}` : '';
     const layoutKey = `${pixelsWide}:${pixelsHigh}:${padX}:${padY}:${contentW}:${contentH}:${agentKey}:${selKey}:${highlight || ''}`;
@@ -169,7 +170,7 @@ function thDrawCanvas(o) {
         }
     }
     if (useAgent && (all || dirty || layoutKey !== lastLayoutKey)) {
-        thAgentView.paint(ctx, box, f, mouse, rowOffset, fonts, background);
+        thAgentView.paint(ctx, box, f, mouse, rowOffset, fonts, background, tPos);
     }
     ctx.globalAlpha = 1;
     source.all = false;

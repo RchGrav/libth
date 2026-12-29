@@ -199,3 +199,113 @@ fn inline_streaming_osc8_and_spinner_yields_single_search_entries() {
         assert_eq!(count, 1, "row {i:02} appeared {count} times in search results");
     }
 }
+
+#[test]
+fn frame_times_cover_only_matching_spans_and_skip_non_matching_gaps() {
+    use crate::pinot::{recorder::PinotRecorder, vt::PinotVt, Codec};
+    use std::time::Duration;
+    struct MemSource(crate::pinot::archive::PinotArchive);
+    impl Source for MemSource {
+        fn pinot(&self, _at: u64) -> Result<Option<(u64, crate::pinot::archive::PinotArchive)>> {
+            Ok(Some((B, self.0.clone())))
+        }
+    }
+    let mut rec = PinotRecorder::new(4, 32, Codec::Stored);
+    let mut vt = PinotVt::new(4, 32);
+    // Beat 0..2: unrelated output
+    vt.feed(&mut rec, b"intro-0\r\n");
+    rec.commit_beat(0).unwrap();
+    vt.feed(&mut rec, b"intro-1\r\n");
+    rec.commit_beat(2).unwrap();
+    // Beat 6: needle appears and stays visible on beat 7, then scrolls off by beat 12
+    vt.feed(&mut rec, b"NEEDLE-ALPHA\r\n");
+    rec.commit_beat(6).unwrap();
+    vt.feed(&mut rec, b"after-1\r\n");
+    rec.commit_beat(7).unwrap();
+    vt.feed(&mut rec, b"push-1\r\npush-2\r\npush-3\r\npush-4\r\n");
+    rec.commit_beat(12).unwrap();
+    // Beat 15..18: dead non-matching gap
+    vt.feed(&mut rec, b"filler-a\r\n");
+    rec.commit_beat(15).unwrap();
+    // Beat 22: second needle episode
+    vt.feed(&mut rec, b"NEEDLE-BETA\r\n");
+    rec.commit_beat(22).unwrap();
+
+    let scope = Scope {
+        row: -1,
+        start: B,
+        end: 30 * B,
+        center: B,
+        ..Default::default()
+    };
+    let mut search = Search::from_source(MemSource(rec.finish()), scope).unwrap();
+    search.edit("needle".into(), Action::Update, 20, 1).unwrap();
+    let watch = search.watch();
+    let mut cur = 0;
+    loop {
+        if let Some((seq, p)) = watch.wait(cur, Duration::from_secs(3)).unwrap() {
+            cur = seq;
+            if p.info.generation == 1 && p.info.done {
+                break;
+            }
+        }
+    }
+    let page = search.page();
+    assert_eq!(page.all_hits.len(), 2);
+    assert_eq!(page.all_hits[0].at, 7 * B);
+    assert_eq!(page.all_hits[1].at, 23 * B);
+    // Matching spans include beats 6 & 7 (times 7*B, 8*B) and beat 22 (23*B),
+    // and exclude intro beats (1*B, 3*B) and dead gap beats (13*B, 16*B).
+    assert!(page.frame_times.contains(&(7 * B)));
+    assert!(page.frame_times.contains(&(8 * B)));
+    assert!(page.frame_times.contains(&(23 * B)));
+    assert!(!page.frame_times.contains(&(B)));
+    assert!(!page.frame_times.contains(&(3 * B)));
+    assert!(!page.frame_times.contains(&(13 * B)));
+    assert!(!page.frame_times.contains(&(16 * B)));
+}
+
+#[test]
+fn full_screen_clear_ends_primary_logical_line_visibility_span() {
+    use crate::pinot::{raw_beat::{RawBeatStream, RawBeatWriter}, Codec};
+    use std::time::Duration;
+    struct MemSource(crate::pinot::archive::PinotArchive);
+    impl Source for MemSource {
+        fn pinot(&self, _at: u64) -> Result<Option<(u64, crate::pinot::archive::PinotArchive)>> {
+            Ok(Some((B, self.0.clone())))
+        }
+    }
+    let mut w = RawBeatWriter::new(18, 40);
+    w.write_vt_out(0, b"BEAT-1 ALPHA-NEEDLE\r\n");
+    for _ in 0..7 { w.write_beat(); }
+    w.write_vt_out(0, b"\x1b[2J\x1b[HBEAT-2 gap without target\r\n");
+    for _ in 0..20 { w.write_beat(); }
+    w.write_vt_out(0, b"\x1b[2J\x1b[HBEAT-3 OMEGA-NEEDLE\r\n");
+    for _ in 0..4 { w.write_beat(); }
+    w.write_end(0);
+    let (arch, _) = RawBeatStream::decode(&w.into_bytes()).unwrap().replay_into_pinot(Codec::Stored);
+
+    let scope = Scope {
+        row: -1,
+        start: B,
+        end: 35 * B,
+        center: B,
+        ..Default::default()
+    };
+    let mut search = Search::from_source(MemSource(arch), scope).unwrap();
+    search.edit("needle".into(), Action::Update, 20, 1).unwrap();
+    let watch = search.watch();
+    let mut cur = 0;
+    loop {
+        if let Some((seq, p)) = watch.wait(cur, Duration::from_secs(3)).unwrap() {
+            cur = seq;
+            if p.info.generation == 1 && p.info.done {
+                break;
+            }
+        }
+    }
+    let page = search.page();
+    assert_eq!(page.all_hits.len(), 2);
+    // Non-matching gap beat (BEAT-2 around beat 7..9) must NOT appear in frame_times!
+    assert!(page.frame_times.iter().all(|&t| !(5 * B..26 * B).contains(&t)), "unexpected gap beat in {:?}", page.frame_times);
+}

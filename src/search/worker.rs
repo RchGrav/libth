@@ -15,6 +15,7 @@ pub(super) struct Worker {
     shared: Shared,
     scope: Scope,
     candidates: Candidates,
+    active_beats: Vec<(u64, bool)>,
     scans: u64,
     previous: Option<Scope>,
     visible: BTreeSet<Key>,
@@ -41,6 +42,7 @@ impl Worker {
             shared,
             scope,
             candidates: Candidates::default(),
+            active_beats: Vec::new(),
             scans: 0,
             previous: None,
             visible: BTreeSet::new(),
@@ -99,6 +101,10 @@ impl Worker {
         };
         page.info.count = self.visible.len();
         page.info.examples = self.examples.len();
+        if !self.candidates.query().is_empty() && !self.visible.is_empty() {
+            page.all_hits = self.visible.iter().map(|&(h, _)| h).collect();
+            page.frame_times = self.build_frame_times();
+        }
         if let Some(key) = self.selected() {
             // The old selection may lie outside the portion already read.
             // A partial page must not replace that anchor.
@@ -241,6 +247,48 @@ impl Worker {
         }
     }
 
+    fn build_frame_times(&self) -> Vec<u64> {
+        let records = self.candidates.matches();
+        let mut spans: Vec<(u64, u64, bool)> = self
+            .visible
+            .iter()
+            .filter_map(|&(h, idx)| {
+                let r = records.get(idx)?;
+                Some((h.at, r.end_at.max(h.at), r.alt))
+            })
+            .collect();
+        if spans.is_empty() {
+            return Vec::new();
+        }
+        spans.sort_unstable_by_key(|&(s, e, alt)| (alt, s, e));
+        let mut merged: Vec<(u64, u64, bool)> = Vec::new();
+        for (s, e, alt) in spans {
+            if let Some(last) = merged.last_mut() {
+                if last.2 == alt && s <= last.1.saturating_add(crate::BEAT_NS) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e, alt));
+        }
+        let mut out = Vec::new();
+        for (s, e, alt) in merged {
+            out.push(s);
+            let start_idx = self.active_beats.partition_point(|&(t, _)| t < s);
+            for &(t, b_alt) in &self.active_beats[start_idx..] {
+                if t > e {
+                    break;
+                }
+                if b_alt == alt {
+                    out.push(t);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     fn rebuild(&mut self) {
         self.visible.clear();
         for (i, r) in self.candidates.matches().iter().enumerate() {
@@ -263,6 +311,11 @@ impl Worker {
                 scope.start += settled.saturating_sub(1) * crate::BEAT_NS;
                 scope.start
             });
+            if let Some(at) = append_from {
+                self.active_beats.retain(|&(t, _)| t < at);
+            } else {
+                self.active_beats.clear();
+            }
             self.candidates.start(append_from);
             self.rebuild();
             self.scans += 1;
@@ -314,6 +367,13 @@ impl Sink for Filtered<'_> {
     fn add(&mut self, hit: Hit, text: String) {
         self.worker.add(hit, self.source.searchable_text(text));
     }
+    fn add_span(&mut self, hit: Hit, end_at: u64, alt: bool, text: String) {
+        self.worker
+            .add_span(hit, end_at, alt, self.source.searchable_text(text));
+    }
+    fn active_beat(&mut self, at: u64, alt: bool) {
+        self.worker.active_beat(at, alt);
+    }
     fn checkpoint(&mut self) -> Result<()> {
         self.worker.checkpoint()
     }
@@ -330,13 +390,21 @@ impl Sink for Worker {
         self.info.bounds = b
     }
     fn add(&mut self, hit: Hit, text: String) {
+        self.add_span(hit, hit.at, false, text);
+    }
+    fn add_span(&mut self, hit: Hit, end_at: u64, alt: bool, text: String) {
         if text.is_empty() {
             return;
         }
-        if let Some(i) = self.candidates.add(hit, text) {
+        if let Some(i) = self.candidates.add_span(hit, end_at, alt, text) {
             if !excluded(&self.examples, &self.candidates.matches()[i].text) {
                 self.visible.insert((hit, i));
             }
+        }
+    }
+    fn active_beat(&mut self, at: u64, alt: bool) {
+        if self.active_beats.last().copied() != Some((at, alt)) {
+            self.active_beats.push((at, alt));
         }
     }
     fn checkpoint(&mut self) -> Result<()> {

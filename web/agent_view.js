@@ -1,29 +1,46 @@
-// Optional Agent View overlay for terminal playback.
+// Agent View coordinate ruler & interactive cell reticle overlay for Web Player.
 // Matches Backmux's screenshot ruler framing (src/screen/render.c & render_ruler.h):
 //   - #2a2e37 top and left ruler bands with 1-cell blank gutter before viewport
 //   - #f2f2f2 axis rules, 1/5/10 ticks, column labels every 10, every row number
 //   - #ff3b30 cursor column/row markers and callout numbers
-//   - #00e5ff mouse reticle + crosshair arms + markers (label-separated from cursor)
-//   - CURSOR / SIZE / MOUSE status footer below a 1-cell blank gutter
+//   - #00e5ff recorded pointer reticle + crosshair arms + markers
+//   - #fbbf24 (hover) / #34d399 (pinned) interactive agent target reticle & callout
+//   - CURSOR / SIZE / MOUSE / TARGET status footer below a 1-cell blank gutter
 (function (root) {
     'use strict';
     const RULER_BG = '#2a2e37';
     const RULER_FG = '#f2f2f2';
     const CURSOR_MARK = '#ff3b30';
     const MOUSE_MARK = '#00e5ff';
+    const TARGET_MARK = '#fbbf24';
+    const PIN_MARK = '#34d399';
     const MAX_PX = 4096;
 
     function digitsOf(n) {
         return String(Math.max(0, n | 0)).length;
     }
 
+    function resolveTarget(target, f) {
+        if (!target || !f || !Number.isInteger(target.col) || !Number.isInteger(target.row)) return null;
+        if (target.col < 0 || target.col >= f.cols || target.row < 0 || target.row >= f.rows) return null;
+        return {
+            col: target.col | 0,
+            row: target.row | 0,
+            pinned: Boolean(target.pinned),
+        };
+    }
+
     function footerSegmentsFor(cols, rows, mouseInfo) {
         const segs = [
-            { text: `CURSOR: col ${mouseInfo.curCol}, row ${mouseInfo.curRow}`, isMouse: false },
-            { text: `SIZE: ${cols}x${rows}`, isMouse: false },
+            { text: `CURSOR: col ${mouseInfo.curCol}, row ${mouseInfo.curRow}`, kind: 'cursor' },
+            { text: `SIZE: ${cols}x${rows}`, kind: 'base' },
         ];
         if (mouseInfo.hasMouse) {
-            segs.push({ text: `MOUSE: col ${mouseInfo.mCol}, row ${mouseInfo.mRow}`, isMouse: true });
+            segs.push({ text: `MOUSE: col ${mouseInfo.mCol}, row ${mouseInfo.mRow}`, isMouse: true, kind: 'mouse' });
+        }
+        if (mouseInfo.hasTarget) {
+            const tag = mouseInfo.tPinned ? 'PINNED' : 'TARGET';
+            segs.push({ text: `${tag}: col ${mouseInfo.tCol}, row ${mouseInfo.tRow}`, kind: mouseInfo.tPinned ? 'pin' : 'target' });
         }
         let avail = Math.max(1, cols);
         for (const s of segs) if (s.text.length > avail) avail = s.text.length;
@@ -32,7 +49,7 @@
         for (const s of segs) {
             if (col > 0 && col + 3 + s.text.length > avail) { line++; col = 0; }
             if (col > 0) col += 3;
-            placed.push({ text: s.text, line, col, isMouse: s.isMouse });
+            placed.push({ text: s.text, line, col, isMouse: Boolean(s.isMouse), kind: s.kind });
             col += s.text.length;
             if (col > maxCols) maxCols = col;
         }
@@ -49,7 +66,7 @@
         return lines;
     }
 
-    function metrics(cols, rows, hasMouse) {
+    function metrics(cols, rows, hasMouse, hasTarget) {
         const leftBandCols = digitsOf(rows - 1) + 1.25;
         const topBandRows = 1 + 10 / 16;
         const lmCols = leftBandCols + 1;
@@ -60,16 +77,20 @@
             hasMouse: Boolean(hasMouse),
             mCol: Math.max(0, cols - 1),
             mRow: Math.max(0, rows - 1),
+            hasTarget: Boolean(hasTarget),
+            tCol: Math.max(0, cols - 1),
+            tRow: Math.max(0, rows - 1),
+            tPinned: true,
         });
         const totalCols = lmCols + Math.max(cols, info.maxCols);
         const totalRows = tmRows + rows + 1 + info.linesCount;
         return { leftBandCols, topBandRows, lmCols, tmRows, footRows: info.linesCount, totalCols, totalRows };
     }
 
-    function layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, hasMouse, fixedScreen) {
+    function layoutBox(bounds, cols, rows, cellRatio, maxCellH, ratio, hasMouse, fixedScreen, hasTarget) {
         const { width: availW, height: availH } = bounds;
         if (!availW || !availH || !cols || !rows) return null;
-        const m = metrics(cols, rows, hasMouse);
+        const m = metrics(cols, rows, hasMouse, hasTarget);
         if (fixedScreen) {
             let pw = Math.max(1, Math.round(availW * ratio));
             let ph = Math.max(1, Math.round(availH * ratio));
@@ -131,13 +152,14 @@
         return { col: clamped, x, width };
     }
 
-    function separateLabels(mouse, cursor, lm, right) {
-        if (mouse.col === cursor.col) {
-            mouse.width = 0;
+    function separateLabels(secondary, primary, lm, right) {
+        if (secondary.width <= 0 || primary.width <= 0) return;
+        if (secondary.col === primary.col) {
+            secondary.width = 0;
             return;
         }
-        const a = mouse.col < cursor.col ? mouse : cursor;
-        const b = a === mouse ? cursor : mouse;
+        const a = secondary.col < primary.col ? secondary : primary;
+        const b = a === secondary ? primary : secondary;
         if (a.x + a.width <= b.x) return;
         let split = (a.x + a.width + b.x) / 2;
         if (split < lm + a.width) split = lm + a.width;
@@ -167,7 +189,27 @@
         };
     }
 
-    function paint(ctx, box, f, mouse, offset, fonts, themeBg) {
+    function paintReticle(ctx, mx, my, cw, ch, s, color, alpha, fullCross, lm, tm, contentW, contentH) {
+        const arm = 4 * s;
+        ctx.fillStyle = color;
+        if (fullCross) {
+            ctx.globalAlpha = 0.16;
+            ctx.fillRect(lm, my + ch / 2 - s / 2, contentW, s);
+            ctx.fillRect(mx + cw / 2 - s / 2, tm, s, contentH);
+        }
+        ctx.globalAlpha = alpha;
+        ctx.fillRect(mx - s, my - s, cw + 2 * s, s);
+        ctx.fillRect(mx - s, my + ch, cw + 2 * s, s);
+        ctx.fillRect(mx - s, my, s, ch);
+        ctx.fillRect(mx + cw, my, s, ch);
+        ctx.fillRect(mx + cw / 2 - s / 2, my - s - arm, s, arm);
+        ctx.fillRect(mx + cw / 2 - s / 2, my + ch + s, s, arm);
+        ctx.fillRect(mx - s - arm, my + ch / 2 - s / 2, arm, s);
+        ctx.fillRect(mx + cw + s, my + ch / 2 - s / 2, arm, s);
+        ctx.globalAlpha = 1;
+    }
+
+    function paint(ctx, box, f, mouse, offset, fonts, themeBg, target) {
         const { pw, ph, padX: lm, padY: tm, contentW, contentH, bl, bt, cw, ch } = box;
         const ox = box.ox || 0, oy = box.oy || 0;
         const cols = f.cols, rows = f.rows;
@@ -176,6 +218,7 @@
         const axisY = oy + bt - tick - s;
         const axisX = ox + bl - tick - s;
         const mPos = resolveMouse(mouse, f, offset);
+        const tPos = resolveTarget(target, f);
         const curCol = Math.max(0, Math.min(cols - 1, f.col | 0));
         const curRow = Math.max(0, Math.min(rows - 1, f.row | 0));
         const bg = themeBg || '#16181d';
@@ -184,7 +227,6 @@
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.globalAlpha = 1;
 
-        // Outer margins / footer / 1-cell gutter match terminal theme background (src/screen/render.c).
         ctx.fillStyle = bg;
         if (oy > 0) ctx.fillRect(0, 0, pw, oy);
         if (ox > 0) ctx.fillRect(0, 0, ox, ph);
@@ -193,12 +235,10 @@
         ctx.fillRect(ox + bl, oy + bt, lm - (ox + bl), tm + contentH - (oy + bt));
         ctx.fillRect(ox + bl, oy + bt, lm + contentW - (ox + bl), tm - (oy + bt));
 
-        // Ruler band backgrounds (leaving the 1-cell gutter and viewport intact).
         ctx.fillStyle = RULER_BG;
         ctx.fillRect(ox, oy, lm + contentW - ox, bt);
         ctx.fillRect(ox, oy, bl, tm + contentH - oy);
 
-        // Axis rules.
         ctx.fillStyle = RULER_FG;
         ctx.fillRect(lm, axisY, contentW, s);
         ctx.fillRect(axisX, tm, s, contentH);
@@ -209,9 +249,13 @@
 
         const cursorLbl = rulerLabelAt(curCol, cols, lm, pw, cw);
         const mouseLbl = mPos ? rulerLabelAt(mPos.col, cols, lm, pw, cw) : { col: -1, x: 0, width: 0 };
+        const targetLbl = tPos ? rulerLabelAt(tPos.col, cols, lm, pw, cw) : { col: -1, x: 0, width: 0 };
         if (mPos) separateLabels(mouseLbl, cursorLbl, lm, pw);
+        if (tPos) {
+            separateLabels(cursorLbl, targetLbl, lm, pw);
+            if (mPos) separateLabels(mouseLbl, targetLbl, lm, pw);
+        }
 
-        // Regular column ticks and labels every 10.
         ctx.textAlign = 'left';
         for (let c = 0; c < cols; c++) {
             const len = c % 10 === 0 ? tick : c % 5 === 0 ? tick * 0.75 : tick * 0.5;
@@ -221,12 +265,11 @@
             if (c % 10 === 0) {
                 const lx = lm + c * cw;
                 const lw = digitsOf(c) * cw;
-                if (overlaps(cursorLbl, lx, lw, s) || overlaps(mouseLbl, lx, lw, s)) continue;
+                if (overlaps(cursorLbl, lx, lw, s) || overlaps(mouseLbl, lx, lw, s) || overlaps(targetLbl, lx, lw, s)) continue;
                 ctx.fillText(String(c), lx, axisY - ch / 2);
             }
         }
 
-        // Regular row ticks and every row number.
         ctx.textAlign = 'right';
         for (let r = 0; r < rows; r++) {
             const len = r % 10 === 0 ? tick : r % 5 === 0 ? tick * 0.75 : tick * 0.5;
@@ -236,10 +279,10 @@
             ctx.fillText(String(r), axisX - s * 2, tm + r * ch + ch / 2);
         }
 
-        // Highlighted mouse (cyan) and cursor (red) markers (cursor drawn last).
         const marks = [];
         if (mPos) marks.push({ lbl: mouseLbl, row: mPos.row, color: MOUSE_MARK });
         marks.push({ lbl: cursorLbl, row: curRow, color: CURSOR_MARK });
+        if (tPos) marks.push({ lbl: targetLbl, row: tPos.row, color: tPos.pinned ? PIN_MARK : TARGET_MARK });
         for (const mk of marks) {
             ctx.fillStyle = mk.color;
             const tx = lm + mk.lbl.col * cw + cw / 2 - s;
@@ -257,39 +300,35 @@
             ctx.fillText(String(mk.row), axisX - s * 2, tm + mk.row * ch + ch / 2);
         }
 
-        // Cyan 50%-alpha reticle + short crosshair arms over the active mouse cell.
         if (mPos) {
-            const mx = lm + mPos.col * cw;
-            const my = tm + mPos.row * ch;
-            const arm = 4 * s;
-            ctx.fillStyle = MOUSE_MARK;
-            ctx.globalAlpha = 0.5;
-            ctx.fillRect(mx - s, my - s, cw + 2 * s, s);
-            ctx.fillRect(mx - s, my + ch, cw + 2 * s, s);
-            ctx.fillRect(mx - s, my, s, ch);
-            ctx.fillRect(mx + cw, my, s, ch);
-            ctx.fillRect(mx + cw / 2 - s / 2, my - s - arm, s, arm);
-            ctx.fillRect(mx + cw / 2 - s / 2, my + ch + s, s, arm);
-            ctx.fillRect(mx - s - arm, my + ch / 2 - s / 2, arm, s);
-            ctx.fillRect(mx + cw + s, my + ch / 2 - s / 2, arm, s);
-            ctx.globalAlpha = 1;
+            paintReticle(ctx, lm + mPos.col * cw, tm + mPos.row * ch, cw, ch, s, MOUSE_MARK, 0.5, false, lm, tm, contentW, contentH);
+        }
+        if (tPos) {
+            const tColor = tPos.pinned ? PIN_MARK : TARGET_MARK;
+            paintReticle(ctx, lm + tPos.col * cw, tm + tPos.row * ch, cw, ch, s, tColor, tPos.pinned ? 0.92 : 0.72, true, lm, tm, contentW, contentH);
         }
 
-        // Status footer below a 1-cell blank gutter (MOUSE segment colored cyan).
         const foot = footerSegmentsFor(cols, rows, {
             curCol, curRow,
             hasMouse: Boolean(mPos),
             mCol: mPos ? mPos.col : 0,
             mRow: mPos ? mPos.row : 0,
+            hasTarget: Boolean(tPos),
+            tCol: tPos ? tPos.col : 0,
+            tRow: tPos ? tPos.row : 0,
+            tPinned: Boolean(tPos?.pinned),
         });
         ctx.textAlign = 'left';
         for (const seg of foot.segments) {
-            ctx.fillStyle = seg.isMouse ? MOUSE_MARK : RULER_FG;
+            ctx.fillStyle = seg.kind === 'mouse' ? MOUSE_MARK
+                : seg.kind === 'pin' ? PIN_MARK
+                : seg.kind === 'target' ? TARGET_MARK
+                : RULER_FG;
             ctx.fillText(seg.text, lm + seg.col * cw, tm + contentH + (1.5 + seg.line) * ch);
         }
         ctx.restore();
     }
 
-    root.thAgentView = { metrics, layoutBox, paint, footerLinesFor, footerSegmentsFor, resolveMouse };
+    root.thAgentView = { metrics, layoutBox, paint, footerLinesFor, footerSegmentsFor, resolveMouse, resolveTarget };
     if (typeof module !== 'undefined') module.exports = root.thAgentView;
 })(typeof globalThis !== 'undefined' ? globalThis : window);
