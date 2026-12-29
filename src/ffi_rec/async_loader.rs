@@ -6,10 +6,11 @@ use super::playback::th_play;
 use super::*;
 use crate::pinot::{chunks, BEAT_NS};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, MutexGuard,
 };
 use std::thread::{self, JoinHandle};
 
@@ -108,7 +109,8 @@ impl Native {
                     }
                     return Ok(true);
                 }
-                self.tail = None;
+                // Keep `self.tail` intact on failure so a cancelled/failed reload
+                // does not permanently disable O(delta) incremental refreshes.
             }
         }
         Ok(self.size == size && self.generation == generation)
@@ -152,10 +154,18 @@ struct Shared {
 impl Shared {
     fn signal(&self) {
         let b = [1u8; 1];
-        unsafe {
-            let _ = libc::write(self.wake_w.as_raw_fd(), b.as_ptr().cast(), 1);
+        loop {
+            let n = unsafe { libc::write(self.wake_w.as_raw_fd(), b.as_ptr().cast(), 1) };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
         }
     }
+}
+
+fn lock_state(m: &Mutex<LoaderState>) -> MutexGuard<'_, LoaderState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Opaque single-slot cancellable async Pinot loader.
@@ -186,16 +196,31 @@ fn drain_fd(fd: i32) {
     let mut buf = [0u8; 64];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            break;
+        if n > 0 {
+            continue;
         }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+pub(crate) fn run_job_guarded<F>(f: F) -> Result<Box<Native>>
+where
+    F: FnOnce() -> Result<Native>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(n)) => Ok(Box::new(n)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(Error::Corrupt),
     }
 }
 
 fn worker_loop(shared: Arc<Shared>) {
     loop {
         let job = {
-            let mut st = shared.state.lock().unwrap();
+            let mut st = lock_state(&shared.state);
             loop {
                 if st.shutdown {
                     return;
@@ -205,15 +230,17 @@ fn worker_loop(shared: Arc<Shared>) {
                     st.in_flight = true;
                     break job;
                 }
-                st = shared.cv.wait(st).unwrap();
+                st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let res = Native::open_cancellable(&job.path, job.run_start_ns, &job.cancel)
-            .map(|n| {
-                debug_assert!(n.link.is_none());
-                LocalNative(Box::new(n))
-            });
-        let mut st = shared.state.lock().unwrap();
+        let res = run_job_guarded(|| {
+            Native::open_cancellable(&job.path, job.run_start_ns, &job.cancel)
+        })
+        .map(|n| {
+            debug_assert!(n.link.is_none());
+            LocalNative(n)
+        });
+        let mut st = lock_state(&shared.state);
         st.active_cancel = None;
         st.in_flight = false;
         if !st.shutdown && job.gen == st.latest_gen && !job.cancel.load(Ordering::Relaxed) {
@@ -255,7 +282,7 @@ impl th_play_loader {
     }
 
     pub(crate) fn cancel(&self) {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = lock_state(&self.shared.state);
         st.latest_gen = st.latest_gen.wrapping_add(1);
         st.pending = None;
         st.done = None;
@@ -266,7 +293,7 @@ impl th_play_loader {
     }
 
     pub(crate) fn submit(&self, path: PathBuf, run_start_ns: u64) -> u64 {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = lock_state(&self.shared.state);
         st.latest_gen = st.latest_gen.wrapping_add(1).max(1);
         let gen = st.latest_gen;
         if let Some(flag) = &st.active_cancel {
@@ -284,13 +311,13 @@ impl th_play_loader {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        let st = self.shared.state.lock().unwrap();
+        let st = lock_state(&self.shared.state);
         st.pending.is_some() || st.in_flight || st.done.is_some()
     }
 
     pub(crate) fn take(&self) -> Option<(u64, Result<Box<Native>>)> {
         drain_fd(self.wake_r.as_raw_fd());
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = lock_state(&self.shared.state);
         let res = st.done.take()?;
         if res.gen != st.latest_gen {
             return None;
@@ -302,7 +329,7 @@ impl th_play_loader {
 impl Drop for th_play_loader {
     fn drop(&mut self) {
         {
-            let mut st = self.shared.state.lock().unwrap();
+            let mut st = lock_state(&self.shared.state);
             st.shutdown = true;
             st.pending = None;
             st.done = None;

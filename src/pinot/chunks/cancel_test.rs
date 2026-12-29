@@ -7,8 +7,9 @@ use super::{
 };
 use crate::{
     ffi_rec::{
-        th_play_close, th_play_loader_cancel, th_play_loader_fd, th_play_loader_free,
-        th_play_loader_new, th_play_loader_open, th_play_loader_take,
+        run_job_guarded, th_play_close, th_play_loader_busy, th_play_loader_cancel,
+        th_play_loader_fd, th_play_loader_free, th_play_loader_new, th_play_loader_open,
+        th_play_loader_take, th_play_open, th_play_range, th_play_refresh_incremental,
     },
     pinot::{recorder::PinotRecorder, vt::PinotVt, Codec},
     Error,
@@ -158,5 +159,102 @@ fn async_loader_wakes_pollfd_and_coalesces_rapid_switches() {
         let _ = th_play_loader_open(loader, cpath.as_ptr(), 2000);
         th_play_loader_cancel(loader);
         th_play_loader_free(loader);
+    }
+}
+
+#[test]
+fn async_loader_recovers_from_corrupt_input_and_panics() {
+    // Direct panic guard check: worker panic converts cleanly to Error::Corrupt.
+    let err = match run_job_guarded(|| panic!("simulated corrupt decoder panic")) {
+        Err(e) => e,
+        Ok(_) => panic!("panicking job must convert to Error::Corrupt"),
+    };
+    assert_eq!(err, Error::Corrupt);
+
+    // Corrupt chunk followed by valid session on the same loader must never wedge.
+    let tmp = TempDir::new("corrupt-recovery");
+    let bad_file = tmp.0.join("bad.pinot");
+    fs::write(&bad_file, b"PNCH008\x00truncated_garbage").unwrap();
+    let good_dir = tmp.0.join("good");
+    fs::create_dir_all(&good_dir).unwrap();
+    write_multi_chunk_session(&good_dir, 555, 1);
+
+    let cbad = CString::new(bad_file.as_os_str().as_bytes()).unwrap();
+    let cgood = CString::new(good_dir.as_os_str().as_bytes()).unwrap();
+    unsafe {
+        let loader = th_play_loader_new();
+        let fd = th_play_loader_fd(loader);
+        let g1 = th_play_loader_open(loader, cbad.as_ptr(), 0);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut play = std::ptr::null_mut();
+        let mut status = 0;
+        let mut got_gen = 0u64;
+        loop {
+            assert!(libc::poll(&mut pfd, 1, 5000) > 0);
+            if th_play_loader_take(loader, &mut play, &mut status, &mut got_gen) == 1 {
+                break;
+            }
+        }
+        assert_eq!(got_gen, g1);
+        assert_ne!(status, 0);
+        assert!(play.is_null());
+        assert!(!th_play_loader_busy(loader));
+
+        // Subsequent valid load on the same loader succeeds cleanly.
+        let g2 = th_play_loader_open(loader, cgood.as_ptr(), 0);
+        loop {
+            assert!(libc::poll(&mut pfd, 1, 5000) > 0);
+            if th_play_loader_take(loader, &mut play, &mut status, &mut got_gen) == 1 {
+                break;
+            }
+        }
+        assert_eq!(got_gen, g2);
+        assert_eq!(status, 0);
+        assert!(!play.is_null());
+        th_play_close(play);
+        th_play_loader_free(loader);
+    }
+}
+
+#[test]
+fn refresh_incremental_extends_tail_and_signals_reload_on_truncation() {
+    let tmp = TempDir::new("refresh-incr");
+    let mut writer = ChunkWriter::new(&tmp.0, 777).unwrap();
+    let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
+    let mut vt = PinotVt::new(24, 80);
+    for b in 0..10u64 {
+        vt.feed(&mut rec, b"line\r\n");
+        let f = rec.commit_beat(b).unwrap();
+        writer.append(&rec, &f).unwrap();
+    }
+    let cpath = CString::new(tmp.0.as_os_str().as_bytes()).unwrap();
+    let mut play = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(th_play_open(cpath.as_ptr(), &mut play), 0);
+        let (mut orig1, mut end1) = (0u64, 0u64);
+        assert_eq!(th_play_range(play, &mut orig1, &mut end1), 0);
+
+        // Append more beats: incremental refresh succeeds with needs_reload == false.
+        for b in 10..20u64 {
+            vt.feed(&mut rec, b"more\r\n");
+            let f = rec.commit_beat(b).unwrap();
+            writer.append(&rec, &f).unwrap();
+        }
+        let mut needs_reload = true;
+        assert_eq!(th_play_refresh_incremental(play, &mut needs_reload), 0);
+        assert!(!needs_reload);
+        let (mut orig2, mut end2) = (0u64, 0u64);
+        assert_eq!(th_play_range(play, &mut orig2, &mut end2), 0);
+        assert!(end2 > end1);
+
+        // Seal & rewrite (generation/size change): signals needs_reload == true without blocking.
+        writer.seal().unwrap();
+        assert_eq!(th_play_refresh_incremental(play, &mut needs_reload), 0);
+        assert!(needs_reload);
+        th_play_close(play);
     }
 }

@@ -383,11 +383,13 @@ fn load_with_cancel(dir: &Path, cancel: &AtomicBool) -> io::Result<Vec<Chunk>> {
     Ok(files)
 }
 fn validate(files: &[Chunk]) -> io::Result<()> {
-    if files.windows(2).any(|p| {
-        p[0].h.index >= p[1].h.index
-            || p[0].h.session != p[1].h.session
-            || p[0].frames.last().unwrap().beat >= p[1].frames[0].beat
-    }) {
+    if files.iter().any(|c| c.frames.is_empty())
+        || files.windows(2).any(|p| {
+            p[0].h.index >= p[1].h.index
+                || p[0].h.session != p[1].h.session
+                || p[0].frames.last().unwrap().beat >= p[1].frames[0].beat
+        })
+    {
         return Err(invalid());
     }
     Ok(())

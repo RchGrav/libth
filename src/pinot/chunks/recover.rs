@@ -404,7 +404,10 @@ pub(super) fn assemble_with_cancel(
         }
         let header_base = chunks[i].h.base;
         let header_index = chunks[i].h.index;
-        let missing = !chunks[i].frames[0].record.is_keyframe() && base != Some(header_base);
+        let Some(first_frame) = chunks[i].frames.first() else {
+            return Err(invalid());
+        };
+        let missing = !first_frame.record.is_keyframe() && base != Some(header_base);
         if missing {
             // A present but inconsistent base means corruption, not a gap.
             if header_base >= header_index
