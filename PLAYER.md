@@ -148,25 +148,22 @@ The program's request for mouse reporting and the presence of recorded motion ar
 * The recorded pointer is optional and distinct from the viewer's cursor. Hide it during search, live attachment, out-of-bounds samples and power-off. The Settings checkbox becomes available after valid recorded mouse data. Disabling the overlay does not erase events.
 * Projection uses content padding, content rotation, surface curvature and the screen transform. Inverse projection returns the cell for search, wheel and live input. Never treat a housing click as a terminal cell.
 
-### Scrollback and search
+### Scrollback, frame search and AI View
 
 History contains rows displaced through the current playback position. The wheel scrolls the terminal whenever history is available. The reader preserves the anchor while the referenced row remains available. Frozen screens have no independent scrollback. Rewind the recording to inspect their earlier contents.
 
-Search works in the active chapter. Use f in playback, Ctrl-Space F in a live Backmux pane with the default prefix, or right-click the terminal to search its history. An occurrence carries a recording location. Enter seeks to the matching change and pauses. Press f to revisit results.
+Search targets frames directly in the active chapter without leaving the full-color Play screen (there is no row-exclusion mode). Use **Find** / **f** in playback or **Ctrl-Space F** in a live Backmux pane to open the floating search box. While the floating search box is open with a query, the scrub bar renders `1/8`-block match segments showing **only** the parts of the recording where the phrase appears, and both **Play** and **Scrubbing** skip across non-matching spans automatically. C callers query sorted matching frame timestamps and occurrences via `th_search_frames` and `th_search_hits` in [include/th_search.h](include/th_search.h).
 
 | Input | Search action |
 | --- | --- |
-| Text and Space | Extend a phrase. Fold case, repeated whitespace and punctuation. Browser and native Unicode punctuation sets differ. |
-| Insert or click a result | Hide rows similar to this example. Multiple examples accumulate. |
-| Delete or Ctrl-Z | Undo the latest exclusion first. |
-| Backspace | Remove one query character. When empty, undo the latest exclusion. |
-| Ctrl-R | Reset query and exclusions. |
-| Arrows, wheel, Page Up/Down, Home/End | Navigate within results. |
-| Ctrl-G, number, Enter | Go to a numbered result. |
-| Ctrl-L / Ctrl-W / Ctrl-Y | Toggle numbers, wrapping or source. |
-| Ctrl-T / Ctrl-U | Change timestamp display or time basis. |
-| Ctrl-C | Close search. Browser selection retains normal copy behavior. Escape may also leave browser fullscreen. |
-| Native Ctrl-H / Ctrl-F | Show search keys / return to whole-recording scope. |
+| Text and Space | Extend a phrase, seek immediately to the matching frame, and highlight matched cells. |
+| Down, Enter, Tab or Next | Step to the next matching frame episode. |
+| Up, Shift-Enter, Shift-Tab or Prev | Step to the previous matching frame episode. |
+| Play or Scrub while open | Advance or snap exclusively across matching frame spans, skipping gaps. |
+| Clear or Ctrl-R | Clear the current search phrase. |
+| Escape or Close | Close the floating search box and restore full-timeline transport. |
+
+Checking **AI View** in Display Settings frames the viewport with Backmux's `0..cols−1` × `0..rows−1` cell-grid coordinate ruler (cursor callouts in `#ff3b30`, recorded pointer reticle in `#00e5ff`, and interactive hover/click cell pinning) and opens the docked **Agent TUI Debug & Control** inspector demonstrating cell telemetry, `backmux screenshot --text --ruler` text extraction, copyable/runnable `backmux` CLI & MCP control primitives, and a rolling state-transition feed.
 
 The browser worker reads compressed clip data independently and discards stale generations. Browser filtering is JavaScript. The native search implementation is Rust. A WASM build of the library does not imply a WASM search module is included in an export.
 
