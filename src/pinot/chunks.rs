@@ -22,6 +22,9 @@ pub(crate) mod linked;
 #[path = "chunks/session.rs"]
 mod selection;
 pub use selection::at_time;
+pub(crate) use selection::path_at_time;
+use crate::ffi_rec::metrics;
+mod window;
 mod recover;
 pub(crate) mod tail;
 pub(crate) mod relay;
@@ -140,7 +143,7 @@ impl Header {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Footer {
     frames: usize,
     bitmap: Vec<u8>,
@@ -171,6 +174,7 @@ fn lock(dir: &Path) -> io::Result<File> {
     Ok(handle)
 }
 
+#[derive(Clone)]
 struct Frame {
     beat: u64,
     prefix: Vec<u8>,
@@ -178,6 +182,7 @@ struct Frame {
     links: Vec<String>,
     record: BeatRecord,
 }
+#[derive(Clone)]
 struct Chunk {
     path: PathBuf,
     h: Header,
@@ -237,6 +242,8 @@ impl Chunk {
         }
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
+        metrics::read(data.len());
+        metrics::allocated(data.len());
         Self::parse_with_cancel(path, &data, cancel)
     }
     fn parse(path: PathBuf, data: &[u8]) -> io::Result<Self> {
@@ -271,6 +278,8 @@ impl Chunk {
             expected_footer = Some(src[foot_start..].to_vec());
             decoded_body = crate::zstd_native::decompress_concatenated(&src[..foot_start], 64 << 20)
                 .map_err(|_| invalid())?;
+            metrics::decompressed(decoded_body.len());
+            metrics::allocated(decoded_body.len());
             src = &decoded_body;
         }
         let mut frames = Vec::<Frame>::new();
@@ -312,6 +321,7 @@ impl Chunk {
                 return Err(invalid());
             }
         }
+        metrics::decoded(frames.len());
         Ok(Self {
             path,
             h,

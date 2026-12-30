@@ -34,9 +34,23 @@ pub trait Sink {
 }
 
 pub(crate) fn scan_source(source: &dyn Source, s: Scope, sink: &mut impl Sink) -> Result<()> {
-    let at = if s.row >= 0 { s.center } else { s.start };
-    let Some((origin, archive)) = source.pinot(at)? else {
+    scan_cached(&mut Default::default(), source, s, sink)
+}
+
+pub(super) fn scan_cached(
+    catalog: &mut super::window::Catalog,
+    source: &dyn Source,
+    s: Scope,
+    sink: &mut impl Sink,
+) -> Result<()> {
+    use super::window::Request;
+    let (at, request) = if s.row >= 0 {
+        (s.center, Request::History)
+    } else {
+        (s.start, Request::Interval(s.end))
+    };
+    let Some(window) = catalog.read(source, at, request)? else {
         return Err(Error::NotFound);
     };
-    super::pinot::scan(origin, archive, s, sink)
+    super::pinot::scan(window.origin, window.archive, window.line_base, s, sink)
 }

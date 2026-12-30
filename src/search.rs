@@ -26,12 +26,19 @@ pub(crate) mod landing;
 pub use landing::Landing;
 mod watch;
 mod worker;
+mod window;
 use watch::Shared;
 pub use watch::Watch;
 
 /// An application can supply already checked files. A traversal opens a fresh
 /// reader, so appending to a live recording does not invalidate earlier pages.
 pub trait Source: Send {
+    /// A directly accessible local recording can supply just the requested
+    /// chunks. Hosts with their own access checks keep providing pinot().
+    fn pinot_path(&self) -> Option<PathBuf> {
+        None
+    }
+
     fn pinot(&self, _at: u64) -> Result<Option<(u64, crate::pinot::archive::PinotArchive)>> {
         Ok(None)
     }
@@ -44,6 +51,10 @@ pub trait Source: Send {
     }
 }
 impl Source for PathBuf {
+    fn pinot_path(&self) -> Option<PathBuf> {
+        Some(self.with_extension("pinot"))
+    }
+
     fn pinot(&self, at: u64) -> Result<Option<(u64, crate::pinot::archive::PinotArchive)>> {
         let path = self.with_extension("pinot");
         if !path.exists() { return Ok(None); }

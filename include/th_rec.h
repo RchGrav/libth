@@ -1,4 +1,4 @@
-/* libth Pinot v7 recording playback and live capture API.
+/* libth Pinot v8 recording playback and live capture API.
  * Every pointer is null or valid. A null pointer where one is needed
  * gives TH_ERR_INVALID_ARG. Times are nanoseconds on one clock and never
  * go back. A th_play is used from one thread at a time. */
@@ -37,7 +37,7 @@ typedef struct {
 
 typedef struct th_play th_play;
 
-/* Playing Pinot v7 archives and chunk directories. */
+/* Playing Pinot v8 archives and chunk directories. */
 typedef struct {
     uint16_t rows, cols, cursor_row, cursor_col;
     uint8_t cursor_flags, alternate;
@@ -93,7 +93,7 @@ th_status th_play_mouse(th_play *p, uint64_t time_ns, th_play_mouse_sample *out)
  * A negative level keeps existing compression for whole chunks.
  * `crt`: true to open the page with the CRT view turned on.
  * `cols`: terminal width in columns when no screen chunks exist, or 0. */
-/* Write a self-contained THBIN006 archive. The caller retains the open fd. */
+/* Write a self-contained Pinot v8 archive. The caller retains the open fd. */
 th_status th_play_archive_fd(th_play *p, const th_reader *reader, int fd);
 th_status th_play_export_html(th_play *p, th_reader *archive, const char *page, const char *title,
                               const uint8_t *theme, uint64_t from_ns, uint64_t to_ns, int level, bool crt,
@@ -188,13 +188,60 @@ th_status th_play_wheel(th_play *p, uint16_t row, uint16_t col, int32_t rows_up,
 /* Terminal history rows and distance from the selected frame. Both
  * values are zero while the application owns the mouse. */
 th_status th_play_scrollbar(const th_play *p, uint64_t *count, uint64_t *up);
-/* Spatially derived scrollback over the active application's history. */
+/* Synchronous playback API. An exact count or size materializes the
+ * history through the selected beat. Use th_scroll_worker for a console. */
 th_status th_play_scrollback_at(th_play *p, uint64_t at_ns); /* zero selects the tail */
 th_status th_play_scrollback_count(th_play *p, uint64_t *rows_out);
 th_status th_play_scrollback_size(th_play *p, uint32_t rows, uint32_t cols, uint64_t *count);
 /* After count or view, true for the primary buffer regardless of mouse mode. */
 bool th_play_scrollback_terminal(const th_play *p);
 th_status th_play_scrollback_view(th_play *p, uint64_t scroll_up, uint32_t rows, uint32_t cols, th_state *out);
+
+/* Single-consumer asynchronous scrollback. Create, use and free each handle
+ * on the same thread. th_scroll_new copies the path or borrows io->ctx
+ * exclusively through th_scroll_drain. Only the worker calls render and probe.
+ * Render writes rows*cols cells (alignment <= 8) to a borrowed buffer, including
+ * the leading continuation flag. delay_ms is zero outside tests. */
+typedef struct th_scroll_worker th_scroll_worker;
+typedef struct {
+    /* Untouched logical lines contribute one estimated row each. Newly
+     * measured continuations appear between head_rows and the tail. */
+    uint64_t count, overlap, head_rows;
+    uint32_t rows, cols;
+    bool terminal;
+} th_scroll_info;
+typedef struct {
+    uint64_t bytes_read, bytes_decompressed, chunks_decoded, records_visited, lines_indexed;
+    uint64_t bytes_copied, bytes_allocated, allocations, cpu_ns, chunks_total;
+} th_scroll_counters;
+th_scroll_worker *th_scroll_new(const char *file, const th_play_io *io, size_t cell_bytes,
+    bool (*render)(const th_state *, bool, uint32_t, uint32_t, void *), uint32_t delay_ms);
+/* On success transfer io->ctx. cancel signals I/O once on the calling thread
+ * and must be nonblocking and safe during size/read_at. release runs once on
+ * the worker after free and the last callback. Failure leaves ctx with caller. */
+th_scroll_worker *th_scroll_new_owned(const th_play_io *io, void (*cancel)(void *), void (*release)(void *),
+    size_t cell_bytes, bool (*render)(const th_state *, bool, uint32_t, uint32_t, void *), uint32_t delay_ms);
+/* A new layout supersedes earlier requests and takes ownership of snapshot,
+ * which release frees once on either thread. The borrowed player is valid
+ * only inside probe. Return UINT64_MAX on probe failure. */
+void th_scroll_layout(th_scroll_worker *w, uint32_t rows, uint32_t cols, uint64_t up,
+    uint64_t live, void *snapshot, uint64_t (*probe)(void *, th_play *, uint64_t, uint32_t, uint32_t),
+    void (*release)(void *), bool refresh);
+int th_scroll_fd(const th_scroll_worker *w); /* borrowed, POLLIN while work is pending, -1 when idle */
+/* Drain completions. 1 publishes a layout and pages, 0 pending, <0 error. */
+int th_scroll_take(th_scroll_worker *w, th_scroll_info *info);
+/* After layout publication only. Copy rows*cols cells into out on a hit.
+ * False queues a miss and leaves out untouched. Later requests win. */
+bool th_scroll_page(th_scroll_worker *w, uint64_t up, void *out);
+void th_scroll_stats(const th_scroll_worker *w, th_scroll_counters *stats);
+/* Cancel and free never join. Cancel retains local pages. For owned I/O it
+ * signals terminal cancellation, after which only free is valid. Free also
+ * cancels implicitly and invalidates the handle and borrowed fd immediately. */
+void th_scroll_cancel(th_scroll_worker *w);
+void th_scroll_free(th_scroll_worker *w);
+/* Blocking shutdown barrier after freeing ALL workers created on this thread.
+ * Keep borrowed contexts and callback code alive until drain returns. */
+void th_scroll_drain(void);
 
 /* A shim owns this handle through finish. append borrows the range only
  * for the call and ctx outlives the handle. Zero output bytes mean resize.

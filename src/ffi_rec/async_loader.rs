@@ -29,40 +29,15 @@ impl Native {
         } else {
             chunks::session(root_path, None).map_err(|_| Error::Io)?
         };
-        let mut n = if target.is_dir() {
-            let list = chunks::linked::ChunkList::open(&target).map_err(|_| Error::Io)?;
-            let (archive, origin, tail) = chunks::linked::receive_with_cancel(
-                |at, b| list.read(at, b).map_err(|_| Error::Io),
-                list.size,
-                Some(&target),
-                cancel,
-            )?;
-            let mut n = Self::from_archive(archive, list.data_bytes(), origin)?;
-            n.chunks = Some(list);
-            n.tail = Some(Box::new(tail));
-            n
-        } else {
-            let (archive, size, origin) =
-                chunks::open_timed_with_cancel(&target, cancel).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::Interrupted {
-                        Error::Cancelled
-                    } else if e.kind() == std::io::ErrorKind::Unsupported {
-                        Error::Unsupported
-                    } else {
-                        Error::Corrupt
-                    }
-                })?;
-            Self::from_archive(archive, size, origin)?
-        };
+        let mut n = Self::open_selected(&target, None, 1, cancel)?;
         n.root = root;
         n.path = target;
         Ok(n)
     }
 
     /// Directory metadata checks cover the prefix, but only changed chunks
-    /// are read and decoded. Returns `Ok(true)` when
-    /// unchanged or incrementally updated, or `Ok(false)` when a full reload
-    /// is required (which callers offload to `th_play_loader`).
+    /// are read and decoded. Return false to reload the active window when
+    /// the recording changed incompatibly or the retained tail reached its cap.
     pub(super) fn refresh_incremental(&mut self) -> Result<bool> {
         use chunks::linked::{Change, ChunkList};
         let first = self.player.archive.total_beats;
@@ -70,12 +45,43 @@ impl Native {
         let Some(tail) = self.tail.as_mut() else {
             return Ok(self.size == self.path.metadata().map_err(|_| Error::Io)?.len());
         };
-        if let Some(old) = &self.chunks {
-            let files = ChunkList::open(&self.path).map_err(|_| Error::Io)?;
+        if let Some(calls) = self.link {
+            let mut size = 0;
+            if unsafe { (calls.size)(calls.ctx, 1, &mut size) } != 0 {
+                return Err(Error::Io);
+            }
+            if size <= self.size {
+                return Ok(size == self.size);
+            }
+            let files = self.chunks.as_mut().ok_or(Error::NotFound)?;
+            if files.len() >= self.window.retain_until
+                || self.window.end != files.len()
+                || tail
+                    .refresh(&mut self.player, size, files.append_reader(calls))
+                    .is_err()
+            {
+                return Ok(false);
+            }
+            self.window.end = files.len();
+            self.size = size;
+            files.size = size;
+        } else if let Some(old) = &self.chunks {
+            let files = ChunkList::open_session(&self.path).map_err(|_| Error::Io)?;
+            files.inherit_cache(old);
             let read = |at, b: &mut [u8]| files.read(at, b).map_err(|_| Error::Io);
+            // An extended window may legitimately need more than six chunks
+            // (a distant dependency or an explicit count). Allow it to finish,
+            // but bound additional rotations after the initial decode.
+            if self.window.end != 0
+                && files.len() > old.len()
+                && files.len() > self.window.retain_until
+            {
+                return Ok(false);
+            }
             match files.change_since(old) {
                 Change::Unchanged => return Ok(true),
                 Change::Replaced => return Ok(false),
+                _ if self.window.end != 0 && self.window.end != old.len() => return Ok(false),
                 Change::SealedTail { len } => {
                     if tail.accept_seal(&mut self.player, len, read).is_err() {
                         return Ok(false);
@@ -86,20 +92,11 @@ impl Native {
             if tail.refresh(&mut self.player, files.size, read).is_err() {
                 return Ok(false);
             }
+            if self.window.end != 0 {
+                self.window.end = files.len();
+            }
             self.size = files.data_bytes();
             self.chunks = Some(files);
-        } else if let Some(calls) = self.link {
-            let mut size = 0;
-            if unsafe { (calls.size)(calls.ctx, 1, &mut size) } != 0 {
-                return Err(Error::Io);
-            }
-            if size <= self.size {
-                return Ok(size == self.size);
-            }
-            if tail.refresh(&mut self.player, size, chunks::linked::reader(calls)).is_err() {
-                return Ok(false);
-            }
-            self.size = size;
         } else {
             return Ok(false);
         }
@@ -175,24 +172,29 @@ pub struct th_play_loader {
     worker: Option<JoinHandle<()>>,
 }
 
-fn make_nonblock_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+pub(super) fn make_nonblock_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // Both descriptors must close on every fcntl failure. A blocking wake
+    // pipe would let a stalled consumer stop the decoder (or vice versa).
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     for fd in fds {
         unsafe {
             let fl = libc::fcntl(fd, libc::F_GETFL);
-            if fl >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            if fl < 0
+                || libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) < 0
+                || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            {
+                return Err(std::io::Error::last_os_error());
             }
-            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
     }
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    Ok((read, write))
 }
 
-fn drain_fd(fd: i32) {
+pub(super) fn drain_fd(fd: i32) {
     let mut buf = [0u8; 64];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -233,13 +235,12 @@ fn worker_loop(shared: Arc<Shared>) {
                 st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let res = run_job_guarded(|| {
-            Native::open_cancellable(&job.path, job.run_start_ns, &job.cancel)
-        })
-        .map(|n| {
-            debug_assert!(n.link.is_none());
-            LocalNative(n)
-        });
+        let res =
+            run_job_guarded(|| Native::open_cancellable(&job.path, job.run_start_ns, &job.cancel))
+                .map(|n| {
+                    debug_assert!(n.link.is_none());
+                    LocalNative(n)
+                });
         let mut st = lock_state(&shared.state);
         st.active_cancel = None;
         st.in_flight = false;

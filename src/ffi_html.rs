@@ -67,6 +67,7 @@ unsafe fn export_opts(
         if chapter.1 == 0 || chapter.0 >= chapter.1 {
             return Err(Error::InvalidArg);
         }
+        p.0.complete_archive()?;
         let range_s = if from_ns == 0 && to_ns == 0 {
             None
         } else {
@@ -230,7 +231,9 @@ pub unsafe extern "C" fn th_play_archive_fd(p: *mut th_play, _reader: *const th_
             return Err(Error::InvalidArg);
         }
         let mut out = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
-        let mut arch = unique(p)?.0.player.archive.clone();
+        let native = &mut unique(p)?.0;
+        native.complete_archive()?;
+        let mut arch = native.player.archive.clone();
         if arch.codec == crate::pinot::Codec::Stored {
             arch.codec = crate::pinot::Codec::Zstd;
         }

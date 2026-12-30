@@ -309,3 +309,129 @@ fn full_screen_clear_ends_primary_logical_line_visibility_span() {
     // Non-matching gap beat (BEAT-2 around beat 7..9) must NOT appear in frame_times!
     assert!(page.frame_times.iter().all(|&t| !(5 * B..26 * B).contains(&t)), "unexpected gap beat in {:?}", page.frame_times);
 }
+
+#[test]
+fn interval_search_reuses_sealed_chunks_and_lands_at_absolute_line() {
+    use crate::{
+        ffi_rec::metrics::snapshot,
+        pinot::{chunks::ChunkWriter, logical::LineRecord, recorder::PinotRecorder, Codec},
+        search::scan::scan_cached,
+    };
+    struct Recording(PathBuf);
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("search-window-{}.runs", std::process::id()));
+    let dir = Recording(path.with_extension("pinot"));
+    fs::create_dir(&dir.0).unwrap();
+    let mut writer = ChunkWriter::new(&dir.0, B).unwrap();
+    let mut rec = PinotRecorder::new(4, 80, Codec::Stored);
+    const CHUNKS: u64 = 12;
+    // Seal enough bytes to promote a spare anchor in each non-key chunk.
+    for i in 0..CHUNKS {
+        for j in 0..1000 {
+            rec.logical_append(LineRecord::plain(format!("chunk {i} row {j:070}"), true));
+        }
+        let frame = rec.commit_beat(i * 2).unwrap();
+        writer.append(&rec, &frame).unwrap();
+        rec.logical_append(LineRecord::plain(format!("needle-{i}"), true));
+        let frame = rec.commit_beat(i * 2 + 1).unwrap();
+        writer.append(&rec, &frame).unwrap();
+        writer.seal().unwrap();
+    }
+
+    let scope = Scope {
+        row: -1,
+        start: 8 * B,
+        end: 8 * B,
+        ..Default::default()
+    };
+    let mut catalog = Default::default();
+    let mut rows = SearchRows::default();
+    let before = snapshot();
+    scan_cached(&mut catalog, &path, scope, &mut rows).unwrap();
+    let scan_stats = snapshot() - before;
+    assert_eq!(scan_stats.chunks_total, CHUNKS);
+    assert!((1..=2).contains(&scan_stats.chunks_decoded));
+    assert_eq!(rows.0.len(), 1);
+    let (hit, text) = &rows.0[0];
+    assert_eq!(text, "needle-3");
+    assert_eq!((hit.line, hit.at), (4 * 1001, 8 * B));
+
+    let mut repeated = SearchRows::default();
+    let before = snapshot();
+    scan_cached(&mut catalog, &path, scope, &mut repeated).unwrap();
+    assert_eq!((snapshot() - before).chunks_decoded, 0);
+    assert_eq!(repeated.0, rows.0);
+
+    let before = snapshot();
+    let landing = hit.reconstruct(&path, 80, 4).unwrap();
+    let work = snapshot() - before;
+    assert!((1..=2).contains(&work.chunks_decoded));
+    let row: Vec<_> = (0..8)
+        .flat_map(|x| landing.state.cell_ref(0, 3, x).unwrap().text.iter().copied())
+        .collect();
+    assert_eq!(row, b"needle-3");
+
+    // Increasing the recording interval through the next seal visits one
+    // new chunk. It must not emit text already present before that interval.
+    let mut later = SearchRows::default();
+    let before = snapshot();
+    let next = Scope { start: 10 * B, end: 10 * B, ..scope };
+    scan_cached(&mut catalog, &path, next, &mut later).unwrap();
+    assert_eq!((snapshot() - before).chunks_decoded, 1);
+    assert_eq!(later.0.len(), 1);
+    assert_eq!(later.0[0].1, "needle-4");
+
+    let end = 2 * CHUNKS * B;
+    let mut whole = SearchRows::default();
+    let before = snapshot();
+    scan_cached(&mut catalog, &path, Scope { start: B, end, ..next }, &mut whole).unwrap();
+    let full_work = snapshot() - before;
+    for i in 0..CHUNKS {
+        let expected = format!("needle-{i}");
+        assert_eq!(whole.0.iter().filter(|(_, text)| *text == expected).count(), 1);
+    }
+
+    // A frame-only request has no logical row to seek. It should keep the
+    // target and its anchor even when the older arena exceeds the chunk LRU.
+    let frame = Hit { at: end, time: end, ..Hit::default() };
+    let before = snapshot();
+    let latest = frame.reconstruct(&path, 80, 4).unwrap();
+    let local = snapshot() - before;
+    assert!((1..=2).contains(&local.chunks_decoded));
+    assert_eq!(latest.state.cell_ref(0, 3, 0).unwrap().text, b"n");
+
+    // An old logical line at this same beat requires the intervening edits,
+    // but each source chunk must be decoded and assembled only once.
+    let first = Hit { line: 1, ..frame };
+    let before = snapshot();
+    let oldest = first.reconstruct(&path, 80, 4).unwrap();
+    let distant = snapshot() - before;
+    assert_eq!(distant.chunks_decoded, CHUNKS);
+    let painted: u64 = (0..4)
+        .flat_map(|y| (0..80).map(move |x| (y, x)))
+        .map(|(y, x)| oldest.state.cell_ref(0, y, x).unwrap().text.len() as u64)
+        .sum();
+    assert_eq!(distant.bytes_copied, full_work.bytes_copied + painted);
+    assert_eq!(oldest.state.cell_ref(0, 0, 0).unwrap().text, b"c");
+    assert_eq!(oldest.state.cell_ref(0, 0, 6).unwrap().text, b"0");
+
+    // A new patch can explicitly depend on the oldest line. Resolve it
+    // before assembling the window instead of repeatedly copying the suffix.
+    rec.logical_patch(0, LineRecord::plain("revised first row", true));
+    let frame = rec.commit_beat(2 * CHUNKS).unwrap();
+    writer.append(&rec, &frame).unwrap();
+    let at = end + B;
+    let mut edited = SearchRows::default();
+    let before = snapshot();
+    scan(&path, Scope { start: at, end: at, ..scope }, &mut edited).unwrap();
+    let work = snapshot() - before;
+    assert_eq!(work.chunks_decoded, CHUNKS + 1);
+    assert_eq!(work.bytes_copied, full_work.bytes_copied);
+    assert_eq!(edited.0.len(), 1);
+    assert_eq!((edited.0[0].0.line, edited.0[0].1.as_str()), (1, "revised first row"));
+}
