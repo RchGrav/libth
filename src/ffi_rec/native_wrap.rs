@@ -27,6 +27,7 @@ impl super::native::Native {
         if op == 0 {
             return self.seek(time, false);
         }
+        self.ensure_time(time)?;
         let beat = time.saturating_sub(self.origin) / BEAT_NS;
         self.reset_for_unwind();
         self.player.seek_beat_step(beat, op)?;
@@ -35,6 +36,7 @@ impl super::native::Native {
     }
 
     pub fn focus_line(&mut self, line: u64, d: Option<(u32, u32)>) -> Result<()> {
+        let line = line.saturating_sub(self.line_base());
         if line > 0
             && (line as usize) <= self.player.logical_head as usize
             && !self.player.spatial.alt_screen()

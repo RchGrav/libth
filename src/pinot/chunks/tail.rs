@@ -3,20 +3,40 @@
 use super::*;
 use crate::pinot::player::PinotPlayer;
 use crate::{Error, Result};
+use std::sync::Arc;
 
 pub(crate) struct Tail {
+    base: window::Base,
     start: u64,
     next: u64,
     header: Header,
     footer: Footer,
     // Only the unsealed chunk can be rewritten by the writer. Its original
     // frame payloads let us distinguish compression from a replacement.
+    // Share the immutable initial decode with the chunk cache. Keep only
+    // subsequent complete records in the mutable append buffer.
+    observed: Option<Arc<Chunk>>,
     open: Option<Vec<Frame>>,
     full: (usize, usize),
     spatial: (usize, usize),
 }
 impl Tail {
+    #[cfg(test)]
     pub(super) fn new(chunk: Chunk, start: u64, size: u64, a: &PinotArchive) -> Self {
+        Self::from_chunk(Arc::new(chunk), start, size, a, window::Base::default())
+    }
+
+    pub(crate) fn line_base(&self) -> u64 {
+        self.base.lines
+    }
+
+    pub(super) fn from_chunk(
+        chunk: Arc<Chunk>,
+        start: u64,
+        size: u64,
+        a: &PinotArchive,
+        base: window::Base,
+    ) -> Self {
         let mut coords = a.blocks.iter().enumerate().rev().flat_map(|(b, blk)| {
             blk.records
                 .iter()
@@ -31,15 +51,17 @@ impl Tail {
             coords.find(|(_, r)| r.is_keyframe()).unwrap().0
         };
         Self {
+            base,
             start,
             next: if chunk.dirty {
                 start + 8 + chunk.complete as u64
             } else {
                 size
             },
-            header: chunk.h,
-            footer: chunk.footer,
-            open: chunk.dirty.then_some(chunk.frames),
+            header: chunk.h.clone(),
+            footer: chunk.footer.clone(),
+            open: chunk.dirty.then(Vec::new),
+            observed: chunk.dirty.then_some(chunk),
             full,
             spatial,
         }
@@ -48,7 +70,7 @@ impl Tail {
     fn append(&mut self, p: &mut PinotPlayer, f: Frame) -> io::Result<()> {
         let a = &mut p.archive;
         let hold = f.record.holds_picture();
-        recover::apply(a, &f, true, false)?;
+        recover::apply(a, &f, true, false, self.base)?;
         let b = a.blocks.len() - 1;
         let idx = a.blocks[b].records.len() - 1;
         if f.record.is_keyframe() {
@@ -79,19 +101,23 @@ impl Tail {
         len: u64,
         read: impl Fn(u64, &mut [u8]) -> Result<()>,
     ) -> Result<()> {
-        let old = self.open.as_ref().ok_or(Error::Corrupt)?;
+        let appended = self.open.as_ref().ok_or(Error::Corrupt)?;
+        let prefix = self.observed.as_ref().map_or(&[][..], |c| &c.frames);
+        let skip = prefix.len() + appended.len();
         if len > crate::MAX_PAYLOAD {
             return Err(Error::Corrupt);
         }
         let mut buf = vec![0; len as usize];
+        metrics::allocated(buf.len());
         read(self.start + 8, &mut buf)?;
         let mut sealed =
             Chunk::parse(self.header.name().into(), &buf).map_err(|_| Error::Corrupt)?;
         sealed.h.flags &= !FLAG_CHUNK_ZSTD;
-        if sealed.dirty || sealed.h != self.header || sealed.frames.len() < old.len() {
+        if sealed.dirty || sealed.h != self.header || sealed.frames.len() < skip {
             return Err(Error::Corrupt);
         }
-        for (i, (before, after)) in old.iter().zip(&sealed.frames).enumerate() {
+        let old = prefix.iter().chain(appended);
+        for (i, (before, after)) in old.zip(&sealed.frames).enumerate() {
             if before.prefix != after.prefix {
                 return Err(Error::Corrupt);
             }
@@ -110,7 +136,11 @@ impl Tail {
                 let block = &mut p.archive.blocks[b];
                 let key = (b, after.record.beat_in_block);
                 block.records.pop();
-                block.push(after.record.archived_copy());
+                block.push(
+                    self.base
+                        .archived(&after.record)
+                        .map_err(|_| Error::Corrupt)?,
+                );
                 p.held.remove(&key);
                 p.kf_ordinals.insert(key, p.kf_ordinals.len());
                 self.full = (b, block.records.len() - 1);
@@ -118,7 +148,7 @@ impl Tail {
                 p.at_beat = false;
             }
         }
-        let skip = old.len();
+        self.observed = None;
         self.open = None;
         for f in sealed.frames.into_iter().skip(skip) {
             self.append(p, f).map_err(|_| Error::Corrupt)?;
@@ -132,7 +162,7 @@ impl Tail {
         &mut self,
         p: &mut PinotPlayer,
         size: u64,
-        read: impl Fn(u64, &mut [u8]) -> Result<()>,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
     ) -> Result<()> {
         while self.next < size {
             if size - self.start < 8 {
@@ -158,6 +188,7 @@ impl Tail {
             let first = self.next == self.start;
             let offset = if first { self.start + 8 } else { self.next };
             let mut buf = vec![0; (end - offset) as usize];
+            metrics::allocated(buf.len());
             read(offset, &mut buf)?;
             let mut src = &buf[..];
             if first {
@@ -170,6 +201,7 @@ impl Tail {
                 {
                     return Err(Error::Corrupt);
                 }
+                self.observed = None;
                 if (h.flags & FLAG_CHUNK_ZSTD) != 0 {
                     let chunk =
                         Chunk::parse(PathBuf::from(h.name()), &buf).map_err(|_| Error::Corrupt)?;
@@ -223,6 +255,7 @@ impl Tail {
                     if src.len() + 1 != expected.len() {
                         return Ok(());
                     }
+                    self.observed = None;
                     self.open = None;
                     self.next = end;
                     break;
@@ -234,6 +267,7 @@ impl Tail {
                 if f.beat < p.archive.total_beats {
                     return Err(Error::Corrupt);
                 }
+                metrics::visited(1);
                 self.append(p, f).map_err(|_| Error::Corrupt)?;
                 self.next = end - src.len() as u64;
             }

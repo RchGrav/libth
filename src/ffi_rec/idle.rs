@@ -58,5 +58,6 @@ pub unsafe extern "C" fn th_play_idle_target(
     threshold: u16,
 ) -> u64 {
     let Some(p) = p.as_mut() else { return target };
-    advance(at, target, low, high, threshold, |ns| Ok(p.0.neighbors(ns))).unwrap_or(target)
+    let mut probe = None;
+    advance(at, target, low, high, threshold, |ns| p.0.idle_neighbors(ns, &mut probe)).unwrap_or(target)
 }

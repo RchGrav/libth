@@ -1,6 +1,6 @@
 //! One worker per local recording investigation.
 use super::*;
-use super::scan::{scan_source, Sink};
+use super::scan::{scan_cached, Sink};
 use candidates::Candidates;
 use std::{
     collections::BTreeSet,
@@ -299,6 +299,7 @@ impl Worker {
     }
 
     pub(super) fn run(&mut self, source: &dyn Source) {
+        let mut chunks = super::window::Catalog::default();
         loop {
             self.restart = false;
             let mut scope = self.scope;
@@ -323,7 +324,8 @@ impl Worker {
             self.info.failed = false;
             self.info.bounds = [0, 0, u16::MAX, u16::MAX];
             self.steps = 0;
-            let result = scan_source(
+            let result = scan_cached(
+                &mut chunks,
                 source,
                 scope,
                 &mut Filtered {

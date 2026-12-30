@@ -1,12 +1,15 @@
-//! Native presentation of the shared Pinot player. The row directory belongs
-//! to a single (position, width), never to the persistent recording.
+//! Native presentation of the shared Pinot player. The row directory is
+//! retained across seeks and appends, never written to the recording.
+#[path = "native_index.rs"]
+mod index;
 use super::*;
 use crate::{
-    cell::{Cell, Cursor, RowMeta, ROW_SOFT_WRAP, ROW_SPATIAL},
+    cell::{Cell, Cursor, RowMeta, ROLE_CONTINUATION, ROLE_EMPTY, ROLE_LEADING, ROW_SOFT_WRAP, ROW_SPATIAL},
     pinot::{
         chunks,
         color::{attr, decode_color, DecodedColor},
-        compose::{render_wrapped_row, wrap_line, ComposedView},
+        compose::{render_wrapped_row, wrap_into, ComposedView},
+        layers::Screen,
         mouse_spline::PinotMouseTimeline,
         player::PinotPlayer,
         BEAT_NS,
@@ -14,11 +17,12 @@ use crate::{
     state::State,
     style::{Color, Style},
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::atomic::AtomicBool};
 pub struct Native {
     pub(crate) player: PinotPlayer,
     pub(crate) origin: u64,
-    selected_end: Option<u64>,
+    pub(super) selected_end: Option<u64>,
+    pub(super) window: super::window::Window,
     pub(crate) size: u64,
     pub(super) chunks: Option<chunks::linked::ChunkList>,
     pub(crate) at: u64,
@@ -28,7 +32,8 @@ pub struct Native {
     pub(super) tail: Option<Box<chunks::tail::Tail>>,
     pub(super) picture: Option<ComposedView>,
     pub(super) position: Option<(u64, bool)>,
-    index_key: (u16, u32, u64, u32),
+    scrolled: Screen,
+    index_key: index::Position,
     pub(crate) offsets: Vec<usize>,
     pub(super) limit: usize,
     pub(super) dims: Option<(u32, u32)>,
@@ -48,9 +53,9 @@ fn flags(v: u32) -> u32 {
 fn underline(v: u32) -> u8 {
     ((v >> 8 & 7) as u8).max(u8::from(v & attr::UNDERLINE != 0))
 }
-fn glyph(c: [u32; 6], s: &str) -> Cell {
+fn glyph(out: &mut Cell, c: [u32; 6], s: &str) {
     let a = c[3];
-    let style = Style {
+    out.style = Style {
         flags: flags(a),
         underline: underline(a),
         fg: color(c[1]),
@@ -58,34 +63,41 @@ fn glyph(c: [u32; 6], s: &str) -> Cell {
         underline_color: color(c[4]),
         hyperlink_id: c[5],
     };
-    if a & attr::WIDE_TRAIL != 0 { return Cell::continuation(style); }
-    if s.is_empty() { return Cell { style, ..Cell::empty() }; }
-    Cell::glyph(s, if a & attr::WIDE_LEAD != 0 { 2 } else { 1 }, style)
+    // State interns distinct cells. Reuse this temporary grapheme buffer
+    // across the page instead of allocating a fresh Vec per printed glyph.
+    out.text.clear();
+    (out.role, out.width, out.meaningful) = if a & attr::WIDE_TRAIL != 0 {
+        (ROLE_CONTINUATION, 0, true)
+    } else if s.is_empty() {
+        (ROLE_EMPTY, 1, false)
+    } else {
+        if s.len() > out.text.capacity() {
+            out.text.reserve(s.len());
+            metrics::allocated(out.text.capacity());
+        }
+        out.text.extend_from_slice(s.as_bytes());
+        (ROLE_LEADING, if a & attr::WIDE_LEAD != 0 { 2 } else { 1 }, true)
+    };
 }
 impl Native {
+    /// Full read retained as a reference measurement for window tests.
+    #[cfg(test)]
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let root = path.to_owned();
-        let path = chunks::session(path, None).map_err(|_| Error::Io)?;
-        let mut n=if path.is_dir(){
-            let list=chunks::linked::ChunkList::open(&path).map_err(|_|Error::Io)?;
-            let (a,origin,t)=chunks::linked::receive(|at,b|list.read(at,b).map_err(|_|Error::Io),list.size,Some(&path))?;
-            let mut n=Self::from_archive(a,list.data_bytes(),origin)?;
-            n.chunks = Some(list);
-            n.tail=Some(Box::new(t));n
-        }else{
-            let (archive, size, origin) = chunks::open_timed(&path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::Unsupported { Error::Unsupported } else { Error::Corrupt }
-            })?;
-            Self::from_archive(archive,size,origin)?
-        };
-        n.root = root;
-        n.path = path;
-        Ok(n)
+        let list = chunks::linked::ChunkList::open(path).map_err(|_| Error::Io)?;
+        let (archive, origin, _) = chunks::linked::receive(
+            |at, b| list.read(at, b).map_err(|_| Error::Io), list.size, Some(path),
+        )?;
+        Self::from_archive(archive, list.data_bytes(), origin)
     }
     pub(super) fn linked(calls: Calls, size: u64) -> Result<Self> {
-        let (archive, origin,t) = chunks::linked::receive(chunks::linked::reader(calls), size,None)?;
-        let mut n = Self::from_archive(archive, size, origin)?;
-        n.link = Some(calls);n.tail=Some(Box::new(t));
+        Self::linked_cancel(calls, size, &AtomicBool::new(false))
+    }
+    pub(super) fn linked_cancel(calls: Calls, size: u64, cancel: &AtomicBool) -> Result<Self> {
+        let list = chunks::linked::ChunkList::remote(calls, size, cancel)?;
+        let mut n = Self::decode(&list, list.len(), 1, cancel)?;
+        n.link = Some(calls);
+        n.size = size;
+        n.chunks = Some(list);
         Ok(n)
     }
     pub fn from_archive(archive: crate::pinot::archive::PinotArchive, size: u64, origin: u64) -> Result<Self> {
@@ -94,6 +106,7 @@ impl Native {
             player: PinotPlayer::from_archive(archive),
             origin,
             selected_end: None,
+            window: Default::default(),
             size,
             chunks: None,
             at: 0,
@@ -102,7 +115,8 @@ impl Native {
             link: None,tail:None,
             picture: None,
             position: None,
-            index_key: (0, 0, 0, 0),
+            scrolled: Screen::new(0, 0),
+            index_key: index::Position::default(),
             offsets: vec![],
             limit: 0,
             dims: None,
@@ -112,12 +126,14 @@ impl Native {
     pub fn end(&self) -> u64 {
         self.origin
             .saturating_add(self.player.archive.total_beats.saturating_mul(BEAT_NS))
+            .max(self.window.through)
     }
     pub(super) fn select(&mut self, window: crate::run::RunWindow) -> Result<()> {
         if self.root != self.path && self.origin != window.start_ns {
             let selected = chunks::session(&self.root, Some(window.start_ns)).map_err(|_| Error::NotFound)?;
-            let mut next = Self::open(&selected)?;
+            let mut next = Self::open_selected(&selected, None, 1, &AtomicBool::new(false))?;
             next.root = self.root.clone();
+            next.path = selected;
             *self = next;
         }
         if self.origin != 0 && !window.contains(self.origin) {
@@ -135,14 +151,17 @@ impl Native {
                 }
                 Self::linked(calls, size)?
             } else {
-                Self::open(&self.path)?
+                Self::open_selected(&self.path, None, 1, &AtomicBool::new(false))?
             };
             next.root = self.root.clone();
+            next.path = self.path.clone();
             next.at = self.at;
+            next.selected_end = self.selected_end;
             next.player.speed = self.player.speed;
-            (next.dims, next.index_key, next.limit, next.player.scroll_up) = (self.dims, self.index_key, self.limit, self.player.scroll_up);
+            next.dims = self.dims;
             if let Some((t, s)) = self.position {
                 next.seek(t, s)?;
+                next.restore_anchor(self.scroll_anchor())?;
             }
             *self = next;
         }
@@ -160,31 +179,20 @@ impl Native {
         )
     }
     pub fn seek(&mut self, time: u64, spread: bool) -> Result<()> {
-        let t = time.saturating_sub(self.origin);
         if self.position == Some((time, spread)) {
             return Ok(());
         }
-        let prev_up = self.player.scroll_up;
-        let prev_top = (prev_up > 0).then(|| self.limit.saturating_sub(prev_up));
-        let prev_w = self.index_key.0;
+        let anchor = self.scroll_anchor();
+        self.ensure_time(time)?;
+        let t = time.saturating_sub(self.origin);
         self.position = None;
         self.picture = None;
-        self.offsets.clear();
         self.player.scroll_up = 0;
         self.limit = 0;
         self.player.seek_ns(t, spread)?;
         self.position = Some((time, spread));
         self.picture = Some(self.player.compose_native());
-        if prev_up > 0 {
-            let (h, w) = self.geometry(self.dims)?;
-            let new_limit = self.index(h, w)?;
-            self.player.scroll_up = if w == prev_w {
-                prev_top.map_or(0, |top| new_limit.saturating_sub(top))
-            } else {
-                prev_up.min(new_limit)
-            };
-        }
-        Ok(())
+        self.restore_anchor(anchor)
     }
     pub(super) fn reset_for_unwind(&mut self) {
         self.position = None;
@@ -257,26 +265,8 @@ impl Native {
             self.limit = 0;
             return Ok(0);
         }
-        let key = (w, p.active_thalt, p.logical_head, p.logical_tail_bytes);
-        if self.index_key != key || self.offsets.is_empty() {
-            self.index_key = key;
-            self.offsets.clear();
-            self.offsets.push(0);
-            let head = p.logical_head as usize;
-            let mut n = 0;
-            for id in 0..head {
-                let line = p.get_line(id).ok_or(Error::Corrupt)?;
-                if !line.truncated {
-                    let cap = (id + 1 == head).then_some(p.logical_tail_bytes as usize);
-                    n += if cap.unwrap_or(line.text.len()) <= w as usize {
-                        1
-                    } else {
-                        wrap_line(id as u64, line, w, cap).len()
-                    };
-                }
-                self.offsets.push(n);
-            }
-        }
+        self.update_offsets(w)?;
+        let p = &self.player;
         let trailing = self.trailing_row();
         let total = self.offsets.last().copied().unwrap_or(0).saturating_add(trailing);
         let pinned = p.spatial.pinned_bottom();
@@ -292,8 +282,24 @@ impl Native {
     }
     pub(super) fn scroll(&mut self, s: &mut State, up: u64, h: u32, w: u32) -> Result<()> {
         let d = Some((h, w));
-        self.player.scroll_up = self.count(d)?.min(up) as usize;
+        let limit = if self.chunks.is_some() {
+            self.older_to_row(up, d, &AtomicBool::new(false))?
+        } else {
+            self.count(d)?
+        };
+        self.player.scroll_up = up.min(limit) as usize;
         self.fill(s, d)
+    }
+    /// Row metadata records how a row ends. A cached page also needs to
+    /// know whether its first row continues a line from the previous page.
+    pub(super) fn first_wrapped(&self) -> bool {
+        if self.player.spatial.alt_screen() || (self.player.spatial.pinned_bottom()
+            && self.scrolled.rows <= self.player.spatial.h_spatial) {
+            return false;
+        }
+        let start = self.limit.saturating_sub(self.player.scroll_up);
+        self.offsets.last().is_some_and(|&total| start < total)
+            && self.offsets.binary_search(&start).is_err()
     }
     pub(super) fn bar(&self) -> (usize, usize) {
         (self.limit, self.player.scroll_up)
@@ -301,7 +307,12 @@ impl Native {
     pub(super) fn wheel(&mut self, delta: i32) -> Result<bool> {
         let (h, w) = self.geometry(self.dims)?;
         let old = self.player.scroll_up;
-        self.player.scroll_up = old.saturating_add_signed(delta as isize).min(self.index(h, w)?);
+        let target = old.saturating_add_signed(delta as isize);
+        let mut limit = self.index(h, w)?;
+        if let Some((time, spread)) = self.position {
+            limit = self.extend_to_row(time, spread, target, limit, (h, w))?;
+        }
+        self.player.scroll_up = target.min(limit);
         Ok(old != self.player.scroll_up)
     }
     pub fn fill(&mut self, s: &mut State, d: Option<(u32, u32)>) -> Result<()> {
@@ -312,15 +323,22 @@ impl Native {
         self.player.scroll_up = up;
         // Locate the first visible logical slice by prefix sum. Never walk back
         // from the tail through the skipped rows on a wheel movement.
-        let mut wrapped = vec![false; h as usize];
-        let mut proj;
-        let f = if up > 0 {
+        let mut wraps = Vec::new();
+        let proj;
+        let (screen, cr, cc, flags, wrapped) = if up > 0 {
             let skip = up;
             let trailing = self.trailing_row();
             let p = &mut self.player;
-            p.scroll_up = 0;
-            proj = p.compose(w, h);
-            p.scroll_up = skip;
+            // The page is completely determined by the row index and spatial
+            // band. Avoid composing the live tail only to overwrite every cell.
+            let native = self.picture.as_ref().ok_or(Error::NotFound)?;
+            let page = &mut self.scrolled;
+            if page.rows == h && page.cols == w {
+                page.clear();
+            } else {
+                *page = Screen::new(h, w);
+                metrics::allocated(page.allocated_bytes());
+            }
             let total = self.offsets.last().copied().unwrap_or(0) + trailing;
             let (start, text_end, sp_src_top) = if p.spatial.pinned_bottom() {
                 let h_log = h.saturating_sub(p.spatial.h_spatial);
@@ -339,10 +357,12 @@ impl Native {
             let base = if p.active_thalt == 0 { &p.archive.logical } else {
                 p.archive.alts.get((p.active_thalt - 1) as usize).ok_or(Error::Corrupt)?
             };
+            let mut rows = Vec::new();
             while id + 1 < self.offsets.len() && y < text_end {
                 let line = p.line_overlay.get(&id).or_else(|| base.lines.get(id)).ok_or(Error::Corrupt)?;
                 if !line.truncated {
-                    let rows = wrap_line(
+                    wrap_into(
+                        &mut rows,
                         id as u64,
                         line,
                         w,
@@ -352,11 +372,8 @@ impl Native {
                         if y == text_end {
                             break;
                         }
-                        for x in 0..w {
-                            proj.screen.set_cell(y, x, [0; 6]);
-                        }
-                        render_wrapped_row(&mut proj.screen, y, r, &mut p.glyphs);
-                        wrapped[y as usize] = j + 1 < rows.len();
+                        render_wrapped_row(page, y, r, &mut p.glyphs);
+                        page.wraps[y as usize] = j + 1 < rows.len();
                         y += 1;
                     }
                 }
@@ -366,36 +383,40 @@ impl Native {
             while y < h && sy < p.spatial.h_spatial {
                 for x in 0..w {
                     if x < p.spatial.grid.cols {
-                        proj.screen.set_cell(y, x, p.spatial.grid.get_cell(sy, x));
+                        page.set_cell(y, x, p.spatial.grid.get_cell(sy, x));
                     }
                 }
                 y += 1;
                 sy += 1;
             }
-            proj.cursor_flags = 0;
-            &proj
+            (&*page, native.cursor_row.min(h - 1), native.cursor_col.min(w - 1), 0, &page.wraps)
         } else {
             let native = self.picture.as_ref().ok_or(Error::NotFound)?;
-            if native.screen.rows == h && native.screen.cols == w {
+            let f = if native.screen.rows == h && native.screen.cols == w {
                 native
             } else {
                 proj = if d.is_some() && !self.player.spatial.alt_screen() && !self.player.spatial.pinned_bottom() && self.player.spatial.h_spatial > 0 && w < self.player.spatial.grid.cols {
-                    super::native_wrap::compose_wrapped(&mut self.player, w, h, &mut wrapped)
+                    wraps.resize(h as usize, false);
+                    super::native_wrap::compose_wrapped(&mut self.player, w, h, &mut wraps)
                 } else {
                     self.player.compose(w, h)
                 };
                 &proj
-            }
+            };
+            (&f.screen, f.cursor_row, f.cursor_col, f.cursor_flags, &wraps)
         };
         let b = u8::from(self.player.spatial.alt_screen());
         if s.dims() != (w.into(), h.into()) {
             s.resize(w.into(), h.into())?;
         }
         s.set_active_buffer(b)?;
+        let mut data = Cell::empty();
+        let mut copied = 0;
         for row in 0..h {
             for col in 0..w {
-                let c = f.screen.get_cell(row, col);
-                let data = glyph(c, self.player.glyphs.resolve_at(c[0], self.player.playback_ns));
+                let c = screen.get_cell(row, col);
+                glyph(&mut data, c, self.player.glyphs.resolve_at(c[0], self.player.playback_ns));
+                copied += data.text.len();
                 s.set_cell(b, row.into(), col.into(), &data)?;
             }
             s.set_row_meta(
@@ -403,7 +424,7 @@ impl Native {
                 row.into(),
                 &RowMeta {
                     used_columns: w.into(),
-                    ending: if wrapped[row as usize] {
+                    ending: if wrapped.get(row as usize).copied().unwrap_or(false) {
                         ROW_SOFT_WRAP
                     } else {
                         ROW_SPATIAL
@@ -412,15 +433,16 @@ impl Native {
                 },
             )?;
         }
+        metrics::copied(copied);
         s.set_cursor(
             b,
             &Cursor {
-                row: f.cursor_row.into(),
-                column: f.cursor_col.into(),
-                visible: f.cursor_flags & 1 != 0,
-                blink: f.cursor_flags & 2 != 0,
-                shape: f.cursor_flags >> 2 & 3,
-                wrap_pending: f.cursor_flags & 64 != 0,
+                row: cr.into(),
+                column: cc.into(),
+                visible: flags & 1 != 0,
+                blink: flags & 2 != 0,
+                shape: flags >> 2 & 3,
+                wrap_pending: flags & 64 != 0,
             },
         )
     }

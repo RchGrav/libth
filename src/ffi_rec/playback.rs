@@ -24,7 +24,9 @@ pub unsafe extern "C" fn th_play_open(file: *const c_char, out: *mut *mut th_pla
         {
             return Err(Error::Unsupported);
         }
-        *out = Box::into_raw(Box::new(th_play(Box::new(Native::open(path)?))));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let native = Native::open_window(path, None, 1, &cancel)?;
+        *out = Box::into_raw(Box::new(th_play::pinot(Box::new(native))));
         Ok(())
     })())
 }
@@ -180,7 +182,7 @@ pub unsafe extern "C" fn th_play_scrollback_at(p: *mut th_play, at: u64) -> c_in
 #[no_mangle]
 pub unsafe extern "C" fn th_play_scrollback_count(p: *mut th_play, rows_out: *mut u64) -> c_int {
     code((|| {
-        *unique(rows_out)? = unique(p)?.0.count(None)?;
+        *unique(rows_out)? = unique(p)?.0.exact_count(None)?;
         Ok(())
     })())
 }
@@ -193,7 +195,7 @@ pub unsafe extern "C" fn th_play_scrollback_size(
     count: *mut u64,
 ) -> c_int {
     code((|| {
-        *unique(count)? = unique(p)?.0.count(Some((rows, cols)))?;
+        *unique(count)? = unique(p)?.0.exact_count(Some((rows, cols)))?;
         Ok(())
     })())
 }

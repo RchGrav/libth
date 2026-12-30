@@ -46,3 +46,9 @@ pub(crate) unsafe fn path<'a>(p: *const c_char) -> Result<&'a Path> {
     }
     Ok(Path::new(OsStr::from_bytes(CStr::from_ptr(p).to_bytes())))
 }
+pub mod metrics;
+mod window;
+#[cfg(test)]
+mod scroll_bench;
+mod scroll_worker;
+pub use scroll_worker::*;

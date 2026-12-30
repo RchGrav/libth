@@ -54,7 +54,7 @@ pub fn wrap_line<'a>(
     rows
 }
 
-fn wrap_into<'a>(
+pub(crate) fn wrap_into<'a>(
     out: &mut Vec<WrappedRow<'a>>,
     line_id: u64,
     line: &'a LineRecord,

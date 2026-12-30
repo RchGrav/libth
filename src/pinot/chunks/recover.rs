@@ -57,6 +57,7 @@ pub(super) fn apply(
     f: &Frame,
     available: bool,
     after_gap: bool,
+    base: super::window::Base,
 ) -> io::Result<()> {
     let r = &f.record;
     let (w, h, head, off) = if let Some(k) = &r.keyframe {
@@ -75,8 +76,13 @@ pub(super) fn apply(
             d.undo_arena_offset,
         )
     };
+    let head = head.checked_sub(base.lines).ok_or_else(invalid)?;
+    let off = off.checked_sub(base.undo).ok_or_else(invalid)?;
     if after_gap {
-        let has_switch = r.ops.iter().any(|op| matches!(op, BeatOp::ThaltSwitch { .. }));
+        let has_switch = r
+            .ops
+            .iter()
+            .any(|op| matches!(op, BeatOp::ThaltSwitch { .. }));
         if !has_switch {
             let l = active_arena(a);
             let net_lines: i64 = r
@@ -121,15 +127,27 @@ pub(super) fn apply(
             alt.osc8.intern(uri);
         }
     }
-    a.undo.append_bytes(&f.undo);
+    base.append_undo(a, &f.undo)?;
     for op in &r.ops {
         match op {
-            BeatOp::LogicalAppend(lines) => active_arena(a).lines.extend_from_slice(lines),
+            BeatOp::LogicalAppend(lines) => {
+                for line in lines {
+                    super::metrics::allocated(line.text.len());
+                    super::metrics::copied(line.text.len());
+                }
+                active_arena(a).lines.extend_from_slice(lines);
+            }
             BeatOp::LogicalExtend {
                 utf8,
                 spans,
                 hard_newline,
-            } => active_arena(a).extend_tail(utf8, spans, *hard_newline),
+            } => {
+                let arena = active_arena(a);
+                if base.lines != 0 && arena.lines.is_empty() {
+                    return Err(invalid());
+                }
+                arena.extend_tail(utf8, spans, *hard_newline);
+            }
             BeatOp::LogicalTruncate {
                 new_count,
                 old_count,
@@ -137,7 +155,10 @@ pub(super) fn apply(
             } => {
                 let erased = active_arena(a)
                     .lines
-                    .get_mut(*new_count as usize..*old_count as usize)
+                    .get_mut(
+                        new_count.saturating_sub(base.lines) as usize
+                            ..old_count.saturating_sub(base.lines) as usize,
+                    )
                     .ok_or_else(invalid)?;
                 for line in erased {
                     line.truncated = true;
@@ -151,9 +172,9 @@ pub(super) fn apply(
             } => {
                 let mut line = line.clone();
                 line.version = *version;
-                line.prev_undo_off = *prev_undo_off;
+                line.prev_undo_off = prev_undo_off.saturating_sub(base.undo);
                 active_arena(a)
-                    .patch(*target_line_id, line)
+                    .patch(base.id(*target_line_id)?, line)
                     .ok_or_else(invalid)?;
             }
             BeatOp::LogicalSplice {
@@ -165,7 +186,7 @@ pub(super) fn apply(
             } => {
                 let line = active_arena(a)
                     .lines
-                    .get_mut(*target_line_id as usize)
+                    .get_mut(base.id(*target_line_id)? as usize)
                     .ok_or_else(invalid)?;
                 let i = *prefix as usize;
                 let range = i..i + old_bytes.len();
@@ -175,11 +196,11 @@ pub(super) fn apply(
                     return Err(invalid());
                 }
                 line.version = line.version.saturating_add(1);
-                line.prev_undo_off = *undo_off;
+                line.prev_undo_off = undo_off.saturating_sub(base.undo);
             }
             BeatOp::LogicalReflow { op, .. } => {
                 let l = active_arena(a);
-                let start = op.start_line as usize;
+                let start = base.id(op.start_line)? as usize;
                 let end = start
                     .checked_add(op.old_lines as usize)
                     .ok_or_else(invalid)?;
@@ -227,7 +248,7 @@ pub(super) fn apply(
             }
         }
     }
-    let mut copy = r.archived_copy();
+    let mut copy = base.archived(r)?;
     if copy.is_keyframe() {
         copy.glyph_adds.clear();
     }
@@ -446,7 +467,13 @@ pub(super) fn assemble_with_cancel(
                 base = Some(c.h.index);
             }
             let available = j >= skipped[i];
-            apply(&mut a, f, available, chunk_gap && j == 0)?;
+            apply(
+                &mut a,
+                f,
+                available,
+                chunk_gap && j == 0,
+                Default::default(),
+            )?;
         }
         let _ = &mut dict;
     }
