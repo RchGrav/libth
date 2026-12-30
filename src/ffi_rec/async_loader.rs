@@ -7,34 +7,18 @@ use super::*;
 use crate::pinot::{chunks, BEAT_NS};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex, MutexGuard,
 };
 use std::thread::{self, JoinHandle};
 
-impl Native {
-    pub(super) fn open_cancellable(
-        root_path: &Path,
-        run_start_ns: u64,
-        cancel: &AtomicBool,
-    ) -> Result<Self> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        let root = root_path.to_owned();
-        let target = if run_start_ns != 0 && root_path.is_dir() {
-            chunks::session(root_path, Some(run_start_ns)).map_err(|_| Error::NotFound)?
-        } else {
-            chunks::session(root_path, None).map_err(|_| Error::Io)?
-        };
-        let mut n = Self::open_selected(&target, None, 1, cancel)?;
-        n.root = root;
-        n.path = target;
-        Ok(n)
-    }
+#[path = "load_request.rs"]
+mod request;
+use request::Request;
+pub use request::*;
 
+impl Native {
     /// Directory metadata checks cover the prefix, but only changed chunks
     /// are read and decoded. Return false to reload the active window when
     /// the recording changed incompatibly or the retained tail reached its cap.
@@ -116,15 +100,14 @@ impl Native {
 
 struct LoadJob {
     gen: u64,
-    path: PathBuf,
-    run_start_ns: u64,
+    request: Request,
     cancel: Arc<AtomicBool>,
 }
 
 /// Wrapper for a locally opened `Native` (`link.is_none()`, holding no borrowed
 /// FFI callback pointers), safe to transfer from the loader thread to the caller.
 struct LocalNative(Box<Native>);
-// SAFETY: `Native::open_cancellable` always initializes `link: None`; all other
+// SAFETY: `Request::load` always initializes `link: None`; all other
 // fields are owned Rust values (`PinotPlayer`, `PathBuf`, `Tail`, etc.).
 unsafe impl Send for LocalNative {}
 
@@ -139,7 +122,7 @@ struct LoaderState {
     active_cancel: Option<Arc<AtomicBool>>,
     in_flight: bool,
     done: Option<LoadResult>,
-    shutdown: bool,
+    shutdown: Option<JoinHandle<()>>,
 }
 
 struct Shared {
@@ -167,7 +150,7 @@ fn lock_state(m: &Mutex<LoaderState>) -> MutexGuard<'_, LoaderState> {
 
 /// Opaque single-slot cancellable async Pinot loader.
 pub struct th_play_loader {
-    wake_r: OwnedFd,
+    wake_r: Arc<OwnedFd>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
 }
@@ -219,13 +202,13 @@ where
     }
 }
 
-fn worker_loop(shared: Arc<Shared>) {
+fn worker_loop(shared: Arc<Shared>) -> JoinHandle<()> {
     loop {
         let job = {
             let mut st = lock_state(&shared.state);
             loop {
-                if st.shutdown {
-                    return;
+                if let Some(join) = st.shutdown.take() {
+                    return join;
                 }
                 if let Some(job) = st.pending.take() {
                     st.active_cancel = Some(Arc::clone(&job.cancel));
@@ -235,16 +218,15 @@ fn worker_loop(shared: Arc<Shared>) {
                 st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let res =
-            run_job_guarded(|| Native::open_cancellable(&job.path, job.run_start_ns, &job.cancel))
-                .map(|n| {
-                    debug_assert!(n.link.is_none());
-                    LocalNative(n)
-                });
+        let res = run_job_guarded(|| job.request.load(&job.cancel)).map(|n| {
+            debug_assert!(n.link.is_none());
+            LocalNative(n)
+        });
         let mut st = lock_state(&shared.state);
         st.active_cancel = None;
         st.in_flight = false;
-        if !st.shutdown && job.gen == st.latest_gen && !job.cancel.load(Ordering::Relaxed) {
+        if st.shutdown.is_none() && job.gen == st.latest_gen && !job.cancel.load(Ordering::Relaxed)
+        {
             st.done = Some(LoadResult {
                 gen: job.gen,
                 result: res,
@@ -265,15 +247,22 @@ impl th_play_loader {
                 active_cancel: None,
                 in_flight: false,
                 done: None,
-                shutdown: false,
+                shutdown: None,
             }),
             cv: Condvar::new(),
             wake_w,
         });
         let worker_shared = Arc::clone(&shared);
+        let monitor = super::scroll_worker::retire::acquire()?;
+        let wake_r = Arc::new(wake_r);
+        let reader = wake_r.clone();
         let worker = thread::Builder::new()
             .name("pinot-loader".into())
-            .spawn(move || worker_loop(worker_shared))
+            .spawn(move || {
+                let join = worker_loop(worker_shared);
+                drop(reader);
+                let _ = monitor.send(join);
+            })
             .ok()?;
         Some(Self {
             wake_r,
@@ -293,7 +282,7 @@ impl th_play_loader {
         drain_fd(self.wake_r.as_raw_fd());
     }
 
-    pub(crate) fn submit(&self, path: PathBuf, run_start_ns: u64) -> u64 {
+    fn submit(&self, request: Request) -> u64 {
         let mut st = lock_state(&self.shared.state);
         st.latest_gen = st.latest_gen.wrapping_add(1).max(1);
         let gen = st.latest_gen;
@@ -303,8 +292,7 @@ impl th_play_loader {
         st.done = None;
         st.pending = Some(LoadJob {
             gen,
-            path,
-            run_start_ns,
+            request,
             cancel: Arc::new(AtomicBool::new(false)),
         });
         self.shared.cv.notify_one();
@@ -329,19 +317,13 @@ impl th_play_loader {
 
 impl Drop for th_play_loader {
     fn drop(&mut self) {
-        {
-            let mut st = lock_state(&self.shared.state);
-            st.shutdown = true;
-            st.pending = None;
-            st.done = None;
-            if let Some(flag) = &st.active_cancel {
-                flag.store(true, Ordering::Relaxed);
-            }
-            self.shared.cv.notify_all();
+        let mut st = lock_state(&self.shared.state);
+        st.shutdown = self.worker.take();
+        st.pending = None;
+        if let Some(flag) = &st.active_cancel {
+            flag.store(true, Ordering::Relaxed);
         }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.shared.cv.notify_one();
     }
 }
 
@@ -391,7 +373,7 @@ pub unsafe extern "C" fn th_play_loader_open(
     let Ok(p) = path(file) else {
         return 0;
     };
-    loader.submit(p.to_owned(), run_start_ns)
+    loader.submit(Request::open(p, run_start_ns, run_start_ns, 0))
 }
 
 #[no_mangle]

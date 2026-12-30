@@ -170,7 +170,12 @@ impl Engine {
         let n = &mut play.0;
         let dims = Some((l.rows, l.cols));
         // Probe only the suffix which can overlap the immutable live ring.
-        let count = n.older_to_row(l.live + u64::from(l.rows) * 3, dims, cancel)?;
+        let depth = if l.warm_step > 0 {
+            l.warm_step.max(l.live)
+        } else {
+            l.live + u64::from(l.rows) * 3
+        };
+        let count = n.older_to_row(depth, dims, cancel)?;
         let base = if n.player.spatial.alt_screen() {
             0
         } else {
@@ -252,6 +257,13 @@ impl Engine {
     pub(super) fn execute(&mut self, cmd: &Command) -> Result<(th_scroll_info, Pages)> {
         if let Some(l) = &cmd.layout {
             self.layout(l, &cmd.cancel)?;
+            if l.warm_step > 0 {
+                let up = l.warm_step.saturating_sub(l.live) + self.info.overlap;
+                if self.info.count > 0 {
+                    self.tile(up.min(self.info.count), &cmd.cancel)?;
+                }
+                return Ok((self.info, self.pages.clone()));
+            }
         }
         let info = self.info;
         if info.count > 0 {

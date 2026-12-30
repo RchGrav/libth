@@ -265,7 +265,7 @@ impl Native {
             self.limit = 0;
             return Ok(0);
         }
-        self.update_offsets(w)?;
+        self.index_viewport(h, w)?;
         let p = &self.player;
         let trailing = self.trailing_row();
         let total = self.offsets.last().copied().unwrap_or(0).saturating_add(trailing);

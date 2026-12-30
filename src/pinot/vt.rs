@@ -17,6 +17,8 @@ use super::vt_repaint::Repaint;
 use unicode_width::UnicodeWidthChar;
 use vte::Parser;
 
+mod resize;
+
 /// Complete VT terminal state driving a Quad-Stream `PinotRecorder`.
 pub struct PinotVt {
     #[cfg(test)] pub(super) compared: usize,
@@ -175,7 +177,7 @@ impl PinotVt {
         self.redraw_reach = None;
         self.redraw_top = None;
         self.primary = Screen::empty(rows, cols);
-        self.alt = if self.active!=0 {Screen::new(rows,cols)} else {Screen::empty(rows,cols)};
+        self.resize_alt(rec, rows, cols);
         self.row_bytes=vec![0;rows as usize];
         self.screen_epoch = [rec.glyphs.epoch; 2];
         self.scroll_top = 0;
@@ -192,6 +194,7 @@ impl PinotVt {
         }
         if self.active != 0 {
             rec.resize_spatial(cols, rows, rows, spatial_flags::ALT_SCREEN, false);
+            self.flush_spatial_sync(rec);
         } else if let Some((_, h)) = self.band() {
             let fl = if self.pinned_bottom { spatial_flags::PINNED_BOTTOM } else { 0 };
             rec.resize_spatial(cols, h, rows, fl, false);

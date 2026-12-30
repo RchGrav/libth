@@ -47,6 +47,28 @@ fn advance(
     Ok(at)
 }
 
+/// Compositor variant. At a cold boundary take an ordinary transport step,
+/// then let the async loader prepare the next neighborhood.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[no_mangle]
+pub unsafe extern "C" fn th_play_idle_resident(
+    p: *mut th_play,
+    at: u64,
+    target: u64,
+    low: u64,
+    high: u64,
+    threshold: u16,
+) -> u64 {
+    let Some(p) = p.as_mut() else { return target };
+    advance(at, target, low, high, threshold, |ns| {
+        if !p.0.resident(ns, 0) {
+            return Err(Error::NotFound);
+        }
+        p.0.idle_neighbors(ns, &mut None)
+    })
+    .unwrap_or(target)
+}
+
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[no_mangle]
 pub unsafe extern "C" fn th_play_idle_target(

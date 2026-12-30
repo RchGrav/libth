@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 #[path = "scroll_pages.rs"]
 mod pages;
 #[path = "scroll_retire.rs"]
-mod retire;
+pub(super) mod retire;
 use pages::{Engine, Pages};
 pub use retire::th_scroll_drain;
 
@@ -96,6 +96,7 @@ pub struct th_scroll_info {
 }
 
 struct Layout {
+    warm_step: u64,
     rows: u32,
     cols: u32,
     live: u64,
@@ -161,8 +162,9 @@ pub struct th_scroll_worker {
     wake: Arc<OwnedFd>,
     stream: Option<Stream>,
     worker: Option<JoinHandle<()>>,
-    token: Arc<AtomicBool>,
-    requested: Option<u64>,
+    in_flight_token: Arc<AtomicBool>,
+    in_flight_up: Option<u64>,
+    queued: Option<(u64, bool)>,
     failed: Option<u64>,
     delay: Duration,
     pages: Pages,
@@ -172,8 +174,9 @@ pub struct th_scroll_worker {
 }
 impl th_scroll_worker {
     fn cancel(&mut self) {
-        self.token.store(true, Ordering::Release);
-        self.requested = None;
+        self.in_flight_token.store(true, Ordering::Release);
+        self.in_flight_up = None;
+        self.queued = None;
         if let Some(stream) = &mut self.stream {
             if let Some(signal) = stream.cancel.take() {
                 unsafe { signal(stream.ctx) }
@@ -182,15 +185,25 @@ impl th_scroll_worker {
     }
 
     fn submit(&mut self, layout: Option<Layout>, up: u64, miss: bool) {
-        self.token.store(true, Ordering::Release);
-        self.token = Arc::new(AtomicBool::new(false));
+        // A nearby wheel tick can use the tiles already being rendered.
+        // Keep only its latest target until the completed batch is taken.
+        // A layout or distant jump invalidates the batch immediately.
+        self.queued = None;
+        if let Some(active) = self.in_flight_up {
+            if layout.is_none() && active.abs_diff(up) <= 8 * u64::from(self.info.rows) {
+                self.queued = (up != active).then_some((up, miss));
+                return;
+            }
+            self.in_flight_token.store(true, Ordering::Release);
+        }
+        self.in_flight_token = Arc::new(AtomicBool::new(false));
         self.failed = None;
-        self.requested = Some(up);
+        self.in_flight_up = Some(up);
         self.mail.pending.replace(Some(Box::new(Command {
             published: self.info,
             layout,
             up,
-            cancel: self.token.clone(),
+            cancel: self.in_flight_token.clone(),
             delay: if miss { self.delay } else { Duration::ZERO },
         })));
         self.worker.as_ref().unwrap().thread().unpark();
@@ -249,8 +262,9 @@ pub unsafe extern "C" fn th_scroll_new(
             wake,
             worker: Some(worker),
             stream: None,
-            token: Arc::default(),
-            requested: None,
+            in_flight_token: Arc::default(),
+            in_flight_up: None,
+            queued: None,
             failed: None,
             delay: Duration::from_millis(delay_ms.into()),
             pages: Pages::default(),
@@ -301,6 +315,7 @@ pub unsafe extern "C" fn th_scroll_layout(
     });
     w.submit(
         Some(Layout {
+            warm_step: 0,
             rows,
             cols,
             live,
@@ -312,9 +327,36 @@ pub unsafe extern "C" fn th_scroll_layout(
     );
 }
 
+/// Prepare the first gesture only. A page hit initiates normal prefetch.
+#[no_mangle]
+pub unsafe extern "C" fn th_scroll_prewarm(
+    w: &mut th_scroll_worker,
+    rows: u32,
+    cols: u32,
+    step: u32,
+    live: u64,
+    ctx: *mut c_void,
+    probe: Probe,
+    release: Release,
+) {
+    let warm_step = u64::from(step.max(1));
+    w.submit(
+        Some(Layout {
+            warm_step,
+            rows,
+            cols,
+            live,
+            snapshot: (!ctx.is_null()).then(|| Snapshot { ctx, probe, release }),
+            refresh: true,
+        }),
+        warm_step,
+        true,
+    );
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn th_scroll_fd(w: &th_scroll_worker) -> c_int {
-    if w.requested.is_some() {
+    if w.in_flight_up.is_some() {
         w.wake.as_raw_fd()
     } else {
         -1
@@ -336,11 +378,16 @@ pub unsafe extern "C" fn th_scroll_take(
     let Some(done) = w.mail.ready.replace(None) else {
         return 0;
     };
-    if done.token.load(Ordering::Acquire) || !Arc::ptr_eq(&w.token, &done.token) {
+    if done.token.load(Ordering::Acquire) || !Arc::ptr_eq(&w.in_flight_token, &done.token) {
         return 0;
     }
     w.stats = done.stats;
-    let requested = w.requested.take();
+    let requested = w.in_flight_up.take();
+    // The queued target was relative to the previously published row
+    // count. Submit before replacing info so a wrapped head can rebase it.
+    if let Some((up, miss)) = w.queued.take() {
+        w.submit(None, up, miss);
+    }
     match done.result {
         Ok((status, pages)) => {
             w.pages = pages;
@@ -370,8 +417,10 @@ pub unsafe extern "C" fn th_scroll_page(
     if w.failed == Some(up) {
         return hit;
     }
-    if w.requested != Some(up) && (!hit || w.pages.needs_prefetch(up, w.info.count)) {
+    if !hit || w.pages.needs_prefetch(up, w.info.count) {
         w.submit(None, up, !hit);
+    } else {
+        w.queued = None;
     }
     hit
 }

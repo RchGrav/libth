@@ -77,7 +77,7 @@ impl Position {
 }
 
 impl Native {
-    pub(super) fn update_offsets(&mut self, width: u16) -> Result<()> {
+    pub(in crate::ffi_rec) fn update_offsets(&mut self, width: u16) -> Result<()> {
         let p = &self.player;
         let next = Position {
             width,

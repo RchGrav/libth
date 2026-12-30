@@ -228,6 +228,7 @@ impl ChunkList {
     /// Decode the requested suffix [end - min_chunks, end), extending left
     /// only for dependencies. Replay before an anchor contributes PNLG text
     /// but can't supply a spatial picture. A real gap uses normal v8 recovery.
+    #[cfg(test)]
     pub(crate) fn window(
         &self,
         end: usize,
@@ -246,6 +247,21 @@ impl ChunkList {
         line_floor: u64,
         cancel: &AtomicBool,
     ) -> crate::Result<(PinotArchive, u64, tail::Tail, usize)> {
+        let (archive, origin, tail, first, _) =
+            self.window_for_view(end, min_chunks, line_floor, 0, cancel)?;
+        Ok((archive, origin, tail, first))
+    }
+
+    /// The final return value bounds the height of a future projection for
+    /// all requested frames, regardless of its width or soft wrapping.
+    pub(crate) fn window_for_view(
+        &self,
+        end: usize,
+        min_chunks: usize,
+        line_floor: u64,
+        rows: u16,
+        cancel: &AtomicBool,
+    ) -> crate::Result<(PinotArchive, u64, tail::Tail, usize, u16)> {
         if end == 0 || end > self.len() {
             return Err(Error::InvalidArg);
         }
@@ -263,32 +279,55 @@ impl ChunkList {
         } else {
             earliest.h.base
         };
-        // Tiny chunks can start with an independent keyframe but supply
-        // fewer logical rows than one picture. Include the prefix visible
-        // at the earliest requested beat even when it spans several files.
-        let r = &earliest.frames[0].record;
-        let (head, height) = if let Some(k) = &r.keyframe {
-            (k.logical_line_head, k.term_rows.saturating_sub(k.spatial_h))
-        } else {
-            let d = r.differential.as_ref().ok_or(Error::Corrupt)?;
-            (
-                d.logical_line_head,
-                earliest.h.rows.saturating_sub(d.spatial_h),
-            )
-        };
-        let mut floor = head.saturating_sub(u64::from(height)).min(line_floor);
+        // A differential inherits terminal height from its last keyframe.
+        // The file header only carries the initial size of the session.
+        let requested = first;
+        while first > 0 && chunks[0].h.index > anchor {
+            first -= 1;
+            chunks.push_front(self.load_chunk(first, cancel)?);
+        }
+        let mut floor = line_floor;
+        let mut capacity = u64::MAX;
         if first > 0 {
-            for chunk in &chunks {
-                floor = floor.min(earliest_edit(chunk));
+            let mut height = chunks[0].h.rows;
+            for (i, chunk) in chunks.iter().enumerate() {
+                // Anchor-only chunks supply geometry and edit dependencies.
+                // Do not recursively load their own preceding pictures.
+                for (j, frame) in chunk.frames.iter().enumerate() {
+                    if j & 63 == 0 && cancel.load(Ordering::Relaxed) {
+                        return Err(Error::Cancelled);
+                    }
+                    let r = &frame.record;
+                    let (head, band, flags) = if let Some(k) = &r.keyframe {
+                        height = k.term_rows;
+                        (k.logical_line_head, k.spatial_h, k.spatial_flags)
+                    } else {
+                        let d = r.differential.as_ref().ok_or(Error::Corrupt)?;
+                        (d.logical_line_head, d.spatial_h, d.spatial_flags)
+                    };
+                    if i + first < requested
+                        || flags & crate::pinot::layers::spatial_flags::ALT_SCREEN != 0
+                    {
+                        continue;
+                    }
+                    // One full logical line per visible text row is safe even
+                    // when a wider viewport collapses all soft wraps.
+                    let need = height.max(rows).saturating_sub(band);
+                    floor = floor.min(head.saturating_sub(u64::from(need)));
+                    capacity = capacity.min(head.saturating_add(u64::from(band)));
+                }
             }
         }
-        while first > 0
-            && (chunks[0].h.index > anchor
-                || Base::before(&chunks[0].frames[0]).is_ok_and(|b| b.lines > floor))
-        {
+        let mut erased = false;
+        if first > 0 {
+            for chunk in chunks.iter().rev() {
+                dependencies(chunk, &mut floor, &mut erased);
+            }
+        }
+        while first > 0 && Base::before(&chunks[0].frames[0]).is_ok_and(|b| b.lines > floor) {
             first -= 1;
             let chunk = self.load_chunk(first, cancel)?;
-            floor = floor.min(earliest_edit(&chunk));
+            dependencies(&chunk, &mut floor, &mut erased);
             chunks.push_front(chunk);
         }
         let mut extend = 1;
@@ -331,25 +370,42 @@ impl ChunkList {
         let origin = last.h.session;
         let tail =
             tail::Tail::from_chunk(last, file.start, file.start + 8 + file.len, &archive, base);
-        Ok((archive, origin, tail, first))
+        let rows = if base.lines == 0 {
+            u16::MAX
+        } else if erased {
+            // Gaps make head minus base an overestimate. Only claim the
+            // height explicitly covered by the dependency walk.
+            rows
+        } else {
+            capacity.saturating_sub(base.lines).min(u64::from(u16::MAX)) as u16
+        };
+        Ok((archive, origin, tail, first, rows))
     }
 }
 
 // A patch can address an arbitrarily old line. Include its source before
 // assembly so the first edit does not discard a nearly complete arena.
-fn earliest_edit(chunk: &Chunk) -> u64 {
-    chunk
-        .frames
-        .iter()
-        .flat_map(|frame| &frame.record.ops)
-        .filter_map(|op| match op {
+fn dependencies(chunk: &Chunk, floor: &mut u64, erased: &mut bool) {
+    for op in chunk.frames.iter().flat_map(|f| &f.record.ops).rev() {
+        match *op {
             BeatOp::LogicalPatch { target_line_id, .. }
-            | BeatOp::LogicalSplice { target_line_id, .. } => Some(*target_line_id),
-            BeatOp::LogicalReflow { op, .. } => Some(op.start_line),
-            _ => None,
-        })
-        .min()
-        .unwrap_or(u64::MAX)
+            | BeatOp::LogicalSplice { target_line_id, .. } => *floor = (*floor).min(target_line_id),
+            BeatOp::LogicalReflow { ref op, .. } => *floor = (*floor).min(op.start_line),
+            // Erasure leaves the absolute head unchanged. Walk backwards
+            // past any hole intersecting the required suffix.
+            BeatOp::LogicalTruncate {
+                old_count,
+                new_count,
+                ..
+            } => {
+                *erased = true;
+                if old_count > *floor {
+                    *floor = floor.saturating_sub(old_count.saturating_sub(new_count));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn assemble_window(chunks: &[Arc<Chunk>], cancel: &AtomicBool) -> io::Result<(PinotArchive, Base)> {

@@ -25,7 +25,7 @@ thread_local! {
     static MONITOR: RefCell<Monitor> = RefCell::default();
 }
 
-pub(super) fn acquire() -> Option<Arc<Sender>> {
+pub(in crate::ffi_rec) fn acquire() -> Option<Arc<Sender>> {
     MONITOR.with_borrow_mut(|monitor| {
         if let Some(tx) = monitor.sender.upgrade() {
             return Some(tx);

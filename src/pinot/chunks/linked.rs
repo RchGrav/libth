@@ -24,13 +24,14 @@ pub(super) struct ChunkFile {
 }
 
 pub struct ChunkList {
-    pub(super) files: Vec<ChunkFile>,
+    pub(super) files: Arc<Vec<ChunkFile>>,
     pub(super) origin: OnceLock<u64>,
     pub(super) decoded: Mutex<VecDeque<(usize, Arc<Chunk>)>>,
     // A linked sender can issue many small ranges from one file. Never pin
     // the entire directory's worth of file descriptors.
     descriptor: Mutex<Option<(usize, Arc<File>)>>,
     remote: Option<Calls>,
+    directory_stamp: Option<(u64, SystemTime)>,
     pub size: u64,
     pub generation: u64,
 }
@@ -45,7 +46,8 @@ impl ChunkList {
         Self::open_session(&session(root, None)?)
     }
     pub(crate) fn open_session(dir: &Path) -> io::Result<Self> {
-        if !dir.symlink_metadata()?.is_dir() {
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() {
             return Err(invalid());
         }
         let mut files = Vec::new();
@@ -88,7 +90,8 @@ impl ChunkList {
         generation ^= size.rotate_left(7);
         metrics::total(files.len());
         Ok(Self {
-            files,
+            files: Arc::new(files),
+            directory_stamp: Some((meta.ino(), meta.modified()?)),
             origin: OnceLock::new(),
             decoded: Mutex::default(),
             descriptor: Mutex::default(),
@@ -136,7 +139,8 @@ impl ChunkList {
         }
         let origin = OnceLock::from(session.ok_or(crate::Error::NotFound)?);
         Ok(Self {
-            files,
+            files: Arc::new(files),
+            directory_stamp: None,
             origin,
             decoded: Mutex::default(),
             descriptor: Mutex::default(),
@@ -154,8 +158,10 @@ impl ChunkList {
         let mut next = None;
         move |at, bytes| {
             reader(calls)(at, bytes)?;
-            let i = self.files.len() - 1;
-            let last = &mut self.files[i];
+            // Linked directories never leave their owning I/O thread.
+            let files = Arc::get_mut(&mut self.files).ok_or(crate::Error::InvalidArg)?;
+            let i = files.len() - 1;
+            let last = &mut files[i];
             if bytes.len() == 8 && (at == last.start || at == last.start + 8 + last.len) {
                 let len = u64::from_le_bytes(bytes[..].try_into().unwrap());
                 if at == last.start {
@@ -171,7 +177,7 @@ impl ChunkList {
                 }
             } else if let Some((start, len)) = next.take() {
                 let h = Header::read(bytes).map_err(|_| crate::Error::Corrupt)?;
-                self.files.push(ChunkFile {
+                files.push(ChunkFile {
                     start,
                     ns: h.ns,
                     path: h.name().into(),
@@ -232,6 +238,37 @@ impl ChunkList {
         let f = Arc::new(f);
         *slot = Some((index, Arc::clone(&f)));
         Ok(f)
+    }
+
+    /// A new chunk changes the directory. In-place growth changes the tail.
+    /// Playback probes these two stamps only when a live refresh is requested.
+    pub(crate) fn tail_changed(&self, dir: &Path) -> io::Result<bool> {
+        let meta = dir.symlink_metadata()?;
+        if self.directory_stamp != Some((meta.ino(), meta.modified()?)) {
+            return Ok(true);
+        }
+        let last = self.files.last().ok_or_else(invalid)?;
+        let meta = last.path.symlink_metadata()?;
+        Ok(last.inode != meta.ino() || last.len != meta.len() || last.modified != meta.modified()?)
+    }
+
+    /// Copy only bounded cache references, sharing the immutable directory.
+    pub(crate) fn local_fork(&self) -> Option<Self> {
+        if self.remote.is_some() {
+            return None;
+        }
+        let copy = Self {
+            files: Arc::clone(&self.files),
+            directory_stamp: self.directory_stamp,
+            origin: self.origin.clone(),
+            decoded: Mutex::default(),
+            descriptor: Mutex::default(),
+            remote: None,
+            size: self.size,
+            generation: self.generation,
+        };
+        copy.inherit_cache(self);
+        Some(copy)
     }
 
     pub(crate) fn inherit_cache(&self, old: &Self) {

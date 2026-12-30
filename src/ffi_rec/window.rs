@@ -13,6 +13,8 @@ pub(super) struct Window {
     // Earlier dependency chunks supply text and an anchor. A timestamp
     // within one of them may still need a preceding picture to be complete.
     valid_from: usize,
+    // Height covered at every timestamp of this window at any column count.
+    rows: u16,
 }
 
 impl Native {
@@ -35,6 +37,16 @@ impl Native {
         min_chunks: usize,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        Self::open_selected_view(path, target, min_chunks, 0, cancel)
+    }
+
+    pub(super) fn open_selected_view(
+        path: &Path,
+        target: Option<u64>,
+        min_chunks: usize,
+        rows: u16,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
         if !path.is_dir() {
             let (archive, size, origin) =
                 chunks::open_timed_with_cancel(path, cancel).map_err(|e| match e.kind() {
@@ -46,7 +58,7 @@ impl Native {
         }
         let list = ChunkList::open_session(path).map_err(|_| Error::Io)?;
         let end = target.map_or_else(|| list.len(), |ns| list.at_time(ns));
-        let mut n = Self::decode(&list, end, min_chunks, cancel)?;
+        let mut n = Self::decode_view(&list, end, min_chunks, rows, cancel)?;
         n.chunks = Some(list);
         Ok(n)
     }
@@ -57,7 +69,24 @@ impl Native {
         min: usize,
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        Self::decode_through(list, end, min, u64::MAX, cancel)
+        Self::decode_view(list, end, min, 0, cancel)
+    }
+
+    pub(super) fn decode_view(
+        list: &ChunkList,
+        end: usize,
+        min: usize,
+        rows: u16,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        Self::decode_through(list, end, min, u64::MAX, rows, cancel)
+    }
+
+    pub(super) fn resident(&self, ns: u64, rows: u16) -> bool {
+        let Some(list) = self.chunks.as_ref().filter(|_| self.window.end != 0) else {
+            return true;
+        };
+        self.window.covers(list.at_time(ns)) && (self.window.first == 0 || rows <= self.window.rows)
     }
 
     fn decode_through(
@@ -65,15 +94,13 @@ impl Native {
         end: usize,
         min: usize,
         floor: u64,
+        rows: u16,
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        let (a, origin, tail, first) = if floor == u64::MAX {
-            list.window(end, min, cancel)?
-        } else {
-            list.window_for_line(end, min, floor, cancel)?
-        };
+        let (a, origin, tail, first, rows) = list.window_for_view(end, min, floor, rows, cancel)?;
         let mut n = Self::from_archive(a, list.data_bytes(), origin)?;
         n.window = Window {
+            rows,
             first,
             end,
             through: 0,
@@ -103,7 +130,8 @@ impl Native {
         cancel: &AtomicBool,
     ) -> Result<()> {
         let list = self.chunks.as_ref().ok_or(Error::NotFound)?;
-        let mut next = Self::decode_through(list, end, min, floor, cancel)?;
+        let rows = self.dims.map_or(0, |(h, _)| h as u16);
+        let mut next = Self::decode_through(list, end, min, floor, rows, cancel)?;
         if next.origin != self.origin {
             return Err(Error::Corrupt);
         }
@@ -135,6 +163,36 @@ impl Native {
         };
         let floor = self.line_base().saturating_sub(needed);
         self.replace_through(end, end - first + 1, floor, cancel)
+    }
+
+    /// The exact visual count is known only after wrapping. A taller host
+    /// or wider columns can expose rows preceding the recorded picture.
+    /// An indexed seek prepared for this height normally needs no extension.
+    pub(super) fn index_viewport(&mut self, h: u16, w: u16) -> Result<()> {
+        self.update_offsets(w)?;
+        let Some((ns, spread)) = self.position else {
+            return Ok(());
+        };
+        while self.window.first > 0 && self.chunks.is_some() && self.line_base() != 0 {
+            let need = usize::from(h.saturating_sub(self.player.spatial.h_spatial));
+            let visible = self.offsets.last().copied().unwrap_or(0) + self.trailing_row();
+            if visible >= need {
+                break;
+            }
+            let up = self.player.scroll_up;
+            let floor = self.line_base().saturating_sub((need - visible) as u64);
+            let end = self.window.end;
+            self.replace_through(
+                end,
+                end - self.window.valid_from,
+                floor,
+                &AtomicBool::new(false),
+            )?;
+            self.seek(ns, spread)?;
+            self.player.scroll_up = up;
+            self.update_offsets(w)?;
+        }
+        Ok(())
     }
 
     pub(super) fn older_to_row(
@@ -294,170 +352,5 @@ impl Window {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pinot::{
-        chunks::ChunkWriter, logical::LineRecord, recorder::PinotRecorder, Codec, BEAT_NS,
-    };
-    use std::{
-        ffi::CString,
-        fs,
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    const ORIGIN: u64 = 1234;
-    struct Fixture(PathBuf);
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn recording() -> (Fixture, ChunkWriter, PinotRecorder) {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "pinot-local-player-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        let writer = ChunkWriter::new(&path, ORIGIN).unwrap();
-        let rec = PinotRecorder::new(4, 80, Codec::Stored);
-        (Fixture(path), writer, rec)
-    }
-
-    fn append(writer: &mut ChunkWriter, rec: &mut PinotRecorder, i: u64) {
-        rec.resize_spatial(80 + i as u16 % 2, 0, 4, 0, false);
-        for j in 0..10 {
-            rec.logical_append(LineRecord::plain(format!("row{:03}", i * 10 + j), true));
-        }
-        let f = rec.commit_beat(i * 100).unwrap();
-        writer.append(rec, &f).unwrap();
-        writer.seal().unwrap();
-    }
-
-    #[test]
-    fn playback_skips_idle_and_scrolls_across_local_windows() {
-        let (root, mut writer, mut rec) = recording();
-        for i in 0..12 {
-            append(&mut writer, &mut rec, i);
-        }
-        let file = CString::new(root.0.as_os_str().as_bytes()).unwrap();
-        let mut ptr = std::ptr::null_mut();
-        let before = metrics::snapshot();
-        unsafe {
-            assert_eq!(th_play_open(file.as_ptr(), &mut ptr), 0);
-            let mut p = Box::from_raw(ptr);
-            let p = &mut *p;
-            assert_eq!((metrics::snapshot() - before).chunks_decoded, 1);
-            let (mut start, mut end) = (0, 0);
-            assert_eq!(th_play_range(p, &mut start, &mut end), 0);
-            assert_eq!((start, end), (ORIGIN, ORIGIN + 1101 * BEAT_NS));
-            let mid = ORIGIN + 600 * BEAT_NS;
-            assert_eq!(th_play_seek(p, mid, false), 0);
-            assert_eq!(p.0.window.first, 6);
-            for (target, expected) in [
-                (mid + BEAT_NS, mid + 100 * BEAT_NS),
-                (mid - BEAT_NS, mid - 100 * BEAT_NS),
-            ] {
-                assert_eq!(th_play_idle_target(p, mid, target, start, end, 2), expected);
-                assert_eq!(p.0.position, Some((mid, false)));
-            }
-            let mut changed = false;
-            assert_eq!(th_play_wheel(p, 0, 0, 13, &mut changed), 0);
-            assert!(changed);
-            assert_eq!(p.0.window.first, 5);
-            assert_eq!(p.0.player.scroll_up, 13);
-            assert_eq!(th_play_seek(p, mid + 100 * BEAT_NS, false), 0);
-            assert_eq!(p.0.player.scroll_up, 23);
-            assert_eq!(p.0.end(), end);
-            let mut count = 0;
-            assert_eq!(th_play_scrollback_at(p, mid), 0);
-            assert_eq!(th_play_scrollback_size(p, 4, 80, &mut count), 0);
-            assert_eq!(count, 67);
-            assert_eq!(th_play_scrollback_at(p, 0), 0);
-            assert_eq!(th_play_scrollback_count(p, &mut count), 0);
-            assert_eq!(count, 117);
-        }
-    }
-
-    #[test]
-    fn linked_seek_retains_transport_framing_and_refreshes_the_tail() {
-        use std::ffi::c_void;
-        unsafe extern "C" fn size(ctx: *mut c_void, _: i32, out: *mut u64) -> i32 {
-            unsafe { *out = (*ctx.cast::<ChunkList>()).size };
-            0
-        }
-        unsafe extern "C" fn read(
-            ctx: *mut c_void,
-            _: i32,
-            at: u64,
-            dst: *mut c_void,
-            n: usize,
-        ) -> i32 {
-            i32::from(!unsafe { th_chunks_read(ctx.cast(), at, dst.cast(), n) })
-        }
-        let (root, mut writer, mut rec) = recording();
-        for i in 0..10 {
-            append(&mut writer, &mut rec, i);
-        }
-        let mut files = ChunkList::open(&root.0).unwrap();
-        let calls = Calls {
-            ctx: std::ptr::addr_of_mut!(files).cast(),
-            size,
-            read_at: read,
-        };
-        let before = metrics::snapshot();
-        let mut n = Native::linked(calls, files.size).unwrap();
-        n.seek(ORIGIN + 400 * BEAT_NS, false).unwrap();
-        assert_eq!(n.window.first, 4);
-        assert_eq!(n.size, files.size);
-        assert!(n.link.is_some());
-        let end = n.end();
-        n.seek(end, false).unwrap();
-        assert_eq!((metrics::snapshot() - before).chunks_decoded, 2);
-        append(&mut writer, &mut rec, 10);
-        files = ChunkList::open(&root.0).unwrap();
-        assert!(n.refresh_incremental().unwrap());
-        assert_eq!(n.size, files.size);
-        assert_eq!(n.end(), end + 100 * BEAT_NS);
-        n.seek(n.end(), false).unwrap();
-        assert_eq!(n.player.get_line(19).unwrap().text, "row109");
-    }
-
-    #[test]
-    fn large_overlap_assembles_once_across_more_than_six_chunks() {
-        let (root, mut writer, mut rec) = recording();
-        for i in 0..20 {
-            append(&mut writer, &mut rec, i);
-        }
-        let cancel = AtomicBool::new(false);
-        let before = metrics::snapshot();
-        let mut n = Native::open_window(&root.0, None, 1, &cancel).unwrap();
-        assert_eq!(n.older_to_row(83, Some((4, 80)), &cancel).unwrap(), 87);
-        let work = metrics::snapshot() - before;
-        assert_eq!((work.chunks_decoded, work.lines_indexed), (9, 100));
-        assert_eq!(n.line_base(), 110);
-    }
-
-    #[test]
-    fn repeated_refresh_bounds_independent_rotations() {
-        let (root, mut writer, mut rec) = recording();
-        append(&mut writer, &mut rec, 0);
-        let mut n = Native::open_window(&root.0, None, 1, &AtomicBool::new(false)).unwrap();
-        for i in 1..20 {
-            append(&mut writer, &mut rec, i);
-            n.refresh().unwrap();
-            n.seek(n.end(), false).unwrap();
-            assert_eq!(n.window.end, i as usize + 1);
-            assert!(n.window.end - n.window.first <= 6);
-            let last = n.player.logical_head as usize - 1;
-            assert_eq!(
-                n.player.get_line(last).unwrap().text,
-                format!("row{:03}", i * 10 + 9)
-            );
-        }
-    }
-}
+#[path = "window_tests.rs"]
+mod tests;

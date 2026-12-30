@@ -114,6 +114,7 @@ fn verify(page: &[u8], cols: u32, first: u64) {
 pub(super) fn run(dir: &Recording) {
     let file = CString::new(dir.0.as_os_str().as_encoded_bytes()).unwrap();
     let mut worst = Duration::ZERO;
+    rapid_wheel(&file, &mut worst);
     // Check output after timing so that decoding cannot hide behind the oracle.
     let mut pages = Vec::new();
     let rows = u64::from(HEIGHT);
@@ -195,4 +196,54 @@ pub(super) fn run(dir: &Recording) {
     for (page, cols, first) in pages.into_iter().rev() {
         verify(&page, cols, first);
     }
+}
+
+// A compositor presents every five 2 ms ticks. Hold completed batches until
+// the presentation boundary, so the test deterministically queues several
+// overlapping requests even when the machine is fast. A slow worker may
+// finish after the boundary and wakes the compositor through its real fd.
+fn rapid_wheel(file: &CString, worst: &mut Duration) {
+    let handle = unsafe { th_scroll_new(file.as_ptr(), ptr::null(), 1, render, 6) };
+    assert!(!handle.is_null());
+    let mut owner = unsafe { Box::from_raw(handle) };
+    let w = owner.as_mut();
+    layout(w, worst, WIDTH, true);
+    let (info, _) = wait(w, worst);
+    let mut page = vec![0; (HEIGHT * WIDTH) as usize];
+    let mut visible = Vec::new();
+    let mut published = 0;
+    // Start outside the warm pages. Each request moves by three rows.
+    for tick in 1..=30 {
+        let up = 512 + tick * 3;
+        if lookup(w, worst, up, &mut page) {
+            visible.push((up, page.clone()));
+        }
+        // Generate wheel input at the desired cadence without polling
+        // worker state. Publication is synchronized by the wake descriptor.
+        std::thread::park_timeout(Duration::from_millis(2));
+        if tick % 5 == 0 && tick < 30 {
+            let (ready, _) = wait(w, worst);
+            assert_eq!(ready.count, info.count);
+            published += 1;
+            // A newer target was queued while the first job was running.
+            // Cancelling and restarting on each tick would leave no work.
+            assert!(unsafe { th_scroll_fd(w) } >= 0);
+        }
+    }
+    assert_eq!(published, 5);
+    assert!(!visible.is_empty());
+    assert!(visible.windows(2).all(|p| p[0].0 < p[1].0));
+    eprintln!(
+        "30 wheel ticks: {published} publications, {} visible while moving",
+        visible.len()
+    );
+    for (up, cells) in visible {
+        verify(&cells, WIDTH, info.count - up);
+    }
+    // The final queued target must eventually be served too.
+    while unsafe { th_scroll_fd(w) } >= 0 {
+        wait(w, worst);
+    }
+    assert!(lookup(w, worst, 602, &mut page));
+    verify(&page, WIDTH, info.count - 602);
 }

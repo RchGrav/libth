@@ -76,6 +76,9 @@ th_status th_play_seek(th_play *p, uint64_t time_ns, bool spread);
  * Time arguments and result are recording nanoseconds. On error return target. */
 uint64_t th_play_idle_target(th_play *p, uint64_t at, uint64_t target,
                              uint64_t low, uint64_t high, uint16_t threshold);
+/* Like idle_target, but never fetch cold chunks during compositor transport. */
+uint64_t th_play_idle_resident(th_play *p, uint64_t at, uint64_t target,
+                               uint64_t low, uint64_t high, uint16_t threshold);
 th_status th_play_get_screen(const th_play *p, th_play_screen *out);
 /* The cell's text is borrowed: good until the next seek on `p`. */
 th_status th_play_get_cell(const th_play *p, uint16_t row, uint16_t col, th_rec_cell *out);
@@ -174,12 +177,24 @@ th_status th_play_refresh_incremental(th_play *p, bool *needs_reload);
 
 /* Single-slot cancellable async loader for local Pinot archives/chunk dirs.
  * Exposes a non-blocking wake pipe fd for poll(POLLIN). Submitting a new load
- * or calling cancel/free aborts any in-flight decompression within one chunk. */
+ * or calling cancel/free aborts any in-flight decompression within one chunk.
+ * Free returns without joining. th_scroll_drain joins after all handles close.
+ * Open selects run_start_ns and loads its first picture. Zero selects the
+ * latest run at the tail. Open_at separates run selection from playhead. */
 typedef struct th_play_loader th_play_loader;
 th_play_loader *th_play_loader_new(void);
 int th_play_loader_fd(const th_play_loader *l);
 void th_play_loader_cancel(th_play_loader *l);
 uint64_t th_play_loader_open(th_play_loader *l, const char *path, uint64_t run_start_ns);
+uint64_t th_play_loader_open_at(th_play_loader *l, const char *path, uint64_t run_start_ns,
+                                uint64_t at_ns, uint16_t rows);
+/* No I/O. When false, submit a seek before seeking/filling a local frame.
+ * Seek borrows p only for the call. It reuses the indexed launch and returns
+ * a generation (0 on failure). With refresh=true two metadata probes detect
+ * growth, returning 0 if unchanged. Take transfers ownership to the caller. */
+bool th_play_window_ready(const th_play *p, uint64_t at_ns, uint16_t rows, uint64_t up);
+uint64_t th_play_loader_seek(th_play_loader *l, const th_play *p, uint64_t at_ns,
+                             uint16_t rows, uint16_t cols, uint64_t up, bool refresh);
 bool th_play_loader_busy(const th_play_loader *l);
 int th_play_loader_take(th_play_loader *l, th_play **out, th_status *status_out, uint64_t *gen_out);
 void th_play_loader_free(th_play_loader *l);
@@ -227,6 +242,11 @@ th_scroll_worker *th_scroll_new_owned(const th_play_io *io, void (*cancel)(void 
 void th_scroll_layout(th_scroll_worker *w, uint32_t rows, uint32_t cols, uint64_t up,
     uint64_t live, void *snapshot, uint64_t (*probe)(void *, th_play *, uint64_t, uint32_t, uint32_t),
     void (*release)(void *), bool refresh);
+/* Same snapshot ownership as layout. Prepare just the first step from
+ * live. The first page hit starts the normal neighborhood prefetch. */
+void th_scroll_prewarm(th_scroll_worker *w, uint32_t rows, uint32_t cols, uint32_t step,
+    uint64_t live, void *snapshot, uint64_t (*probe)(void *, th_play *, uint64_t, uint32_t, uint32_t),
+    void (*release)(void *));
 int th_scroll_fd(const th_scroll_worker *w); /* borrowed, POLLIN while work is pending, -1 when idle */
 /* Drain completions. 1 publishes a layout and pages, 0 pending, <0 error. */
 int th_scroll_take(th_scroll_worker *w, th_scroll_info *info);
