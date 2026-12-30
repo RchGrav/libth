@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 
 #[path = "scroll_pages.rs"]
 mod pages;
+#[path = "scroll_retire.rs"]
+mod retire;
 use pages::{Engine, Pages};
+pub use retire::th_scroll_drain;
 
 struct Slot<T: Send>(AtomicPtr<T>);
 impl<T: Send> Default for Slot<T> {
@@ -42,6 +45,25 @@ impl<T: Send> Drop for Slot<T> {
 type Render = unsafe extern "C" fn(*const th_state, bool, u32, u32, *mut c_void) -> bool;
 type Probe = unsafe extern "C" fn(*mut c_void, *mut th_play, u64, u32, u32) -> u64;
 type Release = unsafe extern "C" fn(*mut c_void);
+struct Stream {
+    ctx: *mut c_void,
+    cancel: Option<Release>,
+    release: Release,
+}
+// SAFETY: the cancel hook only signals the owner. The worker releases the
+// transferred stream after all calls and the last cancel hook have returned.
+unsafe impl Send for Stream {}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.ctx) }
+    }
+}
+
+struct Exit {
+    join: JoinHandle<()>,
+    stream: Option<Stream>,
+}
+
 struct Snapshot {
     ctx: *mut c_void,
     probe: Probe,
@@ -96,11 +118,15 @@ struct Done {
 struct Mail {
     pending: Slot<Command>,
     ready: Slot<Done>,
-    stop: AtomicBool,
+    exit: Slot<Exit>,
 }
 
-fn run(mail: Arc<Mail>, wake: OwnedFd, mut engine: Engine) {
-    while !mail.stop.load(Ordering::Acquire) {
+fn run(mail: Arc<Mail>, wake: OwnedFd, mut engine: Engine) -> Exit {
+    loop {
+        if let Some(exit) = mail.exit.replace(None) {
+            mail.pending.replace(None);
+            return *exit;
+        }
         let Some(job) = mail.pending.replace(None) else {
             thread::park();
             continue;
@@ -132,7 +158,8 @@ fn run(mail: Arc<Mail>, wake: OwnedFd, mut engine: Engine) {
 
 pub struct th_scroll_worker {
     mail: Arc<Mail>,
-    wake: OwnedFd,
+    wake: Arc<OwnedFd>,
+    stream: Option<Stream>,
     worker: Option<JoinHandle<()>>,
     token: Arc<AtomicBool>,
     requested: Option<u64>,
@@ -144,6 +171,16 @@ pub struct th_scroll_worker {
     copied: u64,
 }
 impl th_scroll_worker {
+    fn cancel(&mut self) {
+        self.token.store(true, Ordering::Release);
+        self.requested = None;
+        if let Some(stream) = &mut self.stream {
+            if let Some(signal) = stream.cancel.take() {
+                unsafe { signal(stream.ctx) }
+            }
+        }
+    }
+
     fn submit(&mut self, layout: Option<Layout>, up: u64, miss: bool) {
         self.token.store(true, Ordering::Release);
         self.token = Arc::new(AtomicBool::new(false));
@@ -161,11 +198,14 @@ impl th_scroll_worker {
 }
 impl Drop for th_scroll_worker {
     fn drop(&mut self) {
-        self.mail.stop.store(true, Ordering::Release);
-        self.token.store(true, Ordering::Release);
-        if let Some(t) = self.worker.take() {
-            t.thread().unpark();
-            let _ = t.join();
+        self.cancel();
+        if let Some(join) = self.worker.take() {
+            let thread = join.thread().clone();
+            self.mail.exit.replace(Some(Box::new(Exit {
+                join,
+                stream: self.stream.take(),
+            })));
+            thread.unpark();
         }
     }
 }
@@ -189,16 +229,26 @@ pub unsafe extern "C" fn th_scroll_new(
             Source::File(path(file).ok()?.to_owned())
         };
         let (wake, out) = make_nonblock_pipe().ok()?;
+        let wake = Arc::new(wake);
+        // Keep the reader alive through the last possible wake write.
+        let reader = wake.clone();
+        let monitor = retire::acquire()?;
         let mail = Arc::new(Mail::default());
         let inbox = mail.clone();
         let worker = thread::Builder::new()
             .name("pinot-scroll".into())
-            .spawn(move || run(inbox, out, Engine::new(source, cell_bytes, render)))
+            .spawn(move || {
+                let exit = run(inbox, out, Engine::new(source, cell_bytes, render));
+                drop(reader);
+                drop(exit.stream);
+                let _ = monitor.send(exit.join);
+            })
             .ok()?;
         Some(th_scroll_worker {
             mail,
             wake,
             worker: Some(worker),
+            stream: None,
             token: Arc::default(),
             requested: None,
             failed: None,
@@ -210,6 +260,26 @@ pub unsafe extern "C" fn th_scroll_new(
         })
     };
     make().map_or(std::ptr::null_mut(), |w| Box::into_raw(Box::new(w)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_scroll_new_owned(
+    io: &th_play_io,
+    cancel: Release,
+    release: Release,
+    cell_bytes: usize,
+    render: Render,
+    delay_ms: u32,
+) -> *mut th_scroll_worker {
+    let worker = th_scroll_new(std::ptr::null(), io, cell_bytes, render, delay_ms);
+    if let Some(w) = worker.as_mut() {
+        w.stream = Some(Stream {
+            ctx: io.ctx,
+            cancel: Some(cancel),
+            release,
+        });
+    }
+    worker
 }
 
 #[no_mangle]
@@ -253,9 +323,7 @@ pub unsafe extern "C" fn th_scroll_fd(w: &th_scroll_worker) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn th_scroll_cancel(w: &mut th_scroll_worker) {
-    w.token.store(true, Ordering::Release);
-    w.requested = None;
-    w.mail.pending.replace(None);
+    w.cancel();
     w.worker.as_ref().unwrap().thread().unpark();
 }
 

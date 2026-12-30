@@ -190,6 +190,7 @@ pub(super) fn run(dir: &Recording) {
         pages.push((page, cols, top));
         eprintln!("max compositor_us={:.3}", worst.as_secs_f64() * 1e6);
         th_scroll_free(Box::into_raw(owner));
+        th_scroll_drain();
     }
     for (page, cols, first) in pages.into_iter().rev() {
         verify(&page, cols, first);

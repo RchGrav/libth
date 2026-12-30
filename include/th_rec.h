@@ -197,11 +197,11 @@ th_status th_play_scrollback_size(th_play *p, uint32_t rows, uint32_t cols, uint
 bool th_play_scrollback_terminal(const th_play *p);
 th_status th_play_scrollback_view(th_play *p, uint64_t scroll_up, uint32_t rows, uint32_t cols, th_state *out);
 
-/* Single-consumer asynchronous scrollback. Creation copies the local path
- * or borrows linked IO exclusively through free. Only the worker calls render
- * and probe. Render writes rows*cols cells (alignment <= 8) to a borrowed
- * buffer, including the leading continuation flag. delay_ms is zero outside
- * tests. Free cancels pending work and joins before returning the stream. */
+/* Single-consumer asynchronous scrollback. Create, use and free each handle
+ * on the same thread. th_scroll_new copies the path or borrows io->ctx
+ * exclusively through th_scroll_drain. Only the worker calls render and probe.
+ * Render writes rows*cols cells (alignment <= 8) to a borrowed buffer, including
+ * the leading continuation flag. delay_ms is zero outside tests. */
 typedef struct th_scroll_worker th_scroll_worker;
 typedef struct {
     /* Untouched logical lines contribute one estimated row each. Newly
@@ -216,6 +216,11 @@ typedef struct {
 } th_scroll_counters;
 th_scroll_worker *th_scroll_new(const char *file, const th_play_io *io, size_t cell_bytes,
     bool (*render)(const th_state *, bool, uint32_t, uint32_t, void *), uint32_t delay_ms);
+/* On success transfer io->ctx. cancel signals I/O once on the calling thread
+ * and must be nonblocking and safe during size/read_at. release runs once on
+ * the worker after free and the last callback. Failure leaves ctx with caller. */
+th_scroll_worker *th_scroll_new_owned(const th_play_io *io, void (*cancel)(void *), void (*release)(void *),
+    size_t cell_bytes, bool (*render)(const th_state *, bool, uint32_t, uint32_t, void *), uint32_t delay_ms);
 /* A new layout supersedes earlier requests and takes ownership of snapshot,
  * which release frees once on either thread. The borrowed player is valid
  * only inside probe. Return UINT64_MAX on probe failure. */
@@ -229,8 +234,14 @@ int th_scroll_take(th_scroll_worker *w, th_scroll_info *info);
  * False queues a miss and leaves out untouched. Later requests win. */
 bool th_scroll_page(th_scroll_worker *w, uint64_t up, void *out);
 void th_scroll_stats(const th_scroll_worker *w, th_scroll_counters *stats);
-void th_scroll_cancel(th_scroll_worker *w); /* discard outstanding work, retain published pages */
+/* Cancel and free never join. Cancel retains local pages. For owned I/O it
+ * signals terminal cancellation, after which only free is valid. Free also
+ * cancels implicitly and invalidates the handle and borrowed fd immediately. */
+void th_scroll_cancel(th_scroll_worker *w);
 void th_scroll_free(th_scroll_worker *w);
+/* Blocking shutdown barrier after freeing ALL workers created on this thread.
+ * Keep borrowed contexts and callback code alive until drain returns. */
+void th_scroll_drain(void);
 
 /* A shim owns this handle through finish. append borrows the range only
  * for the call and ctx outlives the handle. Zero output bytes mean resize.
