@@ -27,3 +27,20 @@
 - Before a change is done, run `cargo test` and
   `cargo clippy --all-targets -- -D warnings`, and build the WebAssembly
   target: `cargo build --lib --target wasm32-unknown-unknown`.
+
+## Computational efficiency and resource proportionality
+
+Performance is a foundational design requirement throughout the entire system.
+
+- Work must be proportional to the data requested, affected or changed.
+- Before implementation, trace the complete execution path through underlying libraries and identify its computational, memory and I/O complexity.
+- Eliminate unnecessary computation, traversal, decompression, allocation, copying, serialization and system calls.
+- Exploit existing indexes, retained state, locality, incremental updates and reusable storage.
+- Localized operations must never require processing unrelated historical data.
+- Moving inefficient algorithms onto background threads does not constitute optimization.
+- Persistent workers handle expensive computation and blocking operations. The compositor consumes ready results without blocking.
+- Stationary and unchanged state incurs no recurring computational work.
+- Verify efficiency through instrumentation. Hold the requested workload constant while increasing unrelated data volume to expose hidden scaling problems.
+- Reviewers must examine algorithmic efficiency and resource amplification alongside functional correctness.
+
+Apply flight-software-derived discipline across Rust and C FFI boundaries: bounded computational complexity and provable loop bounds, predictable execution latency, explicit resource ownership and lifetimes, preallocated and reusable memory on hot paths, deterministic concurrency, worst-case performance analysis, requirements-to-test traceability, independent verification, zero-warning compilation, and built-in resource usage measurement (bytes read/decompressed/allocated/copied, chunks decoded, records visited, CPU time, and blocking latency) with regression detection.
