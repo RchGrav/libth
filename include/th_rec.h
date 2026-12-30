@@ -168,7 +168,8 @@ th_status th_play_fill_view(th_play *p, th_state *out, uint32_t rows, uint32_t c
 /* Reopens the file when it has grown, or calls io again. */
 th_status th_play_refresh(th_play *p);
 /* Fast incremental tail refresh only. Sets *needs_reload to true without
- * blocking on a full reload when chunk rotation or truncation requires reopen. */
+ * blocking on a full reload when a changed prefix requires reopening.
+ * Appended chunks and a verified rollover reuse decoded history. */
 th_status th_play_refresh_incremental(th_play *p, bool *needs_reload);
 
 /* Single-slot cancellable async loader for local Pinot archives/chunk dirs.
@@ -191,8 +192,7 @@ th_status th_play_scrollbar(const th_play *p, uint64_t *count, uint64_t *up);
 th_status th_play_scrollback_at(th_play *p, uint64_t at_ns); /* zero selects the tail */
 th_status th_play_scrollback_count(th_play *p, uint64_t *rows_out);
 th_status th_play_scrollback_size(th_play *p, uint32_t rows, uint32_t cols, uint64_t *count);
-/* After count or view, true for primary terminal history starting at row zero
- * with mouse reporting off. False before the first successful selection. */
+/* After count or view, true for the primary buffer regardless of mouse mode. */
 bool th_play_scrollback_terminal(const th_play *p);
 th_status th_play_scrollback_view(th_play *p, uint64_t scroll_up, uint32_t rows, uint32_t cols, th_state *out);
 

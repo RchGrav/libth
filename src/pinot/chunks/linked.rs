@@ -5,8 +5,24 @@ use crate::io::Calls;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) enum Change {
+    Unchanged,
+    Append,
+    SealedTail { len: u64 },
+    Replaced,
+}
+
+#[derive(PartialEq)]
+struct ChunkFile {
+    start: u64,
+    path: PathBuf,
+    len: u64,
+    inode: u64,
+    modified: SystemTime,
+}
+
 pub struct ChunkList {
-    files: Vec<(u64, PathBuf, u64, u64)>,
+    files: Vec<ChunkFile>,
     pub size: u64,
     pub generation: u64,
 }
@@ -33,17 +49,23 @@ impl ChunkList {
                 continue;
             };
             let m = e.metadata()?;
-            files.push((u64::from(i), e.path(), m.len(), m.ino()));
+            files.push(ChunkFile {
+                start: u64::from(i),
+                path: e.path(),
+                len: m.len(),
+                inode: m.ino(),
+                modified: m.modified()?,
+            });
         }
-        files.sort_unstable_by_key(|f| f.0);
+        files.sort_unstable_by_key(|f| f.start);
         let mut size = 0u64;
-        let first_ino = files.first().ok_or_else(invalid)?.3;
-        let last_ino = files.last().ok_or_else(invalid)?.3;
-        for (at, _, len, _) in &mut files {
-            *at = size;
+        let first_ino = files.first().ok_or_else(invalid)?.inode;
+        let last_ino = files.last().ok_or_else(invalid)?.inode;
+        for file in &mut files {
+            file.start = size;
             size = size
                 .checked_add(8)
-                .and_then(|v| v.checked_add(*len))
+                .and_then(|v| v.checked_add(file.len))
                 .ok_or_else(invalid)?;
         }
         let mut generation = first_ino.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -56,28 +78,58 @@ impl ChunkList {
             generation,
         })
     }
+    // Generation includes the total length and last inode. Neither is
+    // stable over a rotation, and neither identifies a replaced middle file.
+    pub(crate) fn change_since(&self, old: &Self) -> Change {
+        let last = old.files.len() - 1;
+        if self.files.len() <= last || self.files[..last] != old.files[..last] {
+            return Change::Replaced;
+        }
+        let before = &old.files[last];
+        let after = &self.files[last];
+        let has_next = self.files.len() > old.files.len();
+        if before == after {
+            return if has_next {
+                Change::Append
+            } else {
+                Change::Unchanged
+            };
+        }
+        if before.path == after.path {
+            if before.inode == after.inode && after.len > before.len {
+                return Change::Append;
+            }
+            // Only the open file may be atomically compressed on rollover.
+            // Tail verifies its complete frames before advancing the reader.
+            if has_next && before.inode != after.inode {
+                return Change::SealedTail { len: after.len };
+            }
+        }
+        Change::Replaced
+    }
+
     pub fn read(&self, mut at: u64, mut buf: &mut [u8]) -> io::Result<()> {
         if at > self.size || buf.len() as u64 > self.size - at {
             return Err(invalid());
         }
         while !buf.is_empty() {
-            let index = self.files.partition_point(|v| v.0 <= at) - 1;
-            let (start, path, len, ino) = &self.files[index];
-            let offset = at - start;
+            let index = self.files.partition_point(|v| v.start <= at) - 1;
+            let file = &self.files[index];
+            let offset = at - file.start;
             let n = if offset < 8 {
                 let n = (8 - offset as usize).min(buf.len());
-                buf[..n].copy_from_slice(&len.to_le_bytes()[offset as usize..][..n]);
+                buf[..n].copy_from_slice(&file.len.to_le_bytes()[offset as usize..][..n]);
                 n
             } else {
                 let f = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(path)?;
+                    .open(&file.path)?;
                 let m = f.metadata()?;
-                if !m.is_file() || m.ino() != *ino {
+                if !m.is_file() || m.ino() != file.inode {
                     return Err(invalid());
                 }
-                let n = (len - (offset - 8)).min(buf.len() as u64) as usize;
+                let n = (file.len - (offset - 8)).min(buf.len() as u64) as usize;
                 f.read_exact_at(&mut buf[..n], offset - 8)?;
                 n
             };

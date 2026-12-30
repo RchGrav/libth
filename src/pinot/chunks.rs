@@ -81,7 +81,7 @@ fn bytes(dst: &mut Vec<u8>, data: &[u8]) {
     dst.extend_from_slice(data)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Header {
     flags: u8,
     rows: u16,

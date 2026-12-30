@@ -258,3 +258,167 @@ fn refresh_incremental_extends_tail_and_signals_reload_on_truncation() {
         th_play_close(play);
     }
 }
+
+#[test]
+fn incremental_rollovers_keep_the_decoded_prefix_and_unseen_beats() {
+    let tmp = TempDir::new("rollover");
+    let mut writer = ChunkWriter::new(&tmp.0, 777).unwrap();
+    let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
+    let mut vt = PinotVt::new(24, 80);
+    let mut append = |writer: &mut ChunkWriter, beat| {
+        for i in 0..20 {
+            vt.feed(
+                &mut rec,
+                format!("{beat} {i} {}\r\n", "x".repeat(64)).as_bytes(),
+            );
+        }
+        let f = rec.commit_beat(beat).unwrap();
+        writer.append(&rec, &f).unwrap();
+    };
+    for b in 0..80 {
+        append(&mut writer, b);
+    }
+    let cpath = CString::new(tmp.0.as_os_str().as_bytes()).unwrap();
+    let mut play = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(th_play_open(cpath.as_ptr(), &mut play), 0);
+        let first = (&(*play).0.player.archive.blocks)[0].records.as_ptr();
+        let mut needs_reload = true;
+        for window in 1..=4 {
+            // Leave one beat unread, except on the second rollover. That
+            // window promotes an already observed diff to a spare keyframe.
+            if window != 2 {
+                append(&mut writer, (window - 1) * 3840 + 80);
+            }
+            append(&mut writer, window * 3840);
+            if window == 3 {
+                for b in 1..80 {
+                    append(&mut writer, window * 3840 + b);
+                }
+                continue; // catch up through a whole intervening sealed file
+            }
+            assert_eq!(th_play_refresh_incremental(play, &mut needs_reload), 0);
+            assert!(!needs_reload, "rollover {window}");
+            assert_eq!(
+                (&(*play).0.player.archive.blocks)[0].records.as_ptr(),
+                first
+            );
+            let (fresh, _) = super::open(&tmp.0).unwrap();
+            let cached = &(*play).0.player.archive;
+            assert_eq!(cached.total_beats, fresh.total_beats);
+            assert_eq!(cached.logical.lines, fresh.logical.lines);
+            assert_eq!(cached.blocks, fresh.blocks);
+            let reopened = crate::pinot::player::PinotPlayer::from_archive(fresh);
+            assert_eq!((*play).0.player.kf_ordinals, reopened.kf_ordinals);
+            assert_eq!((*play).0.player.held, reopened.held);
+            for b in 1..80 {
+                append(&mut writer, window * 3840 + b);
+            }
+            assert_eq!(th_play_refresh_incremental(play, &mut needs_reload), 0);
+            assert!(!needs_reload);
+        }
+        th_play_close(play);
+    }
+}
+
+#[test]
+fn incremental_refresh_rejects_changed_middle_chunks_even_when_the_tail_grows() {
+    for replace in [false, true] {
+        let tmp = TempDir::new("changed-prefix");
+        let mut writer = ChunkWriter::new(&tmp.0, 42).unwrap();
+        let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
+        let mut vt = PinotVt::new(24, 80);
+        let mut append = |writer: &mut ChunkWriter, b| {
+            vt.feed(&mut rec, format!("row {b}\r\n").as_bytes());
+            let f = rec.commit_beat(b).unwrap();
+            writer.append(&rec, &f).unwrap();
+        };
+        for b in 0..3 {
+            append(&mut writer, b);
+            writer.seal().unwrap();
+        }
+        let cpath = CString::new(tmp.0.as_os_str().as_bytes()).unwrap();
+        let mut play = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(th_play_open(cpath.as_ptr(), &mut play), 0);
+            let middle = tmp.0.join(format!("1_{:x}", crate::pinot::BEAT_NS));
+            if replace {
+                let temp = tmp.0.join("replacement");
+                fs::copy(&middle, &temp).unwrap();
+                fs::rename(temp, middle).unwrap();
+            } else {
+                fs::File::options()
+                    .write(true)
+                    .open(middle)
+                    .unwrap()
+                    .set_len(10)
+                    .unwrap();
+            }
+            for b in 3..20 {
+                append(&mut writer, b);
+            }
+            let mut needs_reload = false;
+            assert_eq!(th_play_refresh_incremental(play, &mut needs_reload), 0);
+            assert!(needs_reload);
+            assert_eq!((*play).0.player.archive.total_beats, 3);
+            th_play_close(play);
+        }
+    }
+}
+
+#[test]
+fn appended_chunks_do_not_read_sealed_prefix_payloads() {
+    use std::cell::Cell;
+    let tmp = TempDir::new("sealed-prefix");
+    let mut writer = ChunkWriter::new(&tmp.0, 999).unwrap();
+    let mut rec = PinotRecorder::new(24, 80, Codec::Stored);
+    let mut vt = PinotVt::new(24, 80);
+    let mut append = |b| {
+        vt.feed(&mut rec, format!("row {b}\r\n").as_bytes());
+        let f = rec.commit_beat(b).unwrap();
+        writer.append(&rec, &f).unwrap();
+        writer.seal().unwrap();
+    };
+    for b in 0..100 {
+        append(b);
+    }
+    let before = ChunkList::open(&tmp.0).unwrap();
+    let (archive, _, mut tail) = super::linked::receive(
+        |at, buf| before.read(at, buf).map_err(|_| Error::Io),
+        before.size,
+        Some(&tmp.0),
+    )
+    .unwrap();
+    let mut player = crate::pinot::player::PinotPlayer::from_archive(archive);
+    let cpath = CString::new(tmp.0.as_os_str().as_bytes()).unwrap();
+    let mut play = std::ptr::null_mut();
+    unsafe { assert_eq!(th_play_open(cpath.as_ptr(), &mut play), 0) };
+    for b in 100..103 {
+        append(b);
+    }
+    let after = ChunkList::open(&tmp.0).unwrap();
+    assert!(matches!(
+        after.change_since(&before),
+        super::linked::Change::Append
+    ));
+    let read = Cell::new(0);
+    tail.refresh(&mut player, after.size, |at, buf| {
+        // One length prefix may be checked at every file boundary.
+        assert!(at >= before.size || buf.len() == 8);
+        read.set(read.get() + buf.len() as u64);
+        after.read(at, buf).map_err(|_| Error::Io)
+    })
+    .unwrap();
+    assert!(read.get() <= after.size - before.size + 4 * 8);
+    assert_eq!(player.archive.total_beats, 103);
+    unsafe {
+        let mut needs_reload = true;
+        assert_eq!(th_play_refresh_incremental(play, &mut needs_reload), 0);
+        assert!(!needs_reload);
+        assert_eq!(
+            (*play).0.player.archive.logical.lines,
+            player.archive.logical.lines
+        );
+        th_play_close(play);
+    }
+}

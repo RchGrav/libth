@@ -38,7 +38,7 @@ impl Native {
                 cancel,
             )?;
             let mut n = Self::from_archive(archive, list.data_bytes(), origin)?;
-            n.generation = list.generation;
+            n.chunks = Some(list);
             n.tail = Some(Box::new(tail));
             n
         } else {
@@ -59,61 +59,61 @@ impl Native {
         Ok(n)
     }
 
-    /// Fast O(delta) incremental tail refresh only. Returns `Ok(true)` when
+    /// Directory metadata checks cover the prefix, but only changed chunks
+    /// are read and decoded. Returns `Ok(true)` when
     /// unchanged or incrementally updated, or `Ok(false)` when a full reload
     /// is required (which callers offload to `th_play_loader`).
     pub(super) fn refresh_incremental(&mut self) -> Result<bool> {
-        let list = if self.link.is_none() && self.path.is_dir() {
-            Some(chunks::linked::ChunkList::open(&self.path).map_err(|_| Error::Io)?)
-        } else {
-            None
+        use chunks::linked::{Change, ChunkList};
+        let first = self.player.archive.total_beats;
+        let prev_undo = self.player.archive.undo.byte_len();
+        let Some(tail) = self.tail.as_mut() else {
+            return Ok(self.size == self.path.metadata().map_err(|_| Error::Io)?.len());
         };
-        let generation = list.as_ref().map_or(0, |l| l.generation);
-        let size = if let Some(calls) = self.link {
-            let mut n = 0;
-            if unsafe { (calls.size)(calls.ctx, 1, &mut n) } != 0 {
+        if let Some(old) = &self.chunks {
+            let files = ChunkList::open(&self.path).map_err(|_| Error::Io)?;
+            let read = |at, b: &mut [u8]| files.read(at, b).map_err(|_| Error::Io);
+            match files.change_since(old) {
+                Change::Unchanged => return Ok(true),
+                Change::Replaced => return Ok(false),
+                Change::SealedTail { len } => {
+                    if tail.accept_seal(&mut self.player, len, read).is_err() {
+                        return Ok(false);
+                    }
+                }
+                Change::Append => {}
+            }
+            if tail.refresh(&mut self.player, files.size, read).is_err() {
+                return Ok(false);
+            }
+            self.size = files.data_bytes();
+            self.chunks = Some(files);
+        } else if let Some(calls) = self.link {
+            let mut size = 0;
+            if unsafe { (calls.size)(calls.ctx, 1, &mut size) } != 0 {
                 return Err(Error::Io);
             }
-            n
-        } else if let Some(files) = &list {
-            files.data_bytes()
+            if size <= self.size {
+                return Ok(size == self.size);
+            }
+            if tail.refresh(&mut self.player, size, chunks::linked::reader(calls)).is_err() {
+                return Ok(false);
+            }
+            self.size = size;
         } else {
-            self.path.metadata().map_err(|_| Error::Io)?.len()
-        };
-        if size > self.size {
-            if let Some(t) = self.tail.as_mut() {
-                let first = self.player.archive.total_beats;
-                let prev_undo = self.player.archive.undo.byte_len();
-                let end = list.as_ref().map_or(size, |l| l.size);
-                let result = if let Some(c) = self.link {
-                    t.refresh(&mut self.player, end, chunks::linked::reader(c))
-                } else if let Some(files) = list {
-                    t.refresh(&mut self.player, end, |at, b| {
-                        files.read(at, b).map_err(|_| Error::Io)
-                    })
-                } else {
-                    Err(Error::Corrupt)
-                };
-                if result.is_ok() {
-                    self.size = size;
-                    self.generation = generation;
-                    let undo_grew = self.player.archive.undo.byte_len() != prev_undo;
-                    self.mouse.extend_from_archive(&self.player.archive, first);
-                    if let Some((time, spread)) = self.position {
-                        if undo_grew
-                            || time >= self.origin.saturating_add(first.saturating_mul(BEAT_NS))
-                        {
-                            self.position = None;
-                            self.seek(time, spread)?;
-                        }
-                    }
-                    return Ok(true);
-                }
-                // Keep `self.tail` intact on failure so a cancelled/failed reload
-                // does not permanently disable O(delta) incremental refreshes.
+            return Ok(false);
+        }
+        self.mouse.extend_from_archive(&self.player.archive, first);
+        // Appending undo data may alter the overlay even at a pinned position.
+        if let Some((time, spread)) = self.position {
+            if self.player.archive.undo.byte_len() != prev_undo
+                || time >= self.origin.saturating_add(first.saturating_mul(BEAT_NS))
+            {
+                self.position = None;
+                self.seek(time, spread)?;
             }
         }
-        Ok(self.size == size && self.generation == generation)
+        Ok(true)
     }
 }
 

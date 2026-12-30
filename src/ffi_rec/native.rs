@@ -20,7 +20,7 @@ pub struct Native {
     pub(crate) origin: u64,
     selected_end: Option<u64>,
     pub(crate) size: u64,
-    pub(super) generation: u64,
+    pub(super) chunks: Option<chunks::linked::ChunkList>,
     pub(crate) at: u64,
     pub(super) root: PathBuf,
     pub(super) path: PathBuf,
@@ -70,7 +70,7 @@ impl Native {
             let list=chunks::linked::ChunkList::open(&path).map_err(|_|Error::Io)?;
             let (a,origin,t)=chunks::linked::receive(|at,b|list.read(at,b).map_err(|_|Error::Io),list.size,Some(&path))?;
             let mut n=Self::from_archive(a,list.data_bytes(),origin)?;
-            n.generation=list.generation;
+            n.chunks = Some(list);
             n.tail=Some(Box::new(t));n
         }else{
             let (archive, size, origin) = chunks::open_timed(&path).map_err(|e| {
@@ -95,7 +95,7 @@ impl Native {
             origin,
             selected_end: None,
             size,
-            generation: 0,
+            chunks: None,
             at: 0,
             root: PathBuf::new(),
             path: PathBuf::new(),
@@ -127,41 +127,12 @@ impl Native {
         Ok(())
     }
     pub(super) fn refresh(&mut self) -> Result<()> {
-        let list=if self.link.is_none() && self.path.is_dir(){Some(chunks::linked::ChunkList::open(&self.path).map_err(|_|Error::Io)?)}else{None};
-        let generation = list.as_ref().map_or(0, |l| l.generation);
-        let size=if let Some(calls)=self.link{
-            let mut n=0; if unsafe{(calls.size)(calls.ctx,1,&mut n)}!=0{return Err(Error::Io)} n
-        }else if let Some(files)=&list{files.data_bytes()}else{self.path.metadata().map_err(|_|Error::Io)?.len()};
-        if size>self.size {
-            if let Some(t)=self.tail.as_mut(){
-                let first=self.player.archive.total_beats;
-                let prev_undo=self.player.archive.undo.byte_len();
-                let end=list.as_ref().map_or(size,|l|l.size);
-                let result=if let Some(c)=self.link{t.refresh(&mut self.player,end,chunks::linked::reader(c))}
-                    else if let Some(files)=list{t.refresh(&mut self.player,end,|at,b|files.read(at,b).map_err(|_|Error::Io))}
-                    else{Err(Error::Corrupt)};
-                if result.is_ok() {
-                    self.size = size;
-                    self.generation = generation;
-                    let undo_grew = self.player.archive.undo.byte_len() != prev_undo;
-                    self.mouse.extend_from_archive(&self.player.archive, first);
-                    // Preserve cached picture/layout when pinned to a historical
-                    // position whose beat didn't change on append-only tail growth.
-                    // Re-seek if undo grew (patch/splice/truncate/reflow) so the
-                    // pinned historical overlay unwinds cleanly.
-                    if let Some((time, spread)) = self.position {
-                        if undo_grew || time >= self.origin.saturating_add(first.saturating_mul(BEAT_NS)) {
-                            self.position = None;
-                            self.seek(time, spread)?;
-                        }
-                    }
-                    return Ok(());
-                }
-                self.tail=None;
-            }
-        }
-        if self.size != size || self.generation != generation {
+        if !self.refresh_incremental()? {
             let mut next = if let Some(calls) = self.link {
+                let mut size = 0;
+                if unsafe { (calls.size)(calls.ctx, 1, &mut size) } != 0 {
+                    return Err(Error::Io);
+                }
                 Self::linked(calls, size)?
             } else {
                 Self::open(&self.path)?
