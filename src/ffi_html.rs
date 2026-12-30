@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_int, CStr};
 use crate::ffi::{code, shared, unique};
 use crate::ffi_reader::th_reader;
 use crate::ffi_rec::{path, th_play};
-use crate::html::{HtmlOptions, Theme};
+use crate::html::HtmlOptions;
 use crate::{Error, Result};
 
 /// A progress report: `ctx` as given, and how much is done, 0 to 99
@@ -50,19 +50,20 @@ unsafe fn export_opts(
     opts: &HtmlOptions, progress: Option<&dyn Fn(u32)>, chapter: (usize, usize, &str),
 ) -> Result<()> {
     let title = if title.is_null() { "" } else { CStr::from_ptr(title).to_str().map_err(|_| Error::InvalidArg)? };
-    let mut colors = Theme::default();
-    if !theme.is_null() {
-        let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
-        colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
-    }
     let _ = (archive, level, progress);
     #[cfg(not(feature = "player"))]
     {
-        let _ = (out, title, theme, from_ns, to_ns, crt, cols, opts, chapter);
+        let _ = (p, out, title, theme, from_ns, to_ns, crt, cols, opts, chapter);
         Err(Error::Unsupported)
     }
     #[cfg(feature = "player")]
     {
+        use crate::html::Theme;
+        let mut colors = Theme::default();
+        if !theme.is_null() {
+            let rgb = |i: usize| [0, 1, 2].map(|k| *theme.add(i * 3 + k));
+            colors = Theme { foreground: rgb(0), background: rgb(1), palette: std::array::from_fn(|i| rgb(2 + i)) };
+        }
         let _ = cols;
         if chapter.1 == 0 || chapter.0 >= chapter.1 {
             return Err(Error::InvalidArg);

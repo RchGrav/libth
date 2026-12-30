@@ -139,6 +139,7 @@ pub(crate) fn base64(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
     out.write_all(&line)
 }
 
+#[cfg(all(feature = "player", not(target_arch = "wasm32")))]
 pub(crate) fn safe_json_script(json: &str) -> String {
     json.replace("</", "<\\/")
 }
@@ -228,6 +229,7 @@ pub(crate) fn write_markup(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -
     Ok(())
 }
 
+#[cfg(all(feature = "player", not(target_arch = "wasm32")))]
 pub(crate) fn write_options(out: &mut dyn Write, crt: bool, opts: &HtmlOptions) -> Result<()> {
     let io = |r: std::io::Result<()>| r.map_err(|_| Error::Io);
     if crt && views(opts)? & VIEW_LCD != 0 { io(out.write_all(b",\"startLcd\":true"))?; }
