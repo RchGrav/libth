@@ -1,5 +1,5 @@
 use super::*;
-use crate::search::scan::scan_source as scan;
+use crate::search::scan::{scan_source as scan, Sink};
 use crate::BEAT_NS as B;
 use std::fs;
 #[test]

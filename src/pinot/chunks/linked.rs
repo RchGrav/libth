@@ -30,7 +30,7 @@ pub struct ChunkList {
     // A linked sender can issue many small ranges from one file. Never pin
     // the entire directory's worth of file descriptors.
     descriptor: Mutex<Option<(usize, Arc<File>)>>,
-    remote: Option<Calls>,
+    pub(super) remote: Option<Calls>,
     directory_stamp: Option<(u64, SystemTime)>,
     pub size: u64,
     pub generation: u64,

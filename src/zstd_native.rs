@@ -16,7 +16,7 @@ fn configure(ctx: &mut CCtx<'_>, level: i32, size: usize) -> Result<()> {
     let io = |_| Error::Io;
     ctx.reset(ResetDirective::SessionAndParameters)
         .map_err(io)?;
-    let log = (usize::BITS - size.saturating_sub(1).leading_zeros()).clamp(10, 20);
+    let log = (usize::BITS - size.saturating_sub(1).leading_zeros()).clamp(10, WINDOW_LOG_MAX);
     for param in [
         CParameter::CompressionLevel(level),
         CParameter::WindowLog(log),

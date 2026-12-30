@@ -118,10 +118,12 @@ struct LoadResult {
 
 struct LoaderState {
     latest_gen: u64,
+    min_valid_gen: u64,
     pending: Option<LoadJob>,
     active_cancel: Option<Arc<AtomicBool>>,
     in_flight: bool,
     done: Option<LoadResult>,
+    preview: Option<LoadResult>,
     shutdown: Option<JoinHandle<()>>,
 }
 
@@ -225,14 +227,23 @@ fn worker_loop(shared: Arc<Shared>) -> JoinHandle<()> {
         let mut st = lock_state(&shared.state);
         st.active_cancel = None;
         st.in_flight = false;
-        if st.shutdown.is_none() && job.gen == st.latest_gen && !job.cancel.load(Ordering::Relaxed)
-        {
-            st.done = Some(LoadResult {
-                gen: job.gen,
-                result: res,
-            });
-            drop(st);
-            shared.signal();
+        if st.shutdown.is_none() && !job.cancel.load(Ordering::Relaxed) {
+            if job.gen == st.latest_gen {
+                st.preview = None;
+                st.done = Some(LoadResult {
+                    gen: job.gen,
+                    result: res,
+                });
+                drop(st);
+                shared.signal();
+            } else if job.gen >= st.min_valid_gen && res.is_ok() {
+                st.preview = Some(LoadResult {
+                    gen: job.gen,
+                    result: res,
+                });
+                drop(st);
+                shared.signal();
+            }
         }
     }
 }
@@ -243,10 +254,12 @@ impl th_play_loader {
         let shared = Arc::new(Shared {
             state: Mutex::new(LoaderState {
                 latest_gen: 0,
+                min_valid_gen: 0,
                 pending: None,
                 active_cancel: None,
                 in_flight: false,
                 done: None,
+                preview: None,
                 shutdown: None,
             }),
             cv: Condvar::new(),
@@ -274,8 +287,10 @@ impl th_play_loader {
     pub(crate) fn cancel(&self) {
         let mut st = lock_state(&self.shared.state);
         st.latest_gen = st.latest_gen.wrapping_add(1);
+        st.min_valid_gen = st.latest_gen;
         st.pending = None;
         st.done = None;
+        st.preview = None;
         if let Some(flag) = &st.active_cancel {
             flag.store(true, Ordering::Relaxed);
         }
@@ -286,8 +301,29 @@ impl th_play_loader {
         let mut st = lock_state(&self.shared.state);
         st.latest_gen = st.latest_gen.wrapping_add(1).max(1);
         let gen = st.latest_gen;
+        st.min_valid_gen = gen;
         if let Some(flag) = &st.active_cancel {
             flag.store(true, Ordering::Relaxed);
+        }
+        st.done = None;
+        st.preview = None;
+        st.pending = Some(LoadJob {
+            gen,
+            request,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        self.shared.cv.notify_one();
+        gen
+    }
+
+    /// Coalesce rapid scrub-drag seeks into `pending` without aborting an
+    /// in-flight decode so intermediate frames stream continuously while dragging.
+    fn submit_coalesced(&self, request: Request) -> u64 {
+        let mut st = lock_state(&self.shared.state);
+        st.latest_gen = st.latest_gen.wrapping_add(1).max(1);
+        let gen = st.latest_gen;
+        if st.min_valid_gen == 0 {
+            st.min_valid_gen = 1;
         }
         st.done = None;
         st.pending = Some(LoadJob {
@@ -311,7 +347,24 @@ impl th_play_loader {
         if res.gen != st.latest_gen {
             return None;
         }
+        st.preview = None;
         Some((res.gen, res.result.map(|l| l.0)))
+    }
+
+    pub(crate) fn take_or_preview(&self) -> Option<(u64, Result<Box<Native>>)> {
+        drain_fd(self.wake_r.as_raw_fd());
+        let mut st = lock_state(&self.shared.state);
+        if let Some(res) = st.done.take() {
+            if res.gen == st.latest_gen {
+                st.preview = None;
+                return Some((res.gen, res.result.map(|l| l.0)));
+            }
+        }
+        let prev = st.preview.take()?;
+        if prev.gen < st.min_valid_gen {
+            return None;
+        }
+        Some((prev.gen, prev.result.map(|l| l.0)))
     }
 }
 

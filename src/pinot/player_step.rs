@@ -50,7 +50,10 @@ impl PinotPlayer {
             return Ok(());
         }
         let regime = self.speed.regime();
-        if self.at_beat && !matches!(regime, ExecRegime::BitmapJump) && self.step_records(from, beat)? {
+        if self.at_beat
+            && !matches!(regime, ExecRegime::BitmapJump)
+            && self.step_records(from, beat).unwrap_or(false)
+        {
             self.pos = Tick::from_beat(beat);
             self.at_beat = true;
             return Ok(());
@@ -65,10 +68,12 @@ impl PinotPlayer {
         let beat = elapsed_ns / BEAT_NS;
         let rem_ns = elapsed_ns % BEAT_NS;
         let show_sub = spread && !self.speed.skip_subbeats();
+        let blk_idx = (beat / u64::from(BLOCK_BEATS)) as u32;
+        let beat_in = (beat % u64::from(BLOCK_BEATS)) as u16;
         let frame_info = if show_sub {
             self.archive
-                .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
-                .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
+                .find_block(blk_idx)
+                .and_then(|b| b.get_beat(beat_in))
                 .filter(|r| r.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(_))))
                 .map(|r| {
                     let has_resize = r.ops.iter().any(|op| matches!(op, BeatOp::SpatialResize { .. }));
@@ -128,11 +133,13 @@ impl PinotPlayer {
         let regime = self.speed.regime();
         let show_partial = !self.speed.skip_subbeats()
             && (matches!(regime, ExecRegime::SlowSubBeat) || target.sub() != 0);
+        let blk_idx = (beat / u64::from(BLOCK_BEATS)) as u32;
+        let beat_in = (beat % u64::from(BLOCK_BEATS)) as u16;
         let has_sub = show_partial
             && self
                 .archive
-                .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
-                .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
+                .find_block(blk_idx)
+                .and_then(|b| b.get_beat(beat_in))
                 .is_some_and(|r| r.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(_))));
         if has_sub {
             let sub_ns = if target.sub() == 15 {
@@ -243,22 +250,22 @@ impl PinotPlayer {
                 for i in 0..stop - begin {
                     let rec = &blk.records[if reverse { stop - 1 - i } else { begin + i }];
                     if reverse {
+                        let has_resize = rec
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op, BeatOp::SpatialResize { .. }));
                         let has_step_ops = rec.ops.iter().any(|op| {
-                            matches!(
-                                op,
-                                BeatOp::SpatialXor(_)
-                                    | BeatOp::SpatialRotate { .. }
-                                    | BeatOp::SpatialResize { .. }
-                            )
+                            matches!(op, BeatOp::SpatialXor(_) | BeatOp::SpatialRotate { .. })
                         });
-                        if rec.is_barrier() || (rec.is_keyframe() && !has_step_ops) {
+                        if rec.is_barrier()
+                            || rec.is_keyframe()
+                            || has_resize
+                            || p.held.contains_key(&(blk_pos, rec.beat_in_block))
+                        {
                             return Ok(false);
                         }
                         if (rec.flags & super::block::flags::LIVE_STEP) == 0 && !has_step_ops {
                             return Ok(false);
-                        }
-                        if rec.is_keyframe() {
-                            p.base = None;
                         }
                         for op in rec.ops.iter().rev() {
                             p.apply_op_backward(op)?;
@@ -286,7 +293,11 @@ impl PinotPlayer {
                 let Ok(i) = blocks.binary_search_by_key(&idx, |b| b.block_index) else {
                     return Ok(false);
                 };
-                let Some(r) = blocks[i].get_beat((b % u64::from(BLOCK_BEATS)) as u16) else {
+                let beat_in = (b % u64::from(BLOCK_BEATS)) as u16;
+                if p.held.contains_key(&(i, beat_in)) {
+                    return Ok(false);
+                }
+                let Some(r) = blocks[i].get_beat(beat_in) else {
                     return Ok(false);
                 };
                 p.mouse_mode = r

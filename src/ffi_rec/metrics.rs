@@ -88,3 +88,20 @@ pub fn decoded(records: usize) {
 pub fn visited(n: usize) {
     update(|s| s.records_visited += n as u64);
 }
+
+pub fn merge(delta: Stats) {
+    update(|s| {
+        s.bytes_read += delta.bytes_read;
+        s.bytes_decompressed += delta.bytes_decompressed;
+        s.chunks_decoded += delta.chunks_decoded;
+        s.records_visited += delta.records_visited;
+        s.lines_indexed += delta.lines_indexed;
+        s.bytes_copied += delta.bytes_copied;
+        s.bytes_allocated += delta.bytes_allocated;
+        s.allocations += delta.allocations;
+        s.cpu_ns += delta.cpu_ns;
+        if delta.chunks_total != 0 {
+            s.chunks_total = delta.chunks_total;
+        }
+    });
+}

@@ -25,6 +25,7 @@ pub use selection::at_time;
 pub(crate) use selection::path_at_time;
 use crate::ffi_rec::metrics;
 mod window;
+pub(crate) use window::isolated;
 mod recover;
 pub(crate) mod tail;
 pub(crate) mod relay;

@@ -25,22 +25,24 @@ pub(super) struct Window {
 pub(super) struct Catalog(Option<(PathBuf, ChunkList)>);
 
 impl Catalog {
-    pub fn read(
+    pub fn list_for(
         &mut self,
         source: &dyn Source,
         at: u64,
-        request: Request,
-    ) -> Result<Option<Window>> {
+    ) -> Result<Option<&ChunkList>> {
         let Some(root) = source.pinot_path().filter(|root| root.is_dir()) else {
-            return Ok(source.pinot(at)?.map(|(origin, archive)| Window {
-                origin,
-                archive,
-                line_base: 0,
-            }));
+            return Ok(None);
         };
         let Some(path) = chunks::path_at_time(&root, at)? else {
             return Ok(None);
         };
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(dir, old)| *dir == path && !old.tail_changed(&path).unwrap_or(true))
+        {
+            return Ok(self.0.as_ref().map(|(_, list)| list));
+        }
         let list = ChunkList::open_session(&path).map_err(|_| Error::Io)?;
         if let Some((dir, old)) = &self.0 {
             if *dir == path {
@@ -48,6 +50,22 @@ impl Catalog {
             }
         }
         let (_, list) = self.0.insert((path, list));
+        Ok(Some(list))
+    }
+
+    pub fn read(
+        &mut self,
+        source: &dyn Source,
+        at: u64,
+        request: Request,
+    ) -> Result<Option<Window>> {
+        let Some(list) = self.list_for(source, at)? else {
+            return Ok(source.pinot(at)?.map(|(origin, archive)| Window {
+                origin,
+                archive,
+                line_base: 0,
+            }));
+        };
         let mut end = list.at_time(at);
         let (count, floor) = match request {
             Request::Interval(last) => {

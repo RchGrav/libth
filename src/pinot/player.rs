@@ -77,13 +77,14 @@ impl PinotPlayer {
                 else {last=Some(at);}
             }
         }
+        let active_thalt = archive.active_thalt;
         Self {
             held,
             archive,
             base: None,
             kf_ordinals,
             undo_index: Default::default(),
-            active_thalt: 0,
+            active_thalt,
             alt_overlays: HashMap::new(),
             thalt_heads: HashMap::new(),
             line_overlay: HashMap::new(),

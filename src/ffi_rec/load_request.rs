@@ -71,14 +71,15 @@ impl Request {
                     s.index = files;
                 }
                 let end = s.index.at_time(s.at);
-                let mut n = Native::decode_view(&s.index, end, 1, s.rows, cancel)?;
+                let min = if s.up == 0 { 2 } else { 1 };
+                let mut n = Native::decode_view(&s.index, end, min, s.rows, cancel)?;
+                n.at = s.at;
                 n.chunks = Some(s.index);
                 n.window.through = s.through;
                 n.root = s.root;
                 n.path = s.path;
                 n.selected_end = s.selected_end;
                 if s.up != 0 {
-                    n.at = s.at;
                     let dims = Some((u32::from(s.rows), u32::from(s.cols)));
                     n.dims = dims;
                     let limit = n.older_to_row(s.up, dims, cancel)?;
@@ -125,6 +126,11 @@ pub unsafe extern "C" fn th_play_window_ready(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn th_play_target_time(p: *const th_play) -> u64 {
+    p.as_ref().map_or(0, |p| p.0.at)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn th_play_loader_seek(
     l: *mut th_play_loader,
     p: *const th_play,
@@ -147,7 +153,7 @@ pub unsafe extern "C" fn th_play_loader_seek(
     let Some(index) = list.local_fork() else {
         return 0;
     };
-    loader.submit(Request::Seek(Box::new(Seek {
+    let req = Request::Seek(Box::new(Seek {
         index,
         refresh,
         root: n.root.clone(),
@@ -158,5 +164,47 @@ pub unsafe extern "C" fn th_play_loader_seek(
         rows,
         cols,
         up,
-    })))
+    }));
+    if refresh {
+        loader.submit(req)
+    } else {
+        loader.submit_coalesced(req)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn th_play_loader_take_any(
+    l: *mut th_play_loader,
+    out: *mut *mut th_play,
+    status_out: *mut c_int,
+    gen_out: *mut u64,
+) -> c_int {
+    let Some(loader) = l.as_ref() else {
+        return 0;
+    };
+    let Some((gen, res)) = loader.take_or_preview() else {
+        return 0;
+    };
+    if !gen_out.is_null() {
+        *gen_out = gen;
+    }
+    match res {
+        Ok(native) => {
+            if !out.is_null() {
+                *out = Box::into_raw(Box::new(th_play::pinot(native)));
+            }
+            if !status_out.is_null() {
+                *status_out = 0;
+            }
+        }
+        Err(e) => {
+            if !out.is_null() {
+                *out = std::ptr::null_mut();
+            }
+            if !status_out.is_null() {
+                *status_out = e.code();
+            }
+        }
+    }
+    1
 }

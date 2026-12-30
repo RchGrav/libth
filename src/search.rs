@@ -2,7 +2,7 @@
 //! The caller can wait on the socket with other event sources. Dropping the
 //! search closes the command channel and stops the worker at a checkpoint.
 pub(crate) mod scan;
-mod pinot;
+pub(crate) mod pinot;
 pub use scan::{Hit, Scope};
 use crate::{Error, Result};
 use std::{
@@ -18,6 +18,8 @@ use std::{
     },
 };
 
+pub(crate) mod row_bitmap;
+mod host_rows;
 mod candidates;
 pub use crate::search_dedup::{self as dedup, dedup_profile, similar_dedup, SlidingDedup};
 mod profile;
@@ -27,6 +29,7 @@ pub use landing::Landing;
 mod watch;
 mod worker;
 mod window;
+mod outward;
 use watch::Shared;
 pub use watch::Watch;
 

@@ -1,163 +1,165 @@
-//! Store a row only at its longest matching prefix. Dropping that bucket
-//! releases the row text, the occurrence and the vector allocation together.
+//! Bounded keystroke `(beat, row)` bitmap stack (`BitmapStack`).
+//! - Each keystroke stores ONE `KeystrokeLayer` (`Vec<ChunkRowBitmap>`,
+//!   `1 bit per screen row per beat` = `288 KB/hr` @ 40 rows, `1.008 MB/hr` @ 140 rows).
+//! - Subsequent keystrokes refine directly from the surviving `(beat, row)` bits.
+//! - Backspace pops back to the previous keystroke's bitmap in `O(1)` (`0.000 ms`).
+//! - `reclaim()` discards older/broad bitmaps to bound memory, recomputing from
+//!   the Pinot recording only when backspacing past `floor_bytes`.
+use super::row_bitmap::{fold_query, ChunkRowBitmap};
 use super::Hit;
+use std::sync::Arc;
 
-pub(super) struct Record {
-    pub hit: Hit,
-    pub end_at: u64,
-    pub alt: bool,
-    pub text: String,
+const MAX_RETAINED_LAYERS: usize = 4;
+
+#[derive(Clone, Default)]
+pub(super) struct KeystrokeLayer {
+    /// Folded query bytes represented by this bitmap layer.
+    pub query: String,
+    /// Per-chunk `(beat, row)` bitmaps (empty chunks carry 0 heap bytes).
+    pub chunks: Vec<ChunkRowBitmap>,
 }
 
-pub(super) struct Candidates {
-    query: String,
-    buckets: Vec<Vec<Record>>,
-    // The shortest prefix we can still restore without reading the archive.
-    floor: usize,
-    scanned: usize,
-}
-
-impl Default for Candidates {
-    fn default() -> Self {
+impl KeystrokeLayer {
+    pub fn new(query: String, num_chunks: usize) -> Self {
         Self {
-            query: String::new(),
-            buckets: vec![vec![]],
-            floor: 0,
-            scanned: 0,
+            query,
+            chunks: vec![ChunkRowBitmap::default(); num_chunks],
         }
+    }
+
+    pub fn collect_hits(&self, out: &mut Vec<Hit>) {
+        out.clear();
+        let total: usize = self.chunks.iter().map(|c| c.episodes.len()).sum();
+        out.reserve(total);
+        for c in &self.chunks {
+            out.extend_from_slice(&c.episodes);
+        }
+        if !out.windows(2).all(|w| w[0] <= w[1]) {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+
+    pub fn build_frame_times(&self) -> Vec<u64> {
+        if self.query.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for c in &self.chunks {
+            c.emit_frame_times(&mut out);
+        }
+        if !out.windows(2).all(|w| w[0] < w[1]) {
+            out.sort_unstable();
+            out.dedup();
+        }
+        out
+    }
+
+    pub fn retained_bitmap_words(&self) -> usize {
+        self.chunks.iter().map(|c| c.bits.len()).sum()
     }
 }
 
-pub(super) fn fold(text: &str) -> String {
-    let mut s = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !s.ends_with(' ') { s.push(' '); }
-        } else if !matches!(c, '!'..='#' | '%'..='*' | ','..='/' | ':' | ';' | '?' | '@' |
-            '['..=']' | '_' | '{' | '}' | '–' | '—' | '‘' | '’' | '“' | '”' | '…' | '。' | '，') {
-            s.extend(c.to_lowercase());
-        }
-    }
-    s
+pub(super) enum Transition {
+    /// Exact bitmap layer is already on the stack (e.g., Backspace!).
+    Restored(Arc<KeystrokeLayer>),
+    /// Refine surviving candidates starting from `base` bitmap layer.
+    RefineFrom(Option<Arc<KeystrokeLayer>>),
 }
 
-fn depth(text: &str, query: &str, mut common: usize) -> usize {
-    if common == query.len() { return common; }
-    let text = fold(text);
-    for c in query[common..].chars() {
-        let end = common + c.len_utf8();
-        if !text.contains(&query[..end]) {
-            break;
-        }
-        common = end;
-    }
-    common
+#[derive(Default)]
+pub(super) struct BitmapStack {
+    query: String,
+    /// Stack of completed `(query_byte_len, Arc<KeystrokeLayer>)`, strictly ascending by `byte_len`.
+    layers: Vec<(usize, Arc<KeystrokeLayer>)>,
+    /// Shortest query byte prefix still retained without recomputing from the recording.
+    floor_bytes: usize,
 }
 
-impl Candidates {
+impl BitmapStack {
     pub fn query(&self) -> &str {
         &self.query
     }
 
-    pub fn matches(&self) -> &[Record] {
-        &self.buckets[self.query.len()]
-    }
-
-    pub fn retained(&self) -> usize {
-        self.buckets.iter().map(Vec::len).sum()
-    }
-
     pub fn floor_chars(&self) -> usize {
-        self.query[..self.floor].chars().count()
+        self.query
+            .get(..self.floor_bytes.min(self.query.len()))
+            .map_or(0, |s| s.chars().count())
     }
 
-    /// Retain only the settled part of a growing recording. Its rejected
-    /// prefixes remain unavailable until a complete scan restores them.
-    pub fn start(&mut self, append_from: Option<u64>) {
-        if let Some(at) = append_from {
-            for bucket in &mut self.buckets {
-                bucket.retain(|r| r.hit.at < at);
-            }
-        } else {
-            self.buckets = (0..=self.query.len()).map(|_| Vec::new()).collect();
-            self.floor = 0;
-        }
-        self.scanned = self.retained();
+    pub fn clear_all(&mut self) {
+        self.layers.clear();
+        self.floor_bytes = 0;
     }
 
-    #[cfg(test)]
-    pub fn add(&mut self, hit: Hit, text: String) -> Option<usize> {
-        self.add_span(hit, hit.at, false, text)
-    }
-
-    pub fn add_span(&mut self, hit: Hit, end_at: u64, alt: bool, text: String) -> Option<usize> {
-        self.scanned += 1;
-        let n = depth(&text, &self.query, 0);
-        if n < self.floor {
-            return None;
-        }
-        let bucket = &mut self.buckets[n];
-        let index = bucket.len();
-        bucket.push(Record {
-            hit,
-            end_at: end_at.max(hit.at),
-            alt,
-            text,
-        });
-        (n == self.query.len()).then_some(index)
-    }
-
-    /// Return true if an edit crosses a discarded prefix. The worker then
-    /// starts a new outward traversal with the current selection and filters.
-    pub fn refine(&mut self, query: String) -> bool {
-        let query = fold(&query);
-        let common: usize = self
+    /// Update target query and resolve whether we can restore a previous bitmap
+    /// immediately (Backspace) or refine surviving candidates from the nearest prefix.
+    pub fn plan_edit(&mut self, raw_query: &str) -> Transition {
+        let next_q = fold_query(raw_query);
+        let common = self
             .query
-            .chars()
-            .zip(query.chars())
+            .as_bytes()
+            .iter()
+            .zip(next_q.as_bytes())
             .take_while(|(a, b)| a == b)
-            .map(|(c, _)| c.len_utf8())
-            .sum();
-        self.query = query;
-        if common < self.floor {
-            self.start(None);
-            return true;
+            .count();
+        self.query = next_q;
+        let target_len = self.query.len();
+
+        // Pop any layers deeper than `common`.
+        while self.layers.last().is_some_and(|(len, _)| *len > common) {
+            self.layers.pop();
         }
-        let prior = self.buckets.split_off(common);
-        self.buckets.resize_with(self.query.len() + 1, Vec::new);
-        for mut bucket in prior {
-            if common == self.query.len() {
-                self.buckets[common].append(&mut bucket);
-            } else {
-                for record in bucket {
-                    let n = depth(&record.text, &self.query, common);
-                    self.buckets[n].push(record);
-                }
+
+        // Step 5: Backspace onto a retained bitmap restores it in O(1)!
+        if let Some((_, layer)) = self.layers.last() {
+            if layer.query == self.query {
+                return Transition::Restored(Arc::clone(layer));
             }
         }
-        false
+
+        // Step 4: If we have a retained non-empty prefix bitmap, examine only its surviving candidates!
+        let base = self
+            .layers
+            .last()
+            .filter(|(len, l)| *len > 0 && *len <= common && self.query.starts_with(&l.query))
+            .map(|(_, l)| Arc::clone(l));
+
+        if base.is_none() && target_len < self.floor_bytes {
+            self.floor_bytes = 0;
+        }
+        Transition::RefineFrom(base)
     }
 
-    /// Reclaim only after traversal. The first three characters replace
-    /// empty, one- and two-character prefixes. At any depth, release broad
-    /// prefixes (at least 85%) once at most half the candidates remain.
+    pub fn commit_layer(&mut self, layer: KeystrokeLayer) -> Arc<KeystrokeLayer> {
+        let len = layer.query.len();
+        while self.layers.last().is_some_and(|(l, _)| *l >= len) {
+            self.layers.pop();
+        }
+        let arc = Arc::new(layer);
+        self.layers.push((len, Arc::clone(&arc)));
+        self.reclaim();
+        arc
+    }
+
+    /// Step 6: Discard broad 1- and 2-character bitmaps once query depth >= 4 chars,
+    /// and cap retained keystroke layers to `MAX_RETAINED_LAYERS` to bound RAM.
     pub fn reclaim(&mut self) {
-        let mut remaining = self.retained();
-        if remaining == self.matches().len() {
-            return;
-        }
-        let selective = self.matches().len() <= self.scanned / 2;
-        for (key, (i, c)) in self.query.char_indices().enumerate() {
-            if key >= 3 && (!selective || remaining < self.scanned - self.scanned * 15 / 100) {
-                break;
-            }
-            let bucket = &mut self.buckets[i];
-            if !bucket.is_empty() {
-                remaining -= bucket.len();
-                *bucket = Vec::new();
-                self.floor = i + c.len_utf8();
+        let cur_chars = self.query.chars().count();
+        if cur_chars >= 4 {
+            let third_char_bytes = self
+                .query
+                .char_indices()
+                .nth(2)
+                .map_or(self.query.len(), |(i, c)| i + c.len_utf8());
+            while self.layers.len() > 1 && self.layers[0].0 < third_char_bytes {
+                self.layers.remove(0);
             }
         }
+        while self.layers.len() > MAX_RETAINED_LAYERS {
+            self.layers.remove(0);
+        }
+        self.floor_bytes = self.layers.first().map_or(0, |(len, _)| *len);
     }
 }
 
@@ -165,63 +167,29 @@ impl Candidates {
 mod tests {
     use super::*;
 
-    fn cache(broad: usize, selective: usize) -> Candidates {
-        let mut cache = Candidates::default();
-        for n in 0..100 {
-            let text = if n < selective {
-                "test-c"
-            } else if n < broad {
-                "test-b"
-            } else {
-                "toast"
-            };
-            cache.add(
-                Hit {
-                    line: n as u64,
-                    ..Default::default()
-                },
-                text.into(),
-            );
-        }
-        cache
-    }
-
     #[test]
-    fn broad_prefixes_release_their_text_at_the_thresholds() {
-        for (broad, final_count, floor, retained) in
-            [(85, 50, 5, 50), (84, 50, 2, 84), (85, 51, 2, 85)]
-        {
-            let mut c = cache(broad, final_count);
-            assert!(!c.refine("test-c".into()));
-            assert_eq!(c.retained(), 100);
-            c.reclaim();
-            assert_eq!(c.matches().len(), final_count);
-            assert_eq!(c.retained(), retained);
-            assert_eq!(c.floor_chars(), floor);
-            for bucket in &c.buckets[..c.floor] {
-                assert_eq!(bucket.capacity(), 0);
+    fn backspace_restores_previous_bitmap_and_reclaim_discards_older_bitmaps() {
+        let mut stack = BitmapStack::default();
+        for q in ["e", "er", "err", "erro", "error"] {
+            match stack.plan_edit(q) {
+                Transition::RefineFrom(_) => {}
+                Transition::Restored(_) => panic!("unexpected restore on forward keystroke {q}"),
             }
-            assert_eq!(c.refine("test-".into()), floor == 5);
-            if floor < 5 {
-                assert_eq!(c.matches().len(), broad)
-            }
+            let mut bm = ChunkRowBitmap::new(0, 0, 64, 40);
+            bm.bits = vec![1; 40];
+            let mut layer = KeystrokeLayer::new(q.into(), 1);
+            layer.chunks[0] = bm;
+            stack.commit_layer(layer);
         }
-    }
-
-    #[test]
-    fn prefixes_use_unicode_characters_and_keep_rejected_rows_available_for_undo() {
-        let mut c = Candidates::default();
-        for text in ["unrelated", "東", "東🙂", "東🙂西 apple", "東🙂西 pear"] {
-            c.add(Hit::default(), text.into());
-        }
-        c.refine("東🙂西 pear".into());
-        c.reclaim();
-        assert_eq!((c.floor_chars(), c.retained()), (3, 2));
-        assert!(!c.refine("東🙂西".into()));
-        assert_eq!(c.matches().len(), 2);
-        assert!(!c.refine("東🙂西 apple".into()));
-        assert_eq!(c.matches()[0].text, "東🙂西 apple");
-        assert!(c.refine("東🙂南".into()));
-        assert_eq!((c.floor_chars(), c.retained()), (0, 0));
+        // Broad 1- and 2-char layers ("e", "er") were discarded to reclaim memory,
+        // while "err", "erro", "error" remain available for instant O(1) Backspace!
+        assert_eq!(stack.floor_chars(), 3);
+        assert!(matches!(stack.plan_edit("erro"), Transition::Restored(_)));
+        assert!(matches!(stack.plan_edit("err"), Transition::Restored(_)));
+        // Backspacing past discarded "er" triggers recomputation from recording (`RefineFrom(None)`).
+        assert!(matches!(
+            stack.plan_edit("er"),
+            Transition::RefineFrom(None)
+        ));
     }
 }

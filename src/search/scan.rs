@@ -1,4 +1,4 @@
-//! Shared search occurrence types and Pinot-only scanner.
+//! Shared search occurrence types and bidirectional center-out Pinot scanner.
 use crate::search::Source;
 use crate::{Error, Result};
 
@@ -30,6 +30,9 @@ pub trait Sink {
         self.add(hit, text);
     }
     fn active_beat(&mut self, _at: u64, _alt: bool) {}
+    fn ring_complete(&mut self) -> Result<()> {
+        self.checkpoint()
+    }
     fn checkpoint(&mut self) -> Result<()>;
 }
 
@@ -44,6 +47,15 @@ pub(super) fn scan_cached(
     sink: &mut impl Sink,
 ) -> Result<()> {
     use super::window::Request;
+    if s.row < 0 {
+        if let Some(list) = catalog.list_for(source, s.start)? {
+            let first = list.at_time(s.start).saturating_sub(1);
+            let end = list.at_time(s.end).max(first + 1);
+            if end - first > 2 {
+                return super::outward::scan_outward_chunks(list, first, end, s, sink);
+            }
+        }
+    }
     let (at, request) = if s.row >= 0 {
         (s.center, Request::History)
     } else {

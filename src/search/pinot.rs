@@ -8,12 +8,19 @@ use crate::{
         block::BeatOp,
         layers::spatial_flags,
         player::PinotPlayer,
-        search_pinot::dump_screen_text,
         Tick, BLOCK_BEATS,
     },
-    search::{dedup_profile, similar_dedup, Profile, SlidingDedup},
+    search::SlidingDedup,
     Error, Result,
 };
+
+#[path = "pinot_spatial.rs"]
+pub(crate) mod pinot_spatial;
+use pinot_spatial::{beat_touches_spatial, SpatialTracker};
+
+#[path = "visibility.rs"]
+mod visibility;
+use visibility::precompute_line_beats;
 
 fn emit_logical<S: Sink>(
     region: bool,
@@ -38,11 +45,13 @@ fn emit_logical<S: Sink>(
     }
 }
 
-#[path = "visibility.rs"]
-mod visibility;
-use visibility::precompute_line_beats;
-
-pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope, sink: &mut impl Sink) -> Result<()> {
+pub(super) fn scan(
+    origin: u64,
+    archive: PinotArchive,
+    line_base: u64,
+    s: Scope,
+    sink: &mut impl Sink,
+) -> Result<()> {
     let (off_slot0, patches0, last_active_ns) = if s.row < 0 {
         precompute_line_beats(origin, &archive, s)
     } else {
@@ -53,7 +62,9 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
             return start_at;
         }
         let scroll_off = off_slot0.get(id).copied().flatten().filter(|&t| t > start_at);
-        let patch_off = patches0.get(&id).and_then(|v| v.iter().copied().find(|&t| t > start_at));
+        let patch_off = patches0
+            .get(&id)
+            .and_then(|v| v.iter().copied().find(|&t| t > start_at));
         let off_t = match (scroll_off, patch_off) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -69,8 +80,6 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
     let mut next = (start.saturating_sub(origin)) / BEAT_NS;
     let mut prev_heads = Vec::<usize>::new();
     let mut tails = Vec::<String>::new();
-    // Growth resumes near the previous end. The first in-scope beat must
-    // not re-emit every logical line that predates the requested interval.
     if !region && next > 0 {
         if let Some(before) = player.prev_active_beat(next - 1) {
             player.step_to(Tick::from_beat(before))?;
@@ -81,16 +90,17 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
             if let Some(id) = prev_heads[slot].checked_sub(1) {
                 let line = player.get_line(id).ok_or(Error::Corrupt)?;
                 if !line.truncated {
-                    tails[slot].push_str(line.text.get(..player.logical_tail_bytes as usize).ok_or(Error::Corrupt)?);
+                    tails[slot].push_str(
+                        line.text
+                            .get(..player.logical_tail_bytes as usize)
+                            .ok_or(Error::Corrupt)?,
+                    );
                 }
             }
         }
     }
-    let mut prev_alt = false;
-    let mut spatial = Vec::<String>::new();
+    let mut tracker = SpatialTracker::new();
     let mut logical_dedup = SlidingDedup::<(Hit, u64)>::new(1);
-    let mut alt_slots: Vec<Option<(Hit, u64, String, Profile)>> = Vec::new();
-    let mut inline_latest: Vec<Option<(Hit, u64, String)>> = Vec::new();
     loop {
         let beat = if region {
             next
@@ -104,77 +114,25 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
             break;
         }
         sink.checkpoint()?;
-        let mut final_op = 0u64;
-        if !region {
-            let sub_counts = player.beat_subbeat_unwind_counts(beat);
-            let max_k = sub_counts.len();
-            if max_k > 0 {
-                final_op = (max_k + 1) as u64;
-            }
-            for (idx, k) in sub_counts.into_iter().enumerate() {
-                sink.checkpoint()?;
-                player.seek_beat_unwind(beat, k)?;
-                let alt = (player.spatial.flags & spatial_flags::ALT_SCREEN) != 0;
-                let head = player.logical_head as usize;
-                let picture = dump_screen_text(&player.spatial.grid, &player.glyphs);
-                let rows = player.spatial.grid.rows as usize;
-                spatial.resize_with(rows, String::new);
-                if alt && alt_slots.len() < rows {
-                    alt_slots.resize(rows, None);
-                }
-                let hit = Hit {
-                    at: time.max(s.start),
-                    time,
-                    op: (idx + 1) as u64,
-                    ..Default::default()
-                };
-                for (i, text) in picture.lines().enumerate() {
-                    if spatial[i] == text {
-                        if alt && !text.is_empty() {
-                            if let Some(slot) = alt_slots.get_mut(i).and_then(Option::as_mut) {
-                                slot.1 = hit.at;
-                            }
-                        }
-                        continue;
-                    }
-                    spatial[i].clear();
-                    spatial[i].push_str(text);
-                    let row_hit = Hit {
-                        line: line_base + head as u64 + i as u64 + 1,
-                        ..hit
-                    };
-                    if alt {
-                        if text.is_empty() {
-                            if let Some((old_hit, old_end, old_text, _)) = alt_slots[i].take() {
-                                sink.add_span(old_hit, old_end, true, old_text);
-                            }
-                            continue;
-                        }
-                        let prof = dedup_profile(text);
-                        if let Some((prev_hit, prev_end, prev_text, prev_prof)) = &mut alt_slots[i] {
-                            if similar_dedup(prev_prof, prev_text, &prof, text) {
-                                let start_at = prev_hit.at;
-                                *prev_hit = Hit { at: start_at, ..row_hit };
-                                *prev_end = row_hit.at;
-                                prev_text.clear();
-                                prev_text.push_str(text);
-                                *prev_prof = prof;
-                                continue;
-                            }
-                        }
-                        if let Some((old_hit, old_end, old_text, _)) = alt_slots[i].take() {
-                            sink.add_span(old_hit, old_end, true, old_text);
-                        }
-                        alt_slots[i] = Some((row_hit, row_hit.at, text.to_owned(), prof));
-                    } else if !text.is_empty() {
-                        logical_dedup.push((row_hit, row_hit.at), text.to_owned(), None);
-                        for ((sh, end), st) in logical_dedup.drain_settled(1) {
-                            sink.add_span(sh, end, false, st);
-                        }
-                    }
-                }
-            }
-        }
+        let has_subbeats = !region
+            && player
+                .archive
+                .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
+                .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
+                .is_some_and(|r| r.ops.iter().any(|op| matches!(op, BeatOp::SubBeat(_))));
+        let final_op = if has_subbeats {
+            tracker.scan_subbeats(
+                &mut player,
+                beat,
+                time,
+                s.start,
+                line_base,
+                &mut logical_dedup,
+                sink,
+            )?
+        } else {
+            0
+        };
         player.step_to(Tick::from_beat(beat))?;
         if region {
             let view = player.compose_native();
@@ -192,6 +150,19 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
             ..Default::default()
         };
         let head = player.logical_head as usize;
+        let rec_info = if region {
+            None
+        } else {
+            player
+                .archive
+                .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
+                .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
+        };
+        let spatial_touched =
+            region || beat_touches_spatial(rec_info, tracker.prev_dims, tracker.prev_alt);
+        let dict_changed = rec_info
+            .is_none_or(|r| r.is_keyframe() || !r.glyph_adds.is_empty() || r.glyphs.is_some());
+
         if region {
             for id in 0..head {
                 if id % 256 == 0 {
@@ -210,7 +181,15 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
                 } else {
                     line.canonical_text()
                 };
-                emit_logical(region, hit, hit.at, line_base + id as u64, text.as_ref(), &mut logical_dedup, sink);
+                emit_logical(
+                    region,
+                    hit,
+                    hit.at,
+                    line_base + id as u64,
+                    text.as_ref(),
+                    &mut logical_dedup,
+                    sink,
+                );
             }
         } else {
             let slot = player.active_thalt as usize;
@@ -222,20 +201,18 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
             let tail = &mut tails[slot];
             let mut net_reflow = 0isize;
             let mut patched_ids = Vec::<usize>::new();
-            if let Some(rec) = player
-                .archive
-                .find_block((beat / u64::from(BLOCK_BEATS)) as u32)
-                .and_then(|b| b.get_beat((beat % u64::from(BLOCK_BEATS)) as u16))
-            {
+            if let Some(rec) = rec_info {
                 let mut cur_slot = slot;
                 for op in rec.ops.iter().rev() {
                     match op {
-                        BeatOp::ThaltSwitch { delta } => { cur_slot ^= *delta as usize; }
+                        BeatOp::ThaltSwitch { delta } => cur_slot ^= *delta as usize,
                         BeatOp::LogicalReflow { op, .. } if cur_slot == slot => {
                             net_reflow += op.new_lines as isize - op.old_lines as isize;
                         }
                         BeatOp::LogicalPatch { target_line_id, .. }
-                        | BeatOp::LogicalSplice { target_line_id, .. } if cur_slot == slot => {
+                        | BeatOp::LogicalSplice { target_line_id, .. }
+                            if cur_slot == slot =>
+                        {
                             patched_ids.push(*target_line_id as usize);
                         }
                         _ => {}
@@ -253,7 +230,15 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
                 let line = player.get_line(id).ok_or(Error::Corrupt)?;
                 if !line.truncated {
                     let canon = line.canonical_text();
-                    emit_logical(region, hit, line_end(slot, id, hit.at), line_base + id as u64, canon.as_ref(), &mut logical_dedup, sink);
+                    emit_logical(
+                        region,
+                        hit,
+                        line_end(slot, id, hit.at),
+                        line_base + id as u64,
+                        canon.as_ref(),
+                        &mut logical_dedup,
+                        sink,
+                    );
                 }
             }
             if prev_head > 0 && prev_head <= head {
@@ -270,7 +255,15 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
                         line.canonical_text()
                     };
                     if text.as_ref() != tail.as_str() {
-                        emit_logical(region, hit, line_end(slot, id, hit.at), line_base + id as u64, text.as_ref(), &mut logical_dedup, sink);
+                        emit_logical(
+                            region,
+                            hit,
+                            line_end(slot, id, hit.at),
+                            line_base + id as u64,
+                            text.as_ref(),
+                            &mut logical_dedup,
+                            sink,
+                        );
                     }
                 }
             }
@@ -291,7 +284,15 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
                 } else {
                     line.canonical_text()
                 };
-                emit_logical(region, hit, line_end(slot, id, hit.at), line_base + id as u64, text.as_ref(), &mut logical_dedup, sink);
+                emit_logical(
+                    region,
+                    hit,
+                    line_end(slot, id, hit.at),
+                    line_base + id as u64,
+                    text.as_ref(),
+                    &mut logical_dedup,
+                    sink,
+                );
             }
             tail.clear();
             if head > 0 {
@@ -307,118 +308,33 @@ pub(super) fn scan(origin: u64, archive: PinotArchive, line_base: u64, s: Scope,
             }
             prev_heads[slot] = head;
         }
+
         let grid = &player.spatial.grid;
         let alt = (player.spatial.flags & spatial_flags::ALT_SCREEN) != 0;
         if !region {
             sink.active_beat(hit.at, alt);
         }
-        let picture = dump_screen_text(grid, &player.glyphs);
-        let rows = grid.rows as usize;
-        if !region && prev_alt != alt {
-            if alt {
-                for (h, end, t) in inline_latest.drain(..).flatten() {
-                    logical_dedup.push((h, end), t, None);
-                    for ((sh, se), st) in logical_dedup.drain_settled(1) {
-                        sink.add_span(sh, se, false, st);
-                    }
-                }
-            } else {
-                for (old_hit, old_end, old_text, _) in alt_slots.drain(..).flatten() {
-                    sink.add_span(old_hit, old_end, true, old_text);
-                }
-            }
-            spatial.clear();
-            prev_alt = alt;
-        }
-        if !region && !alt && spatial.len() != rows {
-            spatial.clear();
-            inline_latest.clear();
-        }
-        spatial.resize_with(rows, String::new);
-        if !region && alt && alt_slots.len() < rows {
-            alt_slots.resize(rows, None);
-        }
-        for (i, text) in picture.lines().enumerate() {
-            if spatial[i] == text {
-                if !region && !text.is_empty() {
-                    if alt {
-                        if let Some(slot) = alt_slots.get_mut(i).and_then(Option::as_mut) {
-                            slot.1 = hit.at;
-                        }
-                    } else if let Some(slot) = inline_latest.get_mut(i).and_then(Option::as_mut) {
-                        slot.1 = hit.at;
-                    }
-                }
-                continue;
-            }
-            spatial[i].clear();
-            spatial[i].push_str(text);
-            let row_hit = Hit {
-                line: line_base + head as u64 + i as u64 + 1,
-                ..hit
-            };
-            if region {
-                sink.add(row_hit, text.into());
-            } else if alt {
-                if text.is_empty() {
-                    if let Some((old_hit, old_end, old_text, _)) = alt_slots[i].take() {
-                        sink.add_span(old_hit, old_end, true, old_text);
-                    }
-                    continue;
-                }
-                let prof = dedup_profile(text);
-                if let Some((prev_hit, prev_end, prev_text, prev_prof)) = &mut alt_slots[i] {
-                    if similar_dedup(prev_prof, prev_text, &prof, text) {
-                        let start_at = prev_hit.at;
-                        *prev_hit = Hit { at: start_at, ..row_hit };
-                        *prev_end = row_hit.at;
-                        prev_text.clear();
-                        prev_text.push_str(text);
-                        *prev_prof = prof;
-                        continue;
-                    }
-                }
-                if let Some((old_hit, old_end, old_text, _)) = alt_slots[i].take() {
-                    sink.add_span(old_hit, old_end, true, old_text);
-                }
-                alt_slots[i] = Some((row_hit, row_hit.at, text.to_owned(), prof));
-            } else if text.is_empty() {
-                if let Some(slot) = inline_latest.get_mut(i) {
-                    if let Some((old_hit, old_end, old_text)) = slot.take() {
-                        logical_dedup.push((old_hit, old_end), old_text, None);
-                    }
-                }
-            } else {
-                if inline_latest.len() <= i {
-                    inline_latest.resize(i + 1, None);
-                }
-                if let Some((old_hit, old_end, old_text)) = inline_latest[i].take() {
-                    logical_dedup.push((old_hit, old_end), old_text, None);
-                }
-                inline_latest[i] = Some((row_hit, row_hit.at, text.to_owned()));
-            }
-        }
+        tracker.scan_beat(
+            region,
+            spatial_touched,
+            dict_changed,
+            has_subbeats,
+            grid,
+            &player.glyphs,
+            alt,
+            head,
+            line_base,
+            hit,
+            &mut logical_dedup,
+            sink,
+        );
         if region {
             break;
         }
         next = beat + 1;
     }
     if !region {
-        for (h, end, t) in inline_latest.into_iter().flatten() {
-            logical_dedup.push((h, end), t, None);
-        }
-        for ((h, end), t) in logical_dedup.into_items() {
-            sink.add_span(h, end, false, t);
-        }
-        let mut remaining_alt: Vec<(Hit, u64, String)> = alt_slots
-            .into_iter()
-            .flatten()
-            .map(|(h, end, t, _)| (h, end, t))
-            .collect();
-        remaining_alt.sort_by_key(|(h, _, _)| (h.at, h.line));
-        for (h, end, t) in remaining_alt {
-            sink.add_span(h, end, true, t);
-        }
+        tracker.flush(logical_dedup, sink);
     }
     Ok(())
 }

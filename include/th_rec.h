@@ -193,10 +193,12 @@ uint64_t th_play_loader_open_at(th_play_loader *l, const char *path, uint64_t ru
  * a generation (0 on failure). With refresh=true two metadata probes detect
  * growth, returning 0 if unchanged. Take transfers ownership to the caller. */
 bool th_play_window_ready(const th_play *p, uint64_t at_ns, uint16_t rows, uint64_t up);
+uint64_t th_play_target_time(const th_play *p);
 uint64_t th_play_loader_seek(th_play_loader *l, const th_play *p, uint64_t at_ns,
                              uint16_t rows, uint16_t cols, uint64_t up, bool refresh);
 bool th_play_loader_busy(const th_play_loader *l);
 int th_play_loader_take(th_play_loader *l, th_play **out, th_status *status_out, uint64_t *gen_out);
+int th_play_loader_take_any(th_play_loader *l, th_play **out, th_status *status_out, uint64_t *gen_out);
 void th_play_loader_free(th_play_loader *l);
 /* Positive rows show older terminal output. Fixed screens ignore wheel input. */
 th_status th_play_wheel(th_play *p, uint16_t row, uint16_t col, int32_t rows_up, bool *changed);

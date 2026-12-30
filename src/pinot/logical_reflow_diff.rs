@@ -124,6 +124,80 @@ fn hash16(b: &[u8], at: usize) -> u64 {
     u0.rotate_left(13) ^ u1.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
+fn hash_line_anchor(slice: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in slice {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Unlimited-distance line-anchor resynchronization when an edited block exceeds
+/// the 32 KiB `hash16` horizon, preventing multi-megabyte unchanged scrollback
+/// tails from falling back to verbatim `encode_f2_xor` dumps.
+fn resync_large_hunk(a_rem: &str, b_rem: &str) -> Option<(usize, usize)> {
+    let (ab, bb) = (a_rem.as_bytes(), b_rem.as_bytes());
+    let collect_lines = |buf: &[u8]| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut s = 0usize;
+        for (idx, &ch) in buf.iter().enumerate() {
+            if ch == b'\n' {
+                out.push((s, idx + 1));
+                s = idx + 1;
+            }
+        }
+        if s < buf.len() {
+            out.push((s, buf.len()));
+        }
+        out
+    };
+    let a_lines = collect_lines(ab);
+    let b_lines = collect_lines(bb);
+    let mut b_anchors: HashMap<u64, usize> = HashMap::new();
+    for k in 0..b_lines.len() {
+        let s = b_lines[k].0;
+        let e = b_lines.get(k + 1).map_or(b_lines[k].1, |x| x.1);
+        if e - s >= 20 {
+            b_anchors.entry(hash_line_anchor(&bb[s..e])).or_insert(k);
+        }
+    }
+    let mut best: Option<(usize, usize, usize)> = None;
+    for k in 0..a_lines.len() {
+        let ra = a_lines[k].0;
+        if let Some((best_sum, _, _)) = best {
+            if ra >= best_sum {
+                break;
+            }
+        }
+        let ea = a_lines.get(k + 1).map_or(a_lines[k].1, |x| x.1);
+        if ea - ra < 20 {
+            continue;
+        }
+        if let Some(&bk) = b_anchors.get(&hash_line_anchor(&ab[ra..ea])) {
+            let rb = b_lines[bk].0;
+            let eb = b_lines.get(bk + 1).map_or(b_lines[bk].1, |x| x.1);
+            if ab[ra..ea] == bb[rb..eb] {
+                let sum = ra + rb;
+                if best.is_none_or(|(bs, _, _)| sum < bs) {
+                    best = Some((sum, ra, rb));
+                }
+            }
+        }
+    }
+    best.map(|(_, mut ra, mut rb)| {
+        while ra > 0 && rb > 0 && ab[ra - 1] == bb[rb - 1] {
+            ra -= 1;
+            rb -= 1;
+        }
+        while !a_rem.is_char_boundary(ra) || !b_rem.is_char_boundary(rb) {
+            ra += 1;
+            rb += 1;
+        }
+        (ra, rb)
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn encode_stream(old_lines: &[LineRecord], new_lines: &[LineRecord]) -> Vec<u8> {
     let (a, a_sp) = flatten_styled(old_lines);
@@ -305,6 +379,9 @@ fn encode_stream(old_lines: &[LineRecord], new_lines: &[LineRecord]) -> Vec<u8> 
                 }
                 da += if da < 256 { 1 } else { 4 };
             }
+        }
+        if found.is_none() && (a.len() - i > 32_768 || b.len() - j > 32_768) {
+            found = resync_large_hunk(&a_str[i..], &b_str[j..]);
         }
 
         let (da, db) = found.unwrap_or((a.len() - i, b.len() - j));

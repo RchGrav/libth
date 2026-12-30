@@ -112,3 +112,126 @@ fn compact_tail_survives_local_edits_append_and_spare_promotion() {
     player.seek_beat(8).unwrap();
     assert!(player.get_line(1007).unwrap().text.starts_with("4-7 "));
 }
+
+#[test]
+fn active_thalt_window_decodes_locally_without_falling_back_to_chunk_zero() {
+    let root = Recording::new();
+    let mut writer = ChunkWriter::new(&root.0, SESSION).unwrap();
+    let mut rec = PinotRecorder::new(4, 80, Codec::Stored);
+    rec.logical_append(LineRecord::plain("before-ed3", true));
+    rec.switch_thalt(1);
+    commit(&mut writer, &mut rec, 0);
+    writer.seal().unwrap();
+    assert!(rec.active_thalt != 0, "expected CSI 3 J to switch active_thalt");
+    for i in 1..8u64 {
+        for j in 0..1000 {
+            rec.logical_append(LineRecord::plain(
+                format!("thalt-{i}-{j} {}", "b".repeat(64)),
+                true,
+            ));
+        }
+        commit(&mut writer, &mut rec, i);
+        writer.seal().unwrap();
+    }
+    let list = ChunkList::open(&root.0).unwrap();
+    let before = metrics::snapshot();
+    let (a, _, tail, first) = list.window(list.len(), 1, &AtomicBool::new(false)).unwrap();
+    let work = metrics::snapshot() - before;
+    assert!(
+        first >= 6 && work.chunks_decoded <= 2,
+        "expected localized thalt window (first={first}, decoded={})",
+        work.chunks_decoded
+    );
+    assert_eq!(a.active_thalt, rec.active_thalt);
+    assert!(tail.line_base() >= 5000);
+    let mut player = PinotPlayer::from_archive(a);
+    player.seek_beat(7).unwrap();
+    let last_id = (player.logical_head as usize) - 1;
+    assert!(player.get_line(last_id).unwrap().text.starts_with("thalt-7-999 "));
+}
+
+#[test]
+fn large_logical_reflow_hunk_resyncs_by_line_anchors_without_dumping_tail() {
+    use crate::pinot::logical_reflow_diff::diff_lines;
+    let mut old = Vec::with_capacity(8000);
+    for i in 0..8000usize {
+        old.push(LineRecord::plain(
+            format!("anchor-line-{i:05} payload-{}", "x".repeat(80)),
+            true,
+        ));
+    }
+    let mut new = old.clone();
+    // Replace ~60 KiB (> 32 KiB hash16 horizon) near the front while keeping 7,400 trailing lines (~740 KiB) intact,
+    // plus 1 line changed near the end so suffix trimming alone cannot strip the 740 KiB middle.
+    for (i, slot) in new.iter_mut().enumerate().slice_or_skip(10, 620) {
+        *slot = LineRecord::plain(
+            format!("rewritten-block-{i:05} {}", "y".repeat(82)),
+            true,
+        );
+    }
+    new[7990] = LineRecord::plain("tail-tweak-7990".to_owned(), true);
+
+    let (ops, appends) = diff_lines(0, &old, &new);
+    assert!(appends.is_empty());
+    assert_eq!(ops.len(), 1);
+    assert!(
+        ops[0].stream.len() < 140_000,
+        "expected resynced stream < 140 KiB, got {} B",
+        ops[0].stream.len()
+    );
+    let start = ops[0].start_line as usize;
+    let end = start + ops[0].old_lines as usize;
+    let forward = ops[0].apply(&old[start..end], false).unwrap();
+    assert_eq!(forward, &new[start.. start + ops[0].new_lines as usize]);
+    let backward = ops[0].apply(&forward, true).unwrap();
+    assert_eq!(backward, &old[start..end]);
+}
+
+trait SliceRangeExt<T> {
+    fn slice_or_skip(self, lo: usize, hi: usize) -> std::iter::Take<std::iter::Skip<Self>>
+    where
+        Self: Iterator + Sized;
+}
+impl<I: Iterator> SliceRangeExt<I::Item> for I {
+    fn slice_or_skip(self, lo: usize, hi: usize) -> std::iter::Take<std::iter::Skip<Self>> {
+        self.skip(lo).take(hi - lo)
+    }
+}
+
+#[test]
+fn seek_before_repacked_major_keyframe_does_not_corrupt_glyph_epoch() {
+    use crate::pinot::vt::PinotVt;
+    let mut rec = PinotRecorder::new(6, 40, Codec::Stored);
+    let mut vt = PinotVt::new(6, 40);
+    // Enter alt-screen spatial grid with non-ASCII Unicode glyphs, step 10 beats,
+    // then promote a new Major Keyframe that repacks glyph IDs across ASCII/Unicode swaps.
+    vt.feed(&mut rec, "\x1b[?1049h\x1b[H⠋ αβγδεζηθ status line 01".as_bytes());
+    rec.commit_beat(0).unwrap();
+    for b in 1..=12u64 {
+        vt.feed(
+            &mut rec,
+            format!("\x1b[H⠙ item-{b:02} ◆◇◆◇ progress").as_bytes(),
+        );
+        rec.commit_beat(b).unwrap();
+    }
+    // Major rewrite (>= 50% of grid with fresh Unicode slots) triggers Major Keyframe 2.0 repack.
+    vt.feed(
+        &mut rec,
+        "\x1b[H████████████████████████████████████████\r\n\
+         ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓\r\n\
+         ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒\r\n\
+         ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░\r\n\
+         ════════════════════════════════════════"
+            .as_bytes(),
+    );
+    rec.commit_beat(13).unwrap();
+
+    let archive = rec.finish();
+    let mut player = PinotPlayer::from_archive(archive);
+    // Rewind every beat 13 -> 0 across the Major Keyframe boundary: zero Corrupt errors!
+    for b in (0..=13u64).rev() {
+        player
+            .seek_beat(b)
+            .unwrap_or_else(|e| panic!("seek_beat({b}) failed across major keyframe repack: {e:?}"));
+    }
+}

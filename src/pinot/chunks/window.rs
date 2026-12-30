@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 // Retain the active window and its two immediate neighbours in either
 // direction. Assembled player data is independent of these immutable inputs.
-const CACHE_CHUNKS: usize = 6;
+pub(super) const CACHE_CHUNKS: usize = 6;
+#[path = "isolated.rs"]
+pub(crate) mod isolated;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Base {
@@ -18,7 +20,7 @@ pub(super) struct Base {
 }
 
 impl Base {
-    fn before(frame: &Frame) -> io::Result<Self> {
+    pub(super) fn before(frame: &Frame) -> io::Result<Self> {
         let r = &frame.record;
         let (head, off) = if let Some(k) = &r.keyframe {
             (k.logical_line_head, k.undo_arena_offset)
@@ -410,15 +412,13 @@ fn dependencies(chunk: &Chunk, floor: &mut u64, erased: &mut bool) {
 
 fn assemble_window(chunks: &[Arc<Chunk>], cancel: &AtomicBool) -> io::Result<(PinotArchive, Base)> {
     let first = &chunks[0];
-    if first.h.active_thalt != 0 && first.h.index > 0 {
-        return Err(invalid());
-    }
     let base = if first.h.index == 0 {
         Base::default()
     } else {
         Base::before(&first.frames[0])?
     };
     let mut archive = PinotArchive::new(first.h.rows, first.h.cols, Codec::Stored);
+    archive.active_thalt = u32::from(first.h.active_thalt);
     archive.logical.inherited_rows = first
         .h
         .inherited
